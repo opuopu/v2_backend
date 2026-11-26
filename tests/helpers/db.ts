@@ -1,0 +1,26 @@
+import { PrismaPg } from '@prisma/adapter-pg';
+import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
+import { PrismaClient } from '../../generated/prisma/client';
+
+// tests/setup-env.ts sets a placeholder DATABASE_URL, so database tests read the real one from .env.
+export const createTestPrisma = () => {
+  const envPath = path.join(process.cwd(), '.env');
+  const connectionString = dotenv.parse(fs.readFileSync(envPath)).DATABASE_URL;
+  if (!connectionString) {
+    throw new Error('DATABASE_URL is missing from .env');
+  }
+  return new PrismaClient({ adapter: new PrismaPg({ connectionString }) });
+};
+
+// Resolves to the text of the database error, or fails if the write was accepted.
+export const rejection = async (write: Promise<unknown>): Promise<string> => {
+  try {
+    await write;
+  } catch (err) {
+    const e = err as { message?: string; meta?: unknown; cause?: unknown };
+    return [e.message, JSON.stringify(e.meta), JSON.stringify(e.cause)].join(' ');
+  }
+  throw new Error('Expected the database to reject the write, but it was accepted');
+};

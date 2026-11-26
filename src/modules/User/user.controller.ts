@@ -1,71 +1,50 @@
-import httpStatus from 'http-status';
+import { Request } from 'express';
+import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { UserService } from './user.service';
+import * as UserService from './user.service';
+import { listUsersQuerySchema, userIdSchema } from './user.validation';
 
-const createUser = catchAsync(async (req, res) => {
-  const result = await UserService.createUser(req.body);
-
-  sendResponse(res, {
-    statusCode: httpStatus.CREATED,
-    success: true,
-    message: 'User is created succesfully',
-    data: result,
-  });
-});
-
-const findUserById = catchAsync(async (req, res) => {
-  const { id } = req.params;
-  const result = await UserService.findUserById(id);
-
-  sendResponse(res, {
-    statusCode: httpStatus.OK,
-    success: true,
-    message: 'User is retrieved succesfully',
-    data: result,
-  });
-});
-
-const getAllUsers = catchAsync(async (req, res) => {
-  const result = await UserService.getAllUsers(req.query);
-
-  sendResponse(res, {
-    statusCode: httpStatus.OK,
-    success: true,
-    message: 'Users are retrieved succesfully',
-    meta: result.meta,
-    data: result.data,
-  });
-});
-
-const updateUserById = catchAsync(async (req, res) => {
-  const { id } = req.params;
-  const result = await UserService.updateUserById(id, req.body);
-
-  sendResponse(res, {
-    statusCode: httpStatus.OK,
-    success: true,
-    message: 'User is updated succesfully',
-    data: result,
-  });
-});
-
-const deleteUserById = catchAsync(async (req, res) => {
-  const { id } = req.params;
-  const result = await UserService.deleteUserById(id);
-
-  sendResponse(res, {
-    statusCode: httpStatus.OK,
-    success: true,
-    message: 'User is deleted succesfully',
-    data: result && null,
-  });
-});
-
-export const UserController = {
-  createUser,
-  findUserById,
-  getAllUsers,
-  updateUserById,
-  deleteUserById,
+const caller = (req: Request) => {
+  if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
+  return { actor: req.actor, tree: req.orgTree };
 };
+
+const userId = (req: Request): string => {
+  const parsed = userIdSchema.safeParse(req.params.id);
+  if (!parsed.success) throw new AppError(404, 'User not found');
+  return parsed.data;
+};
+
+const list = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  const query = listUsersQuerySchema.parse(req.query);
+  const { data, meta } = await UserService.listUsers(actor, tree, query);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Users found', data, meta });
+});
+
+const block = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  await UserService.blockUser(actor, tree, userId(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'User blocked', data: null });
+});
+
+const unblock = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  await UserService.unblockUser(actor, tree, userId(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'User unblocked', data: null });
+});
+
+const remove = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  await UserService.deleteUser(actor, tree, userId(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'User deleted', data: null });
+});
+
+const restore = catchAsync(async (req, res) => {
+  const { actor } = caller(req);
+  await UserService.restoreUser(actor, userId(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'User restored', data: null });
+});
+
+export const UserController = { list, block, unblock, remove, restore };

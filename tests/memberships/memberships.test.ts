@@ -1,0 +1,503 @@
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// An in-memory stand-in for the Prisma calls of requireActor and the membership routes.
+// It also enforces the real database rule: one HEAD per unit.
+const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
+  type Row = Record<string, any>;
+  const db = {
+    users: [] as Row[],
+    units: [] as Row[],
+    memberships: [] as Row[],
+    designations: [] as Row[],
+    audits: [] as Row[],
+  };
+  let seq = 0;
+  const id = () => `90000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
+  const matches = (row: Row, where: Row): boolean =>
+    Object.entries(where).every(([k, v]) => {
+      if (k === 'NOT') return !matches(row, v);
+      if (k === 'OR') return (v as Row[]).some((w) => matches(row, w));
+      if (v && typeof v === 'object' && 'contains' in v)
+        return String(row[k]).toLowerCase().includes(v.contains.toLowerCase());
+      return (row[k] ?? null) === v;
+    });
+  const checkHeads = () => {
+    const seen = new Set<string>();
+    for (const m of db.memberships) {
+      if (m.position !== 'HEAD') continue;
+      if (seen.has(m.unitId)) throw new Error('memberships_one_head violated');
+      seen.add(m.unitId);
+    }
+  };
+  const pickM = (m: Row) => ({ id: m.id, userId: m.userId, unitId: m.unitId, position: m.position });
+  const withMemberships = (u: Row) => ({
+    ...u,
+    memberships: db.memberships.filter((m) => m.userId === u.id),
+    toolPermissions: [],
+    complaintManager: null,
+  });
+  const fake: Row = {
+    user: {
+      findUnique: async ({ where }: Row) => {
+        const u = db.users.find((x) => x.id === where.id);
+        return u ? withMemberships(u) : null;
+      },
+      findFirst: async ({ where }: Row) => {
+        const u = db.users.find((x) => matches(x, where));
+        return u ? withMemberships(u) : null;
+      },
+      findMany: async ({ where }: Row) =>
+        db.users
+          .filter((x) => matches(x, where))
+          .map((u) => ({ id: u.id, employeeId: u.employeeId, fullName: u.fullName })),
+      update: async ({ where, data }: Row) => {
+        Object.assign(db.users.find((x) => x.id === where.id)!, data);
+        return { id: where.id };
+      },
+    },
+    orgUnit: {
+      findMany: async () =>
+        db.units.map((u) => ({
+          id: u.id,
+          type: u.type,
+          departmentKind: u.departmentKind,
+          parentId: u.parentId,
+          isActive: u.isActive,
+        })),
+    },
+    designation: { findFirst: async ({ where }: Row) => db.designations.find((d) => matches(d, where)) ?? null },
+    membership: {
+      findUnique: async ({ where }: Row) => {
+        const m = db.memberships.find((x) => x.id === where.id);
+        return m ? pickM(m) : null;
+      },
+      findFirst: async ({ where }: Row) => {
+        const m = db.memberships.find((x) => matches(x, where));
+        return m ? pickM(m) : null;
+      },
+      create: async ({ data }: Row) => {
+        if (db.memberships.some((m) => m.userId === data.userId && m.unitId === data.unitId))
+          throw new Error('unique violated');
+        const row = { id: id(), ...data };
+        db.memberships.push(row);
+        checkHeads();
+        return pickM(row);
+      },
+      update: async ({ where, data }: Row) => {
+        const m = db.memberships.find((x) => x.id === where.id)!;
+        Object.assign(m, data);
+        checkHeads();
+        return pickM(m);
+      },
+      delete: async ({ where }: Row) => {
+        db.memberships = db.memberships.filter((x) => x.id !== where.id);
+        return { id: where.id };
+      },
+    },
+    auditLog: {
+      create: async ({ data }: Row) => {
+        db.audits.push({ id: id(), ...data });
+        return { id: 'a' };
+      },
+    },
+    $transaction: async (fn: (tx: Row) => Promise<unknown>) => {
+      const snapshot = structuredClone(db);
+      try {
+        return await fn(fake);
+      } catch (err) {
+        Object.assign(db, snapshot);
+        throw err;
+      }
+    },
+  };
+  return { db, fake, moveAllowed: { value: false }, hook: vi.fn(async () => undefined) };
+});
+
+vi.mock('../../src/lib/prisma', () => ({ prisma: fake }));
+// Who may move a member is undecided (U-08), so the rule always refuses. The flag lets one test
+// exercise the move itself.
+vi.mock('../../src/authz/rules', async (orig) => ({
+  ...(await orig<typeof import('../../src/authz/rules')>()),
+  canMoveMember: () => moveAllowed.value,
+}));
+vi.mock('../../src/modules/Membership/membership.hooks', () => ({ onMemberMoved: hook }));
+
+import app from '../../src/app';
+import { invalidateOrgTree } from '../../src/authz/orgTree';
+
+const u = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const SALES = u(1);
+const OPS = u(2);
+const LINE_A = u(3);
+const LINE_B = u(4);
+const TEAM_A1 = u(5);
+const SALES_TEAM = u(6);
+const TEAM_B1 = u(7);
+const SALES_TEAM2 = u(8);
+
+const p = (n: number) => `20000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const SA = p(1);
+const SALES_LEAD = p(2);
+const OPS_HEAD = p(3);
+const SLM = p(4);
+const TL = p(5);
+const CO = p(6);
+const STL = p(7);
+const MEMBER = p(8);
+const SMEMBER = p(9);
+const VIEWER = p(10);
+const FREE = p(11); // active, no membership
+const BLOCKED = p(12);
+const CO2 = p(13);
+const B1_MEMBER = p(14);
+
+const DESIG = '30000000-0000-4000-8000-000000000001';
+const OLD_DESIG = '30000000-0000-4000-8000-000000000002';
+
+const auth = (userId: string) => `Bearer ${jwt.sign({ userId, sessionVersion: 0 }, 'test_access_secret')}`;
+const add = (as: string, body: object) =>
+  request(app).post('/api/v1/memberships').set('Authorization', auth(as)).send(body);
+const setPos = (as: string, id: string, position: string) =>
+  request(app).patch(`/api/v1/memberships/${id}`).set('Authorization', auth(as)).send({ position });
+const remove = (as: string, id: string) =>
+  request(app).delete(`/api/v1/memberships/${id}`).set('Authorization', auth(as));
+const move = (as: string, id: string, unitId: string) =>
+  request(app).post(`/api/v1/memberships/${id}/move`).set('Authorization', auth(as)).send({ unitId });
+
+const body = (unitId: string, position = 'MEMBER', userId = FREE) => ({
+  userId,
+  unitId,
+  position,
+  designationId: DESIG,
+});
+
+const mid = (userId: string, unitId: string): string =>
+  db.memberships.find((m) => m.userId === userId && m.unitId === unitId)!.id;
+const heads = (unitId: string) => db.memberships.filter((m) => m.unitId === unitId && m.position === 'HEAD');
+
+const person = (id: string, systemRole = 'USER', accountStatus = 'ACTIVE') => ({
+  id,
+  systemRole,
+  accountStatus,
+  sessionVersion: 0,
+  deletedAt: null,
+  employeeId: `E-${id.slice(-3)}`,
+  fullName: `Person ${id.slice(-3)}`,
+  designationId: OLD_DESIG,
+});
+const unit = (id: string, name: string, type: string, parentId: string | null, departmentKind: string | null = null) => ({
+  id,
+  name,
+  type,
+  parentId,
+  departmentKind,
+  isActive: true,
+});
+const member = (userId: string, unitId: string, position: string) => ({
+  id: `40000000-0000-4000-8000-${String(db.memberships.length + 1).padStart(12, '0')}`,
+  userId,
+  unitId,
+  position,
+});
+
+beforeEach(() => {
+  invalidateOrgTree();
+  moveAllowed.value = false;
+  hook.mockClear();
+  db.audits = [];
+  db.users = [
+    person(SA, 'SUPER_ADMIN'),
+    ...[SALES_LEAD, OPS_HEAD, SLM, TL, CO, CO2, STL, MEMBER, SMEMBER, FREE, B1_MEMBER].map((id) => person(id)),
+    person(VIEWER, 'VIEWER'),
+    person(BLOCKED, 'USER', 'BLOCKED'),
+  ];
+  db.units = [
+    unit(SALES, 'Sales', 'DEPARTMENT', null, 'SALES'),
+    unit(OPS, 'Operation', 'DEPARTMENT', null, 'OPERATION'),
+    unit(LINE_A, 'Line A', 'SERVICE_LINE', OPS),
+    unit(LINE_B, 'Line B', 'SERVICE_LINE', OPS),
+    unit(TEAM_A1, 'Team A1', 'TEAM', LINE_A),
+    unit(TEAM_B1, 'Team B1', 'TEAM', LINE_B),
+    unit(SALES_TEAM, 'Sales Team', 'TEAM', SALES),
+    unit(SALES_TEAM2, 'Sales Team 2', 'TEAM', SALES),
+  ];
+  db.designations = [
+    { id: DESIG, name: 'Junior', isActive: true },
+    { id: OLD_DESIG, name: 'Senior', isActive: true },
+  ];
+  db.memberships = [];
+  for (const [uid, unitId, pos] of [
+    [SALES_LEAD, SALES, 'HEAD'],
+    [OPS_HEAD, OPS, 'HEAD'],
+    [SLM, LINE_A, 'HEAD'],
+    [TL, TEAM_A1, 'HEAD'],
+    [CO, TEAM_A1, 'DEPUTY'],
+    [CO2, TEAM_A1, 'DEPUTY'],
+    [STL, SALES_TEAM, 'HEAD'],
+    [MEMBER, TEAM_A1, 'MEMBER'],
+    [SMEMBER, SALES_TEAM, 'MEMBER'],
+    [B1_MEMBER, TEAM_B1, 'MEMBER'],
+  ] as const) {
+    db.memberships.push(member(uid, unitId, pos));
+  }
+});
+
+describe('adding a member', () => {
+  it('P-055: Super Admin adds an active user with a designation; audited', async () => {
+    const res = await add(SA, body(TEAM_B1));
+    expect(res.status).toBe(201);
+    expect(res.body.data).toMatchObject({ userId: FREE, unitId: TEAM_B1, position: 'MEMBER' });
+    expect(db.users.find((x) => x.id === FREE)!.designationId).toBe(DESIG);
+    expect(db.audits).toHaveLength(1);
+    expect(db.audits[0]).toMatchObject({ entity: 'MEMBERSHIP', action: 'CREATE', actorId: SA });
+  });
+
+  it.each([
+    ['P-056 Sales Lead, a sales team', SALES_LEAD, SALES_TEAM],
+    ['P-057 Ops Head, a sub-team', OPS_HEAD, TEAM_B1],
+    ['P-058 SL Manager, own sub-team', SLM, TEAM_A1],
+    ['P-060 Team Leader, own team', TL, TEAM_A1],
+    ['P-061 Co-leader, own team', CO, TEAM_A1],
+    ['P-062 Sales Team Lead, own team', STL, SALES_TEAM],
+  ])('%s: allowed', async (_l, as, unitId) => {
+    expect((await add(as, body(unitId))).status).toBe(201);
+  });
+
+  it.each([
+    ['P-059 SL Manager, another service line', SLM, TEAM_B1],
+    ['P-063 Team Leader, another team', TL, TEAM_B1],
+    ['P-064 Sales Team Lead, another sales team', STL, SALES_TEAM2],
+    ['P-065 Ops member', MEMBER, TEAM_A1],
+    ['P-065 Sales member', SMEMBER, SALES_TEAM],
+    ['P-066 Viewer', VIEWER, TEAM_A1],
+  ])('%s: refused', async (_l, as, unitId) => {
+    expect((await add(as, body(unitId))).status).toBe(403);
+    expect(db.memberships.some((m) => m.userId === FREE)).toBe(false);
+  });
+
+  it('P-067: a designation is required and must be active', async () => {
+    expect((await add(SA, { userId: FREE, unitId: TEAM_A1, position: 'MEMBER' })).status).toBe(400);
+    db.designations[0].isActive = false;
+    expect((await add(SA, body(TEAM_A1))).status).toBe(400);
+    expect((await add(SA, { ...body(TEAM_A1), designationId: u(99) })).status).toBe(400);
+    expect(db.memberships.some((m) => m.userId === FREE)).toBe(false);
+  });
+
+  it('P-068: a blocked, deleted or unknown user is refused', async () => {
+    expect((await add(SA, body(TEAM_A1, 'MEMBER', BLOCKED))).status).toBe(404);
+    db.users.find((x) => x.id === FREE)!.deletedAt = new Date();
+    expect((await add(SA, body(TEAM_A1))).status).toBe(404);
+    expect((await add(SA, body(TEAM_A1, 'MEMBER', p(99)))).status).toBe(404);
+  });
+
+  it('P-069: a Team Leader cannot add a Head', async () => {
+    expect((await add(TL, body(TEAM_A1, 'HEAD'))).status).toBe(403);
+    expect((await add(STL, body(SALES_TEAM, 'HEAD'))).status).toBe(403);
+  });
+
+  it('P-070 (U-06): a user who already holds a membership is refused', async () => {
+    expect((await add(SA, body(TEAM_B1, 'MEMBER', MEMBER))).status).toBe(403);
+  });
+
+  it('refuses a closed unit and a malformed body', async () => {
+    db.units.find((x) => x.id === TEAM_B1)!.isActive = false;
+    expect((await add(SA, body(TEAM_B1))).status).toBe(403);
+    expect((await add(SA, { nope: true })).status).toBe(400);
+  });
+});
+
+describe('Heads and Deputies', () => {
+  it('P-045: SL Manager appoints a Team Leader; the old Head becomes a member in one step', async () => {
+    const res = await setPos(SLM, mid(MEMBER, TEAM_A1), 'HEAD');
+    expect(res.status).toBe(200);
+    expect(heads(TEAM_A1).map((m) => m.userId)).toEqual([MEMBER]);
+    expect(db.memberships.find((m) => m.userId === TL)!.position).toBe('MEMBER');
+    expect(db.audits).toHaveLength(2);
+  });
+
+  it('a second Head cannot exist: adding a Head replaces the old one', async () => {
+    const res = await add(SA, body(TEAM_A1, 'HEAD'));
+    expect(res.status).toBe(201);
+    expect(heads(TEAM_A1)).toHaveLength(1);
+    expect(heads(TEAM_A1)[0].userId).toBe(FREE);
+    expect(db.memberships.find((m) => m.userId === TL)!.position).toBe('MEMBER');
+  });
+
+  it('a failed appointment leaves the old Head in place', async () => {
+    db.audits = [];
+    const before = structuredClone(db.memberships);
+    const orig = fake.auditLog.create;
+    let calls = 0;
+    fake.auditLog.create = async (a: any) => {
+      if (++calls === 2) throw new Error('audit down');
+      return orig(a);
+    };
+    try {
+      expect((await setPos(SLM, mid(MEMBER, TEAM_A1), 'HEAD')).status).toBe(500);
+    } finally {
+      fake.auditLog.create = orig;
+    }
+    expect(db.memberships).toEqual(before);
+  });
+
+  it('P-040: Super Admin appoints a Sales Team Lead', async () => {
+    expect((await setPos(SA, mid(SMEMBER, SALES_TEAM), 'HEAD')).status).toBe(200);
+    expect(heads(SALES_TEAM)).toHaveLength(1);
+  });
+
+  it('P-041 and P-042 and P-043: nobody but Super Admin appoints a Sales Team Lead', async () => {
+    for (const as of [SALES_LEAD, STL, OPS_HEAD]) {
+      expect((await setPos(as, mid(SMEMBER, SALES_TEAM), 'HEAD')).status).toBe(403);
+    }
+    expect(heads(SALES_TEAM)[0].userId).toBe(STL);
+  });
+
+  it('P-046: SL Manager cannot appoint in another service line', async () => {
+    expect((await setPos(SLM, mid(B1_MEMBER, TEAM_B1), 'HEAD')).status).toBe(403);
+  });
+
+  it('P-048 and P-049: a Team Leader or Co-leader cannot appoint or remove a Team Leader', async () => {
+    expect((await setPos(TL, mid(MEMBER, TEAM_A1), 'HEAD')).status).toBe(403);
+    expect((await setPos(CO, mid(MEMBER, TEAM_A1), 'HEAD')).status).toBe(403);
+    expect((await setPos(CO, mid(TL, TEAM_A1), 'MEMBER')).status).toBe(403);
+  });
+
+  it('P-050: SL Manager appoints a Co-leader on a team in own line', async () => {
+    expect((await setPos(SLM, mid(MEMBER, TEAM_A1), 'DEPUTY')).status).toBe(200);
+  });
+
+  it('P-051 (U-03) and P-052 (U-04): Team Leader and Sales Lead appointing a Deputy are refused', async () => {
+    expect((await setPos(TL, mid(MEMBER, TEAM_A1), 'DEPUTY')).status).toBe(403);
+    expect((await setPos(SALES_LEAD, mid(SMEMBER, SALES_TEAM), 'DEPUTY')).status).toBe(403);
+  });
+
+  it('P-054: members and Viewers cannot appoint', async () => {
+    for (const as of [MEMBER, SMEMBER, VIEWER]) {
+      expect((await setPos(as, mid(MEMBER, TEAM_A1), 'DEPUTY')).status).toBe(403);
+    }
+  });
+
+  it('refuses an unchanged position and a bad position', async () => {
+    expect((await setPos(SA, mid(MEMBER, TEAM_A1), 'MEMBER')).status).toBe(403);
+    expect((await setPos(SA, mid(MEMBER, TEAM_A1), 'BOSS')).status).toBe(400);
+  });
+});
+
+describe('self, equal and higher positions', () => {
+  it('P-079 and P-080: nobody changes their own position', async () => {
+    expect((await setPos(SALES_LEAD, mid(SALES_LEAD, SALES), 'MEMBER')).status).toBe(403);
+    expect((await setPos(TL, mid(TL, TEAM_A1), 'MEMBER')).status).toBe(403);
+    db.memberships.push(member(SA, TEAM_B1, 'MEMBER'));
+    expect((await setPos(SA, mid(SA, TEAM_B1), 'DEPUTY')).status).toBe(403);
+    expect((await remove(SALES_LEAD, mid(SALES_LEAD, SALES))).status).toBe(403);
+  });
+
+  it('P-081: a Co-leader cannot change or remove the Team Leader', async () => {
+    expect((await setPos(CO, mid(TL, TEAM_A1), 'MEMBER')).status).toBe(403);
+    expect((await remove(CO, mid(TL, TEAM_A1))).status).toBe(403);
+  });
+
+  it('P-082: a Co-leader cannot change or remove another Co-leader', async () => {
+    expect((await setPos(CO, mid(CO2, TEAM_A1), 'MEMBER')).status).toBe(403);
+    expect((await remove(CO, mid(CO2, TEAM_A1))).status).toBe(403);
+  });
+
+  it('a manager cannot touch an equal Head', async () => {
+    expect((await setPos(SLM, mid(OPS_HEAD, OPS), 'MEMBER')).status).toBe(403);
+    expect((await remove(SLM, mid(OPS_HEAD, OPS))).status).toBe(403);
+  });
+
+  it('nobody acts on a Super Admin', async () => {
+    db.memberships.push(member(SA, TEAM_B1, 'MEMBER'));
+    expect((await remove(SA, mid(SA, TEAM_B1))).status).toBe(403);
+    expect((await remove(SALES_LEAD, mid(SA, TEAM_B1))).status).toBe(403);
+  });
+});
+
+describe('removing a member', () => {
+  it('P-071: Super Admin removes anyone below; audited', async () => {
+    const id = mid(MEMBER, TEAM_A1);
+    expect((await remove(SA, id)).status).toBe(200);
+    expect(db.memberships.some((m) => m.id === id)).toBe(false);
+    expect(db.audits[0]).toMatchObject({ entity: 'MEMBERSHIP', action: 'DELETE', actorId: SA });
+  });
+
+  it('P-072: Sales Lead removes a lower position in a sales unit', async () => {
+    expect((await remove(SALES_LEAD, mid(SMEMBER, SALES_TEAM))).status).toBe(200);
+    expect((await remove(SALES_LEAD, mid(STL, SALES_TEAM))).status).toBe(200);
+  });
+
+  it('P-072: Sales Lead cannot remove an Ops member', async () => {
+    expect((await remove(SALES_LEAD, mid(MEMBER, TEAM_A1))).status).toBe(403);
+  });
+
+  it('P-073 and P-074 (U-07): everyone else is refused', async () => {
+    for (const as of [SLM, OPS_HEAD, TL, CO, STL]) {
+      expect((await remove(as, mid(MEMBER, TEAM_A1))).status).toBe(403);
+    }
+    expect((await remove(STL, mid(SMEMBER, SALES_TEAM))).status).toBe(403);
+  });
+
+  it('P-075: members and Viewers are refused', async () => {
+    for (const as of [MEMBER, SMEMBER, VIEWER]) {
+      expect((await remove(as, mid(B1_MEMBER, TEAM_B1))).status).toBe(403);
+    }
+  });
+
+  it('a malformed or unknown id gives 404', async () => {
+    expect((await remove(SA, 'nope')).status).toBe(404);
+    expect((await remove(SA, p(99))).status).toBe(404);
+  });
+});
+
+describe('moving a member', () => {
+  it('P-076 (U-08): refused for everyone while undecided', async () => {
+    for (const as of [SA, SLM, OPS_HEAD, TL, SALES_LEAD]) {
+      expect((await move(as, mid(MEMBER, TEAM_A1), TEAM_B1)).status).toBe(403);
+    }
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it('keeps the membership row, audits, and calls the hook', async () => {
+    moveAllowed.value = true;
+    const id = mid(MEMBER, TEAM_A1);
+    const res = await move(SA, id, TEAM_B1);
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({ id, unitId: TEAM_B1, position: 'MEMBER' });
+    expect(db.audits[0]).toMatchObject({ entity: 'MEMBERSHIP', action: 'UPDATE' });
+    expect(hook).toHaveBeenCalledWith(expect.anything(), { userId: MEMBER, fromUnitId: TEAM_A1, toUnitId: TEAM_B1 });
+  });
+
+  it('refuses a non-team target, a Head, and a failing hook rolls the move back', async () => {
+    moveAllowed.value = true;
+    expect((await move(SA, mid(MEMBER, TEAM_A1), LINE_B)).status).toBe(400);
+    expect((await move(SA, mid(TL, TEAM_A1), TEAM_B1)).status).toBe(400);
+    hook.mockRejectedValueOnce(new Error('assignments check failed'));
+    expect((await move(SA, mid(MEMBER, TEAM_A1), TEAM_B1)).status).toBe(500);
+    expect(db.memberships.find((m) => m.userId === MEMBER)!.unitId).toBe(TEAM_A1);
+    expect(db.audits).toHaveLength(0);
+  });
+});
+
+describe('candidate search', () => {
+  const search = (as: string, q: string) =>
+    request(app).get('/api/v1/memberships/candidates').query({ q }).set('Authorization', auth(as));
+
+  it('finds active users by name or employee ID, without email', async () => {
+    const res = await search(TL, 'Person 011');
+    expect(res.status).toBe(200);
+    expect(res.body.data.map((x: any) => x.id)).toEqual([FREE]);
+    expect(Object.keys(res.body.data[0]).sort()).toEqual(['employeeId', 'fullName', 'id']);
+  });
+
+  it('does not list blocked users', async () => {
+    expect((await search(SA, 'Person 012')).body.data).toEqual([]);
+  });
+
+  it('is refused for members and short queries', async () => {
+    expect((await search(MEMBER, 'Person')).status).toBe(403);
+    expect((await search(SA, 'a')).status).toBe(400);
+  });
+});

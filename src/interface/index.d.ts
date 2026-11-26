@@ -1,9 +1,12 @@
-import { JwtPayload } from 'jsonwebtoken';
+import type { Actor, OrgTree } from '../authz/types';
 
 declare global {
   namespace Express {
     interface Request {
-      user: JwtPayload;
+      /** Set by requireActor(). */
+      actor?: Actor;
+      /** Set by requireActor(). */
+      orgTree?: OrgTree;
     }
   }
 }

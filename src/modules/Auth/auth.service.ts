@@ -1,120 +1,423 @@
-import httpStatus from 'http-status';
+import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import config from '../../config';
 import AppError from '../../errors/AppError';
-
-import bcryptJs from 'bcryptjs';
 import { prisma } from '../../lib/prisma';
-import { USER_ROLE } from '../User/user.utils';
-import { createToken, verifyToken } from './auth.utils';
+import { createRateLimiter, MemoryRateLimitStore } from '../../lib/rateLimiter';
+import { safeUserSelect, SafeUser, toSafeUser } from '../../lib/safeUser';
+import type { AccessTokenPayload } from '../../middlewares/requireActor';
+import { writeAudit } from '../../lib/audit';
+import { getMailer } from '../../lib/mailer';
+import { generateToken, hashToken } from '../Invite/invite.utils';
+import type {
+  ChangePasswordInput,
+  EmailChangeRequestInput,
+  LoginInput,
+  ResetConfirmInput,
+} from './auth.validation';
+import {
+  EMAIL_CHANGE_TTL_MS,
+  emailChangeEmail,
+  RESET_TTL_MS,
+  resetEmail,
+  signAccessToken,
+  signRefreshToken,
+  verifyAccessToken,
+  verifyRefreshToken,
+} from './auth.utils';
 
-export type TLoginUser = {
-  name?: string;
-  email: string;
-  password?: string;
-  img?: string;
-};
+/** The one message for every login failure, so nobody can tell whether an account exists. */
+export const INVALID_LOGIN = 'Invalid employee ID or password';
+const NO_SESSION = 'You are not logged in';
+const TOO_MANY = 'Too many login attempts. Try again later.';
 
-const loginUser = async (payload: TLoginUser) => {
-  // checking if the user exists
-  const user = await prisma.user.findUnique({
-    where: { email: payload.email },
-  });
+export const LOGIN_LIMIT = { max: 5, windowMs: 15 * 60 * 1000 };
+export const loginRateLimitStore = new MemoryRateLimitStore();
+const loginLimiter = createRateLimiter(loginRateLimitStore, LOGIN_LIMIT);
 
-  if (!user) {
-    throw new AppError(httpStatus.NOT_FOUND, 'This user is not found!');
+const accountKey = (employeeId: string) => `login:account:${employeeId.toLowerCase()}`;
+const ipKey = (ip: string) => `login:ip:${ip}`;
+
+const credentialSelect = {
+  ...safeUserSelect,
+  passwordHash: true,
+  emailVerifiedAt: true,
+  accountStatus: true,
+  deletedAt: true,
+  sessionVersion: true,
+} as const;
+
+// Compared against when there is no stored hash, so a missing account costs the same time.
+let dummyHash: Promise<string> | null = null;
+const getDummyHash = () =>
+  (dummyHash ??= bcrypt.hash(crypto.randomBytes(16).toString('hex'), config.bcrypt_salt_rounds));
+
+/**
+ * The single credential check: bcrypt password, verified email, ACTIVE status, not deleted.
+ * Returns null on any failure without saying which.
+ */
+export const verifyCredentials = async (employeeId: string, password: string) => {
+  const user = await prisma.user.findUnique({ where: { employeeId }, select: credentialSelect });
+  const passwordOk = await bcrypt.compare(password, user?.passwordHash ?? (await getDummyHash()));
+  if (
+    !user ||
+    !user.passwordHash ||
+    !passwordOk ||
+    !user.emailVerifiedAt ||
+    user.accountStatus !== 'ACTIVE' ||
+    user.deletedAt !== null
+  ) {
+    return null;
   }
-
-  // checking if the password is correct
-  if (!payload.password || !user.password) {
-    throw new AppError(httpStatus.BAD_REQUEST, 'Password is required!');
-  }
-
-  const isPasswordMatched = await bcryptJs.compare(
-    payload.password,
-    user.password,
-  );
-
-  if (!isPasswordMatched) {
-    throw new AppError(httpStatus.UNAUTHORIZED, 'Password Incorrect!');
-  }
-
-  const jwtPayload = {
-    email: user.email,
-    role: user.role,
-    id: user.id,
-  };
-
-  const accessToken = createToken(
-    jwtPayload,
-    config.jwt_access_secret as string,
-    config.jwt_access_expires_in as string,
-  );
-
-  const refreshToken = createToken(
-    jwtPayload,
-    config.jwt_refresh_secret as string,
-    config.jwt_refresh_expires_in as string,
-  );
-
-  return {
-    accessToken,
-    refreshToken,
-  };
-};
-
-const refreshToken = async (token: string) => {
-  // checking if the given token is valid
-  const decoded = verifyToken(token, config.jwt_refresh_secret as string);
-
-  const { email } = decoded;
-
-  // checking if the user exists
-  const user = await prisma.user.findUnique({
-    where: { email: email },
-  });
-
-  if (!user) {
-    throw new AppError(httpStatus.NOT_FOUND, 'This user is not found!');
-  }
-
-  const jwtPayload = {
-    email: user.email,
-    role: user.role,
-  };
-
-  const accessToken = createToken(
-    jwtPayload,
-    config.jwt_access_secret as string,
-    config.jwt_access_expires_in as string,
-  );
-
-  return {
-    accessToken,
-  };
-};
-
-const registerUser = async (userData: TLoginUser) => {
-  // hashing password
-  const hashedPassword = await bcryptJs.hash(
-    userData.password as string,
-    Number(config.bcrypt_salt_rounds),
-  );
-
-  const user = await prisma.user.create({
-    data: {
-      name: userData.name || '',
-      email: userData.email,
-      password: hashedPassword,
-      img: userData.img,
-      role: USER_ROLE.user,
-    },
-  });
-
   return user;
 };
 
-export const AuthServices = {
-  loginUser,
-  refreshToken,
-  registerUser,
+export type LoginResult = { accessToken: string; refreshToken: string; user: SafeUser };
+
+export const login = async (input: LoginInput | null, ip: string): Promise<LoginResult> => {
+  const keys = [ipKey(ip)];
+  if (input) keys.push(accountKey(input.employeeId));
+  const limits = await Promise.all(keys.map((key) => loginLimiter.consume(key)));
+  if (limits.some((l) => !l.allowed)) throw new AppError(429, TOO_MANY);
+
+  const user = input ? await verifyCredentials(input.employeeId, input.password) : null;
+  if (!user || !input) throw new AppError(401, INVALID_LOGIN);
+
+  // A successful login does not count against the shared IP and clears the account's failures.
+  await Promise.all([loginLimiter.refund(ipKey(ip)), loginLimiter.reset(accountKey(input.employeeId))]);
+
+  const payload: AccessTokenPayload = { userId: user.id, sessionVersion: user.sessionVersion };
+  return {
+    accessToken: signAccessToken(payload),
+    refreshToken: signRefreshToken(payload),
+    user: toSafeUser(user),
+  };
+};
+
+/** Issues a new access token after checking status, deletion and session version again. */
+export const refresh = async (refreshToken: string | undefined): Promise<{ accessToken: string }> => {
+  const payload = refreshToken ? verifyRefreshToken(refreshToken) : null;
+  if (!payload) throw new AppError(401, NO_SESSION);
+
+  const user = await prisma.user.findUnique({
+    where: { id: payload.userId },
+    select: { id: true, accountStatus: true, deletedAt: true, emailVerifiedAt: true, sessionVersion: true },
+  });
+  if (
+    !user ||
+    user.deletedAt !== null ||
+    user.accountStatus !== 'ACTIVE' ||
+    !user.emailVerifiedAt ||
+    user.sessionVersion !== payload.sessionVersion
+  ) {
+    throw new AppError(401, NO_SESSION);
+  }
+  return { accessToken: signAccessToken({ userId: user.id, sessionVersion: user.sessionVersion }) };
+};
+
+/**
+ * Ends the session by raising sessionVersion, which also ends the user's other open sessions.
+ * Works from the refresh cookie or the access token; an unknown or stale token is a no-op.
+ */
+export const logout = async (refreshToken: string | undefined, accessToken: string | null): Promise<void> => {
+  const payload =
+    (refreshToken ? verifyRefreshToken(refreshToken) : null) ??
+    (accessToken ? verifyAccessToken(accessToken) : null);
+  if (!payload) return;
+  await prisma.user.updateMany({
+    where: { id: payload.userId, sessionVersion: payload.sessionVersion },
+    data: { sessionVersion: { increment: 1 } },
+  });
+};
+
+// ─────────────── Password reset, password change, email change (T-009) ───────────────
+
+/** The one reply to every well-formed reset request, whether or not the account exists. */
+export const RESET_SENT = 'If an account uses this email, a reset link has been sent.';
+export const INVALID_RESET = 'This reset link is invalid or has expired';
+export const INVALID_EMAIL_LINK = 'This confirmation link is invalid or has expired';
+const WRONG_PASSWORD = 'Current password is incorrect';
+const TOO_MANY_TRIES = 'Too many attempts. Try again later.';
+
+export const RESET_LIMIT = { max: 5, windowMs: 15 * 60 * 1000 };
+export const TOKEN_USE_LIMIT = { max: 10, windowMs: 15 * 60 * 1000 };
+export const PASSWORD_CHECK_LIMIT = { max: 5, windowMs: 15 * 60 * 1000 };
+export const accountRateLimitStore = new MemoryRateLimitStore();
+const resetLimiter = createRateLimiter(accountRateLimitStore, RESET_LIMIT);
+const tokenUseLimiter = createRateLimiter(accountRateLimitStore, TOKEN_USE_LIMIT);
+const passwordCheckLimiter = createRateLimiter(accountRateLimitStore, PASSWORD_CHECK_LIMIT);
+
+/** Loads the caller from the access token. Viewers may change their own password and email. */
+const sessionUser = async (accessToken: string | null) => {
+  const payload = accessToken ? verifyAccessToken(accessToken) : null;
+  if (!payload) throw new AppError(401, NO_SESSION);
+  const user = await prisma.user.findUnique({
+    where: { id: payload.userId },
+    select: { ...credentialSelect, email: true },
+  });
+  if (
+    !user ||
+    user.deletedAt !== null ||
+    user.accountStatus !== 'ACTIVE' ||
+    user.sessionVersion !== payload.sessionVersion
+  ) {
+    throw new AppError(401, NO_SESSION);
+  }
+  return user;
+};
+
+/** Checks the caller's current password, limited per user so a stolen session cannot guess it. */
+const checkCurrentPassword = async (userId: string, passwordHash: string | null, password: string) => {
+  const key = `password-check:user:${userId}`;
+  const limit = await passwordCheckLimiter.consume(key);
+  if (!limit.allowed) throw new AppError(429, TOO_MANY_TRIES);
+  const ok = await bcrypt.compare(password, passwordHash ?? (await getDummyHash()));
+  if (!ok || !passwordHash) throw new AppError(400, WRONG_PASSWORD);
+  await passwordCheckLimiter.reset(key);
+};
+
+/**
+ * Counts against the IP and, when the body was well formed, the account. Sends a reset link only
+ * to an ACTIVE, verified, not deleted account; the caller always gets the same reply.
+ */
+export const requestPasswordReset = async (email: string | null, ip: string): Promise<void> => {
+  const keys = [`reset:ip:${ip}`];
+  if (email) keys.push(`reset:account:${email}`);
+  const limits = await Promise.all(keys.map((key) => resetLimiter.consume(key)));
+  if (limits.some((l) => !l.allowed)) throw new AppError(429, TOO_MANY_TRIES);
+  if (!email) throw new AppError(400, 'Enter a valid email');
+
+  const user = await prisma.user.findUnique({
+    where: { email },
+    select: { id: true, fullName: true, email: true, accountStatus: true, deletedAt: true, emailVerifiedAt: true },
+  });
+  if (!user || user.accountStatus !== 'ACTIVE' || user.deletedAt !== null || !user.emailVerifiedAt) return;
+
+  const token = generateToken();
+  const now = new Date();
+  await prisma.$transaction(async (tx) => {
+    // Only the newest reset link works.
+    await tx.authToken.updateMany({
+      where: { userId: user.id, kind: 'PASSWORD_RESET', usedAt: null },
+      data: { usedAt: now },
+    });
+    await tx.authToken.create({
+      data: {
+        kind: 'PASSWORD_RESET',
+        tokenHash: hashToken(token),
+        userId: user.id,
+        expiresAt: new Date(now.getTime() + RESET_TTL_MS),
+      },
+      select: { id: true },
+    });
+  });
+
+  // Not awaited, so a slow or failed send cannot show whether the account exists.
+  getMailer()
+    .send(resetEmail(user.email, user.fullName, token))
+    .catch(() => {
+      // eslint-disable-next-line no-console
+      console.warn('[mail] a password reset email could not be sent');
+    });
+};
+
+/** Counts every attempt to use a reset or email-change link per IP, before the body is read. */
+export const limitTokenUse = async (ip: string): Promise<void> => {
+  const limit = await tokenUseLimiter.consume(`token-use:ip:${ip}`);
+  if (!limit.allowed) throw new AppError(429, TOO_MANY_TRIES);
+};
+
+/** Sets the new password from a single-use link and ends every open session. */
+export const confirmPasswordReset = async (input: ResetConfirmInput): Promise<void> => {
+  const now = new Date();
+  const record = await prisma.authToken.findUnique({
+    where: { tokenHash: hashToken(input.token) },
+    select: { id: true, kind: true, userId: true, expiresAt: true, usedAt: true },
+  });
+  if (
+    !record ||
+    record.kind !== 'PASSWORD_RESET' ||
+    record.usedAt !== null ||
+    record.expiresAt.getTime() <= now.getTime()
+  ) {
+    throw new AppError(400, INVALID_RESET);
+  }
+
+  const passwordHash = await bcrypt.hash(input.password, config.bcrypt_salt_rounds);
+
+  await prisma.$transaction(async (tx) => {
+    // Claim atomically: of two concurrent uses, only one can set usedAt.
+    const claimed = await tx.authToken.updateMany({
+      where: { id: record.id, usedAt: null, expiresAt: { gt: now } },
+      data: { usedAt: now },
+    });
+    if (claimed.count !== 1) throw new AppError(400, INVALID_RESET);
+
+    const user = await tx.user.findUnique({
+      where: { id: record.userId },
+      select: { id: true, accountStatus: true, deletedAt: true },
+    });
+    if (!user || user.accountStatus !== 'ACTIVE' || user.deletedAt !== null) {
+      throw new AppError(400, INVALID_RESET);
+    }
+
+    await tx.user.update({
+      where: { id: user.id },
+      data: { passwordHash, sessionVersion: { increment: 1 } },
+      select: { id: true },
+    });
+    await tx.authToken.updateMany({
+      where: { userId: user.id, kind: 'PASSWORD_RESET', usedAt: null },
+      data: { usedAt: now },
+    });
+    await writeAudit(tx, {
+      entity: 'USER',
+      entityId: user.id,
+      action: 'UPDATE',
+      actorId: user.id,
+      meta: { field: 'password', via: 'PASSWORD_RESET' },
+    });
+  });
+};
+
+/**
+ * Changes the caller's password after checking the current one. Raises sessionVersion, which ends
+ * every other session, and returns fresh tokens so the caller's own session continues.
+ */
+export const changePassword = async (
+  accessToken: string | null,
+  input: ChangePasswordInput,
+): Promise<{ accessToken: string; refreshToken: string }> => {
+  const user = await sessionUser(accessToken);
+  await checkCurrentPassword(user.id, user.passwordHash, input.currentPassword);
+
+  const passwordHash = await bcrypt.hash(input.newPassword, config.bcrypt_salt_rounds);
+  const sessionVersion = await prisma.$transaction(async (tx) => {
+    const updated = await tx.user.updateMany({
+      where: { id: user.id, sessionVersion: user.sessionVersion },
+      data: { passwordHash, sessionVersion: { increment: 1 } },
+    });
+    // The session ended while the request ran.
+    if (updated.count !== 1) throw new AppError(401, NO_SESSION);
+    await tx.authToken.updateMany({
+      where: { userId: user.id, kind: 'PASSWORD_RESET', usedAt: null },
+      data: { usedAt: new Date() },
+    });
+    await writeAudit(tx, {
+      entity: 'USER',
+      entityId: user.id,
+      action: 'UPDATE',
+      actorId: user.id,
+      meta: { field: 'password', via: 'PASSWORD_CHANGE' },
+    });
+    return user.sessionVersion + 1;
+  });
+
+  const payload: AccessTokenPayload = { userId: user.id, sessionVersion };
+  return { accessToken: signAccessToken(payload), refreshToken: signRefreshToken(payload) };
+};
+
+/**
+ * Sends a 24-hour confirmation link to the new address. The stored email does not change until
+ * the link is opened. If the email cannot be sent, nothing is saved.
+ */
+export const requestEmailChange = async (
+  accessToken: string | null,
+  input: EmailChangeRequestInput,
+): Promise<{ expiresAt: Date }> => {
+  const user = await sessionUser(accessToken);
+  await checkCurrentPassword(user.id, user.passwordHash, input.currentPassword);
+
+  if (input.newEmail === user.email) throw new AppError(400, 'This is already your email');
+  const taken = await prisma.user.findUnique({ where: { email: input.newEmail }, select: { id: true } });
+  if (taken) throw new AppError(409, 'This email is already in use');
+
+  const token = generateToken();
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + EMAIL_CHANGE_TTL_MS);
+
+  await prisma.$transaction(
+    async (tx) => {
+      // Only the newest email-change link works.
+      await tx.authToken.updateMany({
+        where: { userId: user.id, kind: 'EMAIL_CHANGE', usedAt: null },
+        data: { usedAt: now },
+      });
+      await tx.authToken.create({
+        data: {
+          kind: 'EMAIL_CHANGE',
+          tokenHash: hashToken(token),
+          userId: user.id,
+          newEmail: input.newEmail,
+          createdById: user.id,
+          expiresAt,
+        },
+        select: { id: true },
+      });
+      try {
+        await getMailer().send(emailChangeEmail(input.newEmail, user.fullName, token));
+      } catch {
+        throw new AppError(502, 'The confirmation email could not be sent. Try again.');
+      }
+    },
+    { timeout: 20_000 },
+  );
+
+  return { expiresAt };
+};
+
+/** Opens an email-change link: the account's email becomes the new, now verified, address. */
+export const confirmEmailChange = async (token: string): Promise<void> => {
+  const now = new Date();
+  const record = await prisma.authToken.findUnique({
+    where: { tokenHash: hashToken(token) },
+    select: { id: true, kind: true, userId: true, newEmail: true, expiresAt: true, usedAt: true },
+  });
+  if (
+    !record ||
+    record.kind !== 'EMAIL_CHANGE' ||
+    record.usedAt !== null ||
+    record.expiresAt.getTime() <= now.getTime() ||
+    !record.newEmail
+  ) {
+    throw new AppError(400, INVALID_EMAIL_LINK);
+  }
+  const newEmail = record.newEmail;
+
+  await prisma.$transaction(async (tx) => {
+    const claimed = await tx.authToken.updateMany({
+      where: { id: record.id, usedAt: null, expiresAt: { gt: now } },
+      data: { usedAt: now },
+    });
+    if (claimed.count !== 1) throw new AppError(400, INVALID_EMAIL_LINK);
+
+    const user = await tx.user.findUnique({
+      where: { id: record.userId },
+      select: { id: true, accountStatus: true, deletedAt: true },
+    });
+    if (!user || user.accountStatus !== 'ACTIVE' || user.deletedAt !== null) {
+      throw new AppError(400, INVALID_EMAIL_LINK);
+    }
+    // The address may have been taken since the link was sent.
+    const taken = await tx.user.findUnique({ where: { email: newEmail }, select: { id: true } });
+    if (taken && taken.id !== user.id) throw new AppError(409, 'This email is already in use');
+
+    await tx.user.update({
+      where: { id: user.id },
+      data: { email: newEmail, emailVerifiedAt: now },
+      select: { id: true },
+    });
+    // Reset links sent to the old address stop working.
+    await tx.authToken.updateMany({
+      where: { userId: user.id, kind: 'PASSWORD_RESET', usedAt: null },
+      data: { usedAt: now },
+    });
+    await writeAudit(tx, {
+      entity: 'USER',
+      entityId: user.id,
+      action: 'UPDATE',
+      actorId: user.id,
+      meta: { field: 'email', via: 'EMAIL_CHANGE' },
+    });
+  });
 };

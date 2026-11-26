@@ -1,48 +1,107 @@
-import httpStatus from 'http-status';
+import { Request } from 'express';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { AuthServices } from './auth.service';
+import * as AuthService from './auth.service';
+import { clearRefreshCookieOptions, REFRESH_COOKIE, refreshCookieOptions } from './auth.utils';
+import {
+  changePasswordBodySchema,
+  emailChangeConfirmBodySchema,
+  emailChangeRequestBodySchema,
+  loginBodySchema,
+  resetConfirmBodySchema,
+  resetRequestBodySchema,
+} from './auth.validation';
 
-const loginUser = catchAsync(async (req, res) => {
-  const result = await AuthServices.loginUser(req.body);
-  const { refreshToken, accessToken } = result;
+const bearer = (req: Request): string | null => {
+  const header = req.headers.authorization;
+  if (!header) return null;
+  const token = header.startsWith('Bearer ') ? header.slice(7) : header;
+  return token.trim() || null;
+};
 
+const refreshCookie = (req: Request): string | undefined => {
+  const value = req.cookies?.[REFRESH_COOKIE];
+  return typeof value === 'string' && value ? value : undefined;
+};
+
+const login = catchAsync(async (req, res) => {
+  const parsed = loginBodySchema.safeParse(req.body);
+  const result = await AuthService.login(parsed.success ? parsed.data : null, req.ip ?? 'unknown');
+  res.cookie(REFRESH_COOKIE, result.refreshToken, refreshCookieOptions(result.refreshToken));
   sendResponse(res, {
-    statusCode: httpStatus.OK,
+    statusCode: 200,
     success: true,
-    message: 'User is logged in successfully!',
-    data: {
-      accessToken,
-      refreshToken,
-    },
+    message: 'Logged in',
+    data: { accessToken: result.accessToken, user: result.user },
   });
 });
 
-const refreshToken = catchAsync(async (req, res) => {
-  const { refreshToken } = req.cookies;
-  const result = await AuthServices.refreshToken(refreshToken);
+const refresh = catchAsync(async (req, res) => {
+  const data = await AuthService.refresh(refreshCookie(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Session refreshed', data });
+});
 
+const logout = catchAsync(async (req, res) => {
+  await AuthService.logout(refreshCookie(req), bearer(req));
+  res.clearCookie(REFRESH_COOKIE, clearRefreshCookieOptions);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Logged out', data: null });
+});
+
+const requestPasswordReset = catchAsync(async (req, res) => {
+  const parsed = resetRequestBodySchema.safeParse(req.body);
+  await AuthService.requestPasswordReset(parsed.success ? parsed.data.email : null, req.ip ?? 'unknown');
+  sendResponse(res, { statusCode: 200, success: true, message: AuthService.RESET_SENT, data: null });
+});
+
+const confirmPasswordReset = catchAsync(async (req, res) => {
+  await AuthService.limitTokenUse(req.ip ?? 'unknown');
+  const input = resetConfirmBodySchema.parse(req.body);
+  await AuthService.confirmPasswordReset(input);
   sendResponse(res, {
-    statusCode: httpStatus.OK,
+    statusCode: 200,
     success: true,
-    message: 'Access token is retrieved successfully!',
-    data: result,
+    message: 'Password changed. You can now log in.',
+    data: null,
   });
 });
 
-const registerUser = catchAsync(async (req, res) => {
-  const result = await AuthServices.registerUser(req.body);
-
+const changePassword = catchAsync(async (req, res) => {
+  const input = changePasswordBodySchema.parse(req.body);
+  const result = await AuthService.changePassword(bearer(req), input);
+  res.cookie(REFRESH_COOKIE, result.refreshToken, refreshCookieOptions(result.refreshToken));
   sendResponse(res, {
-    statusCode: httpStatus.OK,
+    statusCode: 200,
     success: true,
-    message: 'User registered successfully',
-    data: result,
+    message: 'Password changed. Other sessions have been logged out.',
+    data: { accessToken: result.accessToken },
   });
 });
 
-export const AuthControllers = {
-  loginUser,
-  refreshToken,
-  registerUser,
+const requestEmailChange = catchAsync(async (req, res) => {
+  const input = emailChangeRequestBodySchema.parse(req.body);
+  const data = await AuthService.requestEmailChange(bearer(req), input);
+  sendResponse(res, {
+    statusCode: 200,
+    success: true,
+    message: 'A confirmation link has been sent to the new email',
+    data,
+  });
+});
+
+const confirmEmailChange = catchAsync(async (req, res) => {
+  await AuthService.limitTokenUse(req.ip ?? 'unknown');
+  const input = emailChangeConfirmBodySchema.parse(req.body);
+  await AuthService.confirmEmailChange(input.token);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Email changed', data: null });
+});
+
+export const AuthController = {
+  login,
+  refresh,
+  logout,
+  requestPasswordReset,
+  confirmPasswordReset,
+  changePassword,
+  requestEmailChange,
+  confirmEmailChange,
 };

@@ -1,0 +1,155 @@
+import AppError from '../../errors/AppError';
+import { invalidateOrgTree } from '../../authz/orgTree';
+import {
+  canCreateDepartmentOrServiceLine,
+  canCreateTeam,
+  canEditDepartmentOrServiceLine,
+  canEditTeam,
+} from '../../authz/rules';
+import type { Actor, OrgTree } from '../../authz/types';
+import { writeAudit } from '../../lib/audit';
+import { prisma } from '../../lib/prisma';
+import type { CreateUnitInput, RenameUnitInput } from './orgUnit.validation';
+
+const FORBIDDEN = 'You are not allowed to do this';
+const NAME_TAKEN = 'A unit with this name already exists here';
+/** Closing a unit that still has active members or open child units is not specified: refused until decided. */
+export const CLOSE_BLOCKED = 'This unit still has active members or open units below it';
+
+const unitSelect = {
+  id: true,
+  name: true,
+  type: true,
+  departmentKind: true,
+  parentId: true,
+  isActive: true,
+} as const;
+
+export type UnitView = {
+  id: string;
+  name: string;
+  type: 'DEPARTMENT' | 'SERVICE_LINE' | 'TEAM';
+  departmentKind: 'SALES' | 'OPERATION' | null;
+  parentId: string | null;
+  isActive: boolean;
+};
+
+const nameTaken = async (parentId: string | null, name: string, exceptId?: string): Promise<boolean> => {
+  const found = await prisma.orgUnit.findFirst({
+    where: { parentId, name: { equals: name, mode: 'insensitive' }, ...(exceptId ? { NOT: { id: exceptId } } : {}) },
+    select: { id: true },
+  });
+  return found !== null;
+};
+
+/** The parent shape the tree allows: a service line under Operation; a team under a service line or Sales. */
+const checkParent = (tree: OrgTree, input: CreateUnitInput): void => {
+  if (input.type === 'DEPARTMENT') return;
+  const parent = tree.get(input.parentId);
+  if (!parent || !parent.isActive) throw new AppError(400, 'The parent unit does not exist or is closed');
+  if (input.type === 'SERVICE_LINE') {
+    if (parent.type !== 'DEPARTMENT' || parent.departmentKind !== 'OPERATION') {
+      throw new AppError(400, "A service line's parent must be the Operation department");
+    }
+    return;
+  }
+  const ok =
+    parent.type === 'SERVICE_LINE' || (parent.type === 'DEPARTMENT' && parent.departmentKind === 'SALES');
+  if (!ok) throw new AppError(400, "A team's parent must be a service line or the Sales department");
+};
+
+export const createUnit = async (actor: Actor, tree: OrgTree, input: CreateUnitInput): Promise<UnitView> => {
+  checkParent(tree, input);
+  const allowed =
+    input.type === 'TEAM'
+      ? canCreateTeam(actor, tree, input.parentId)
+      : canCreateDepartmentOrServiceLine(actor);
+  if (!allowed) throw new AppError(403, FORBIDDEN);
+
+  const parentId = input.type === 'DEPARTMENT' ? null : input.parentId;
+  const departmentKind = input.type === 'DEPARTMENT' ? input.departmentKind : null;
+  if (departmentKind) {
+    const existing = await prisma.orgUnit.findFirst({ where: { departmentKind }, select: { id: true } });
+    if (existing) throw new AppError(409, 'This department already exists');
+  }
+  if (await nameTaken(parentId, input.name)) throw new AppError(409, NAME_TAKEN);
+
+  const unit = await prisma.$transaction(async (tx) => {
+    const created = await tx.orgUnit.create({
+      data: { name: input.name, type: input.type, parentId, departmentKind },
+      select: unitSelect,
+    });
+    await writeAudit(tx, {
+      entity: 'ORG_UNIT',
+      entityId: created.id,
+      action: 'CREATE',
+      actorId: actor.id,
+      changes: { before: null, after: { ...created } },
+    });
+    return created;
+  });
+  invalidateOrgTree();
+  return unit;
+};
+
+/** Departments and service lines by Super Admin; teams by whoever manages the unit above. */
+const canEdit = (actor: Actor, tree: OrgTree, unit: UnitView): boolean =>
+  unit.type === 'TEAM' ? canEditTeam(actor, tree, unit.id) : canEditDepartmentOrServiceLine(actor);
+
+const loadForEdit = async (actor: Actor, tree: OrgTree, id: string): Promise<UnitView> => {
+  const unit = await prisma.orgUnit.findUnique({ where: { id }, select: unitSelect });
+  if (!unit) throw new AppError(404, 'Unit not found');
+  if (!canEdit(actor, tree, unit)) throw new AppError(403, FORBIDDEN);
+  return unit;
+};
+
+export const renameUnit = async (
+  actor: Actor,
+  tree: OrgTree,
+  id: string,
+  input: RenameUnitInput,
+): Promise<UnitView> => {
+  const before = await loadForEdit(actor, tree, id);
+  if (before.name === input.name) return before;
+  if (await nameTaken(before.parentId, input.name, id)) throw new AppError(409, NAME_TAKEN);
+
+  const unit = await prisma.$transaction(async (tx) => {
+    const updated = await tx.orgUnit.update({ where: { id }, data: { name: input.name }, select: unitSelect });
+    await writeAudit(tx, {
+      entity: 'ORG_UNIT',
+      entityId: id,
+      action: 'UPDATE',
+      actorId: actor.id,
+      changes: { before: { name: before.name }, after: { name: updated.name } },
+    });
+    return updated;
+  });
+  invalidateOrgTree();
+  return unit;
+};
+
+export const closeUnit = async (actor: Actor, tree: OrgTree, id: string): Promise<UnitView> => {
+  const before = await loadForEdit(actor, tree, id);
+  if (!before.isActive) throw new AppError(400, 'This unit is already closed');
+
+  const unit = await prisma.$transaction(async (tx) => {
+    // Checked inside the transaction so a member or child added meanwhile is not missed.
+    const [members, children] = await Promise.all([
+      tx.membership.count({ where: { unitId: id, user: { accountStatus: 'ACTIVE', deletedAt: null } } }),
+      tx.orgUnit.count({ where: { parentId: id, isActive: true } }),
+    ]);
+    if (members > 0 || children > 0) throw new AppError(409, CLOSE_BLOCKED);
+
+    const updated = await tx.orgUnit.update({ where: { id }, data: { isActive: false }, select: unitSelect });
+    await writeAudit(tx, {
+      entity: 'ORG_UNIT',
+      entityId: id,
+      action: 'STATUS_CHANGE',
+      actorId: actor.id,
+      changes: { before: { isActive: true }, after: { isActive: false } },
+    });
+    return updated;
+  });
+  invalidateOrgTree();
+  return unit;
+};

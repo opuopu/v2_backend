@@ -1,0 +1,65 @@
+// Plain shapes the rule functions work on. No Prisma import here, so rules stay pure
+// and unit-testable. The string unions mirror the enums in prisma/schema.prisma.
+
+export type SystemRole = 'SUPER_ADMIN' | 'VIEWER' | 'USER';
+export type AccountStatus = 'INVITED' | 'ACTIVE' | 'BLOCKED';
+export type UnitType = 'DEPARTMENT' | 'SERVICE_LINE' | 'TEAM';
+export type DepartmentKind = 'SALES' | 'OPERATION';
+export type Position = 'HEAD' | 'DEPUTY' | 'MEMBER';
+export type ChatRole = 'OWNER' | 'ADMIN' | 'MEMBER';
+export type ConversationType = 'GROUP' | 'DIRECT' | 'PROJECT';
+export type ToolPermission =
+  | 'UPDATE_SHEET_CREATE'
+  | 'UPDATE_SHEET_TL_CHECK'
+  | 'UPDATE_SHEET_DONE'
+  | 'ISSUE_CREATE'
+  | 'ISSUE_UPDATE'
+  | 'ANNOUNCEMENT_CREATE';
+
+export type MembershipRef = { unitId: string; position: Position };
+
+/** A user the rules reason about: the caller, or the target of an action. */
+export type Person = {
+  id: string;
+  systemRole: SystemRole;
+  accountStatus: AccountStatus;
+  deleted: boolean;
+  memberships: MembershipRef[];
+};
+
+/** The caller, as built by requireActor(). */
+export type Actor = Person & {
+  toolPermissions: ToolPermission[];
+  isComplaintManager: boolean;
+};
+
+export type OrgNode = {
+  id: string;
+  type: UnitType;
+  departmentKind: DepartmentKind | null;
+  parentId: string | null;
+  isActive: boolean;
+};
+
+export type OrgTree = ReadonlyMap<string, OrgNode>;
+
+export type ProjectRef = {
+  teamId: string | null;
+  salesPersonId: string | null;
+  /** Current assignees only; ended assignments are not listed. */
+  assigneeIds: string[];
+};
+
+export type IssueRef = {
+  teamId: string | null;
+  serviceLineId: string | null;
+  project: ProjectRef | null;
+};
+
+export type ConversationRef = {
+  type: ConversationType;
+  /** Current members only. */
+  members: { userId: string; role: ChatRole }[];
+};
+
+export type MessageRef = { senderId: string };

@@ -1,3 +1,20 @@
+// SAA Portal v2 — Prisma schema for PostgreSQL
+// Conventions: uuid ids (chat messages and logs use bigint), money in USD cents (BigInt),
+// instants as timestamptz, calendar days as date, soft delete via deletedAt.
+// Constraints Prisma cannot express are listed in section 10 of the data dictionary
+// and added as raw SQL in the first migration.
+//
+// Working copy, adapted to Prisma 7 for backend/prisma/schema.prisma: generator is
+// prisma-client with a generated output folder, and the datasource url comes from
+// prisma.config.ts. Models, fields and enums are unchanged from the file as received
+// (docs/01-discovery/notes/schema.prisma), except for the changes below. Passes prisma validate on 7.3.0.
+//
+// Changes after the file as received:
+// - ADR 0008: files are in S3. message_attachments.url is now fileKey and
+//   conversations.avatarUrl is now avatarKey; both hold an S3 object key.
+// - ADR 0009: notifications, update_requests and push_subscriptions added.
+// - ADR 0010: announcements added; ToolPermission gains ANNOUNCEMENT_CREATE.
+
 generator client {
   provider = "prisma-client"
   output   = "../generated/prisma"
@@ -7,26 +24,919 @@ datasource db {
   provider = "postgresql"
 }
 
-// ==================== ENUMS ====================
+// ───────────────────────── Enums ─────────────────────────
 
-enum UserRole {
-  admin
-  user
+enum SystemRole {
+  SUPER_ADMIN // the Supervisor
+  VIEWER // read-only everywhere except chat
+  USER
 }
 
-// ==================== MODELS ====================
+enum AccountStatus {
+  INVITED
+  ACTIVE
+  BLOCKED
+}
 
-/// User model - represents users in the system (admin, user)
+enum UnitType {
+  DEPARTMENT
+  SERVICE_LINE
+  TEAM
+}
+
+enum DepartmentKind {
+  SALES
+  OPERATION
+}
+
+enum Position {
+  HEAD
+  DEPUTY
+  MEMBER
+}
+
+enum AuthTokenKind {
+  INVITE
+  PASSWORD_RESET
+  EMAIL_CHANGE
+}
+
+enum ToolPermission {
+  UPDATE_SHEET_CREATE
+  UPDATE_SHEET_TL_CHECK
+  UPDATE_SHEET_DONE
+  ISSUE_CREATE
+  ISSUE_UPDATE
+  ANNOUNCEMENT_CREATE
+}
+
+enum ProjectStatus {
+  NRA
+  WIP
+  DELIVERED
+  REVISION
+  ISSUES
+  CANCELLED
+}
+
+enum IssueStatus {
+  OPEN
+  WIP
+  RESOLVED
+  CANCELLED
+  DISPUTE
+}
+
+enum SyncIssueReason {
+  DUPLICATE_ORDER_NUMBER
+  UNKNOWN_TEAM
+  UNKNOWN_EMPLOYEE
+  MISSING_REQUIRED_VALUE
+  BAD_VALUE
+}
+
+enum Shift {
+  MORNING
+  EVENING
+  NIGHT
+}
+
+enum ConversationType {
+  GROUP
+  DIRECT
+  PROJECT
+}
+
+enum ChatRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum MessageType {
+  TEXT
+  FILE
+  SYSTEM
+}
+
+enum AiFeedback {
+  HELPFUL
+  WRONG
+}
+
+enum UpdateTo {
+  ORDER_PAGE_UPDATE
+  INBOX_PAGE_UPDATE
+  DELIVERY
+  INBOX_AND_ORDER_PAGE_UPDATE
+  UPWORK_INBOX
+  REVIEW_RESPONSE
+  FIVERR_SUPPORT_REPLY
+  SPECIAL_ORDER_DELIVERY
+}
+
+enum UpdateActivityType {
+  COMMENT
+  ENTRY_CREATED
+  ENTRY_UPDATED
+  TL_CHECKED
+  TL_UNCHECKED
+  MARKED_AS_SENT
+  SALES_NOTE_ADDED
+  OP_COMMENT_ADDED
+}
+
+enum RiskLevel {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum IssueActivityType {
+  COMMENT
+  STATUS_CHANGE
+  TEAM_ASSIGNED
+  ISSUE_UPDATED
+  ISSUE_CREATED
+}
+
+enum QueueStatus {
+  REQUESTED
+  GIVEN
+}
+
+enum ComplaintPriority {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum ComplaintStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  REJECTED
+}
+
+enum AuditEntity {
+  USER
+  ORG_UNIT
+  MEMBERSHIP
+  DESIGNATION
+  TOOL_PERMISSION
+  PROFILE
+  PROJECT
+  SHEET_SOURCE
+  TEAM_ALIAS
+  PROJECT_ASSIGNEE
+  UPDATE_SHEET
+  ISSUE
+  QUEUE
+  COMPLAINT
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  RESTORE
+  STATUS_CHANGE
+  BLOCK
+  UNBLOCK
+  RESOLVE
+}
+
+// ─────────────────── Organization and access ───────────────────
+
 model User {
-  id       String   @id @default(uuid())
-  name     String
-  email    String   @unique
-  password String?
-  role     UserRole @default(user)
-  img      String?
+  id              String        @id @default(uuid()) @db.Uuid
+  legacyId        String?       @unique
+  // Employee data: ID, name, designation. Team and department (Sales or Operation) come from memberships.
+  employeeId      String        @unique // matches the sheet's E. ID
+  fullName        String
+  designationId   String?       @db.Uuid
+  designation     Designation?  @relation("UserDesignation", fields: [designationId], references: [id], onDelete: Restrict)
+  // Login only
+  email           String        @unique // stored lower-case
+  passwordHash    String? // null until an invite is accepted
+  emailVerifiedAt DateTime?     @db.Timestamptz(3)
+  systemRole      SystemRole    @default(USER)
+  accountStatus   AccountStatus @default(INVITED)
+  sessionVersion  Int           @default(0) // raised on block or password change
+  deletedAt       DateTime?     @db.Timestamptz(3)
+  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime      @updatedAt @db.Timestamptz(3)
 
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  memberships            Membership[]         @relation("MemberUser")
+  designationsCreated    Designation[]        @relation("DesignationCreatedBy")
+  membershipsAdded       Membership[]         @relation("MembershipAddedBy")
+  authTokens             AuthToken[]          @relation("TokenUser")
+  authTokensCreated      AuthToken[]          @relation("TokenCreatedBy")
+  toolPermissions        UserToolPermission[] @relation("PermissionUser")
+  toolPermissionsGranted UserToolPermission[] @relation("PermissionGrantedBy")
 
+  salesProjects         Project[]                 @relation("ProjectSalesPerson")
+  projectAssignments    ProjectAssignee[]         @relation("Assignee")
+  assignmentsMade       ProjectAssignee[]         @relation("AssignedBy")
+  sheetSourcesCreated   SheetSource[]             @relation("SourceCreatedBy")
+  teamAliasesCreated    TeamAlias[]               @relation("AliasCreatedBy")
+  savedViews            SavedView[]
+
+  conversationsCreated     Conversation[]
+  conversationMemberships  ConversationMember[] @relation("ConvMemberUser")
+  conversationMembersAdded ConversationMember[] @relation("ConvMemberAddedBy")
+  messages                 Message[]
+  aiQuestions              AiQuestion[]
+
+  updateEntriesCreated   UpdateSheetEntry[] @relation("UpdateCreatedBy")
+  updateEntriesTlChecked UpdateSheetEntry[] @relation("UpdateTlCheckedBy")
+  updateEntriesDone      UpdateSheetEntry[] @relation("UpdateDoneBy")
+  updateActivities       UpdateActivity[]
+  issuesCreated          IssueEntry[]       @relation("IssueCreatedBy")
+  issueStatusChanges     IssueEntry[]       @relation("IssueStatusChangedBy")
+  issueActivities        IssueActivity[]
+  stationAssignments     StationAssignment[]
+  queuesRequested        Queue[]            @relation("QueueRequestedBy")
+  queuesAssigned         Queue[]            @relation("QueueAssignedTo")
+  complaintsCreated      Complaint[]        @relation("ComplaintCreator")
+  complaintsResolved     Complaint[]        @relation("ComplaintResolver")
+  complaintManager       ComplaintManager?
+  auditLogs              AuditLog[]
+  notifications          Notification[]     @relation("NotificationRecipient")
+  updateRequestsMade     UpdateRequest[]    @relation("UpdateRequestRequester")
+  updateRequestsReplied  UpdateRequest[]    @relation("UpdateRequestRepliedBy")
+  pushSubscriptions      PushSubscription[]
+  announcements          Announcement[]
+
+  @@index([accountStatus])
   @@map("users")
+}
+
+// Department → Service Line → Team. Sales teams sit directly under the Sales department.
+model OrgUnit {
+  id             String          @id @default(uuid()) @db.Uuid
+  legacyId       String?         @unique
+  name           String
+  type           UnitType
+  departmentKind DepartmentKind? @unique // set on the two departments only
+  parentId       String?         @db.Uuid
+  parent         OrgUnit?        @relation("UnitTree", fields: [parentId], references: [id], onDelete: Restrict)
+  children       OrgUnit[]       @relation("UnitTree")
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime        @updatedAt @db.Timestamptz(3)
+
+  memberships         Membership[]
+  authTokens          AuthToken[]
+  teamProjects        Project[]               @relation("ProjectTeam")
+  serviceLineProjects Project[]               @relation("ProjectServiceLine")
+  teamAliases         TeamAlias[]
+  updateEntriesTeam   UpdateSheetEntry[]      @relation("UpdateTeam")
+  updateEntriesLine   UpdateSheetEntry[]      @relation("UpdateServiceLine")
+  issuesTeam          IssueEntry[]            @relation("IssueTeam")
+  issuesLine          IssueEntry[]            @relation("IssueServiceLine")
+  queues              Queue[]
+
+  @@unique([parentId, name])
+  @@index([type])
+  @@map("org_units")
+}
+
+model Membership {
+  id            String       @id @default(uuid()) @db.Uuid
+  userId        String       @db.Uuid
+  user          User         @relation("MemberUser", fields: [userId], references: [id], onDelete: Restrict)
+  unitId        String       @db.Uuid
+  unit          OrgUnit      @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  position      Position     @default(MEMBER)
+  addedById     String?      @db.Uuid
+  addedBy       User?        @relation("MembershipAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+  createdAt     DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime     @updatedAt @db.Timestamptz(3)
+
+  @@unique([userId, unitId])
+  @@index([unitId, position])
+  @@map("memberships")
+}
+
+model Designation {
+  id          String   @id @default(uuid()) @db.Uuid
+  legacyId    String?  @unique
+  name        String   @unique // one list for the whole company, kept by Super Admin
+  isActive    Boolean  @default(true)
+  sortOrder   Int      @default(0)
+  createdById String?  @db.Uuid
+  createdBy   User?    @relation("DesignationCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+
+  users      User[]      @relation("UserDesignation")
+  authTokens AuthToken[]
+
+  @@map("designations")
+}
+
+// One table for invite, password reset and email change links. Only the SHA-256 of the token is stored.
+model AuthToken {
+  id            String        @id @default(uuid()) @db.Uuid
+  kind          AuthTokenKind
+  tokenHash     String        @unique
+  userId        String        @db.Uuid
+  user          User          @relation("TokenUser", fields: [userId], references: [id], onDelete: Cascade)
+  newEmail      String? // EMAIL_CHANGE
+  unitId        String?       @db.Uuid // INVITE
+  unit          OrgUnit?      @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  designationId String?       @db.Uuid // INVITE
+  designation   Designation?  @relation(fields: [designationId], references: [id], onDelete: Restrict)
+  position      Position? // INVITE
+  createdById   String?       @db.Uuid
+  createdBy     User?         @relation("TokenCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  expiresAt     DateTime      @db.Timestamptz(3)
+  usedAt        DateTime?     @db.Timestamptz(3)
+  createdAt     DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@index([userId, kind])
+  @@map("auth_tokens")
+}
+
+model UserToolPermission {
+  id          String         @id @default(uuid()) @db.Uuid
+  userId      String         @db.Uuid
+  user        User           @relation("PermissionUser", fields: [userId], references: [id], onDelete: Cascade)
+  permission  ToolPermission
+  grantedById String?        @db.Uuid
+  grantedBy   User?          @relation("PermissionGrantedBy", fields: [grantedById], references: [id], onDelete: SetNull)
+  createdAt   DateTime       @default(now()) @db.Timestamptz(3)
+
+  @@unique([userId, permission])
+  @@map("user_tool_permissions")
+}
+
+// ───────────────────────── Master data ─────────────────────────
+
+model Profile {
+  id        String   @id @default(uuid()) @db.Uuid
+  legacyId  String?  @unique
+  name      String   @unique // e.g. app_oreo_fiverr
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  projects           Project[]
+  updateEntries      UpdateSheetEntry[]
+  stationAssignments StationAssignmentProfile[]
+  queues             Queue[]
+
+  @@map("profiles")
+}
+
+// ───────────────────────── KAM sync (Google Sheet) ─────────────────────────
+
+// The Google Sheet tab the portal reads. Only one row has isCurrent = true.
+model SheetSource {
+  id            String    @id @default(uuid()) @db.Uuid
+  month         DateTime  @unique @db.Date // first day of the month, e.g. 2026-12-01
+  spreadsheetId String
+  tabName       String // e.g. "IncomeDelivered December 2026"
+  isCurrent     Boolean   @default(false)
+  lastSyncAt    DateTime? @db.Timestamptz(3)
+  lastError     String?
+  createdById   String    @db.Uuid
+  createdBy     User      @relation("SourceCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+
+  projects   Project[]
+  syncIssues SyncIssue[]
+
+  @@map("sheet_sources")
+}
+
+// Ties a "Delivered By" text from the sheet to a portal team, e.g. "FSD Team 4 | Rifat".
+model TeamAlias {
+  id          String   @id @default(uuid()) @db.Uuid
+  text        String   @unique // stored trimmed and lower-case
+  teamId      String   @db.Uuid
+  team        OrgUnit  @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  createdById String   @db.Uuid
+  createdBy   User     @relation("AliasCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([teamId])
+  @@map("team_aliases")
+}
+
+// One synced sheet row. Sheet fields are read-only in the portal; the sync overwrites them.
+model Project {
+  id             String        @id @default(uuid()) @db.Uuid
+  orderNumber    String        @unique // match key, trimmed
+  sourceId       String        @db.Uuid // tab it was last seen in
+  source         SheetSource   @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  sheetRow       Int? // row number in that tab, for links back to the sheet
+  rowHash        String // hash of the synced fields; unchanged rows are skipped
+
+  // From the sheet
+  salesPersonId  String        @db.Uuid // matched by E. ID
+  salesPerson    User          @relation("ProjectSalesPerson", fields: [salesPersonId], references: [id], onDelete: Restrict)
+  salesTeamText  String? // "Sales Department" column, e.g. SAA_Team
+  orderDate      DateTime      @db.Date
+  profileName    String
+  profileId      String?       @db.Uuid // linked when the name matches a portal profile
+  profile        Profile?      @relation(fields: [profileId], references: [id], onDelete: SetNull)
+  clientUserId   String
+  orderLink      String?
+  instructionUrl String?
+  category       String?
+  deliveredBy    String // raw Delivered By text
+  teamId         String        @db.Uuid // from TeamAlias
+  team           OrgUnit       @relation("ProjectTeam", fields: [teamId], references: [id], onDelete: Restrict)
+  serviceLineId  String        @db.Uuid // the team's service line, stored for fast filters
+  serviceLine    OrgUnit       @relation("ProjectServiceLine", fields: [serviceLineId], references: [id], onDelete: Restrict)
+  status         ProjectStatus
+  valueCents     BigInt? // Delivered Amount, USD cents
+  deadlineAt     DateTime?     @db.Timestamptz(3) // Deli_Last_Time, read as Asia/Dhaka
+
+  // Portal side
+  lastSyncedAt   DateTime      @db.Timestamptz(3)
+  notInSheetAt   DateTime?     @db.Timestamptz(3) // set when the row disappears from the current tab
+  createdAt      DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime      @updatedAt @db.Timestamptz(3)
+
+  assignees    ProjectAssignee[]
+  issues       IssueEntry[]
+  conversation Conversation?
+  aiQuestions  AiQuestion[]
+
+  updateRequests UpdateRequest[]
+
+  @@index([sourceId, status])
+  @@index([teamId, status])
+  @@index([serviceLineId, status])
+  @@index([salesPersonId])
+  @@index([deadlineAt])
+  @@map("projects")
+}
+
+// Members assigned in the portal. Removed when the sheet moves the project to another team.
+model ProjectAssignee {
+  id           String   @id @default(uuid()) @db.Uuid
+  projectId    String   @db.Uuid
+  project      Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId       String   @db.Uuid
+  user         User     @relation("Assignee", fields: [userId], references: [id], onDelete: Restrict)
+  assignedById String   @db.Uuid
+  assignedBy   User     @relation("AssignedBy", fields: [assignedById], references: [id], onDelete: Restrict)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([projectId, userId])
+  @@index([userId])
+  @@map("project_assignees")
+}
+
+// Rows the sync could not import, with the reason. Cleared when a later sync imports the row.
+model SyncIssue {
+  id          String          @id @default(uuid()) @db.Uuid
+  sourceId    String          @db.Uuid
+  source      SheetSource     @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  sheetRow    Int
+  orderNumber String?
+  reason      SyncIssueReason
+  detail      String? // e.g. the unmapped Delivered By text
+  rawRow      Json
+  firstSeenAt DateTime        @default(now()) @db.Timestamptz(3)
+  resolvedAt  DateTime?       @db.Timestamptz(3)
+
+  @@unique([sourceId, sheetRow, reason])
+  @@index([sourceId, resolvedAt])
+  @@map("sync_issues")
+}
+
+// ───────────────────────── Issues sheet ─────────────────────────
+
+// One row in the Issues grid. Autofilled columns are copied from the project when the Order ID is typed.
+model IssueEntry {
+  id               String      @id @default(uuid()) @db.Uuid
+  legacyId         String?     @unique
+  orderNumber      String
+  projectId        String?     @db.Uuid // null when the Order ID is not in the sheet
+  project          Project?    @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  sbu              String? // autofill
+  profileName      String? // autofill
+  clientName       String // autofill or typed
+  category         String? // autofill
+  screenshotUrl    String?
+  instructionUrl   String? // autofill
+  documentUrl      String?
+  valueCents       BigInt? // autofill
+  deadlineAt       DateTime?   @db.Timestamptz(3) // autofill
+  summary          String
+  pmAction         String?
+  status           IssueStatus @default(OPEN)
+  riskLevel        RiskLevel   @default(LOW)
+  serviceLineId    String      @db.Uuid // from the project, or picked when there is none
+  serviceLine      OrgUnit     @relation("IssueServiceLine", fields: [serviceLineId], references: [id], onDelete: Restrict)
+  teamId           String?     @db.Uuid
+  team             OrgUnit?    @relation("IssueTeam", fields: [teamId], references: [id], onDelete: Restrict)
+  createdById      String      @db.Uuid
+  createdBy        User        @relation("IssueCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  statusChangedAt  DateTime?   @db.Timestamptz(3)
+  statusChangedById String?    @db.Uuid
+  statusChangedBy  User?       @relation("IssueStatusChangedBy", fields: [statusChangedById], references: [id], onDelete: Restrict)
+  version          Int         @default(0)
+  createdAt        DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime    @updatedAt @db.Timestamptz(3)
+
+  activities IssueActivity[]
+
+  @@index([status, createdAt])
+  @@index([serviceLineId, status])
+  @@index([teamId, status])
+  @@index([projectId])
+  @@index([orderNumber])
+  @@map("issue_entries")
+}
+
+// History of an issue: status changes with their note, comments, edits.
+model IssueActivity {
+  id        BigInt            @id @default(autoincrement())
+  issueId   String            @db.Uuid
+  issue     IssueEntry        @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  type      IssueActivityType
+  note      String? // required for STATUS_CHANGE
+  meta      Json? // { from, to } for status changes
+  actorId   String            @db.Uuid
+  actor     User              @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  createdAt DateTime          @default(now()) @db.Timestamptz(3)
+
+  @@index([issueId, id])
+  @@map("issue_activities")
+}
+
+// Saved filters for the Issues grid and Projects list.
+model SavedView {
+  id         String   @id @default(uuid()) @db.Uuid
+  ownerId    String   @db.Uuid
+  owner      User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  page       String // "issues" | "projects"
+  name       String
+  definition Json // filters, sort, visible columns, widths
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+
+  @@unique([ownerId, page, name])
+  @@map("saved_views")
+}
+
+// ───────────────────────── Chat ─────────────────────────
+
+model Conversation {
+  id            String           @id @default(uuid()) @db.Uuid
+  type          ConversationType @default(GROUP)
+  name          String?
+  avatarKey     String?
+  projectId     String?          @unique @db.Uuid // PROJECT groups
+  project       Project?         @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  createdById   String           @db.Uuid
+  createdBy     User             @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  lastMessageId BigInt?
+  lastMessageAt DateTime?        @db.Timestamptz(3)
+  isArchived    Boolean          @default(false)
+  createdAt     DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime         @updatedAt @db.Timestamptz(3)
+
+  members  ConversationMember[]
+  messages Message[]
+
+  @@map("conversations")
+}
+
+model ConversationMember {
+  id                String       @id @default(uuid()) @db.Uuid
+  conversationId    String       @db.Uuid
+  conversation      Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  userId            String       @db.Uuid
+  user              User         @relation("ConvMemberUser", fields: [userId], references: [id], onDelete: Restrict)
+  role              ChatRole     @default(MEMBER)
+  lastReadMessageId BigInt?
+  unreadCount       Int          @default(0)
+  mutedUntil        DateTime?    @db.Timestamptz(3)
+  addedById         String?      @db.Uuid
+  addedBy           User?        @relation("ConvMemberAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+  joinedAt          DateTime     @default(now()) @db.Timestamptz(3)
+  leftAt            DateTime?    @db.Timestamptz(3) // removed or left; row kept for history
+
+  @@unique([conversationId, userId])
+  @@index([userId, leftAt])
+  @@map("conversation_members")
+}
+
+model Message {
+  id             BigInt       @id @default(autoincrement())
+  conversationId String       @db.Uuid
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Restrict)
+  senderId       String       @db.Uuid
+  sender         User         @relation(fields: [senderId], references: [id], onDelete: Restrict)
+  type           MessageType  @default(TEXT)
+  body           String? // up to 4,000 characters
+  replyToId      BigInt?
+  replyTo        Message?     @relation("Replies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies        Message[]    @relation("Replies")
+  mentionIds     String[]     @db.Uuid
+  clientId       String // idempotency key from the sender's browser
+  editedAt       DateTime?    @db.Timestamptz(3)
+  deletedAt      DateTime?    @db.Timestamptz(3)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+
+  attachments MessageAttachment[]
+
+  @@unique([senderId, clientId])
+  @@index([conversationId, id(sort: Desc)])
+  @@map("messages")
+}
+
+model MessageAttachment {
+  id        String   @id @default(uuid()) @db.Uuid
+  messageId BigInt
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  fileKey       String
+  name      String
+  mimeType  String
+  sizeBytes Int // up to 25 MB
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([messageId])
+  @@map("message_attachments")
+}
+
+// ───────────────────────── AI assistant ─────────────────────────
+
+model AiQuestion {
+  id           String      @id @default(uuid()) @db.Uuid
+  userId       String      @db.Uuid
+  user         User        @relation(fields: [userId], references: [id], onDelete: Restrict)
+  projectId    String?     @db.Uuid
+  project      Project?    @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  question     String
+  answer       String?
+  sources      Json? // [{ type: "field" | "message", ref, at }]
+  provider     String // gemini | xai
+  model        String
+  inputTokens  Int?
+  outputTokens Int?
+  latencyMs    Int?
+  error        String?
+  feedback     AiFeedback?
+  createdAt    DateTime    @default(now()) @db.Timestamptz(3)
+
+  @@index([userId, createdAt])
+  @@index([projectId])
+  @@map("ai_questions")
+}
+
+// ───────────────────── Carried-over modules ─────────────────────
+
+model UpdateSheetEntry {
+  id            String    @id @default(uuid()) @db.Uuid
+  legacyId      String?   @unique
+  clientName    String
+  orderNumber   String
+  message       String // sanitised rich text
+  attachments   String?
+  opsComment    String?
+  salesComment  String?
+  updateTo      UpdateTo
+  reference     String?
+  profileId     String    @db.Uuid
+  profile       Profile   @relation(fields: [profileId], references: [id], onDelete: Restrict)
+  teamId        String?   @db.Uuid
+  team          OrgUnit?  @relation("UpdateTeam", fields: [teamId], references: [id], onDelete: Restrict)
+  serviceLineId String?   @db.Uuid
+  serviceLine   OrgUnit?  @relation("UpdateServiceLine", fields: [serviceLineId], references: [id], onDelete: Restrict)
+  createdById   String    @db.Uuid
+  createdBy     User      @relation("UpdateCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  editedAt      DateTime? @db.Timestamptz(3)
+  tlCheckedById String?   @db.Uuid
+  tlCheckedBy   User?     @relation("UpdateTlCheckedBy", fields: [tlCheckedById], references: [id], onDelete: Restrict)
+  tlCheckedAt   DateTime? @db.Timestamptz(3)
+  doneById      String?   @db.Uuid
+  doneBy        User?     @relation("UpdateDoneBy", fields: [doneById], references: [id], onDelete: Restrict)
+  sentAt        DateTime? @db.Timestamptz(3)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+
+  activities UpdateActivity[]
+
+  @@index([createdAt])
+  @@index([profileId, createdAt])
+  @@index([orderNumber])
+  @@map("update_sheet_entries")
+}
+
+model UpdateActivity {
+  id        BigInt             @id @default(autoincrement())
+  entryId   String             @db.Uuid
+  entry     UpdateSheetEntry   @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  type      UpdateActivityType
+  content   String?
+  meta      Json?
+  actorId   String             @db.Uuid
+  actor     User               @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  createdAt DateTime           @default(now()) @db.Timestamptz(3)
+
+  @@index([entryId, id])
+  @@map("update_activities")
+}
+
+// Shift stations; cleared by the scheduled job at 07:00, 15:00 and 23:00 Asia/Dhaka.
+model StationUpdate {
+  id          String              @id @default(uuid()) @db.Uuid
+  shift       Shift
+  title       String
+  createdAt   DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime            @updatedAt @db.Timestamptz(3)
+  assignments StationAssignment[]
+
+  @@map("station_updates")
+}
+
+model StationAssignment {
+  id        String                     @id @default(uuid()) @db.Uuid
+  stationId String                     @db.Uuid
+  station   StationUpdate              @relation(fields: [stationId], references: [id], onDelete: Cascade)
+  userId    String                     @db.Uuid
+  user      User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime                   @default(now()) @db.Timestamptz(3)
+  profiles  StationAssignmentProfile[]
+
+  @@unique([stationId, userId])
+  @@index([userId])
+  @@map("station_assignments")
+}
+
+model StationAssignmentProfile {
+  id           String            @id @default(uuid()) @db.Uuid
+  assignmentId String            @db.Uuid
+  assignment   StationAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  profileId    String            @db.Uuid
+  profile      Profile           @relation(fields: [profileId], references: [id], onDelete: Restrict)
+
+  @@unique([assignmentId, profileId])
+  @@map("station_assignment_profiles")
+}
+
+model Queue {
+  id            String      @id @default(uuid()) @db.Uuid
+  queueKey      String      @unique
+  clientName    String
+  orderNumber   String?
+  message       String
+  status        QueueStatus @default(REQUESTED)
+  profileId     String      @db.Uuid
+  profile       Profile     @relation(fields: [profileId], references: [id], onDelete: Restrict)
+  serviceLineId String?     @db.Uuid
+  serviceLine   OrgUnit?    @relation(fields: [serviceLineId], references: [id], onDelete: Restrict)
+  requestedById String      @db.Uuid
+  requestedBy   User        @relation("QueueRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+  assignedToId  String?     @db.Uuid
+  assignedTo    User?       @relation("QueueAssignedTo", fields: [assignedToId], references: [id], onDelete: Restrict)
+  createdAt     DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime    @updatedAt @db.Timestamptz(3)
+  links         QueueLink[]
+
+  @@index([status, updatedAt])
+  @@index([requestedById])
+  @@index([assignedToId])
+  @@map("queues")
+}
+
+model QueueLink {
+  id        String   @id @default(uuid()) @db.Uuid
+  queueId   String   @db.Uuid
+  queue     Queue    @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  title     String
+  url       String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([queueId])
+  @@map("queue_links")
+}
+
+model Complaint {
+  id             String            @id @default(uuid()) @db.Uuid
+  legacyId       String?           @unique
+  uniqueId       String            @unique // human-readable complaint number
+  subject        String
+  message        String
+  priority       ComplaintPriority
+  status         ComplaintStatus   @default(OPEN)
+  supportingDocs String[]
+  creatorId      String            @db.Uuid
+  creator        User              @relation("ComplaintCreator", fields: [creatorId], references: [id], onDelete: Restrict)
+  resolvedById   String?           @db.Uuid
+  resolvedBy     User?             @relation("ComplaintResolver", fields: [resolvedById], references: [id], onDelete: Restrict)
+  resolvedAt     DateTime?         @db.Timestamptz(3)
+  createdAt      DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime          @updatedAt @db.Timestamptz(3)
+
+  @@index([creatorId, createdAt])
+  @@index([status, createdAt])
+  @@map("complaints")
+}
+
+model ComplaintManager {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @unique @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@map("complaint_managers")
+}
+
+model AuditLog {
+  id        BigInt      @id @default(autoincrement())
+  entity    AuditEntity
+  entityId  String
+  action    AuditAction
+  actorId   String?     @db.Uuid
+  actor     User?       @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  changes   Json? // { field: [before, after] }
+  meta      Json?
+  createdAt DateTime    @default(now()) @db.Timestamptz(3)
+
+  @@index([entity, entityId, id])
+  @@index([actorId, id])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ───────────────────────── Notifications (added 2026-11-26, ADR 0009) ─────────────────────────
+
+enum UpdateRequestStatus {
+  OPEN
+  ANSWERED
+}
+
+/// One stored notification for one person. Realtime delivery is separate; this row is what My Work reads.
+model Notification {
+  id          BigInt    @id @default(autoincrement())
+  recipientId String    @db.Uuid
+  recipient   User      @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  type        String // event name; the list is fixed in the realtime spec
+  payload     Json
+  readAt      DateTime? @db.Timestamptz(3)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([recipientId, readAt])
+  @@index([recipientId, id(sort: Desc)])
+  @@map("notifications")
+}
+
+/// The AI assistant's "Request update": a sales person asks the project's team for news.
+model UpdateRequest {
+  id          String              @id @default(uuid()) @db.Uuid
+  projectId   String              @db.Uuid
+  project     Project             @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  requesterId String              @db.Uuid
+  requester   User                @relation("UpdateRequestRequester", fields: [requesterId], references: [id], onDelete: Restrict)
+  status      UpdateRequestStatus @default(OPEN)
+  reply       String?
+  repliedById String?             @db.Uuid
+  repliedBy   User?               @relation("UpdateRequestRepliedBy", fields: [repliedById], references: [id], onDelete: Restrict)
+  repliedAt   DateTime?           @db.Timestamptz(3)
+  createdAt   DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime            @updatedAt @db.Timestamptz(3)
+
+  @@index([projectId, status])
+  @@index([requesterId])
+  @@map("update_requests")
+}
+
+/// A browser's web push subscription.
+model PushSubscription {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([userId])
+  @@map("push_subscriptions")
+}
+
+// ───────────────────────── Announcements (added 2026-11-26, ADR 0010) ─────────────────────────
+
+/// Posted by users holding ANNOUNCEMENT_CREATE; readable by every active user.
+model Announcement {
+  id          String   @id @default(uuid()) @db.Uuid
+  title       String
+  body        String // sanitised rich text
+  createdById String   @db.Uuid
+  createdBy   User     @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@map("announcements")
 }
