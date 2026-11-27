@@ -39,3 +39,7 @@ temp/
 
 # Vercel
 .vercel
+
+# Migration output holds names and emails of ADMIN users
+migration-admin-review.json
+migration-edgestore-urls.json

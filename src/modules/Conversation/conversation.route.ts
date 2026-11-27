@@ -1,0 +1,20 @@
+import { Router } from 'express';
+import { requireActor } from '../../middlewares/requireActor';
+import { ConversationController as C } from './conversation.controller';
+
+const router = Router();
+
+router.post('/', requireActor(), C.createGroup);
+router.post('/direct', requireActor(), C.createDirect);
+router.get('/', requireActor(), C.list);
+router.get('/project/:projectId', requireActor(), C.byProject);
+router.get('/:id', requireActor(), C.getOne);
+router.patch('/:id', requireActor(), C.update);
+router.post('/:id/members', requireActor(), C.addMembers);
+router.delete('/:id/members/:userId', requireActor(), C.removeMember);
+router.patch('/:id/members/:userId', requireActor(), C.promote);
+router.post('/:id/leave', requireActor(), C.leave);
+router.put('/:id/hide', requireActor(), C.hide);
+router.put('/:id/mute', requireActor(), C.mute);
+
+export const ConversationRoutes = router;

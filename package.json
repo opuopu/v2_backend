@@ -6,11 +6,14 @@
   "scripts": {
     "start": "node ./dist/src/server.js",
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
+    "worker": "ts-node-dev --respawn --transpile-only src/worker.ts",
     "build": "tsc",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio",
     "db:seed": "tsx prisma/seed.ts",
+    "migrate:people": "tsx scripts/migrate-legacy/index.ts",
+    "migrate:data": "tsx scripts/migrate-legacy/carried.ts",
     "lint": "eslint src --ignore-path .eslintignore --ext .ts",
     "lint:fix": "npx eslint src --fix",
     "prettier": "prettier --ignore-path .gitignore --write \"./src/**/*.+(js|ts|json)\"",
@@ -26,6 +29,8 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@aws-sdk/client-s3": "3.1150.0",
+    "@aws-sdk/s3-request-presigner": "3.1150.0",
     "@prisma/adapter-pg": "^7.3.0",
     "@prisma/client": "^7.3.0",
     "bcryptjs": "^2.4.3",
@@ -35,7 +40,10 @@
     "express": "^4.18.2",
     "http-status": "^1.7.3",
     "jsonwebtoken": "^9.0.2",
+    "mongodb": "6.21.0",
     "pg": "^8.18.0",
+    "pg-boss": "12.40.0",
+    "sanitize-html": "2.17.7",
     "zod": "^3.22.4"
   },
   "devDependencies": {
@@ -46,6 +54,7 @@
     "@types/jsonwebtoken": "^9.0.6",
     "@types/node": "^25.2.2",
     "@types/pg": "^8.16.0",
+    "@types/sanitize-html": "2.16.2",
     "@types/supertest": "6.0.3",
     "@typescript-eslint/eslint-plugin": "^6.11.0",
     "@typescript-eslint/parser": "^6.11.0",

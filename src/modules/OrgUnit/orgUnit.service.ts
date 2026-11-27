@@ -4,7 +4,12 @@ import {
   canCreateDepartmentOrServiceLine,
   canCreateTeam,
   canEditDepartmentOrServiceLine,
+  canEditDesignations,
   canEditTeam,
+  isLive,
+  isSuperAdmin,
+  isWriter,
+  manages,
 } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
@@ -152,4 +157,82 @@ export const closeUnit = async (actor: Actor, tree: OrgTree, id: string): Promis
   });
   invalidateOrgTree();
   return unit;
+};
+
+// ───────────────────────── Tree with members ─────────────────────────
+
+export type TreeMember = {
+  membershipId: string;
+  userId: string;
+  name: string;
+  employeeId: string;
+  designation: string | null;
+  position: 'HEAD' | 'DEPUTY' | 'MEMBER';
+};
+
+export type TreeUnit = UnitView & { canManage: boolean; members: TreeMember[] };
+
+/** Coarse flags the frontend uses only to hide actions. Every write still checks its own rule. */
+export type TreeMe = {
+  systemRole: Actor['systemRole'];
+  canInvite: boolean;
+  canListUsers: boolean;
+  canBlock: boolean;
+  canGrantTools: boolean;
+  canRestore: boolean;
+  canEditDesignations: boolean;
+};
+
+const HEAD_SCOPE_TYPES = ['DEPARTMENT', 'SERVICE_LINE'];
+
+/** Every open unit with its current members, and what the caller may do. Safe fields only. */
+export const getOrgTreeView = async (actor: Actor, tree: OrgTree): Promise<{ me: TreeMe; units: TreeUnit[] }> => {
+  if (!isLive(actor)) throw new AppError(403, FORBIDDEN);
+
+  const rows = await prisma.orgUnit.findMany({
+    where: { isActive: true },
+    select: {
+      ...unitSelect,
+      memberships: {
+        where: { user: { deletedAt: null } },
+        select: {
+          id: true,
+          position: true,
+          user: { select: { id: true, employeeId: true, fullName: true, designation: { select: { name: true } } } },
+        },
+      },
+    },
+    orderBy: { name: 'asc' },
+  });
+
+  const rank = { HEAD: 0, DEPUTY: 1, MEMBER: 2 } as const;
+  const units: TreeUnit[] = rows.map(({ memberships, ...unit }) => ({
+    ...unit,
+    canManage: manages(actor, tree, unit.id),
+    members: memberships
+      .map((m) => ({
+        membershipId: m.id,
+        userId: m.user.id,
+        name: m.user.fullName,
+        employeeId: m.user.employeeId,
+        designation: m.user.designation?.name ?? null,
+        position: m.position,
+      }))
+      .sort((a, b) => rank[a.position] - rank[b.position] || a.name.localeCompare(b.name)),
+  }));
+
+  const superAdmin = isSuperAdmin(actor);
+  const leadsScope =
+    superAdmin ||
+    actor.memberships.some((m) => m.position === 'HEAD' && HEAD_SCOPE_TYPES.includes(tree.get(m.unitId)?.type ?? ''));
+  const me: TreeMe = {
+    systemRole: actor.systemRole,
+    canInvite: units.some((u) => u.canManage),
+    canListUsers: superAdmin || actor.memberships.some((m) => m.position !== 'MEMBER'),
+    canBlock: leadsScope && isWriter(actor),
+    canGrantTools: leadsScope && isWriter(actor),
+    canRestore: superAdmin,
+    canEditDesignations: canEditDesignations(actor),
+  };
+  return { me, units };
 };

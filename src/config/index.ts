@@ -19,6 +19,20 @@ const envSchema = z.object({
   // Resend is required in production; without it, development prints mail to the console.
   RESEND_API_KEY: z.string().optional(),
   MAIL_FROM: z.string().optional(),
+  // S3 storage; MinIO locally (set S3_ENDPOINT), real S3 in production (leave it empty).
+  S3_ENDPOINT: z.string().url().optional().or(z.literal('')),
+  S3_REGION: z.string().min(1),
+  S3_BUCKET: z.string().min(1),
+  S3_ACCESS_KEY_ID: z.string().min(1),
+  S3_SECRET_ACCESS_KEY: z.string().min(1),
+  // Centrifugo realtime (ADR 0004): token signing secret, HTTP API key and URL.
+  CENTRIFUGO_TOKEN_SECRET: z.string().min(1),
+  CENTRIFUGO_API_KEY: z.string().min(1),
+  CENTRIFUGO_API_URL: z.string().url().default('http://127.0.0.1:8000'),
+  // Read-only Google service account key (JSON), used by the worker for the KAM sync. Optional elsewhere.
+  GOOGLE_SERVICE_ACCOUNT_JSON: z.string().optional(),
+  // Shared secret for the optional Apps Script webhook. Without it the webhook refuses every call.
+  SYNC_WEBHOOK_SECRET: z.string().optional(),
 });
 
 export const loadConfig = (env: NodeJS.ProcessEnv) => {
@@ -51,6 +65,16 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
       .map((o) => o.trim())
       .filter(Boolean),
     trust_proxy: e.TRUST_PROXY,
+    s3_endpoint: e.S3_ENDPOINT?.trim() || null,
+    s3_region: e.S3_REGION,
+    s3_bucket: e.S3_BUCKET,
+    s3_access_key_id: e.S3_ACCESS_KEY_ID,
+    s3_secret_access_key: e.S3_SECRET_ACCESS_KEY,
+    centrifugo_token_secret: e.CENTRIFUGO_TOKEN_SECRET,
+    centrifugo_api_key: e.CENTRIFUGO_API_KEY,
+    centrifugo_api_url: e.CENTRIFUGO_API_URL.replace(/\/+$/, ''),
+    google_service_account_json: e.GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || null,
+    sync_webhook_secret: e.SYNC_WEBHOOK_SECRET?.trim() || null,
   };
 };
 

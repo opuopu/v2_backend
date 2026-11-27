@@ -144,6 +144,10 @@ describe('Departments and service lines', () => {
     expect([sm1, dev1].some(R.canCreateDepartmentOrServiceLine)).toBe(false));
   it('P-013 Viewer may not create one', () =>
     expect(R.canCreateDepartmentOrServiceLine(viewer)).toBe(false));
+  it("P-240 Owner or Admin deletes another member's message (chat spec C-2 default)", () =>
+    expect(R.canDeleteMessage(owner, group, { senderId: 'sm1' }) && R.canDeleteMessage(admin, group, { senderId: 'sm1' })).toBe(
+      true,
+    ));
   describe('undecided — denied', () => {
     // U-01: undecided, denied until decided
     it('P-014 Ops Head renames or deactivates a service line', () =>
@@ -735,11 +739,6 @@ describe('Chat groups', () => {
         R.canAddConversationMember(owner, projectGroup, outsider) ||
           R.canRemoveConversationMember(admin, projectGroup, 'sm1'),
       ).toBe(false));
-    // U-30: undecided, denied until decided
-    it("P-240 Owner or Admin deletes another member's message", () =>
-      expect(R.canDeleteMessage(owner, group, { senderId: 'sm1' }) || R.canDeleteMessage(admin, group, { senderId: 'sm1' })).toBe(
-        false,
-      ));
   });
 });
 

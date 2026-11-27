@@ -1,0 +1,133 @@
+import crypto from 'crypto';
+import { describe, expect, it } from 'vitest';
+import { findHeaders } from '../../src/lib/google/headers';
+import { createSheetsClient, parseServiceAccount, SheetsError } from '../../src/lib/google/sheetsClient';
+
+const HEADERS = [
+  'Order Number',
+  'E. ID',
+  'Employee Name',
+  'Delivered By',
+  'Order status',
+  'Incoming Date',
+  'Profile Name',
+  'Client User ID',
+];
+
+describe('findHeaders', () => {
+  it('maps required and optional columns by name', () => {
+    const r = findHeaders([...HEADERS, 'Category', 'Deli_Last_Time']);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.columns.required.orderNumber).toBe(0);
+      expect(r.columns.required.clientUserId).toBe(7);
+      expect(r.columns.optional.category).toBe(8);
+      expect(r.columns.optional.deadline).toBe(9);
+      expect(r.columns.optional.value).toBeUndefined();
+    }
+  });
+
+  it('survives moved, added and extra columns, and ignores case and spaces', () => {
+    const shuffled = ['Notes', '  client user id ', 'ORDER   NUMBER', 'Sum', ...HEADERS.slice(1, 7)];
+    const r = findHeaders(shuffled);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.columns.required.orderNumber).toBe(2);
+      expect(r.columns.required.clientUserId).toBe(1);
+    }
+  });
+
+  it('lists every missing required header', () => {
+    const r = findHeaders(['Order Number', 'Category']);
+    expect(r).toEqual({
+      ok: false,
+      missing: ['E. ID', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID'],
+    });
+  });
+
+  it('uses the first column when a header repeats', () => {
+    const r = findHeaders([...HEADERS, 'Order Number']);
+    expect(r.ok && r.columns.required.orderNumber).toBe(0);
+  });
+});
+
+describe('findHeaders with the real sheet layout', () => {
+  const real = ['', 'Employee Name', 'Sales Department', 'Incoming Date', 'Profile Name', 'Client User ID', 'Order Number', 'Order status', 'Delivered By'];
+
+  it('takes the unnamed column just before Employee Name as the employee ID', () => {
+    const r = findHeaders(real);
+    expect(r.ok && r.columns.required.employeeId).toBe(0);
+  });
+
+  it('prefers a real E. ID header when there is one', () => {
+    const r = findHeaders(['x', ...real.slice(1), 'E.ID']);
+    expect(r.ok && r.columns.required.employeeId).toBe(real.length);
+  });
+
+  it('still reports E. ID as missing when there is neither a header nor a blank column before Employee Name', () => {
+    const r = findHeaders(['Notes', ...real.slice(1)]);
+    expect(r).toMatchObject({ ok: false, missing: ['E. ID'] });
+  });
+});
+
+describe('service account', () => {
+  it('refuses a missing or broken key without echoing it', () => {
+    expect(() => parseServiceAccount(null)).toThrow(SheetsError);
+    expect(() => parseServiceAccount('{bad')).toThrow('not valid JSON');
+    expect(() => parseServiceAccount('{"client_email":"x"}')).toThrow('client_email and private_key');
+    try {
+      parseServiceAccount('{"client_email":"nope","private_key":"SECRET-KEY-TEXT"}');
+    } catch (e) {
+      expect(String(e)).not.toContain('SECRET-KEY-TEXT');
+    }
+  });
+});
+
+describe('sheets client', () => {
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const account = {
+    client_email: 'reader@project.iam.gserviceaccount.com',
+    private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+  };
+
+  const makeFetch = (values: unknown[][] | undefined, status = 200) => {
+    const calls: { url: string; init?: RequestInit }[] = [];
+    const fetchFn = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url.includes('oauth2')) return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }));
+      return new Response(JSON.stringify({ values }), { status });
+    }) as unknown as typeof fetch;
+    return { fetchFn, calls };
+  };
+
+  it('reads a tab in one call as text with a read-only token', async () => {
+    const { fetchFn, calls } = makeFetch([HEADERS, ['A1', 5, null]]);
+    const client = createSheetsClient(account, { fetchFn });
+    const rows = await client.readTab('sheetid', "Income 'Dec'");
+    expect(rows[1]).toEqual(['A1', '5', '']);
+    const sheetCall = calls.find((c) => c.url.includes('sheets.googleapis.com'))!;
+    expect(sheetCall.url).toContain('valueRenderOption=FORMATTED_VALUE');
+    expect(sheetCall.url).toContain(encodeURIComponent("'Income ''Dec'''"));
+    expect((sheetCall.init?.headers as Record<string, string>).Authorization).toBe('Bearer tok');
+    expect(String(calls[0].init?.body)).not.toContain('PRIVATE KEY');
+    expect(calls.filter((c) => c.url.includes('sheets.googleapis.com'))).toHaveLength(1);
+  });
+
+  it('asks for the read-only scope and reuses the token', async () => {
+    const { fetchFn, calls } = makeFetch([[]]);
+    const client = createSheetsClient(account, { fetchFn });
+    await client.readTab('s', 't');
+    await client.readTab('s', 't');
+    expect(calls.filter((c) => c.url.includes('oauth2'))).toHaveLength(1);
+    const assertion = new URLSearchParams(String(calls[0].init?.body)).get('assertion')!;
+    const claims = JSON.parse(Buffer.from(assertion.split('.')[1], 'base64url').toString());
+    expect(claims.scope).toBe('https://www.googleapis.com/auth/spreadsheets.readonly');
+  });
+
+  it('turns an empty tab into no rows and access errors into a clear message', async () => {
+    expect(await createSheetsClient(account, { fetchFn: makeFetch(undefined).fetchFn }).readTab('s', 't')).toEqual([]);
+    await expect(
+      createSheetsClient(account, { fetchFn: makeFetch(undefined, 403).fetchFn }).readTab('s', 't'),
+    ).rejects.toThrow('cannot be read');
+  });
+});

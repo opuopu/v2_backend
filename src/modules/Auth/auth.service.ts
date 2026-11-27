@@ -421,3 +421,10 @@ export const confirmEmailChange = async (token: string): Promise<void> => {
     });
   });
 };
+
+/** The logged-in person, in the safe shape. The frontend asks for it after a page reload. */
+export const getCurrentUser = async (userId: string): Promise<SafeUser> => {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: safeUserSelect });
+  if (!user) throw new AppError(401, NO_SESSION);
+  return toSafeUser(user);
+};

@@ -1,11 +1,31 @@
 import { Router } from 'express';
+import { AnnouncementRoutes } from '../modules/Announcement/announcement.route';
 import { AuditLogRoutes } from '../modules/AuditLog/auditLog.route';
 import { AuthRoutes } from '../modules/Auth/auth.route';
+import { ChatRoutes } from '../modules/Chat/chat.route';
+import { ConversationRoutes } from '../modules/Conversation/conversation.route';
+import { MessageRoutes } from '../modules/Message/message.route';
+import { MessageActionRoutes } from '../modules/Message/messageAction.route';
+import { ComplaintRoutes } from '../modules/Complaint/complaint.route';
+import { DataToolRoutes } from '../modules/DataTool/dataTool.route';
 import { DesignationRoutes } from '../modules/Designation/designation.route';
+import { FileRoutes } from '../modules/File/file.route';
 import { InviteRoutes } from '../modules/Invite/invite.route';
+import { NotificationRoutes } from '../modules/Notification/notification.route';
+import { ProjectRoutes } from '../modules/Project/project.route';
+import { ProfileRoutes } from '../modules/Profile/profile.route';
+import { IssueRoutes } from '../modules/Issue/issue.route';
 import { MembershipRoutes } from '../modules/Membership/membership.route';
 import { OrgUnitRoutes } from '../modules/OrgUnit/orgUnit.route';
+import { SavedViewRoutes } from '../modules/SavedView/savedView.route';
+import { SheetSourceRoutes } from '../modules/SheetSource/sheetSource.route';
+import { SyncRoutes } from '../modules/Sync/sync.route';
+import { SyncIssueRoutes } from '../modules/SyncIssue/syncIssue.route';
+import { TeamAliasRoutes } from '../modules/TeamAlias/teamAlias.route';
 import { ToolPermissionRoutes } from '../modules/ToolPermission/toolPermission.route';
+import { QueueRoutes } from '../modules/Queue/queue.route';
+import { StationRoutes } from '../modules/Station/station.route';
+import { UpdateSheetRoutes } from '../modules/UpdateSheet/updateSheet.route';
 import { UserRoutes } from '../modules/User/user.route';
 
 type TModuleRoutes = {
@@ -25,6 +45,26 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/users', route: UserRoutes },
   { path: '/tool-permissions', route: ToolPermissionRoutes },
   { path: '/audit-logs', route: AuditLogRoutes },
+  { path: '/chat', route: ChatRoutes },
+  { path: '/conversations', route: ConversationRoutes },
+  { path: '/conversations', route: MessageRoutes },
+  { path: '/messages', route: MessageActionRoutes },
+  { path: '/complaints', route: ComplaintRoutes },
+  { path: '/queues', route: QueueRoutes },
+  { path: '/stations', route: StationRoutes },
+  { path: '/update-sheet', route: UpdateSheetRoutes },
+  { path: '/announcements', route: AnnouncementRoutes },
+  { path: '/profiles', route: ProfileRoutes },
+  { path: '/files', route: FileRoutes },
+  { path: '/notifications', route: NotificationRoutes },
+  { path: '/data-tools', route: DataToolRoutes },
+  { path: '/sheet-sources', route: SheetSourceRoutes },
+  { path: '/projects', route: ProjectRoutes },
+  { path: '/issues', route: IssueRoutes },
+  { path: '/saved-views', route: SavedViewRoutes },
+  { path: '/sync', route: SyncRoutes },
+  { path: '/sync-issues', route: SyncIssueRoutes },
+  { path: '/team-aliases', route: TeamAliasRoutes },
 ];
 
 router.get('/health', (_req, res) => {

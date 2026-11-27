@@ -1,0 +1,34 @@
+import { Request } from 'express';
+import AppError from '../../errors/AppError';
+import catchAsync from '../../utils/catchAsync';
+import sendResponse from '../../utils/sendResponse';
+import * as Service from './sync.service';
+
+const context = (req: Request) => {
+  if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
+  return { actor: req.actor, tree: req.orgTree };
+};
+
+const run = catchAsync(async (req, res) => {
+  const { actor, tree } = context(req);
+  const data = await Service.syncNow(actor, tree);
+  sendResponse(res, {
+    statusCode: 202,
+    success: true,
+    message: data.queued ? 'Sync queued' : 'A sync is already waiting',
+    data,
+  });
+});
+
+const webhook = catchAsync(async (req, res) => {
+  const data = await Service.handleWebhook(req.header('x-sync-secret'));
+  sendResponse(res, { statusCode: 202, success: true, message: 'Sync queued', data });
+});
+
+const status = catchAsync(async (req, res) => {
+  const { actor, tree } = context(req);
+  const data = await Service.syncStatus(actor, tree);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Sync status retrieved', data });
+});
+
+export const SyncController = { run, webhook, status };

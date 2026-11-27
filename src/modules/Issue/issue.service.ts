@@ -1,0 +1,348 @@
+import type { Prisma } from '../../../generated/prisma/client';
+import AppError from '../../errors/AppError';
+import {
+  canChangeIssueStatus,
+  canCreateIssue,
+  canResolveIssue,
+  canSeeIssue,
+  canSeeProject,
+  hasTool,
+  isWriter,
+} from '../../authz/rules';
+import type { Actor, IssueRef, OrgTree, ProjectRef } from '../../authz/types';
+import { writeAudit } from '../../lib/audit';
+import { prisma } from '../../lib/prisma';
+import { safeUserSelect, toSafeUser } from '../../lib/safeUser';
+import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
+import { notify } from '../Notification/notification.service';
+import { postIssueLine } from './issue.chat';
+import type { ChangeStatusInput, CreateIssueInput, UpdateIssueInput } from './issue.validation';
+
+const FORBIDDEN = 'You are not allowed to do this';
+const NOT_FOUND = 'Issue not found';
+
+type Tx = Prisma.TransactionClient;
+
+// ───────────────────────── Shapes ─────────────────────────
+
+const projectSelect = {
+  id: true,
+  orderNumber: true,
+  profileName: true,
+  clientUserId: true,
+  category: true,
+  instructionUrl: true,
+  valueCents: true,
+  deadlineAt: true,
+  teamId: true,
+  serviceLineId: true,
+  salesPersonId: true,
+  serviceLine: { select: { name: true } },
+  assignees: { select: { userId: true } },
+} satisfies Prisma.ProjectSelect;
+
+type ProjectRow = Prisma.ProjectGetPayload<{ select: typeof projectSelect }>;
+
+export const issueSelect = {
+  id: true,
+  orderNumber: true,
+  projectId: true,
+  sbu: true,
+  profileName: true,
+  clientName: true,
+  category: true,
+  screenshotUrl: true,
+  instructionUrl: true,
+  documentUrl: true,
+  valueCents: true,
+  deadlineAt: true,
+  summary: true,
+  pmAction: true,
+  status: true,
+  riskLevel: true,
+  serviceLineId: true,
+  teamId: true,
+  createdById: true,
+  statusChangedAt: true,
+  version: true,
+  createdAt: true,
+  updatedAt: true,
+  createdBy: { select: safeUserSelect },
+  project: { select: { teamId: true, salesPersonId: true, assignees: { select: { userId: true } } } },
+} satisfies Prisma.IssueEntrySelect;
+
+type IssueRow = Prisma.IssueEntryGetPayload<{ select: typeof issueSelect }>;
+
+const projectRef = (p: { teamId: string; salesPersonId: string; assignees: { userId: string }[] }): ProjectRef => ({
+  teamId: p.teamId,
+  salesPersonId: p.salesPersonId,
+  assigneeIds: p.assignees.map((a) => a.userId),
+});
+
+export const issueRef = (row: IssueRow): IssueRef => ({
+  teamId: row.teamId,
+  serviceLineId: row.serviceLineId,
+  project: row.project ? projectRef(row.project) : null,
+});
+
+export const view = (row: IssueRow) => {
+  const { createdBy, project: _project, ...rest } = row;
+  return { ...rest, createdBy: toSafeUser(createdBy) };
+};
+
+// ───────────────────────── Autofill ─────────────────────────
+
+/** The project for an Order ID, only when the person may see it. Anything else counts as "not in the sheet". */
+const findProject = async (actor: Actor, tree: OrgTree, orderNumber: string): Promise<ProjectRow | null> => {
+  const project = await prisma.project.findUnique({ where: { orderNumber }, select: projectSelect });
+  return project && canSeeProject(actor, tree, projectRef(project)) ? project : null;
+};
+
+const fromProject = (p: ProjectRow) => ({
+  projectId: p.id,
+  sbu: p.serviceLine.name,
+  profileName: p.profileName,
+  clientName: p.clientUserId,
+  category: p.category,
+  instructionUrl: p.instructionUrl,
+  valueCents: p.valueCents,
+  deadlineAt: p.deadlineAt,
+  teamId: p.teamId,
+  serviceLineId: p.serviceLineId,
+});
+
+export const autofill = async (actor: Actor, tree: OrgTree, orderNumber: string) => {
+  const project = await findProject(actor, tree, orderNumber);
+  return project ? { found: true, values: fromProject(project) } : { found: false, values: null };
+};
+
+const requireServiceLine = (tree: OrgTree, id: string | undefined): string => {
+  if (!id || tree.get(id)?.type !== 'SERVICE_LINE') throw new AppError(400, 'Pick the service line');
+  return id;
+};
+
+// ───────────────────────── Notifications ─────────────────────────
+
+/** The service line's Manager, the team's Leader and Co-leader and the project's assignees, never the actor. */
+export const recipientsFor = async (
+  issue: { serviceLineId: string; teamId: string | null },
+  assigneeIds: string[],
+  extra: string[],
+  actorId: string,
+): Promise<string[]> => {
+  const leaders = await prisma.membership.findMany({
+    where: {
+      OR: [
+        { unitId: issue.serviceLineId, position: 'HEAD' },
+        ...(issue.teamId ? [{ unitId: issue.teamId, position: { in: ['HEAD', 'DEPUTY'] as ('HEAD' | 'DEPUTY')[] } }] : []),
+      ],
+    },
+    select: { userId: true },
+  });
+  const all = [...leaders.map((l) => l.userId), ...assigneeIds, ...extra];
+  return [...new Set(all)].filter((id) => id !== actorId);
+};
+
+// ───────────────────────── Reads ─────────────────────────
+
+const loadIssue = async (actor: Actor, tree: OrgTree, id: string): Promise<IssueRow> => {
+  const row = await prisma.issueEntry.findUnique({ where: { id }, select: issueSelect });
+  if (!row || !canSeeIssue(actor, tree, issueRef(row), row.createdById)) throw new AppError(404, NOT_FOUND);
+  return row;
+};
+
+export const getIssue = async (actor: Actor, tree: OrgTree, id: string) => present(actor, tree, await loadIssue(actor, tree, id));
+
+export const listActivities = async (actor: Actor, tree: OrgTree, id: string) => {
+  await loadIssue(actor, tree, id);
+  const rows = await prisma.issueActivity.findMany({
+    where: { issueId: id },
+    orderBy: { id: 'asc' },
+    take: 500,
+    select: { id: true, type: true, note: true, meta: true, createdAt: true, actor: { select: safeUserSelect } },
+  });
+  return rows.map((r) => ({ ...r, actor: toSafeUser(r.actor) }));
+};
+
+// ───────────────────────── Writes ─────────────────────────
+
+export type WriteResult = { ok: true; issue: ReturnType<typeof present> } | { ok: false; current: ReturnType<typeof present> };
+
+export const createIssue = async (actor: Actor, tree: OrgTree, input: CreateIssueInput) => {
+  const project = await findProject(actor, tree, input.orderNumber);
+  if (!canCreateIssue(actor, tree, project ? projectRef(project) : null)) throw new AppError(403, FORBIDDEN);
+
+  // Typed values win over autofill, except the fields that always follow the project.
+  const auto = project ? fromProject(project) : null;
+  const clientName = input.clientName ?? auto?.clientName;
+  if (!clientName) throw new AppError(400, 'Enter the client');
+  const serviceLineId = auto?.serviceLineId ?? requireServiceLine(tree, input.serviceLineId);
+
+  const data = {
+    orderNumber: input.orderNumber,
+    summary: input.summary,
+    clientName,
+    projectId: auto?.projectId ?? null,
+    sbu: auto?.sbu ?? null,
+    profileName: input.profileName ?? auto?.profileName ?? null,
+    category: input.category ?? auto?.category ?? null,
+    instructionUrl: input.instructionUrl ?? auto?.instructionUrl ?? null,
+    valueCents: auto?.valueCents ?? null,
+    deadlineAt: auto?.deadlineAt ?? null,
+    teamId: auto?.teamId ?? null,
+    serviceLineId,
+    pmAction: input.pmAction ?? null,
+    screenshotUrl: input.screenshotUrl ?? null,
+    documentUrl: input.documentUrl ?? null,
+    riskLevel: input.riskLevel ?? 'LOW',
+    createdById: actor.id,
+  };
+  const recipients = await recipientsFor(data, project?.assignees.map((a) => a.userId) ?? [], [], actor.id);
+
+  const { row, publish } = await prisma.$transaction(async (tx) => {
+    const created = await tx.issueEntry.create({ data, select: issueSelect });
+    await tx.issueActivity.create({ data: { issueId: created.id, type: 'ISSUE_CREATED', actorId: actor.id } });
+    await writeAudit(tx, {
+      entity: 'ISSUE',
+      entityId: created.id,
+      action: 'CREATE',
+      actorId: actor.id,
+      changes: { orderNumber: data.orderNumber, linked: data.projectId !== null },
+    });
+    const sent = await notify(tx, recipients, NOTIFICATION_TYPE.ISSUE_RAISED, {
+      issueId: created.id,
+      orderNumber: data.orderNumber,
+    });
+    return { row: created, publish: sent.publish };
+  });
+  await publish();
+  await postIssueLine(row);
+  return present(actor, tree, row);
+};
+
+/** Fields the person may edit: who raised it, with ISSUE_CREATE, or someone who may resolve it, with ISSUE_UPDATE. */
+const canEdit = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
+  isWriter(actor) &&
+  ((row.createdById === actor.id && hasTool(actor, 'ISSUE_CREATE')) ||
+    (canResolveIssue(actor, tree, issueRef(row)) && hasTool(actor, 'ISSUE_UPDATE')));
+
+/**
+ * The row as the caller sees it, with two flags so the screen can hide what the server would refuse:
+ * whether they may edit the cells, and whether they may change the status (given a note).
+ */
+export const present = (actor: Actor, tree: OrgTree, row: IssueRow) => ({
+  ...view(row),
+  canEdit: canEdit(actor, tree, row),
+  canChangeStatus: canChangeIssueStatus(actor, tree, issueRef(row), 'note'),
+});
+
+const current = async (tx: Tx, actor: Actor, tree: OrgTree, id: string) =>
+  present(actor, tree, (await tx.issueEntry.findUnique({ where: { id }, select: issueSelect }))!);
+
+export const updateIssue = async (actor: Actor, tree: OrgTree, id: string, input: UpdateIssueInput): Promise<WriteResult> => {
+  const row = await loadIssue(actor, tree, id);
+  if (!canEdit(actor, tree, row)) throw new AppError(403, FORBIDDEN);
+  if (row.projectId && input.serviceLineId) throw new AppError(400, 'The service line follows the project');
+
+  const { version, orderNumber, serviceLineId, ...typed } = input;
+  const data: Prisma.IssueEntryUncheckedUpdateManyInput = {};
+  for (const [key, value] of Object.entries(typed)) if (value !== undefined) (data as Record<string, unknown>)[key] = value;
+
+  if (orderNumber !== undefined && orderNumber !== row.orderNumber) {
+    // A new Order ID re-links the row and refreshes the columns that always follow the project.
+    const project = await findProject(actor, tree, orderNumber);
+    const auto = project ? fromProject(project) : null;
+    Object.assign(data, {
+      orderNumber,
+      projectId: auto?.projectId ?? null,
+      sbu: auto?.sbu ?? null,
+      valueCents: auto?.valueCents ?? null,
+      deadlineAt: auto?.deadlineAt ?? null,
+      teamId: auto?.teamId ?? null,
+      serviceLineId: auto?.serviceLineId ?? requireServiceLine(tree, serviceLineId ?? row.serviceLineId),
+    });
+  } else if (serviceLineId !== undefined) {
+    data.serviceLineId = requireServiceLine(tree, serviceLineId);
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const done = await tx.issueEntry.updateMany({
+      where: { id, version },
+      data: { ...data, version: { increment: 1 } },
+    });
+    if (done.count === 0) return { ok: false as const, current: await current(tx, actor, tree, id) };
+    await tx.issueActivity.create({
+      data: { issueId: id, type: 'ISSUE_UPDATED', actorId: actor.id, meta: { fields: Object.keys(data) } },
+    });
+    await writeAudit(tx, {
+      entity: 'ISSUE',
+      entityId: id,
+      action: 'UPDATE',
+      actorId: actor.id,
+      changes: { fields: Object.keys(data) },
+    });
+    return { ok: true as const, issue: await current(tx, actor, tree, id) };
+  });
+};
+
+export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, input: ChangeStatusInput): Promise<WriteResult> => {
+  const row = await loadIssue(actor, tree, id);
+  if (!canChangeIssueStatus(actor, tree, issueRef(row), input.note)) throw new AppError(403, FORBIDDEN);
+  if (input.status === row.status) throw new AppError(400, 'The status is already ' + row.status);
+
+  const recipients = await recipientsFor(
+    row,
+    row.project?.assignees.map((a) => a.userId) ?? [],
+    row.project ? [row.project.salesPersonId] : [],
+    actor.id,
+  );
+
+  const result = await prisma.$transaction(async (tx) => {
+    const done = await tx.issueEntry.updateMany({
+      where: { id, version: input.version },
+      data: {
+        status: input.status,
+        statusChangedAt: new Date(),
+        statusChangedById: actor.id,
+        version: { increment: 1 },
+      },
+    });
+    if (done.count === 0) return { ok: false as const, current: await current(tx, actor, tree, id) };
+    await tx.issueActivity.create({
+      data: {
+        issueId: id,
+        type: 'STATUS_CHANGE',
+        note: input.note,
+        meta: { from: row.status, to: input.status },
+        actorId: actor.id,
+      },
+    });
+    await writeAudit(tx, {
+      entity: 'ISSUE',
+      entityId: id,
+      action: input.status === 'RESOLVED' ? 'RESOLVE' : 'STATUS_CHANGE',
+      actorId: actor.id,
+      changes: { status: { from: row.status, to: input.status } },
+    });
+    const type: NotificationType = NOTIFICATION_TYPE.ISSUE_STATUS_CHANGED;
+    const sent = await notify(tx, recipients, type, {
+      issueId: id,
+      orderNumber: row.orderNumber,
+      from: row.status,
+      to: input.status,
+    });
+    return { ok: true as const, issue: await current(tx, actor, tree, id), publish: sent.publish };
+  });
+  if (result.ok) await result.publish();
+  return result.ok ? { ok: true, issue: result.issue } : result;
+};
+
+export const addComment = async (actor: Actor, tree: OrgTree, id: string, note: string) => {
+  await loadIssue(actor, tree, id);
+  if (!isWriter(actor)) throw new AppError(403, FORBIDDEN);
+  const activity = await prisma.issueActivity.create({
+    data: { issueId: id, type: 'COMMENT', note, actorId: actor.id },
+    select: { id: true, type: true, note: true, createdAt: true },
+  });
+  return activity;
+};

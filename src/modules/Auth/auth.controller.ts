@@ -1,6 +1,19 @@
 import { Request } from 'express';
+import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
+import { menuFor } from '../../authz/menu';
+import {
+  canGiveQueueLinks,
+  canJoinStation,
+  canManageStations,
+  canMapTeamAlias,
+  canOpenQueue,
+  canReadAuditLog,
+  canRegisterSheetTab,
+  canRequestQueue,
+  canSyncNow,
+} from '../../authz/rules';
 import * as AuthService from './auth.service';
 import { clearRefreshCookieOptions, REFRESH_COOKIE, refreshCookieOptions } from './auth.utils';
 import {
@@ -34,6 +47,40 @@ const login = catchAsync(async (req, res) => {
     message: 'Logged in',
     data: { accessToken: result.accessToken, user: result.user },
   });
+});
+
+const me = catchAsync(async (req, res) => {
+  if (!req.actor) throw new AppError(401, 'You are not logged in');
+  const data = await AuthService.getCurrentUser(req.actor.id);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Current user', data });
+});
+
+const access = catchAsync(async (req, res) => {
+  if (!req.actor) throw new AppError(401, 'You are not logged in');
+  const tree = req.orgTree;
+  const data = {
+    systemRole: req.actor.systemRole,
+    menu: menuFor(req.actor),
+    toolPermissions: req.actor.toolPermissions,
+    // Flags the frontend needs to hide buttons. The routes check the same rules again.
+    capabilities: {
+      isComplaintManager: req.actor.isComplaintManager,
+      canReadAuditLog: canReadAuditLog(req.actor),
+      ...(tree
+        ? {
+            canOpenQueue: canOpenQueue(req.actor, tree),
+            canRequestQueue: canRequestQueue(req.actor, tree),
+            canGiveQueueLinks: canGiveQueueLinks(req.actor, tree),
+            canManageStations: canManageStations(req.actor, tree),
+            canJoinStation: canJoinStation(req.actor, tree),
+            canRegisterSheet: canRegisterSheetTab(req.actor, tree),
+            canSyncNow: canSyncNow(req.actor, tree),
+            canMapTeamNames: [...tree.values()].some((n) => n.type === 'TEAM' && canMapTeamAlias(req.actor!, tree, n.id)),
+          }
+        : {}),
+    },
+  };
+  sendResponse(res, { statusCode: 200, success: true, message: 'Access', data });
 });
 
 const refresh = catchAsync(async (req, res) => {
@@ -96,6 +143,8 @@ const confirmEmailChange = catchAsync(async (req, res) => {
 });
 
 export const AuthController = {
+  me,
+  access,
   login,
   refresh,
   logout,

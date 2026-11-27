@@ -1,0 +1,24 @@
+export const MAX_FILE_BYTES = 25 * 1024 * 1024;
+
+const IMAGES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'] as const;
+const DOCUMENTS = [
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+] as const;
+
+/** What each upload is for, and the file types it accepts. Later tasks add purposes here. */
+export const FILE_PURPOSES = {
+  CHAT_ATTACHMENT: [...IMAGES, ...DOCUMENTS],
+  AVATAR: [...IMAGES],
+  COMPLAINT_DOC: [...IMAGES, ...DOCUMENTS],
+  UPDATE_SHEET_ATTACHMENT: [...IMAGES, ...DOCUMENTS],
+  ISSUE_SCREENSHOT: [...IMAGES],
+} as const satisfies Record<string, readonly string[]>;
+
+export type FilePurpose = keyof typeof FILE_PURPOSES;
+export const PURPOSE_NAMES = Object.keys(FILE_PURPOSES) as [FilePurpose, ...FilePurpose[]];

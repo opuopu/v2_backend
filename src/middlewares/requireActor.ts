@@ -36,8 +36,10 @@ const verifyToken = (token: string): AccessTokenPayload | null => {
  * memberships, tool grants and the org tree, and refuses blocked, invited-only, deleted and
  * stale sessions with 401. A Viewer is refused on every write with 403.
  */
+export const REQUIRE_ACTOR_MARK = Symbol.for('requireActor');
+
 export const requireActor = (): RequestHandler => {
-  return async (req: Request, _res: Response, next: NextFunction) => {
+  const handler: RequestHandler = async (req: Request, _res: Response, next: NextFunction) => {
     try {
       const token = readToken(req);
       const payload = token ? verifyToken(token) : null;
@@ -87,6 +89,9 @@ export const requireActor = (): RequestHandler => {
       next(err);
     }
   };
+  // Lets the route guard test see that a route is behind this check.
+  (handler as unknown as Record<symbol, boolean>)[REQUIRE_ACTOR_MARK] = true;
+  return handler;
 };
 
 /** Step 3 of the request flow: a rule check. Must run after requireActor(); a refusal is 403. */

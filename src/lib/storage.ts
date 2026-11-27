@@ -1,0 +1,42 @@
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import config from '../config';
+
+// S3 behind one small adapter. MinIO needs a custom endpoint and path-style addressing.
+const client = new S3Client({
+  region: config.s3_region,
+  credentials: { accessKeyId: config.s3_access_key_id, secretAccessKey: config.s3_secret_access_key },
+  ...(config.s3_endpoint ? { endpoint: config.s3_endpoint, forcePathStyle: true } : {}),
+});
+
+export const UPLOAD_URL_TTL_SECONDS = 300;
+export const DOWNLOAD_URL_TTL_SECONDS = 120;
+
+/** A presigned PUT. The type and exact size are signed, so S3 refuses a different file. */
+export const presignUpload = (key: string, contentType: string, size: number): Promise<string> =>
+  getSignedUrl(
+    client,
+    new PutObjectCommand({ Bucket: config.s3_bucket, Key: key, ContentType: contentType, ContentLength: size }),
+    { expiresIn: UPLOAD_URL_TTL_SECONDS },
+  );
+
+export const presignDownload = (key: string): Promise<string> =>
+  getSignedUrl(client, new GetObjectCommand({ Bucket: config.s3_bucket, Key: key }), {
+    expiresIn: DOWNLOAD_URL_TTL_SECONDS,
+  });
+
+/** The stored size and type of an object, or null when it does not exist. */
+export const headObject = async (key: string): Promise<{ size: number; contentType: string | null } | null> => {
+  try {
+    const res = await client.send(new HeadObjectCommand({ Bucket: config.s3_bucket, Key: key }));
+    return { size: res.ContentLength ?? 0, contentType: res.ContentType ?? null };
+  } catch (err) {
+    const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+    if (e.name === 'NotFound' || e.$metadata?.httpStatusCode === 404) return null;
+    throw err;
+  }
+};
+
+export const deleteObject = async (key: string): Promise<void> => {
+  await client.send(new DeleteObjectCommand({ Bucket: config.s3_bucket, Key: key }));
+};

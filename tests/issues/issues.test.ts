@@ -1,0 +1,467 @@
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { db, fake, notify } = vi.hoisted(() => {
+  type Row = Record<string, any>;
+  const db = {
+    users: [] as Row[],
+    members: {} as Record<string, { unitId: string; position: string }[]>,
+    grants: {} as Record<string, string[]>,
+    projects: [] as Row[],
+    issues: [] as Row[],
+    activities: [] as Row[],
+    audits: [] as Row[],
+    sent: [] as Row[],
+  };
+  let seq = 0;
+  const id = () => `95000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
+  const notify = vi.fn(async (_tx: unknown, to: string[], type: string, payload: Row) => {
+    db.sent.push({ to: [...to].sort(), type, payload });
+    return { publish: async () => undefined };
+  });
+  const safe = (userId: string) => ({
+    id: userId,
+    employeeId: `E-${userId.slice(-3)}`,
+    fullName: `User ${userId.slice(-3)}`,
+    designation: null,
+    memberships: [],
+  });
+  const issueView = (i: Row) => ({
+    ...i,
+    createdBy: safe(i.createdById),
+    project: i.projectId
+      ? (() => {
+          const p = db.projects.find((x) => x.id === i.projectId)!;
+          return { teamId: p.teamId, salesPersonId: p.salesPersonId, assignees: p.assignees };
+        })()
+      : null,
+  });
+  const fake: Row = {
+    $transaction: async (fn: (tx: Row) => unknown) => fn(fake),
+    user: {
+      findUnique: async ({ where }: Row) => {
+        const u = db.users.find((x) => x.id === where.id);
+        return u
+          ? {
+              ...u,
+              memberships: db.members[u.id] ?? [],
+              toolPermissions: (db.grants[u.id] ?? []).map((permission) => ({ permission })),
+              complaintManager: null,
+            }
+          : null;
+      },
+    },
+    orgUnit: {
+      findMany: async () => [
+        { id: '32000000-0000-4000-8000-000000000001', type: 'DEPARTMENT', departmentKind: 'SALES', parentId: null, isActive: true },
+        { id: '32000000-0000-4000-8000-000000000002', type: 'DEPARTMENT', departmentKind: 'OPERATION', parentId: null, isActive: true },
+        { id: '32000000-0000-4000-8000-000000000003', type: 'SERVICE_LINE', departmentKind: null, parentId: '32000000-0000-4000-8000-000000000002', isActive: true },
+        { id: '32000000-0000-4000-8000-000000000004', type: 'SERVICE_LINE', departmentKind: null, parentId: '32000000-0000-4000-8000-000000000002', isActive: true },
+        { id: '32000000-0000-4000-8000-000000000005', type: 'TEAM', departmentKind: null, parentId: '32000000-0000-4000-8000-000000000003', isActive: true },
+        { id: '32000000-0000-4000-8000-000000000006', type: 'TEAM', departmentKind: null, parentId: '32000000-0000-4000-8000-000000000004', isActive: true },
+      ],
+    },
+    project: {
+      findUnique: async ({ where }: Row) => {
+        const p = db.projects.find((x) => x.orderNumber === where.orderNumber);
+        return p ? { ...p, serviceLine: { name: `Line ${p.serviceLineId}` } } : null;
+      },
+    },
+    membership: {
+      findMany: async ({ where }: Row) => {
+        const out: Row[] = [];
+        for (const [userId, list] of Object.entries(db.members)) {
+          for (const m of list) {
+            const hit = (where.OR as Row[]).some(
+              (c) =>
+                c.unitId === m.unitId &&
+                (typeof c.position === 'string' ? c.position === m.position : c.position.in.includes(m.position)),
+            );
+            if (hit) out.push({ userId });
+          }
+        }
+        return out;
+      },
+    },
+    issueEntry: {
+      create: async ({ data }: Row) => {
+        const row = {
+          id: id(),
+          version: 0,
+          status: 'OPEN',
+          statusChangedAt: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          ...data,
+        };
+        db.issues.push(row);
+        return issueView(row);
+      },
+      findUnique: async ({ where }: Row) => {
+        const i = db.issues.find((x) => x.id === where.id);
+        return i ? issueView(i) : null;
+      },
+      updateMany: async ({ where, data }: Row) => {
+        const i = db.issues.find((x) => x.id === where.id && x.version === where.version);
+        if (!i) return { count: 0 };
+        for (const [k, v] of Object.entries(data)) {
+          if (k === 'version') i.version += (v as Row).increment;
+          else i[k] = v;
+        }
+        return { count: 1 };
+      },
+    },
+    issueActivity: {
+      create: async ({ data }: Row) => {
+        const row = { id: BigInt(db.activities.length + 1), createdAt: new Date(), ...data };
+        db.activities.push(row);
+        return row;
+      },
+      findMany: async ({ where }: Row) =>
+        db.activities
+          .filter((a) => a.issueId === where.issueId)
+          .map((a) => ({ ...a, actor: safe(a.actorId) })),
+    },
+    auditLog: {
+      create: async ({ data }: Row) => {
+        db.audits.push(data);
+        return { id: 1 };
+      },
+    },
+  };
+  return { db, fake, notify };
+});
+
+vi.mock('../../src/lib/prisma', () => ({ prisma: fake }));
+vi.mock('../../src/modules/Notification/notification.service', () => ({ notify }));
+
+import app from '../../src/app';
+import { invalidateOrgTree } from '../../src/authz/orgTree';
+
+const u = (n: number) => `20000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const SALES_LEAD = u(1);
+const SALES_PERSON = u(2);
+const MGR_A = u(3);
+const TL_A1 = u(4);
+const CO_A1 = u(5);
+const DEV_ASSIGNED = u(6);
+const DEV_OTHER = u(7);
+const DEV_B1 = u(8);
+const VIEWER = u(9);
+const ADMIN = u(10);
+const OUTSIDER = u(11);
+
+const T = (n: string) => `32000000-0000-4000-8000-0000000000${n}`;
+const SALES_DEPT = T('01');
+const OPS_DEPT = T('02');
+const SL_A = T('03');
+const SL_B = T('04');
+const TEAM_A1 = T('05');
+const TEAM_B1 = T('06');
+const PROJECT = '33000000-0000-4000-8000-000000000001';
+
+const auth = (userId: string) => `Bearer ${jwt.sign({ userId, sessionVersion: 0 }, 'test_access_secret')}`;
+const person = (id: string, systemRole = 'USER') => ({ id, systemRole, accountStatus: 'ACTIVE', sessionVersion: 0, deletedAt: null });
+const api = (as: string) => ({
+  get: (url: string) => request(app).get(`/api/v1/issues${url}`).set('Authorization', auth(as)),
+  post: (url: string, body: object = {}) => request(app).post(`/api/v1/issues${url}`).set('Authorization', auth(as)).send(body),
+  patch: (url: string, body: object) => request(app).patch(`/api/v1/issues${url}`).set('Authorization', auth(as)).send(body),
+});
+
+const raise = { orderNumber: 'ORD-1', summary: 'Client says the logo is wrong' };
+
+beforeEach(() => {
+  invalidateOrgTree();
+  notify.mockClear();
+  db.issues = [];
+  db.activities = [];
+  db.audits = [];
+  db.sent = [];
+  db.projects = [
+    {
+      id: PROJECT,
+      orderNumber: 'ORD-1',
+      profileName: 'app_oreo',
+      clientUserId: 'client_1',
+      category: 'Logo',
+      instructionUrl: 'https://docs.example.test/i',
+      valueCents: 12000n,
+      deadlineAt: new Date('2026-12-01T10:00:00Z'),
+      teamId: TEAM_A1,
+      serviceLineId: SL_A,
+      salesPersonId: SALES_PERSON,
+      assignees: [{ userId: DEV_ASSIGNED }],
+    },
+  ];
+  db.users = [
+    SALES_LEAD, SALES_PERSON, MGR_A, TL_A1, CO_A1, DEV_ASSIGNED, DEV_OTHER, DEV_B1, OUTSIDER,
+  ].map((id) => person(id)).concat([person(VIEWER, 'VIEWER'), person(ADMIN, 'SUPER_ADMIN')]);
+  db.members = {
+    [SALES_LEAD]: [{ unitId: SALES_DEPT, position: 'HEAD' }],
+    [SALES_PERSON]: [{ unitId: SALES_DEPT, position: 'MEMBER' }],
+    [MGR_A]: [{ unitId: SL_A, position: 'HEAD' }],
+    [TL_A1]: [{ unitId: TEAM_A1, position: 'HEAD' }],
+    [CO_A1]: [{ unitId: TEAM_A1, position: 'DEPUTY' }],
+    [DEV_ASSIGNED]: [{ unitId: TEAM_A1, position: 'MEMBER' }],
+    [DEV_OTHER]: [{ unitId: TEAM_A1, position: 'MEMBER' }],
+    [DEV_B1]: [{ unitId: TEAM_B1, position: 'MEMBER' }],
+  };
+  // Everyone who works with issues holds both grants (U-15, U-16 are undecided: no grant, no access).
+  const both = ['ISSUE_CREATE', 'ISSUE_UPDATE'];
+  db.grants = Object.fromEntries([SALES_LEAD, SALES_PERSON, MGR_A, TL_A1, CO_A1, DEV_ASSIGNED, DEV_OTHER, DEV_B1, ADMIN].map((id) => [id, both]));
+});
+
+describe('autofill (ISS-02, ISS-03)', () => {
+  it('returns the project fields for a known Order ID', async () => {
+    const res = await api(DEV_ASSIGNED).get('/autofill?orderNumber=ORD-1');
+    expect(res.body.data.found).toBe(true);
+    expect(res.body.data.values).toMatchObject({ clientName: 'client_1', profileName: 'app_oreo', teamId: TEAM_A1, serviceLineId: SL_A });
+  });
+
+  it('says not found for an unknown Order ID and for a project the person cannot see', async () => {
+    expect((await api(DEV_ASSIGNED).get('/autofill?orderNumber=NOPE')).body.data.found).toBe(false);
+    expect((await api(DEV_B1).get('/autofill?orderNumber=ORD-1')).body.data.found).toBe(false);
+  });
+});
+
+describe('raising an issue', () => {
+  it('fills the row from the project and links it', async () => {
+    const res = await api(SALES_PERSON).post('/', raise);
+    expect(res.status).toBe(201);
+    expect(res.body.data).toMatchObject({
+      projectId: PROJECT,
+      clientName: 'client_1',
+      profileName: 'app_oreo',
+      category: 'Logo',
+      teamId: TEAM_A1,
+      serviceLineId: SL_A,
+      status: 'OPEN',
+      riskLevel: 'LOW',
+      version: 0,
+    });
+    expect(db.activities.map((a) => a.type)).toEqual(['ISSUE_CREATED']);
+    expect(db.audits).toMatchObject([{ entity: 'ISSUE', action: 'CREATE' }]);
+  });
+
+  it('keeps what the person typed over the autofill', async () => {
+    const res = await api(SALES_PERSON).post('/', { ...raise, clientName: 'Typed Client', category: 'Banner' });
+    expect(res.body.data).toMatchObject({ clientName: 'Typed Client', category: 'Banner', profileName: 'app_oreo' });
+  });
+
+  it('allows an Order ID that is not in the sheet when the client and service line are given', async () => {
+    const res = await api(SALES_PERSON).post('/', {
+      orderNumber: 'GHOST-9',
+      summary: 'Unknown order',
+      clientName: 'Someone',
+      serviceLineId: SL_B,
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.data).toMatchObject({ projectId: null, serviceLineId: SL_B, teamId: null });
+  });
+
+  it('asks for the client and a real service line when there is no project', async () => {
+    const base = { orderNumber: 'GHOST-9', summary: 'x' };
+    expect((await api(SALES_PERSON).post('/', { ...base, serviceLineId: SL_B })).status).toBe(400);
+    expect((await api(SALES_PERSON).post('/', { ...base, clientName: 'C' })).status).toBe(400);
+    expect((await api(SALES_PERSON).post('/', { ...base, clientName: 'C', serviceLineId: TEAM_A1 })).status).toBe(400);
+    expect(db.issues).toHaveLength(0);
+  });
+
+  it('needs a summary', async () => {
+    expect((await api(SALES_PERSON).post('/', { orderNumber: 'ORD-1', summary: '  ' })).status).toBe(400);
+  });
+
+  it('is refused without the ISSUE_CREATE grant, for a Viewer, and for someone who cannot see the project', async () => {
+    db.grants[SALES_PERSON] = [];
+    expect((await api(SALES_PERSON).post('/', raise)).status).toBe(403);
+    expect((await api(VIEWER).post('/', raise)).status).toBe(403);
+    // DEV_B1 cannot see the project, so the Order ID counts as unknown and a service line is needed.
+    expect((await api(DEV_B1).post('/', raise)).status).toBe(400);
+    expect(db.issues).toHaveLength(0);
+  });
+
+  it('notifies the Manager, Leader, Co-leader and assignees, never the person who raised it', async () => {
+    await api(SALES_PERSON).post('/', raise);
+    expect(db.sent).toHaveLength(1);
+    expect(db.sent[0].type).toBe('ISSUE_RAISED');
+    expect(db.sent[0].to).toEqual([MGR_A, TL_A1, CO_A1, DEV_ASSIGNED].sort());
+
+    db.sent = [];
+    await api(TL_A1).post('/', raise);
+    expect(db.sent[0].to).not.toContain(TL_A1);
+  });
+
+  it('tells only the service line Manager when there is no project', async () => {
+    await api(SALES_PERSON).post('/', { orderNumber: 'GHOST-9', summary: 's', clientName: 'C', serviceLineId: SL_A });
+    expect(db.sent[0].to).toEqual([MGR_A]);
+  });
+
+  it('needs a login', async () => {
+    expect((await request(app).post('/api/v1/issues').send(raise)).status).toBe(401);
+  });
+});
+
+describe('changing status (ISS-05, ISS-06)', () => {
+  const raised = async () => (await api(SALES_PERSON).post('/', raise)).body.data as { id: string };
+  const change = (as: string, id: string, body: object) => api(as).post(`/${id}/status`, body);
+
+  it.each([
+    ['Team Leader', TL_A1],
+    ['Co-leader', CO_A1],
+    ['service line Manager', MGR_A],
+    ['assigned developer', DEV_ASSIGNED],
+    ['sales person of the project', SALES_PERSON],
+    ['Sales Lead', SALES_LEAD],
+    ['Super Admin', ADMIN],
+  ])('%s can change the status', async (_n, who) => {
+    const { id } = await raised();
+    const res = await change(who, id, { version: 0, status: 'WIP', note: 'Looking into it' });
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({ status: 'WIP', version: 1 });
+  });
+
+  it.each([
+    ['developer not assigned', DEV_OTHER],
+    ['developer of another service line', DEV_B1],
+    ['Viewer', VIEWER],
+    ['person with no team', OUTSIDER],
+  ])('%s cannot (403 or 404)', async (_n, who) => {
+    const { id } = await raised();
+    const res = await change(who, id, { version: 0, status: 'WIP', note: 'x' });
+    expect([403, 404]).toContain(res.status);
+    expect(db.issues[0].status).toBe('OPEN');
+  });
+
+  it('is refused without the ISSUE_UPDATE grant', async () => {
+    const { id } = await raised();
+    db.grants[TL_A1] = ['ISSUE_CREATE'];
+    expect((await change(TL_A1, id, { version: 0, status: 'WIP', note: 'x' })).status).toBe(403);
+  });
+
+  it('needs a note', async () => {
+    const { id } = await raised();
+    expect((await change(TL_A1, id, { version: 0, status: 'WIP', note: '' })).status).toBe(400);
+    expect((await change(TL_A1, id, { version: 0, status: 'WIP' })).status).toBe(400);
+    expect(db.issues[0].status).toBe('OPEN');
+  });
+
+  it('refuses a change to the same status', async () => {
+    const { id } = await raised();
+    expect((await change(TL_A1, id, { version: 0, status: 'OPEN', note: 'x' })).status).toBe(400);
+  });
+
+  it('records who, when, from, to and the note, and audits a resolve', async () => {
+    const { id } = await raised();
+    await change(TL_A1, id, { version: 0, status: 'RESOLVED', note: 'Client approved the new logo' });
+    const history = (await api(MGR_A).get(`/${id}/activities`)).body.data;
+    const last = history[history.length - 1];
+    expect(last).toMatchObject({ type: 'STATUS_CHANGE', note: 'Client approved the new logo', meta: { from: 'OPEN', to: 'RESOLVED' } });
+    expect(last.actor.id).toBe(TL_A1);
+    expect(db.audits.map((a) => a.action)).toEqual(['CREATE', 'RESOLVE']);
+    expect(db.issues[0].statusChangedById).toBe(TL_A1);
+  });
+
+  it('notifies the team and the sales person of the project, not the actor', async () => {
+    const { id } = await raised();
+    db.sent = [];
+    await change(TL_A1, id, { version: 0, status: 'WIP', note: 'On it' });
+    expect(db.sent[0].type).toBe('ISSUE_STATUS_CHANGED');
+    expect(db.sent[0].to).toEqual([MGR_A, CO_A1, DEV_ASSIGNED, SALES_PERSON].sort());
+  });
+
+  it('refuses a stale version with 409 and the newer row, and changes nothing', async () => {
+    const { id } = await raised();
+    await change(TL_A1, id, { version: 0, status: 'WIP', note: 'one' });
+    const stale = await change(CO_A1, id, { version: 0, status: 'RESOLVED', note: 'two' });
+    expect(stale.status).toBe(409);
+    expect(stale.body.data).toMatchObject({ status: 'WIP', version: 1 });
+    expect(db.issues[0].status).toBe('WIP');
+  });
+});
+
+describe('editing a row', () => {
+  const raised = async () => (await api(SALES_PERSON).post('/', raise)).body.data as { id: string };
+
+  it('lets the person who raised it, and people who can resolve it, edit with the current version', async () => {
+    const { id } = await raised();
+    const a = await api(SALES_PERSON).patch(`/${id}`, { version: 0, summary: 'New summary', riskLevel: 'HIGH' });
+    expect(a.status).toBe(200);
+    expect(a.body.data).toMatchObject({ summary: 'New summary', riskLevel: 'HIGH', version: 1 });
+    const b = await api(TL_A1).patch(`/${id}`, { version: 1, pmAction: 'Call the client' });
+    expect(b.body.data).toMatchObject({ pmAction: 'Call the client', version: 2 });
+    expect(db.activities.map((x) => x.type)).toEqual(['ISSUE_CREATED', 'ISSUE_UPDATED', 'ISSUE_UPDATED']);
+  });
+
+  it('refuses a stale version with 409 and the newer row', async () => {
+    const { id } = await raised();
+    await api(SALES_PERSON).patch(`/${id}`, { version: 0, summary: 'A' });
+    const res = await api(TL_A1).patch(`/${id}`, { version: 0, summary: 'B' });
+    expect(res.status).toBe(409);
+    expect(res.body.data).toMatchObject({ summary: 'A', version: 1 });
+  });
+
+  it('refuses someone who neither raised it nor can resolve it', async () => {
+    const { id } = await raised();
+    expect((await api(DEV_OTHER).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(403);
+    expect((await api(VIEWER).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(403);
+    expect((await api(DEV_B1).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(404);
+  });
+
+  it('refuses an empty change and a service line change on a linked row', async () => {
+    const { id } = await raised();
+    expect((await api(SALES_PERSON).patch(`/${id}`, { version: 0 })).status).toBe(400);
+    expect((await api(SALES_PERSON).patch(`/${id}`, { version: 0, serviceLineId: SL_B })).status).toBe(400);
+  });
+
+  it('re-links the row when the Order ID changes', async () => {
+    const { id } = await (async () =>
+      (await api(SALES_PERSON).post('/', { orderNumber: 'GHOST-9', summary: 's', clientName: 'C', serviceLineId: SL_B })).body.data as { id: string })();
+    const res = await api(SALES_PERSON).patch(`/${id}`, { version: 0, orderNumber: 'ORD-1' });
+    expect(res.body.data).toMatchObject({ projectId: PROJECT, teamId: TEAM_A1, serviceLineId: SL_A });
+  });
+});
+
+describe('who sees an issue', () => {
+  it('shows a linked issue to everyone who sees its project, and hides it from others with a 404', async () => {
+    const { id } = (await api(SALES_PERSON).post('/', raise)).body.data;
+    for (const who of [DEV_ASSIGNED, TL_A1, SALES_LEAD, VIEWER, ADMIN]) expect((await api(who).get(`/${id}`)).status).toBe(200);
+    for (const who of [DEV_B1, OUTSIDER]) expect((await api(who).get(`/${id}`)).status).toBe(404);
+    expect((await api(DEV_B1).get('/' + id + '/activities')).status).toBe(404);
+  });
+
+  it('shows an unlinked issue to its author, Super Admin, Viewer, the Sales Head and the service line Manager only', async () => {
+    const { id } = (
+      await api(SALES_PERSON).post('/', { orderNumber: 'GHOST-9', summary: 's', clientName: 'C', serviceLineId: SL_A })
+    ).body.data;
+    for (const who of [SALES_PERSON, ADMIN, VIEWER, SALES_LEAD, MGR_A]) expect((await api(who).get(`/${id}`)).status).toBe(200);
+    for (const who of [DEV_ASSIGNED, DEV_B1, TL_A1, OUTSIDER]) expect((await api(who).get(`/${id}`)).status).toBe(404);
+  });
+});
+
+describe('comments', () => {
+  it('lets anyone who can see the issue comment, except a Viewer', async () => {
+    const { id } = (await api(SALES_PERSON).post('/', raise)).body.data;
+    expect((await api(DEV_OTHER).post(`/${id}/comments`, { note: 'Any news?' })).status).toBe(201);
+    expect((await api(VIEWER).post(`/${id}/comments`, { note: 'x' })).status).toBe(403);
+    expect((await api(DEV_B1).post(`/${id}/comments`, { note: 'x' })).status).toBe(404);
+    expect((await api(DEV_OTHER).post(`/${id}/comments`, { note: ' ' })).status).toBe(400);
+    expect(db.activities.filter((a) => a.type === 'COMMENT')).toHaveLength(1);
+  });
+});
+
+describe('what the row says the person may do', () => {
+  it('tells the screen who may edit cells and who may change the status', async () => {
+    const { id } = (await api(SALES_PERSON).post('/', raise)).body.data;
+    const flags = async (who: string) => {
+      const d = (await api(who).get(`/${id}`)).body.data;
+      return { canEdit: d.canEdit, canChangeStatus: d.canChangeStatus };
+    };
+    expect(await flags(SALES_PERSON)).toEqual({ canEdit: true, canChangeStatus: true });
+    expect(await flags(TL_A1)).toEqual({ canEdit: true, canChangeStatus: true });
+    expect(await flags(DEV_OTHER)).toEqual({ canEdit: false, canChangeStatus: false });
+    expect(await flags(VIEWER)).toEqual({ canEdit: false, canChangeStatus: false });
+    db.grants[TL_A1] = ['ISSUE_CREATE'];
+    expect(await flags(TL_A1)).toEqual({ canEdit: false, canChangeStatus: false });
+  });
+});

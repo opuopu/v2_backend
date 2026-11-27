@@ -262,6 +262,98 @@ export const canPostAnnouncement = (actor: Actor): boolean =>
 
 export const canEditDesignations = (actor: Actor): boolean => isSuperAdmin(actor);
 
+// ───────────────────────── Update Sheet ─────────────────────────
+
+/** Where an Update Sheet entry belongs: who wrote it and which team and service line. */
+export type UpdateEntryRef = { createdById: string; teamId: string | null; serviceLineId: string | null };
+
+/** In a Sales department. Sales people must submit a station update before using the sheet. */
+export const isSalesMember = (actor: Actor, tree: OrgTree): boolean =>
+  actor.memberships.some((m) => departmentKindOf(tree, m.unitId) === 'SALES');
+
+/**
+ * By default Sales members, any Head or Deputy (leaders and Operation managers) and the Super Admin
+ * can write on the sheet. Anyone else needs the grant. Decided by the client; settles U-17 for this tool.
+ */
+export const canCreateUpdateEntry = (actor: Actor, tree: OrgTree): boolean =>
+  hasTool(actor, 'UPDATE_SHEET_CREATE') ||
+  (isWriter(actor) &&
+    (isSuperAdmin(actor) || isSalesMember(actor, tree) || actor.memberships.some((m) => m.position !== 'MEMBER')));
+
+/** Today's rule: the writer, a Super Admin, a head of the entry's line, or a TL-check holder. */
+export const canEditUpdateEntry = (actor: Actor, tree: OrgTree, entry: UpdateEntryRef): boolean =>
+  canCreateUpdateEntry(actor, tree) &&
+  (actor.id === entry.createdById ||
+    isSuperAdmin(actor) ||
+    manages(actor, tree, entry.serviceLineId ?? entry.teamId) ||
+    hasTool(actor, 'UPDATE_SHEET_TL_CHECK'));
+
+/**
+ * TL check needs the grant and a leading role over the entry's service line: a head or deputy of
+ * that line or of a team below it, a head above it, or a Super Admin.
+ */
+export const canTlCheck = (actor: Actor, tree: OrgTree, entry: UpdateEntryRef): boolean => {
+  if (!hasTool(actor, 'UPDATE_SHEET_TL_CHECK')) return false;
+  if (isSuperAdmin(actor)) return true;
+  const unitId = entry.serviceLineId ?? entry.teamId;
+  if (!unitId) return false;
+  return (
+    manages(actor, tree, unitId) ||
+    actor.memberships.some((m) => m.position !== 'MEMBER' && isAtOrBelow(tree, m.unitId, unitId))
+  );
+};
+
+export const canMarkSent = (actor: Actor): boolean => hasTool(actor, 'UPDATE_SHEET_DONE');
+
+/** Sales people and the Super Admin add the sales note (Concern). */
+export const canAddSalesNote = (actor: Actor, tree: OrgTree): boolean =>
+  isWriter(actor) && (isSuperAdmin(actor) || isSalesMember(actor, tree));
+
+// ───────────────────────── Station Update ─────────────────────────
+
+/** Super Admin, any Sales member, or a head or deputy of a Sales department: edits any station and assignment. */
+export const canManageStations = (actor: Actor, tree: OrgTree): boolean =>
+  isSuperAdmin(actor) ||
+  (isWriter(actor) && isSalesMember(actor, tree)) ||
+  [...tree.values()].some((n) => n.type === 'DEPARTMENT' && n.departmentKind === 'SALES' && manages(actor, tree, n.id));
+
+/** Sales people join, leave and edit their own assignment. */
+export const canJoinStation = (actor: Actor, tree: OrgTree): boolean => isWriter(actor) && isSalesMember(actor, tree);
+
+export const canCreateStation = (actor: Actor, tree: OrgTree): boolean =>
+  canManageStations(actor, tree) || canJoinStation(actor, tree);
+
+// ───────────────────────── Queue ─────────────────────────
+
+/** In an Operation department. */
+export const isOperationMember = (actor: Actor, tree: OrgTree): boolean =>
+  actor.memberships.some((m) => departmentKindOf(tree, m.unitId) === 'OPERATION');
+
+/** Sales, Operation, Super Admin and Viewer (read only) can open the Queue page. */
+export const canOpenQueue = (actor: Actor, tree: OrgTree): boolean =>
+  isLive(actor) &&
+  (actor.systemRole !== 'USER' || isSalesMember(actor, tree) || isOperationMember(actor, tree));
+
+/** Anyone who can open the Queue and write may request links. */
+export const canRequestQueue = (actor: Actor, tree: OrgTree): boolean => isWriter(actor) && canOpenQueue(actor, tree);
+
+/** Sales people (and a Super Admin) give the links. */
+export const canGiveQueueLinks = (actor: Actor, tree: OrgTree): boolean =>
+  isWriter(actor) && (isSuperAdmin(actor) || isSalesMember(actor, tree));
+
+/** Everyone who can use the portal sees every request (client decision). */
+export const seesAllQueues = (actor: Actor, _tree: OrgTree): boolean => isLive(actor);
+
+/** Only the person who asked can edit or delete a request, and only while it is still REQUESTED. */
+export const canChangeQueue = (actor: Actor, queue: { requestedById: string }): boolean =>
+  isWriter(actor) && actor.id === queue.requestedById;
+
+/** Super Admin, or a Head or Deputy of a Sales department (client decision). */
+export const canEditProfiles = (actor: Actor, tree: OrgTree): boolean =>
+  isSuperAdmin(actor) ||
+  (isWriter(actor) &&
+    [...tree.values()].some((n) => n.type === 'DEPARTMENT' && n.departmentKind === 'SALES' && manages(actor, tree, n.id)));
+
 export const canRegisterSheetTab = (actor: Actor, tree: OrgTree): boolean =>
   isWriter(actor) && (actor.systemRole === 'SUPER_ADMIN' || isHeadOfDepartment(actor, tree, 'SALES'));
 
@@ -328,6 +420,18 @@ export const canRaiseIssue = (actor: Actor, tree: OrgTree, project: ProjectRef |
 export const canCreateIssue = (actor: Actor, tree: OrgTree, project: ProjectRef | null): boolean =>
   // U-15: undecided, denied until decided (raising without ISSUE_CREATE).
   canRaiseIssue(actor, tree, project) && hasTool(actor, 'ISSUE_CREATE');
+
+/**
+ * Rule `canSeeIssue`: whoever can see the project can see its issues. An issue with no project is seen
+ * by Super Admin, Viewers, the person who raised it, the Sales Head and the service line's Manager.
+ */
+export const canSeeIssue = (actor: Actor, tree: OrgTree, issue: IssueRef, createdById: string): boolean => {
+  if (!isLive(actor)) return false;
+  if (issue.project) return canSeeProject(actor, tree, issue.project);
+  if (actor.systemRole === 'SUPER_ADMIN' || actor.systemRole === 'VIEWER') return true;
+  if (createdById === actor.id || isHeadOfDepartment(actor, tree, 'SALES')) return true;
+  return manages(actor, tree, issue.serviceLineId);
+};
 
 /** Rule `canResolveIssue`. */
 export const canResolveIssue = (actor: Actor, tree: OrgTree, issue: IssueRef): boolean => {
@@ -423,9 +527,16 @@ export const canLeaveConversation = (actor: Actor, c: ConversationRef): boolean 
 export const canEditMessage = (actor: Actor, c: ConversationRef, msg: MessageRef): boolean =>
   isWriter(actor) && chatRoleOf(actor, c) !== null && msg.senderId === actor.id;
 
+/** Own messages, or any message when the actor is the Owner or an Admin of the group (chat spec C-2). */
 export const canDeleteMessage = (actor: Actor, c: ConversationRef, msg: MessageRef): boolean =>
-  // U-30: undecided, denied until decided (Owner or Admin deleting others' messages).
-  canEditMessage(actor, c, msg);
+  canEditMessage(actor, c, msg) || (isWriter(actor) && isChatManager(actor, c));
+
+export const canReactToMessage = (actor: Actor, c: ConversationRef): boolean =>
+  isWriter(actor) && chatRoleOf(actor, c) !== null;
+
+/** Owner and Admins pin and unpin. One-to-one chats have no roles, so nothing is pinned there. */
+export const canPinMessage = (actor: Actor, c: ConversationRef): boolean =>
+  isWriter(actor) && c.type !== 'DIRECT' && isChatManager(actor, c);
 
 // ───────────────────────── Audit log and carried-over modules ─────────────────────────
 
