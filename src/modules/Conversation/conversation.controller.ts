@@ -77,6 +77,12 @@ const leave = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'You left the group', data });
 });
 
+const addable = catchAsync(async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 100) : '';
+  const data = await Service.listAddable(actorOf(req), idOf(req.params.id), q);
+  sendResponse(res, { statusCode: 200, success: true, message: 'People retrieved', data });
+});
+
 const transferOwner = catchAsync(async (req, res) => {
   const { userId } = transferBodySchema.parse(req.body);
   const data = await Service.transferOwnership(actorOf(req), idOf(req.params.id), userId);
@@ -112,6 +118,7 @@ export const ConversationController = {
   promote,
   leave,
   transferOwner,
+  addable,
   hide,
   mute,
 };

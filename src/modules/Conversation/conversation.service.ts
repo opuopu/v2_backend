@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Prisma } from '../../../generated/prisma/client';
 import {
   canAddConversationMember,
@@ -14,6 +15,7 @@ import type { Actor, Person } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { broadcast } from '../../lib/realtime';
+import { postSystemMessage } from '../Message/systemMessage';
 import { activeMemberIds, NOT_FOUND, requireMember } from './conversation.access';
 import {
   MAX_GROUP_MEMBERS,
@@ -43,6 +45,21 @@ const memberUserSelect = { id: true, fullName: true, employeeId: true } as const
 /** Tells the named users that their conversation list or a conversation changed. Clients refetch. */
 const announce = (userIds: string[], conversationId: string, action: string) =>
   broadcast(userIds, { type: 'conversation', action, conversationId });
+
+const nameOf = async (ids: string[]): Promise<Map<string, string>> => {
+  const rows = await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, fullName: true } });
+  return new Map(rows.map((r) => [r.id, r.fullName]));
+};
+
+/** A history line in the group ("Ann added Bob"). Never fails the action it describes. */
+const note = async (conversationId: string, aboutUserId: string, text: (n: Map<string, string>) => string, ids: string[]) => {
+  try {
+    const names = await nameOf(ids);
+    await postSystemMessage({ conversationId, senderId: aboutUserId, clientId: `member-${randomUUID()}`, body: text(names) });
+  } catch {
+    /* the history line is a nicety; the change itself already happened */
+  }
+};
 
 const directKeyOf = (a: string, b: string): string => (a < b ? `${a}:${b}` : `${b}:${a}`);
 
@@ -179,6 +196,7 @@ export const createGroup = async (actor: Actor, input: CreateGroupInput) => {
     });
   });
   await announce([actor.id, ...memberIds], created.id, 'created');
+  await note(created.id, actor.id, (n) => `${n.get(actor.id)} created this group`, [actor.id]);
   return loadView(created.id, actor.id);
 };
 
@@ -290,6 +308,7 @@ export const updateConversation = async (actor: Actor, id: string, input: Update
     },
   });
   await announce(await activeMemberIds(id), id, 'updated');
+  if (input.name !== undefined && input.isArchived !== true) await note(id, actor.id, (n) => `${n.get(actor.id)} renamed the group to "${input.name}"`, [actor.id]);
   return loadView(id, actor.id);
 };
 
@@ -319,6 +338,7 @@ export const addMembers = async (actor: Actor, id: string, userIds: string[]) =>
     }
   });
   await announce(await activeMemberIds(id), id, 'members');
+  await note(id, actor.id, (n) => `${n.get(actor.id)} added ${ids.map((i) => n.get(i)).join(', ')}`, [actor.id, ...ids]);
   return loadView(id, actor.id);
 };
 
@@ -333,6 +353,7 @@ export const removeMember = async (actor: Actor, id: string, targetUserId: strin
   // They get one last event so their client drops it from the list.
   await announce([targetUserId], id, 'removed');
   await announce(await activeMemberIds(id), id, 'members');
+  await note(id, actor.id, (n) => `${n.get(actor.id)} removed ${n.get(targetUserId)}`, [actor.id, targetUserId]);
   return loadView(id, actor.id);
 };
 
@@ -344,7 +365,29 @@ export const promoteMember = async (actor: Actor, id: string, targetUserId: stri
     data: { role: 'ADMIN' },
   });
   await announce(await activeMemberIds(id), id, 'members');
+  await note(id, actor.id, (n) => `${n.get(actor.id)} made ${n.get(targetUserId)} an admin`, [actor.id, targetUserId]);
   return loadView(id, actor.id);
+};
+
+/** Everyone a manager can still add to this group: active colleagues who are not already in it. */
+export const listAddable = async (actor: Actor, id: string, q: string) => {
+  const { ref } = await requireMember(actor, id);
+  const role = chatRoleOf(actor, ref);
+  if (ref.type !== 'GROUP' || (role !== 'OWNER' && role !== 'ADMIN')) throw new AppError(403, FORBIDDEN);
+  const term = q.trim();
+  return prisma.user.findMany({
+    where: {
+      accountStatus: 'ACTIVE',
+      deletedAt: null,
+      id: { notIn: ref.members.map((m) => m.userId) },
+      ...(term
+        ? { OR: [{ fullName: { contains: term, mode: 'insensitive' } }, { employeeId: { contains: term, mode: 'insensitive' } }] }
+        : {}),
+    },
+    select: { id: true, fullName: true, employeeId: true },
+    orderBy: { fullName: 'asc' },
+    take: 200,
+  });
 };
 
 export const TRANSFER_FIRST = 'Make another member the owner before you leave';
@@ -371,6 +414,7 @@ export const leave = async (actor: Actor, id: string) => {
   });
   await announce([actor.id], id, 'removed');
   await announce(await activeMemberIds(id), id, 'members');
+  await note(id, actor.id, (n) => `${n.get(actor.id)} left`, [actor.id]);
   return { left: true, deleted: false };
 };
 
@@ -388,6 +432,7 @@ export const transferOwnership = async (actor: Actor, id: string, targetUserId: 
     }),
   ]);
   await announce(await activeMemberIds(id), id, 'members');
+  await note(id, actor.id, (n) => `${n.get(actor.id)} made ${n.get(targetUserId)} the owner`, [actor.id, targetUserId]);
   return loadView(id, actor.id);
 };
 

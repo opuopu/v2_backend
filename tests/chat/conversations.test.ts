@@ -56,6 +56,7 @@ beforeAll(async () => {
 afterAll(async () => {
   const users = await prisma.user.findMany({ where: { employeeId: { startsWith: `C67-${tag}-` } }, select: { id: true } });
   const ids = users.map((u) => u.id);
+  await prisma.message.deleteMany({ where: { conversation: { createdById: { in: ids } } } });
   await prisma.conversation.deleteMany({ where: { createdById: { in: ids } } });
   await prisma.user.deleteMany({ where: { id: { in: ids } } });
   await prisma.$disconnect();
@@ -172,6 +173,30 @@ describe('members', () => {
     expect(res.status).toBe(200);
     expect(res.body.data.deleted).toBe(true);
     expect(await prisma.conversation.count({ where: { id: g.id } })).toBe(0);
+  });
+
+  it('writes who joined, left or was removed into the group', async () => {
+    const g = await group('History', [member.id]);
+    await request(app).post(`${api}/${g.id}/members`).set(auth(owner.id)).send({ userIds: [pool[0].id] });
+    await request(app).delete(`${api}/${g.id}/members/${pool[0].id}`).set(auth(owner.id));
+    await request(app).post(`${api}/${g.id}/leave`).set(auth(member.id));
+    const lines = await prisma.message.findMany({ where: { conversationId: g.id, type: 'SYSTEM' }, orderBy: { id: 'asc' }, select: { body: true } });
+    const text = lines.map((l) => l.body).join('|');
+    expect(text).toContain('created this group');
+    expect(text).toContain('added');
+    expect(text).toContain('removed');
+    expect(text).toContain('left');
+  });
+
+  it('lists everyone addable to managers only', async () => {
+    const g = await group('Addable', [member.id]);
+    const ok = await request(app).get(`${api}/${g.id}/addable`).set(auth(owner.id));
+    expect(ok.status).toBe(200);
+    const ids = ok.body.data.map((u: any) => u.id);
+    expect(ids).not.toContain(owner.id);
+    expect(ids).not.toContain(member.id);
+    expect(ids).toContain(pool[0].id);
+    expect((await request(app).get(`${api}/${g.id}/addable`).set(auth(member.id))).status).toBe(403);
   });
 
   it('renames and archives for managers only', async () => {

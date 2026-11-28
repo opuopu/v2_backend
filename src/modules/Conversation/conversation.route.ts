@@ -10,6 +10,7 @@ router.get('/', requireActor(), C.list);
 router.get('/project/:projectId', requireActor(), C.byProject);
 router.get('/:id', requireActor(), C.getOne);
 router.patch('/:id', requireActor(), C.update);
+router.get('/:id/addable', requireActor(), C.addable);
 router.post('/:id/members', requireActor(), C.addMembers);
 router.delete('/:id/members/:userId', requireActor(), C.removeMember);
 router.patch('/:id/members/:userId', requireActor(), C.promote);
