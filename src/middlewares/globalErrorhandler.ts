@@ -5,6 +5,7 @@ import { ZodError } from 'zod';
 import { Prisma } from '../../generated/prisma/client';
 import config from '../config';
 import AppError from '../errors/AppError';
+import { isOverloadError, OVERLOAD_MESSAGE, RETRY_AFTER_SECONDS } from '../errors/handleOverloadError';
 import handlePrismaError from '../errors/handlePrismaError';
 import handlePrismaValidationError from '../errors/handlePrismaValidationError';
 import handleZodError from '../errors/handleZodError';
@@ -21,6 +22,13 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
     },
   ];
 
+  // Database overload: a clean, retryable answer that never carries SQL or stack text.
+  if (!(err instanceof ZodError) && !(err instanceof AppError) && isOverloadError(err)) {
+    return res
+      .status(503)
+      .set('Retry-After', String(RETRY_AFTER_SECONDS))
+      .json({ success: false, message: OVERLOAD_MESSAGE, errorSources: [{ path: '', message: OVERLOAD_MESSAGE }], stack: null });
+  }
   // Zod validation errors
   if (err instanceof ZodError) {
     const simplifiedError = handleZodError(err);

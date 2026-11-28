@@ -14,9 +14,16 @@ const { db, fake } = vi.hoisted(() => {
   let seq = 0;
   const id = () => `93000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
   const view = (r: Row) => ({ id: r.id, text: r.text, createdAt: r.createdAt, team: { id: r.teamId, name: r.teamId } });
+  const matches = (i: Row, where: Row) => {
+    const r = where.reason;
+    const reasonOk = !r || (typeof r === 'string' ? i.reason === r : r.in ? r.in.includes(i.reason) : !r.notIn.includes(i.reason));
+    return reasonOk && (where.resolvedAt === null ? i.resolvedAt === null : i.resolvedAt !== null);
+  };
   const fake: Row = {
     $transaction: async (fn: (tx: Row) => unknown) => fn(fake),
     user: {
+      findMany: async ({ where }: Row) =>
+        db.users.filter((u) => u.employeeId && where.employeeId.in.includes(u.employeeId)).map((u) => ({ employeeId: u.employeeId, fullName: u.fullName ?? 'Sales Person' })),
       findUnique: async ({ where }: Row) => {
         const u = db.users.find((x) => x.id === where.id);
         return u
@@ -61,10 +68,8 @@ const { db, fake } = vi.hoisted(() => {
       },
     },
     syncIssue: {
-      findMany: async ({ where }: Row) =>
-        db.issues.filter((i) => (where.reason ? i.reason === where.reason : true) && (where.resolvedAt === null ? i.resolvedAt === null : i.resolvedAt !== null)),
-      count: async ({ where }: Row) =>
-        db.issues.filter((i) => (where.reason ? i.reason === where.reason : true) && (where.resolvedAt === null ? i.resolvedAt === null : i.resolvedAt !== null)).length,
+      findMany: async ({ where }: Row) => db.issues.filter((i) => matches(i, where)),
+      count: async ({ where }: Row) => db.issues.filter((i) => matches(i, where)).length,
     },
   };
   return { db, fake };
@@ -194,6 +199,26 @@ describe('sync issues', () => {
     expect((await get(ADMIN, '/api/v1/sync-issues?reason=BAD_VALUE')).body.data).toHaveLength(1);
     expect((await get(ADMIN, '/api/v1/sync-issues?resolved=true')).body.data).toHaveLength(1);
     expect((await get(ADMIN, '/api/v1/sync-issues?reason=NOPE')).status).toBe(400);
+  });
+
+  it('shows the three main problems by default scope, and the rest under other', async () => {
+    db.issues.push({ id: 'i-instr', sheetRow: 80, orderNumber: 'M1', reason: 'MISSING_INSTRUCTION_SHEET', detail: null, rawRow: [], firstSeenAt: new Date(), resolvedAt: null });
+    db.issues.push({ id: 'i-amt', sheetRow: 81, orderNumber: 'M2', reason: 'BAD_AMOUNT', detail: null, rawRow: [], firstSeenAt: new Date(), resolvedAt: null });
+    const main = (await get(ADMIN, '/api/v1/sync-issues?scope=main')).body.data.map((r: { reason: string }) => r.reason);
+    expect(main.sort()).toEqual(['BAD_AMOUNT', 'MISSING_INSTRUCTION_SHEET', 'UNKNOWN_TEAM', 'UNKNOWN_TEAM', 'UNKNOWN_TEAM']);
+    const other = (await get(ADMIN, '/api/v1/sync-issues?scope=other')).body.data.map((r: { reason: string }) => r.reason);
+    expect(other).toEqual(['BAD_VALUE']);
+  });
+
+  it('names the sales person who owns each row, and never returns the raw cells', async () => {
+    db.users.push({ id: 'u-owner', employeeId: 'E100', fullName: 'Sam Seller' });
+    db.issues.push({ id: 'i-owner', sheetRow: 90, orderNumber: 'OWN1', reason: 'BAD_VALUE', detail: 'Order status: Done', rawRow: { cells: ['secret', 'cells'], employeeId: 'e100' }, firstSeenAt: new Date(), resolvedAt: null });
+    db.issues.push({ id: 'i-ghost', sheetRow: 91, orderNumber: 'OWN2', reason: 'UNKNOWN_EMPLOYEE', detail: 'E999', rawRow: { cells: [], employeeId: 'E999' }, firstSeenAt: new Date(), resolvedAt: null });
+    const rows = (await get(ADMIN, '/api/v1/sync-issues?limit=50')).body.data as Record<string, unknown>[];
+    expect(rows.find((r) => r.id === 'i-owner')).toMatchObject({ owner: { employeeId: 'e100', fullName: 'Sam Seller' } });
+    expect(rows.find((r) => r.id === 'i-ghost')).toMatchObject({ owner: { employeeId: 'E999', fullName: null } });
+    expect(rows.find((r) => r.id === 'i-0')).toMatchObject({ owner: null });
+    for (const r of rows) expect(r).not.toHaveProperty('rawRow');
   });
 
   it('lists each unmapped text once with its row count', async () => {

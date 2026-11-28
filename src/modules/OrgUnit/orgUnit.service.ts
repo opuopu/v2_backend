@@ -1,11 +1,13 @@
 import AppError from '../../errors/AppError';
 import { invalidateOrgTree } from '../../authz/orgTree';
 import {
+  canAppointHead,
   canCreateDepartmentOrServiceLine,
   canCreateTeam,
   canEditDepartmentOrServiceLine,
   canEditDesignations,
   canEditTeam,
+  headsAbove,
   isLive,
   isSuperAdmin,
   isWriter,
@@ -34,7 +36,7 @@ export type UnitView = {
   id: string;
   name: string;
   type: 'DEPARTMENT' | 'SERVICE_LINE' | 'TEAM';
-  departmentKind: 'SALES' | 'OPERATION' | null;
+  departmentKind: 'SALES' | 'OPERATION' | 'BDT' | null;
   parentId: string | null;
   isActive: boolean;
 };
@@ -47,20 +49,16 @@ const nameTaken = async (parentId: string | null, name: string, exceptId?: strin
   return found !== null;
 };
 
-/** The parent shape the tree allows: a service line under Operation; a team under a service line or Sales. */
+/** The parent shape the tree allows (ADR 0018): a sub-department (service line) under any department; a team under a sub-department. */
 const checkParent = (tree: OrgTree, input: CreateUnitInput): void => {
   if (input.type === 'DEPARTMENT') return;
   const parent = tree.get(input.parentId);
   if (!parent || !parent.isActive) throw new AppError(400, 'The parent unit does not exist or is closed');
   if (input.type === 'SERVICE_LINE') {
-    if (parent.type !== 'DEPARTMENT' || parent.departmentKind !== 'OPERATION') {
-      throw new AppError(400, "A service line's parent must be the Operation department");
-    }
+    if (parent.type !== 'DEPARTMENT') throw new AppError(400, "A sub-department's parent must be a department");
     return;
   }
-  const ok =
-    parent.type === 'SERVICE_LINE' || (parent.type === 'DEPARTMENT' && parent.departmentKind === 'SALES');
-  if (!ok) throw new AppError(400, "A team's parent must be a service line or the Sales department");
+  if (parent.type !== 'SERVICE_LINE') throw new AppError(400, "A team's parent must be a sub-department");
 };
 
 export const createUnit = async (actor: Actor, tree: OrgTree, input: CreateUnitInput): Promise<UnitView> => {
@@ -170,7 +168,22 @@ export type TreeMember = {
   position: 'HEAD' | 'DEPUTY' | 'MEMBER';
 };
 
-export type TreeUnit = UnitView & { canManage: boolean; members: TreeMember[] };
+export type TreeUnit = UnitView & {
+  canManage: boolean;
+  /** Add a team under this sub-department. */
+  canAddTeam: boolean;
+  /** Add a sub-department under this department (Super Admin). */
+  canAddSubDepartment: boolean;
+  /** Rename or close this unit. */
+  canEdit: boolean;
+  /** Appoint or change the Leader or Manager of this unit. */
+  canAppointHead: boolean;
+  /** Remove people from, or move people out of, this unit. */
+  canRemoveMembers: boolean;
+  members: TreeMember[];
+};
+
+/** Coarse flags for the department and sub-department screens. Each write still checks its own rule. */
 
 /** Coarse flags the frontend uses only to hide actions. Every write still checks its own rule. */
 export type TreeMe = {
@@ -181,6 +194,8 @@ export type TreeMe = {
   canGrantTools: boolean;
   canRestore: boolean;
   canEditDesignations: boolean;
+  /** Create a department (Super Admin). */
+  canCreateDepartment: boolean;
 };
 
 const HEAD_SCOPE_TYPES = ['DEPARTMENT', 'SERVICE_LINE'];
@@ -209,6 +224,11 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree): Promise<{ me:
   const units: TreeUnit[] = rows.map(({ memberships, ...unit }) => ({
     ...unit,
     canManage: manages(actor, tree, unit.id),
+    canAddTeam: unit.type === 'SERVICE_LINE' && canCreateTeam(actor, tree, unit.id),
+    canAddSubDepartment: unit.type === 'DEPARTMENT' && canCreateDepartmentOrServiceLine(actor),
+    canEdit: canEdit(actor, tree, unit),
+    canAppointHead: canAppointHead(actor, tree, unit.id),
+    canRemoveMembers: headsAbove(actor, tree, unit.id),
     members: memberships
       .map((m) => ({
         membershipId: m.id,
@@ -233,6 +253,7 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree): Promise<{ me:
     canGrantTools: leadsScope && isWriter(actor),
     canRestore: superAdmin,
     canEditDesignations: canEditDesignations(actor),
+    canCreateDepartment: canCreateDepartmentOrServiceLine(actor),
   };
   return { me, units };
 };

@@ -35,7 +35,7 @@ const { db, fake, notify } = vi.hoisted(() => {
       findMany: async ({ where }: Row) =>
         db.members.filter((m) =>
           (where.OR as Row[]).some(
-            (c) => c.unitId === m.unitId && (typeof c.position === 'string' ? c.position === m.position : c.position.in.includes(m.position)),
+            (c) => c.unitId === m.unitId && (c.position === undefined || (typeof c.position === 'string' ? c.position === m.position : c.position.in.includes(m.position))),
           ),
         ),
     },
@@ -118,7 +118,7 @@ describe('linking issues when the project arrives (ISS-03)', () => {
     await linkIssues();
     expect(db.sent).toHaveLength(1);
     expect(db.sent[0].type).toBe('ISSUE_LINKED');
-    expect(db.sent[0].to).toEqual(['co-1', 'dev-1', 'lead-1', 'mgr-1']);
+    expect(db.sent[0].to).toEqual(['co-1', 'dev-1', 'dev-2', 'lead-1', 'mgr-1']); // the whole team (ADR 0019)
     expect(db.activities).toMatchObject([{ type: 'ISSUE_UPDATED', meta: { automatic: true, linkedProjectId: 'p1' } }]);
     expect(db.audits).toMatchObject([{ entity: 'ISSUE', action: 'UPDATE', actorId: null }]);
   });

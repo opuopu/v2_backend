@@ -120,9 +120,9 @@ afterAll(async () => {
 });
 
 describe('seed', () => {
-  it('creates the two departments and one Super Admin with a hashed password', async () => {
+  it('creates the three departments and one Super Admin with a hashed password', async () => {
     const departments = await prisma.orgUnit.findMany({ where: { type: 'DEPARTMENT' } });
-    expect(departments.map((d) => d.departmentKind).sort()).toEqual(['OPERATION', 'SALES']);
+    expect(departments.map((d) => d.departmentKind).sort()).toEqual(['BDT', 'OPERATION', 'SALES']);
 
     const admin = await prisma.user.findUniqueOrThrow({ where: { id: adminId } });
     expect(admin.systemRole).toBe('SUPER_ADMIN');
@@ -145,7 +145,7 @@ describe('seed', () => {
 
     expect(result.adminCreated).toBe(false);
     expect(await counts()).toEqual(before);
-    expect(before.departments).toBe(2);
+    expect(before.departments).toBe(3);
     const hashAfter = (await prisma.user.findUniqueOrThrow({ where: { id: adminId } }))
       .passwordHash;
     expect(hashAfter).toBe(hashBefore);

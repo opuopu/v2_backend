@@ -94,14 +94,11 @@ export const canEditDepartmentOrServiceLine = (actor: Actor): boolean =>
   // U-01: undecided, denied until decided (Ops Head renaming a service line).
   isSuperAdmin(actor);
 
-/** Create a team under a service line or the Sales department. */
+/** Create a team under a sub-department (service line) of any department (ADR 0018). */
 export const canCreateTeam = (actor: Actor, tree: OrgTree, parentId: string): boolean => {
   const parent = tree.get(parentId);
   if (!parent || !parent.isActive) return false;
-  const validParent =
-    parent.type === 'SERVICE_LINE' ||
-    (parent.type === 'DEPARTMENT' && parent.departmentKind === 'SALES');
-  return validParent && manages(actor, tree, parentId);
+  return parent.type === 'SERVICE_LINE' && manages(actor, tree, parentId);
 };
 
 /** Rename or close a team: only someone who manages the unit above it. */
@@ -113,20 +110,25 @@ export const canEditTeam = (actor: Actor, tree: OrgTree, teamId: string): boolea
 
 // ───────────────────────── Position rules ─────────────────────────
 
-/** Position rules 2 and 5: Head of the parent unit, or Super Admin; sales team Heads by Super Admin only. */
+/** Position rules 2 and 5 (ADR 0018): Head of the parent unit, or Super Admin. A Manager appoints the Leaders of their teams. */
 export const canAppointHead = (actor: Actor, tree: OrgTree, unitId: string): boolean => {
   if (!isWriter(actor)) return false;
   const unit = tree.get(unitId);
   if (!unit) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (!unit.parentId) return false;
-  if (unit.type === 'TEAM' && departmentKindOf(tree, unitId) === 'SALES') return false;
   // U-02: undecided, denied until decided (Ops Head appointing a Team Leader two levels down).
   return actor.memberships.some((m) => m.position === 'HEAD' && m.unitId === unit.parentId);
 };
 
-/** Deputies exist only on teams. Ops team Deputies by the service line Head or Super Admin. */
-export const canAppointDeputy = (actor: Actor, tree: OrgTree, unitId: string): boolean => {
+/**
+ * A team has one Leader and its members, no Co-leader (ADR 0017). Nobody can appoint a Deputy any more.
+ * `canReleaseDeputy` keeps the old appointment rule so a Deputy who already exists can still be demoted or removed.
+ */
+export const canAppointDeputy = (_actor: Actor, _tree: OrgTree, _unitId: string): boolean => false;
+
+/** Who may change or remove an existing Deputy: the old appointment rule. */
+const canReleaseDeputy = (actor: Actor, tree: OrgTree, unitId: string): boolean => {
   if (!isWriter(actor)) return false;
   const unit = tree.get(unitId);
   // U-05: undecided, denied until decided (Deputies of departments and service lines).
@@ -178,20 +180,50 @@ export const canRemoveMember = (
   // U-09: undecided, denied until decided (Super Admin acting on another Super Admin).
   if (isProtectedTarget(actor, target)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
-  // U-07: undecided, denied until decided (anyone else but the Sales Lead removing members).
+  // ADR 0018: a department Head or a sub-department Manager removes people below them in their own scope.
+  return actor.memberships.some((own) => {
+    const u = unitOf(tree, own);
+    return own.position === 'HEAD' && (u?.type === 'DEPARTMENT' || u?.type === 'SERVICE_LINE') && outranks(tree, own, membership);
+  });
+};
+
+/**
+ * ADR 0018: Super Admin, or a department Head or sub-department Manager whose scope holds both teams, moves a plain
+ * member between two open teams. A Leader is made a Member first.
+ */
+/** Whether the actor is Super Admin or a Head of a department or sub-department above the unit: they may remove and move its people. */
+export const headsAbove = (actor: Actor, tree: OrgTree, unitId: string): boolean => {
+  if (!isWriter(actor)) return false;
+  if (actor.systemRole === 'SUPER_ADMIN') return true;
+  return actor.memberships.some((own) => {
+    const u = unitOf(tree, own);
+    return own.position === 'HEAD' && (u?.type === 'DEPARTMENT' || u?.type === 'SERVICE_LINE') && own.unitId !== unitId && isAtOrBelow(tree, unitId, own.unitId);
+  });
+};
+
+export const canMoveMember = (
+  actor: Actor,
+  tree: OrgTree,
+  target: Person,
+  membership: MembershipRef,
+  toUnitId: string,
+): boolean => {
+  if (!isWriter(actor) || !holds(target, membership) || isProtectedTarget(actor, target)) return false;
+  const from = tree.get(membership.unitId);
+  const to = tree.get(toUnitId);
+  if (!from || !to || from.type !== 'TEAM' || to.type !== 'TEAM' || !from.isActive || !to.isActive) return false;
+  if (membership.position !== 'MEMBER' || membership.unitId === toUnitId) return false;
+  if (actor.systemRole === 'SUPER_ADMIN') return true;
   return actor.memberships.some((own) => {
     const u = unitOf(tree, own);
     return (
       own.position === 'HEAD' &&
-      u?.type === 'DEPARTMENT' &&
-      u.departmentKind === 'SALES' &&
-      outranks(tree, own, membership)
+      (u?.type === 'DEPARTMENT' || u?.type === 'SERVICE_LINE') &&
+      isAtOrBelow(tree, membership.unitId, own.unitId) &&
+      isAtOrBelow(tree, toUnitId, own.unitId)
     );
   });
 };
-
-/** U-08: undecided, denied until decided (who may move a member between teams). */
-export const canMoveMember = (): boolean => false;
 
 export const canChangePosition = (
   actor: Actor,
@@ -207,7 +239,7 @@ export const canChangePosition = (
     p === 'HEAD'
       ? canAppointHead(actor, tree, membership.unitId)
       : p === 'DEPUTY'
-        ? canAppointDeputy(actor, tree, membership.unitId)
+        ? p === membership.position && canReleaseDeputy(actor, tree, membership.unitId)
         : true;
   return needs(membership.position) && needs(newPosition);
 };
@@ -311,7 +343,7 @@ export const canAddSalesNote = (actor: Actor, tree: OrgTree): boolean =>
 
 // ───────────────────────── Station Update ─────────────────────────
 
-/** Super Admin, any Sales member, or a head or deputy of a Sales department: edits any station and assignment. */
+/** Client decision (2026-11-26): Super Admin, any Sales member, or a head or deputy of a Sales department edits any station and assignment. */
 export const canManageStations = (actor: Actor, tree: OrgTree): boolean =>
   isSuperAdmin(actor) ||
   (isWriter(actor) && isSalesMember(actor, tree)) ||
@@ -440,6 +472,8 @@ export const canResolveIssue = (actor: Actor, tree: OrgTree, issue: IssueRef): b
   if (isHeadOfDepartment(actor, tree, 'SALES')) return true;
   // U-23: undecided, denied until decided (issue with no team: nobody else qualifies).
   if (manages(actor, tree, issue.teamId)) return true;
+  // ADR 0019: every member of the issue's team may resolve it (the tool grant is still checked by the route).
+  if (issue.teamId && actor.memberships.some((m) => m.unitId === issue.teamId)) return true;
   const p = issue.project;
   // U-22: undecided, denied until decided (sales Team Lead on their members' projects).
   return !!p && (p.salesPersonId === actor.id || p.assigneeIds.includes(actor.id));
@@ -520,9 +554,17 @@ export const canDemoteAdmin = (): boolean => false;
 
 export const canLeaveConversation = (actor: Actor, c: ConversationRef): boolean => {
   const role = chatRoleOf(actor, c);
-  // U-25: undecided, denied until decided (Owner leaving).
-  return isWriter(actor) && c.type === 'GROUP' && (role === 'MEMBER' || role === 'ADMIN');
+  if (!isWriter(actor) || c.type !== 'GROUP' || role === null) return false;
+  // The Owner hands the group over first. Only a lone Owner may leave (the group is then deleted).
+  return role !== 'OWNER' || c.members.length === 1;
 };
+
+export const canTransferOwnership = (actor: Actor, c: ConversationRef, targetUserId: string): boolean =>
+  isWriter(actor) &&
+  c.type === 'GROUP' &&
+  chatRoleOf(actor, c) === 'OWNER' &&
+  targetUserId !== actor.id &&
+  c.members.some((m) => m.userId === targetUserId);
 
 export const canEditMessage = (actor: Actor, c: ConversationRef, msg: MessageRef): boolean =>
   isWriter(actor) && chatRoleOf(actor, c) !== null && msg.senderId === actor.id;

@@ -182,15 +182,15 @@ export const removeMember = async (actor: Actor, tree: OrgTree, id: string): Pro
   invalidateOrgTree();
 };
 
-/** The row keeps its id, so the member's history stays attached. Who may move is U-08: refused until decided. */
+/** The row keeps its id, so the member's history stays attached. */
 export const moveMember = async (
   actor: Actor,
   tree: OrgTree,
   id: string,
   input: MoveMemberInput,
 ): Promise<MembershipView> => {
-  const { membership } = await load(id);
-  if (!canMoveMember()) throw new AppError(403, FORBIDDEN);
+  const { membership, target } = await load(id);
+  if (!canMoveMember(actor, tree, target, membership, input.unitId)) throw new AppError(403, FORBIDDEN);
   const dest = tree.get(input.unitId);
   if (!dest || !dest.isActive || dest.type !== 'TEAM') throw new AppError(400, 'Choose an open team');
   if (membership.position !== 'MEMBER') throw new AppError(400, 'Change the position to Member before moving');

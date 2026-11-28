@@ -17,6 +17,8 @@ export type PlannedIssue = {
   reason: SyncReason;
   detail: string | null;
   rawRow: string[];
+  /** The E.ID cell: who owns the row in the sheet. Empty when the cell is empty. */
+  employeeId: string;
 };
 
 export type Plan = {
@@ -47,24 +49,28 @@ export const planSync = (
   rows.slice(1).forEach((raw, i) => {
     const sheetRow = i + 2;
     const result = parseRow(raw, headers.columns, lookups);
+    const employeeId = (raw[headers.columns.required.employeeId] ?? '').trim();
     if (result.kind === 'blank') return;
 
     const orderNumber = result.kind === 'project' ? result.project.orderNumber : result.orderNumber;
     if (orderNumber) {
       plan.seenOrderNumbers.add(orderNumber);
       if (firstRowOf.has(orderNumber)) {
-        plan.issues.push({ sheetRow, orderNumber, reason: 'DUPLICATE_ORDER_NUMBER', detail: orderNumber, rawRow: raw });
+        plan.issues.push({ sheetRow, orderNumber, reason: 'DUPLICATE_ORDER_NUMBER', detail: orderNumber, rawRow: raw, employeeId });
         return;
       }
       firstRowOf.add(orderNumber);
     }
 
     if (result.kind === 'issue') {
-      plan.issues.push({ sheetRow, orderNumber: result.orderNumber, reason: result.reason, detail: result.detail, rawRow: raw });
+      plan.issues.push({ sheetRow, orderNumber: result.orderNumber, reason: result.reason, detail: result.detail, rawRow: raw, employeeId });
       return;
     }
 
     const { project } = result;
+    for (const w of result.warnings) {
+      plan.issues.push({ sheetRow, orderNumber: project.orderNumber, reason: w.reason, detail: w.detail, rawRow: raw, employeeId });
+    }
     const found = existing.get(project.orderNumber);
     const same =
       found &&

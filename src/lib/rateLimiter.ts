@@ -1,5 +1,6 @@
 // Fixed-window rate limiting behind a store interface (ADR 0011). The in-memory store
-// keeps counters in this process only; a shared store can replace it without touching callers.
+// keeps counters in this process only; PgRateLimitStore (pgRateLimitStore.ts, ADR 0015) shares
+// them between processes without touching callers.
 
 export type RateLimitHit = { count: number; resetAt: number };
 
@@ -58,6 +59,55 @@ export class MemoryRateLimitStore implements RateLimitStore {
     if (this.calls % 1000 !== 0) return;
     for (const [key, hit] of this.counters) {
       if (hit.resetAt <= now) this.counters.delete(key);
+    }
+  }
+}
+
+/**
+ * Uses the shared store, and falls back to a per-process store when the shared one fails, so a
+ * database fault never lets a request through uncounted (ADR 0015). The warning is logged at most
+ * once a minute and never includes the key, which can hold an employee ID and an IP.
+ */
+export class FallbackRateLimitStore implements RateLimitStore {
+  private lastWarnAt = -Infinity;
+
+  constructor(
+    private readonly primary: RateLimitStore,
+    readonly fallback: MemoryRateLimitStore,
+    private readonly warn: (message: string) => void = (message) => {
+      // eslint-disable-next-line no-console
+      console.warn(message);
+    },
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  increment(key: string, windowMs: number): Promise<RateLimitHit> {
+    return this.attempt(() => this.primary.increment(key, windowMs), () => this.fallback.increment(key, windowMs));
+  }
+
+  decrement(key: string): Promise<void> {
+    return this.attempt(() => this.primary.decrement(key), () => this.fallback.decrement(key));
+  }
+
+  reset(key: string): Promise<void> {
+    return this.attempt(() => this.primary.reset(key), () => this.fallback.reset(key));
+  }
+
+  /** Clears the in-process fallback counters (used by tests). */
+  clear(): void {
+    this.fallback.clear();
+  }
+
+  private async attempt<T>(run: () => Promise<T>, fallback: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch {
+      const now = this.now();
+      if (now - this.lastWarnAt >= 60_000) {
+        this.lastWarnAt = now;
+        this.warn('[rate-limit] shared counter store failed; using in-process counters');
+      }
+      return fallback();
     }
   }
 }

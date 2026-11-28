@@ -86,7 +86,8 @@ describe('appointing Heads (P-015 to P-028, P-040 to P-049, P-054)', () => {
   });
   it('P-040 Super Admin appoints a Sales Team Lead; P-041 to P-043 nobody else does', () => {
     expect(r.canAppointHead(sa, tree, 'ST1')).toBe(true);
-    expect(r.canAppointHead(salesLead, tree, 'ST1')).toBe(false);
+    // ADR 0018: the Sales Lead is Head of the parent unit, so appoints; the team Leader and Ops Head do not.
+    expect(r.canAppointHead(salesLead, tree, 'ST1')).toBe(true);
     expect(r.canAppointHead(stl1, tree, 'ST1')).toBe(false);
     expect(r.canAppointHead(stl1, tree, 'ST2')).toBe(false);
     expect(r.canAppointHead(opsHead, tree, 'ST1')).toBe(false);
@@ -104,9 +105,15 @@ describe('appointing Heads (P-015 to P-028, P-040 to P-049, P-054)', () => {
     expect(r.canChangePosition(co1, tree, tl1, mem('T1', 'HEAD'), 'MEMBER')).toBe(false);
     expect(r.canRemoveMember(co1, tree, tl1, mem('T1', 'HEAD'))).toBe(false);
   });
-  it('P-050 SL Manager appoints a Co-leader in own service line', () => {
-    expect(r.canAppointDeputy(fsdMgr, tree, 'T1')).toBe(true);
+  it('P-050 (ADR 0017) nobody appoints a Co-leader: a team has a Leader and members only', () => {
+    expect(r.canAppointDeputy(fsdMgr, tree, 'T1')).toBe(false);
+    expect(r.canAppointDeputy(sa, tree, 'T1')).toBe(false);
     expect(r.canAppointDeputy(fsdMgr, tree, 'T3')).toBe(false);
+    expect(r.canAddMember(sa, tree, { unitId: 'T1', target: null, position: 'DEPUTY', designationValid: true })).toBe(false);
+  });
+  it('an existing Co-leader can still be demoted by the service line Head', () => {
+    expect(r.canChangePosition(fsdMgr, tree, co1b, mem('T1', 'DEPUTY'), 'MEMBER')).toBe(true);
+    expect(r.canChangePosition(fsdMgr, tree, co1b, mem('T3', 'DEPUTY'), 'MEMBER')).toBe(false);
   });
   it('P-054 members and Viewers appoint no Head or Deputy', () => {
     for (const a of [salesMember, dev1, viewer]) {
@@ -121,11 +128,11 @@ describe('appointing Heads (P-015 to P-028, P-040 to P-049, P-054)', () => {
 describe('sub-teams (P-029 to P-039)', () => {
   it('P-029 Super Admin creates and closes teams', () => {
     expect(r.canCreateTeam(sa, tree, 'FSD')).toBe(true);
-    expect(r.canCreateTeam(sa, tree, 'S')).toBe(true);
+    expect(r.canCreateTeam(sa, tree, 'S')).toBe(false); // ADR 0018: teams go under sub-departments only
     expect(r.canEditTeam(sa, tree, 'T1')).toBe(true);
   });
-  it('P-030, P-031 Sales Lead creates, renames and closes sales teams', () => {
-    expect(r.canCreateTeam(salesLead, tree, 'S')).toBe(true);
+  it('P-030, P-031 Sales Lead renames and closes sales teams, but adds none straight under the department', () => {
+    expect(r.canCreateTeam(salesLead, tree, 'S')).toBe(false);
     expect(r.canEditTeam(salesLead, tree, 'ST1')).toBe(true);
   });
   it('P-032 Ops Head creates a sub-team inside a service line', () => {
@@ -260,8 +267,11 @@ describe('self, equals and higher positions (P-077 to P-087)', () => {
     expect(r.canBlock(fsdMgr, tree, tl1)).toBe(true);
   });
   it('a Head may change a lower position they could appoint', () => {
-    expect(r.canChangePosition(fsdMgr, tree, dev1, mem('T1', 'MEMBER'), 'DEPUTY')).toBe(true);
-    expect(r.canChangePosition(fsdMgr, tree, dev1, mem('T2', 'MEMBER'), 'DEPUTY')).toBe(false);
+    expect(r.canChangePosition(fsdMgr, tree, dev1, mem('T1', 'MEMBER'), 'HEAD')).toBe(true);
+    expect(r.canChangePosition(fsdMgr, tree, dev1, mem('T2', 'MEMBER'), 'HEAD')).toBe(false);
+    // ADR 0017: a team has no Co-leader, so nobody is moved to Deputy.
+    expect(r.canChangePosition(fsdMgr, tree, dev1, mem('T1', 'MEMBER'), 'DEPUTY')).toBe(false);
+    expect(r.canChangePosition(sa, tree, dev1, mem('T1', 'MEMBER'), 'DEPUTY')).toBe(false);
   });
 });
 
@@ -482,10 +492,11 @@ describe('canResolveIssue (P-194 to P-211)', () => {
     expect(r.canResolveIssue(salesMember, tree, issue(projT1))).toBe(true);
     expect(r.canResolveIssue(salesMember, tree, issue(projT3))).toBe(false);
   });
-  it('P-204 an assigned developer resolves; P-205 an unassigned one does not', () => {
+  it('P-204 an assigned developer resolves; P-205 (ADR 0019) so does any other member of the same team, but not another team', () => {
     expect(r.canResolveIssue(dev1, tree, issue(projT1))).toBe(true);
     const other = actor('dev1b', [mem('T1', 'MEMBER')]);
-    expect(r.canResolveIssue(other, tree, issue(projT1))).toBe(false);
+    expect(r.canResolveIssue(other, tree, issue(projT1))).toBe(true);
+    expect(r.canResolveIssue(dev2, tree, issue(projT1))).toBe(false);
   });
   it('P-206 an ended assignment does not count', () => {
     const moved: ProjectRef = { teamId: 'T2', salesPersonId: 'x', assigneeIds: [] };

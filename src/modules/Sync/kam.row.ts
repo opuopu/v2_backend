@@ -8,7 +8,9 @@ export type SyncReason =
   | 'UNKNOWN_TEAM'
   | 'UNKNOWN_EMPLOYEE'
   | 'MISSING_REQUIRED_VALUE'
-  | 'BAD_VALUE';
+  | 'BAD_VALUE'
+  | 'MISSING_INSTRUCTION_SHEET'
+  | 'BAD_AMOUNT';
 
 /** What the database lookups give the parser, already loaded for the whole run. */
 export type Lookups = {
@@ -16,13 +18,23 @@ export type Lookups = {
   employees: ReadonlyMap<string, string>;
   /** trimmed lower-case Delivered By text to team */
   aliases: ReadonlyMap<string, { teamId: string; serviceLineId: string | null }>;
+  /**
+   * Normalised team name to team, used when a Delivered By text has no mapping. A name used by more than
+   * one active team is `AMBIGUOUS` and never matches.
+   */
+  teamNames?: ReadonlyMap<string, { teamId: string; serviceLineId: string | null } | 'AMBIGUOUS'>;
   /** profile name to profile id */
   profiles: ReadonlyMap<string, string>;
 };
 
+/** The team part of a Delivered By text such as `FSD Team 4 | Rifat`: what stands before the first bar. */
+export const teamPartOf = (deliveredBy: string): string => normaliseAliasText(deliveredBy.split('|')[0] ?? '');
+
 export type ParsedProject = {
   orderNumber: string;
-  salesPersonId: string;
+  salesPersonId: string | null;
+  /** The E. ID cell as written; kept even when it is not a portal user. */
+  salesEmployeeId: string | null;
   salesTeamText: string | null;
   orderDate: Date;
   profileName: string;
@@ -43,7 +55,8 @@ export type ParsedProject = {
 export type RowResult =
   | { kind: 'blank' }
   | { kind: 'issue'; orderNumber: string | null; reason: SyncReason; detail: string | null }
-  | { kind: 'project'; project: ParsedProject };
+  /** `warnings` flag a problem in a row that still imports (ADR 0020). */
+  | { kind: 'project'; project: ParsedProject; warnings: { reason: SyncReason; detail: string }[] };
 
 const cell = (row: readonly string[], at: number | undefined): string => (at === undefined ? '' : (row[at] ?? '').trim());
 const orNull = (text: string): string | null => (text === '' ? null : text);
@@ -88,7 +101,6 @@ export const parseRow = (row: readonly string[], columns: ColumnMap, lookups: Lo
   const clientUserId = cell(row, r.clientUserId);
 
   const required: [string, string][] = [
-    ['E. ID', employeeId],
     ['Delivered By', deliveredBy],
     ['Order status', statusText],
     ['Incoming Date', dateText],
@@ -98,10 +110,16 @@ export const parseRow = (row: readonly string[], columns: ColumnMap, lookups: Lo
   const missing = required.filter(([, value]) => value === '').map(([name]) => name);
   if (missing.length > 0) return bad(orderNumber, 'MISSING_REQUIRED_VALUE', missing.join(', '));
 
-  const salesPersonId = lookups.employees.get(employeeId.toLowerCase());
-  if (!salesPersonId) return bad(orderNumber, 'UNKNOWN_EMPLOYEE', employeeId);
+  // ADR 0019: the E. ID names the seller when it is a portal user. An empty or unknown ID does not stop the order.
+  const salesPersonId = employeeId ? (lookups.employees.get(employeeId.toLowerCase()) ?? null) : null;
 
-  const alias = lookups.aliases.get(normaliseAliasText(deliveredBy));
+  // An explicit mapping wins. Without one, the team part before the bar is matched to a team name.
+  let alias = lookups.aliases.get(normaliseAliasText(deliveredBy));
+  if (!alias) {
+    const byName = lookups.teamNames?.get(teamPartOf(deliveredBy));
+    if (byName === 'AMBIGUOUS') return bad(orderNumber, 'UNKNOWN_TEAM', `${deliveredBy} (more than one team has this name; map the text)`);
+    alias = byName;
+  }
   if (!alias) return bad(orderNumber, 'UNKNOWN_TEAM', deliveredBy);
   if (!alias.serviceLineId) return bad(orderNumber, 'UNKNOWN_TEAM', `${deliveredBy} (the team has no service line)`);
 
@@ -110,9 +128,15 @@ export const parseRow = (row: readonly string[], columns: ColumnMap, lookups: Lo
   const orderDate = readDate(dateText);
   if (!orderDate) return bad(orderNumber, 'BAD_VALUE', `Incoming Date: ${dateText}`);
 
+  // The amount and the instruction sheet flag the row but never stop it (ADR 0020). Only a column the sheet has is checked.
+  const warnings: { reason: SyncReason; detail: string }[] = [];
   const valueText = cell(row, o.value);
   const valueCents = valueText === '' ? null : readCents(valueText);
-  if (valueText !== '' && valueCents === null) return bad(orderNumber, 'BAD_VALUE', `Delivered Amount: ${valueText}`);
+  if (o.value !== undefined && valueText === '') warnings.push({ reason: 'BAD_AMOUNT', detail: 'Delivered Amount is empty' });
+  if (valueText !== '' && valueCents === null) warnings.push({ reason: 'BAD_AMOUNT', detail: `Delivered Amount: ${valueText}` });
+  if (o.instructionUrl !== undefined && cell(row, o.instructionUrl) === '') {
+    warnings.push({ reason: 'MISSING_INSTRUCTION_SHEET', detail: 'Instruction Sheet is empty' });
+  }
 
   const deadlineText = cell(row, o.deadline);
   const deadlineAt = deadlineText === '' ? null : readDhakaDateTime(deadlineText);
@@ -121,6 +145,7 @@ export const parseRow = (row: readonly string[], columns: ColumnMap, lookups: Lo
   const fields: Omit<ParsedProject, 'rowHash'> = {
     orderNumber,
     salesPersonId,
+    salesEmployeeId: orNull(employeeId),
     salesTeamText: orNull(cell(row, o.salesTeam)),
     orderDate,
     profileName,
@@ -136,5 +161,5 @@ export const parseRow = (row: readonly string[], columns: ColumnMap, lookups: Lo
     valueCents,
     deadlineAt,
   };
-  return { kind: 'project', project: { ...fields, rowHash: hashOf(fields) } };
+  return { kind: 'project', project: { ...fields, rowHash: hashOf(fields) }, warnings };
 };

@@ -60,7 +60,7 @@ const access = catchAsync(async (req, res) => {
   const tree = req.orgTree;
   const data = {
     systemRole: req.actor.systemRole,
-    menu: menuFor(req.actor),
+    menu: menuFor(req.actor, tree),
     toolPermissions: req.actor.toolPermissions,
     // Flags the frontend needs to hide buttons. The routes check the same rules again.
     capabilities: {

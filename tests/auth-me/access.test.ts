@@ -35,10 +35,16 @@ describe('GET /auth/me/access', () => {
     expect((await request(app).get('/api/v1/auth/me/access')).status).toBe(401);
   });
 
-  it('gives a member the chat item', async () => {
+  it('gives a member the chat item, and no Projects item without an Operation team', async () => {
     setRole('USER');
     const res = await request(app).get('/api/v1/auth/me/access').set('Authorization', auth);
     expect(res.status).toBe(200);
+    expect(res.body.data.menu).toEqual(['my-work', 'issues', 'chat', 'team', 'more']);
+  });
+
+  it('gives Super Admin the Projects item (ADR 0021)', async () => {
+    setRole('SUPER_ADMIN');
+    const res = await request(app).get('/api/v1/auth/me/access').set('Authorization', auth);
     expect(res.body.data.menu).toEqual(['my-work', 'projects', 'issues', 'chat', 'team', 'more']);
   });
 
@@ -47,7 +53,7 @@ describe('GET /auth/me/access', () => {
     const res = await request(app).get('/api/v1/auth/me/access').set('Authorization', auth);
     expect(res.status).toBe(200);
     expect(res.body.data.systemRole).toBe('VIEWER');
-    expect(res.body.data.menu).toEqual(['my-work', 'projects', 'issues', 'team', 'more']);
+    expect(res.body.data.menu).toEqual(['my-work', 'issues', 'team', 'more']);
   });
 
   it('returns the tool permissions list', async () => {

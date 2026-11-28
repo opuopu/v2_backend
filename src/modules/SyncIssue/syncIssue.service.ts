@@ -7,8 +7,19 @@ import { canManageAnyAlias } from '../TeamAlias/teamAlias.service';
 
 export type SyncIssueFilter = PaginationInput & {
   resolved?: boolean;
-  reason?: 'DUPLICATE_ORDER_NUMBER' | 'UNKNOWN_TEAM' | 'UNKNOWN_EMPLOYEE' | 'MISSING_REQUIRED_VALUE' | 'BAD_VALUE';
+  reason?:
+    | 'DUPLICATE_ORDER_NUMBER'
+    | 'UNKNOWN_TEAM'
+    | 'UNKNOWN_EMPLOYEE'
+    | 'MISSING_REQUIRED_VALUE'
+    | 'BAD_VALUE'
+    | 'MISSING_INSTRUCTION_SHEET'
+    | 'BAD_AMOUNT';
+  scope?: 'main' | 'other';
 };
+
+/** The three problems people act on (ADR 0020). */
+export const MAIN_REASONS = ['UNKNOWN_TEAM', 'MISSING_INSTRUCTION_SHEET', 'BAD_AMOUNT'] as const;
 
 // Whoever can fix a sheet problem or map a team name can see what is waiting.
 const requireViewer = (actor: Actor, tree: OrgTree): void => {
@@ -28,6 +39,15 @@ const select = {
   resolvedAt: true,
 } as const;
 
+/** The E.ID the sync stored with the row. Rows stored before it was kept have none until the next sync. */
+const ownerIdOf = (rawRow: unknown): string => {
+  if (rawRow && typeof rawRow === 'object' && !Array.isArray(rawRow)) {
+    const id = (rawRow as { employeeId?: unknown }).employeeId;
+    if (typeof id === 'string') return id.trim();
+  }
+  return '';
+};
+
 export const listSyncIssues = async (actor: Actor, tree: OrgTree, input: SyncIssueFilter) => {
   requireViewer(actor, tree);
   const { page, limit, skip, take } = getPagination(input);
@@ -35,12 +55,27 @@ export const listSyncIssues = async (actor: Actor, tree: OrgTree, input: SyncIss
     source: { isCurrent: true },
     resolvedAt: input.resolved ? { not: null } : null,
     ...(input.reason ? { reason: input.reason } : {}),
+    ...(!input.reason && input.scope === 'main' ? { reason: { in: [...MAIN_REASONS] } } : {}),
+    ...(!input.reason && input.scope === 'other' ? { reason: { notIn: [...MAIN_REASONS] } } : {}),
   };
   const [rows, total] = await Promise.all([
     prisma.syncIssue.findMany({ where, select, orderBy: [{ sheetRow: 'asc' }], skip, take }),
     prisma.syncIssue.count({ where }),
   ]);
-  return { data: rows, meta: buildMeta(page, limit, total) };
+  // The owner is the sales person named in the row's E.ID cell, matched case-insensitively. The raw cells stay on the server.
+  const ids = [...new Set(rows.map((r) => ownerIdOf(r.rawRow)).filter(Boolean))];
+  const people = ids.length
+    ? await prisma.user.findMany({
+        where: { deletedAt: null, employeeId: { in: [...ids, ...ids.map((i) => i.toLowerCase()), ...ids.map((i) => i.toUpperCase())] } },
+        select: { employeeId: true, fullName: true },
+      })
+    : [];
+  const byId = new Map(people.map((p) => [p.employeeId.trim().toLowerCase(), p.fullName]));
+  const data = rows.map(({ rawRow, ...rest }) => {
+    const employeeId = ownerIdOf(rawRow);
+    return { ...rest, owner: employeeId ? { employeeId, fullName: byId.get(employeeId.toLowerCase()) ?? null } : null };
+  });
+  return { data, meta: buildMeta(page, limit, total) };
 };
 
 /** Each unmapped Delivered By text once, with how many rows wait on it (one mapping imports them all). */

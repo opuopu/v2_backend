@@ -13,6 +13,7 @@ import {
   listConversationsQuerySchema,
   memberRoleBodySchema,
   muteBodySchema,
+  transferBodySchema,
   updateConversationBodySchema,
 } from './conversation.validation';
 
@@ -76,6 +77,12 @@ const leave = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'You left the group', data });
 });
 
+const transferOwner = catchAsync(async (req, res) => {
+  const { userId } = transferBodySchema.parse(req.body);
+  const data = await Service.transferOwnership(actorOf(req), idOf(req.params.id), userId);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Ownership transferred', data });
+});
+
 const hide = catchAsync(async (req, res) => {
   const { hidden } = hideBodySchema.parse(req.body);
   const data = await Service.setHidden(actorOf(req), idOf(req.params.id), hidden);
@@ -104,6 +111,7 @@ export const ConversationController = {
   removeMember,
   promote,
   leave,
+  transferOwner,
   hide,
   mute,
 };

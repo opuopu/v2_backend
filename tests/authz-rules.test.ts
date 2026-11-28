@@ -195,10 +195,10 @@ describe('Service line Managers', () => {
 describe('Sub-teams', () => {
   it('P-029 Super Admin creates and closes teams', () =>
     expect(
-      R.canCreateTeam(sa, tree, 'FSD') && R.canCreateTeam(sa, tree, 'SALES') && R.canEditTeam(sa, tree, 'T1'),
+      R.canCreateTeam(sa, tree, 'FSD') && R.canEditTeam(sa, tree, 'T1') && !R.canCreateTeam(sa, tree, 'SALES'),
     ).toBe(true));
-  it('P-030 Sales Lead creates a sales team', () =>
-    expect(R.canCreateTeam(salesLead, tree, 'SALES')).toBe(true));
+  it('P-030 (ADR 0018) nobody adds a team straight under the Sales department', () =>
+    expect(R.canCreateTeam(salesLead, tree, 'SALES')).toBe(false));
   it('P-031 Sales Lead renames or closes a sales team', () =>
     expect(R.canEditTeam(salesLead, tree, 'ST1')).toBe(true));
   it('P-032 Ops Head creates a sub-team in a service line', () =>
@@ -229,8 +229,8 @@ describe('Sub-teams', () => {
 describe('Team Heads and Deputies', () => {
   it('P-040 Super Admin appoints a Sales Team Lead', () =>
     expect(R.canAppointHead(sa, tree, 'ST1')).toBe(true));
-  it('P-041 Sales Lead may not appoint a Sales Team Lead', () =>
-    expect(R.canAppointHead(salesLead, tree, 'ST1')).toBe(false));
+  it('P-041 (ADR 0018) the Sales Lead, as Head of the parent unit, appoints a Sales Team Lead', () =>
+    expect(R.canAppointHead(salesLead, tree, 'ST1')).toBe(true));
   it('P-042 Sales Team Lead may not appoint a Sales Team Lead', () =>
     expect(R.canAppointHead(stl1, tree, 'ST1') || R.canAppointHead(stl1, tree, 'ST2')).toBe(false));
   it('P-043 Ops Head may not appoint a Sales Team Lead', () =>
@@ -249,8 +249,8 @@ describe('Team Heads and Deputies', () => {
         R.canChangePosition(co1, tree, tl1, m('T1', 'HEAD'), 'MEMBER') ||
         R.canRemoveMember(co1, tree, tl1, m('T1', 'HEAD')),
     ).toBe(false));
-  it('P-050 SL Manager appoints a Co-leader in own line', () =>
-    expect(R.canAppointDeputy(fsdMgr, tree, 'T1')).toBe(true));
+  it('P-050 (ADR 0017) nobody appoints a Co-leader; a team has a Leader and members only', () =>
+    expect(R.canAppointDeputy(fsdMgr, tree, 'T1')).toBe(false));
   it('P-054 members and Viewer may not appoint a Head or Deputy', () =>
     expect(
       [sm1, dev1, viewer].some(
@@ -347,10 +347,9 @@ describe('Removing and moving members', () => {
       false,
     ));
   describe('undecided — denied', () => {
-    // U-07: undecided, denied until decided
-    it('P-073 SL Manager or Ops Head removes a lower member', () =>
-      expect(R.canRemoveMember(fsdMgr, tree, dev1, m('T1')) || R.canRemoveMember(opsHead, tree, dev1, m('T1'))).toBe(
-        false,
+    it('P-073 (ADR 0018) SL Manager and Ops Head remove a lower member', () =>
+      expect(R.canRemoveMember(fsdMgr, tree, dev1, m('T1')) && R.canRemoveMember(opsHead, tree, dev1, m('T1'))).toBe(
+        true,
       ));
     // U-07: undecided, denied until decided
     it('P-074 team Heads or Deputies remove a member of own team', () =>
@@ -359,8 +358,8 @@ describe('Removing and moving members', () => {
           R.canRemoveMember(co1, tree, dev1, m('T1')) ||
           R.canRemoveMember(stl1, tree, sm1, m('ST1')),
       ).toBe(false));
-    // U-08: undecided, denied until decided
-    it('P-076 moving a member to another team', () => expect(R.canMoveMember()).toBe(false));
+    it('P-076 (ADR 0018) a Manager moves a member to another team in their sub-department', () =>
+      expect(R.canMoveMember(fsdMgr, tree, dev1, m('T1'), 'T2')).toBe(true));
   });
 });
 
@@ -647,8 +646,8 @@ describe('Changing issue status', () => {
     expect(R.canResolveIssue(sm1, tree, issueOf(soldBySm2))).toBe(false));
   it('P-204 Ops member resolves on a project they are assigned to', () =>
     expect(R.canResolveIssue(dev1, tree, issueOf(projT1))).toBe(true));
-  it('P-205 Ops member may not resolve on own team project when not assigned', () =>
-    expect(R.canResolveIssue(dev1, tree, issueOf(projT1Unassigned))).toBe(false));
+  it('P-205 (ADR 0019) an Ops member resolves on their own team project even when not assigned', () =>
+    expect(R.canResolveIssue(dev1, tree, issueOf(projT1Unassigned))).toBe(true));
   it('P-206 Ops member may not resolve after the project moved to another team', () =>
     expect(R.canResolveIssue(dev1, tree, issueOf(movedToT2))).toBe(false));
   it('P-208 Viewer may not resolve', () => expect(R.canResolveIssue(viewer, tree, issueOf(projT1))).toBe(false));

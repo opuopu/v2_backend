@@ -228,10 +228,18 @@ describe('create', () => {
     expect((await api(null).post('/', body())).status).toBe(401);
   });
 
-  it('needs the create grant', async () => {
-    for (const as of [PLAIN, LEAD, DONER, SELLER]) expect((await api(as).post('/', body())).status).toBe(403);
+  it('refuses people with no scope and no grant, and a Viewer', async () => {
+    for (const as of [PLAIN, DONER]) expect((await api(as).post('/', body())).status).toBe(403);
     expect((await api(VIEWER).post('/', body())).status).toBe(403);
     expect(db.entries).toHaveLength(0);
+  });
+
+  it('lets a Sales member and a head create without a grant (client decision 2026-11-26)', async () => {
+    expect((await api(LEAD).post('/', body())).status).toBe(201);
+    // A Sales member needs no grant, only a place on a station (the station-update gate); the entry data is then checked.
+    expect((await api(SELLER).post('/', body())).status).toBe(403);
+    db.stations = [SELLER];
+    expect((await api(SELLER).post('/', body())).status).not.toBe(403);
   });
 
   it('saves the entry with its team and line, logs the activity and notifies sellers after commit', async () => {
@@ -307,9 +315,9 @@ describe('edit and delete', () => {
     expect(db.activities.filter((a) => a.type === 'ENTRY_UPDATED')).toHaveLength(2);
   });
 
-  it('refuses another writer without scope, a head without the create grant, and everyone else', async () => {
+  it('refuses another writer without scope, and everyone else', async () => {
     const e = seedEntry();
-    for (const as of [WRITER2, LEAD, PLAIN, DONER]) {
+    for (const as of [WRITER2, PLAIN, DONER]) {
       expect((await api(as).patch(`/${e.id}`, body())).status).toBe(403);
       expect((await api(as).del(`/${e.id}`)).status).toBe(403);
     }

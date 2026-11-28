@@ -232,19 +232,20 @@ describe('kam sync', () => {
       new Array(10).fill(''),
     ];
     const out = await sync();
-    expect(out).toMatchObject({ written: 1, issues: 6 });
-    expect(db.projects.map((p) => p.orderNumber)).toEqual(['A']);
+    expect(out).toMatchObject({ written: 3, issues: 5 }); // C has an unknown E. ID and F a bad amount; neither stops an order (ADR 0019, 0020)
+    expect(db.projects.map((p) => p.orderNumber)).toEqual(['A', 'C', 'F']);
     expect(db.projects[0].status).toBe('WIP');
     const reasons = Object.fromEntries(db.issues.map((i) => [i.orderNumber, i.reason]));
     expect(reasons).toEqual({
       A: 'DUPLICATE_ORDER_NUMBER',
       B: 'UNKNOWN_TEAM',
-      C: 'UNKNOWN_EMPLOYEE',
       D: 'MISSING_REQUIRED_VALUE',
       E: 'BAD_VALUE',
-      F: 'BAD_VALUE',
+      F: 'BAD_AMOUNT',
     });
     expect(db.issues.find((i) => i.orderNumber === 'B')!.detail).toBe('Ghost Team');
+    // The row's owner (E.ID cell) is kept with the raw cells so the Sheet problems tab can name them.
+    expect(db.issues.find((i) => i.orderNumber === 'B')!.rawRow).toMatchObject({ employeeId: 'E100' });
   });
 
   it('imports waiting rows once the team is mapped and resolves their issues', async () => {
@@ -257,12 +258,83 @@ describe('kam sync', () => {
     expect(db.issues.every((i) => i.resolvedAt !== null)).toBe(true);
   });
 
+  it('matches the team part of Delivered By to a team name when there is no mapping', async () => {
+    db.tree = db.tree.map((n) => (n.id === 'team-5' ? { ...n, name: 'FSD Team 5' } : n));
+    tab = [HEADER, row({ order: 'N1', team: 'fsd  TEAM 5 | Adnan' }), row({ order: 'N2', team: 'FSD Team 5' })];
+    expect(await sync()).toMatchObject({ written: 2, issues: 0 });
+    expect(db.projects.map((p) => [p.orderNumber, p.teamId, p.serviceLineId])).toEqual([
+      ['N1', 'team-5', 'sl-fsd'],
+      ['N2', 'team-5', 'sl-fsd'],
+    ]);
+  });
+
+  it('lets an explicit mapping win over a team name', async () => {
+    db.tree = db.tree.map((n) => (n.id === 'team-5' ? { ...n, name: 'FSD Team 4' } : n));
+    tab = [HEADER, row({ order: 'M1', team: 'FSD Team 4 | Rifat' })];
+    await sync();
+    expect(db.projects[0].teamId).toBe('team-4');
+  });
+
+  it('refuses a name that two teams share, and a name that no team has', async () => {
+    db.tree = [
+      ...db.tree.map((n) => (n.id === 'team-5' ? { ...n, name: 'Shared Team' } : n)),
+      { id: 'team-6', name: 'Shared Team', type: 'TEAM', departmentKind: null, parentId: 'sl-fsd', isActive: true },
+    ];
+    tab = [HEADER, row({ order: 'S1', team: 'Shared Team | Ann' }), row({ order: 'S2', team: 'Nobody Team | Bob' })];
+    expect(await sync()).toMatchObject({ written: 0, issues: 2 });
+    const byOrder = Object.fromEntries(db.issues.map((i) => [i.orderNumber, i]));
+    expect(byOrder.S1.reason).toBe('UNKNOWN_TEAM');
+    expect(byOrder.S1.detail).toContain('more than one team');
+    expect(byOrder.S2.reason).toBe('UNKNOWN_TEAM');
+  });
+
+  it('ignores an inactive team and a team under no service line when matching by name', async () => {
+    db.tree = [
+      ...db.tree.map((n) => (n.id === 'team-5' ? { ...n, name: 'Old Team', isActive: false } : n)),
+      { id: 'team-9', name: 'Loose Team', type: 'TEAM', departmentKind: null, parentId: null, isActive: true },
+    ];
+    tab = [HEADER, row({ order: 'I1', team: 'Old Team | Ann' }), row({ order: 'I2', team: 'Loose Team | Bob' })];
+    await sync();
+    expect(db.projects).toHaveLength(0);
+    expect(db.issues.find((i) => i.orderNumber === 'I2')!.detail).toContain('no service line');
+  });
+
+  it('imports a row with no instruction sheet or a bad amount, and flags it (ADR 0020)', async () => {
+    tab = [
+      [...HEADER, 'Instruction Sheet'],
+      [...row({ order: 'W1' }), ''],
+      [...row({ order: 'W2' }), 'https://x.test/i'],
+      [...row({ order: 'W3', amount: '' }), 'https://x.test/i'],
+      [...row({ order: 'W4', amount: 'lots' }), 'https://x.test/i'],
+    ];
+    expect(await sync()).toMatchObject({ written: 4, issues: 3 });
+    const by = Object.fromEntries(db.issues.map((i) => [i.orderNumber, i]));
+    expect(by.W1.reason).toBe('MISSING_INSTRUCTION_SHEET');
+    expect(by.W3).toMatchObject({ reason: 'BAD_AMOUNT', detail: 'Delivered Amount is empty' });
+    expect(by.W4).toMatchObject({ reason: 'BAD_AMOUNT', detail: 'Delivered Amount: lots' });
+    expect(by.W2).toBeUndefined();
+    // Once the sheet is fixed, the next run resolves them.
+    tab = [[...HEADER, 'Instruction Sheet'], [...row({ order: 'W1' }), 'https://x.test/i'], [...row({ order: 'W3', amount: '$5.00' }), 'https://x.test/i']];
+    await sync();
+    expect(db.issues.filter((i) => ['W1', 'W3'].includes(i.orderNumber) && i.resolvedAt === null)).toHaveLength(0);
+  });
+
   it('keeps a Not in sheet project untouched when its row only fails validation', async () => {
     await sync();
-    tab = [HEADER, row({ eid: 'E999' })];
+    tab = [HEADER, row({ client: '' })];
     await sync();
     expect(db.projects[0].notInSheetAt).toBeNull();
-    expect(db.issues[0].reason).toBe('UNKNOWN_EMPLOYEE');
+    expect(db.issues[0].reason).toBe('MISSING_REQUIRED_VALUE');
+  });
+
+  it('imports an order whose E. ID is unknown or empty, keeping the text, and links the seller when the ID is a user', async () => {
+    tab = [HEADER, row({ order: 'U1', eid: 'E999' }), row({ order: 'U2', eid: '' }), row({ order: 'U3', eid: 'E100' })];
+    expect(await sync()).toMatchObject({ written: 3, issues: 0 });
+    const by = Object.fromEntries(db.projects.map((p) => [p.orderNumber, p]));
+    expect(by.U1).toMatchObject({ salesPersonId: null, salesEmployeeId: 'E999' });
+    expect(by.U2).toMatchObject({ salesPersonId: null, salesEmployeeId: null });
+    expect(by.U3.salesPersonId).not.toBeNull();
+    expect(by.U3.salesEmployeeId).toBe('E100');
   });
 
   it('stops on a missing required header, keeps the data, and tells Super Admin once', async () => {

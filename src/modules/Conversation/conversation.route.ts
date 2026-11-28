@@ -14,6 +14,7 @@ router.post('/:id/members', requireActor(), C.addMembers);
 router.delete('/:id/members/:userId', requireActor(), C.removeMember);
 router.patch('/:id/members/:userId', requireActor(), C.promote);
 router.post('/:id/leave', requireActor(), C.leave);
+router.post('/:id/transfer-owner', requireActor(), C.transferOwner);
 router.put('/:id/hide', requireActor(), C.hide);
 router.put('/:id/mute', requireActor(), C.mute);
 

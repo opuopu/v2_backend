@@ -8,6 +8,7 @@ import { notify, notifyNow } from '../Notification/notification.service';
 import { writeAudit } from '../../lib/audit';
 import { syncProjectGroupSafely } from '../Conversation/projectGroup';
 import { linkIssues } from '../Issue/issue.link';
+import { normaliseAliasText } from '../TeamAlias/teamAlias.utils';
 import { planSync, type ExistingProject, type Plan } from './kam.plan';
 import type { Lookups } from './kam.row';
 
@@ -40,14 +41,25 @@ const recordFailure = async (source: { id: string; lastError: string | null }, m
 
 const loadLookups = async (): Promise<Lookups> => {
   const tree = await getOrgTree();
-  const [users, aliases, profiles] = await Promise.all([
+  const [users, aliases, profiles, units] = await Promise.all([
     prisma.user.findMany({
       where: { deletedAt: null, accountStatus: 'ACTIVE' },
       select: { id: true, employeeId: true },
     }),
     prisma.teamAlias.findMany({ select: { text: true, teamId: true } }),
     prisma.profile.findMany({ where: { isActive: true }, select: { id: true, name: true } }),
+    prisma.orgUnit.findMany({ where: { type: 'TEAM', isActive: true }, select: { id: true, name: true } }),
   ]);
+  const teamNames = new Map<string, { teamId: string; serviceLineId: string | null } | 'AMBIGUOUS'>();
+  for (const u of units) {
+    const node = tree.get(u.id);
+    if (!node || node.type !== 'TEAM' || !node.isActive || !u.name) continue;
+    const key = normaliseAliasText(u.name);
+    teamNames.set(
+      key,
+      teamNames.has(key) ? 'AMBIGUOUS' : { teamId: u.id, serviceLineId: ancestorsOf(tree, u.id).find((n) => n.type === 'SERVICE_LINE')?.id ?? null },
+    );
+  }
   return {
     employees: new Map(users.map((u) => [u.employeeId.trim().toLowerCase(), u.id])),
     aliases: new Map(
@@ -59,6 +71,7 @@ const loadLookups = async (): Promise<Lookups> => {
         },
       ]),
     ),
+    teamNames,
     profiles: new Map(profiles.map((p) => [p.name, p.id])),
   };
 };
@@ -138,7 +151,7 @@ export const runKamSync = async (deps: SyncDeps): Promise<SyncOutcome> => {
 
       for (const i of plan.issues) {
         const where = { sourceId_sheetRow_reason: { sourceId: source.id, sheetRow: i.sheetRow, reason: i.reason } };
-        const fields = { orderNumber: i.orderNumber, detail: i.detail, rawRow: i.rawRow, resolvedAt: null };
+        const fields = { orderNumber: i.orderNumber, detail: i.detail, rawRow: { cells: i.rawRow, employeeId: i.employeeId }, resolvedAt: null };
         await tx.syncIssue.upsert({
           where,
           create: { sourceId: source.id, sheetRow: i.sheetRow, reason: i.reason, ...fields },

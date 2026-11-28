@@ -30,6 +30,8 @@ export const addMembersBodySchema = z.object({
 
 export const memberRoleBodySchema = z.object({ role: z.literal('ADMIN') });
 
+export const transferBodySchema = z.object({ userId: z.string().uuid() });
+
 export const hideBodySchema = z.object({ hidden: z.boolean() });
 
 export const muteBodySchema = z.object({ duration: z.enum(['8h', '1w', 'always', 'off']) });

@@ -203,10 +203,10 @@ describe('create', () => {
     expect(db.links).toHaveLength(2);
   });
 
-  it('refuses a Sales person assigning someone else', async () => {
-    expect((await api(SELLER).post('/', form([mine(SELLER2)]))).status).toBe(403);
-    expect((await api(SELLER).post('/', form([mine(SELLER), mine(SELLER2)]))).status).toBe(403);
-    expect(db.stations).toHaveLength(0);
+  it('lets a Sales person assign someone else too (client decision 2026-11-26: no restriction)', async () => {
+    expect((await api(SELLER).post('/', form([mine(SELLER2)]))).status).toBe(201);
+    expect((await api(SELLER).post('/', form([mine(SELLER), mine(SELLER2)]))).status).toBe(201);
+    expect(db.stations).toHaveLength(2);
   });
 
   it('lets a Sales head and a Super Admin assign several people', async () => {
@@ -288,19 +288,16 @@ describe('edit', () => {
     stationId = (await api(HEAD).post('/', form([mine(SELLER), mine(SELLER2, 'app_two')]))).body.data.id;
   });
 
-  it('lets a Sales person change only their own profiles', async () => {
-    const res = await api(SELLER).patch(`/${stationId}`, form([mine(SELLER, 'app_two')], { title: 'Hacked', shift: 'NIGHT' }));
+  it('lets a Sales person edit the whole station (client decision 2026-11-26: no restriction)', async () => {
+    const res = await api(SELLER).patch(`/${stationId}`, form([mine(SELLER, 'app_two')], { title: 'Evening desk', shift: 'NIGHT' }));
     expect(res.status).toBe(200);
-    expect(db.stations[0]).toMatchObject({ title: 'Morning desk', shift: 'MORNING' });
-    expect(db.assignments).toHaveLength(2);
-    const own = db.assignments.find((a) => a.userId === SELLER)!;
-    expect(db.links.filter((l) => l.assignmentId === own.id).map((l) => l.profileId)).toEqual([P2]);
+    expect(db.stations[0]).toMatchObject({ title: 'Evening desk', shift: 'NIGHT' });
   });
 
-  it('refuses a Sales person editing someone else, or a station they are not on', async () => {
-    expect((await api(SELLER).patch(`/${stationId}`, form([mine(SELLER2)]))).status).toBe(403);
+  it('lets a Sales person edit someone else, or a station they are not on (client decision)', async () => {
+    expect((await api(SELLER).patch(`/${stationId}`, form([mine(SELLER2)]))).status).toBe(200);
     const other = (await api(HEAD).post('/', form([mine(SELLER2)]))).body.data.id;
-    expect((await api(SELLER).patch(`/${other}`, form([mine(SELLER)]))).status).toBe(403);
+    expect((await api(SELLER).patch(`/${other}`, form([mine(SELLER)]))).status).toBe(200);
   });
 
   it('lets a head replace the whole station', async () => {
@@ -316,12 +313,10 @@ describe('edit', () => {
 });
 
 describe('delete and validate', () => {
-  it('only a head or Super Admin deletes one station or all of them', async () => {
+  it('a Sales person, a head or Super Admin deletes one station or all of them (client decision)', async () => {
     const a = (await api(HEAD).post('/', form([mine(SELLER)]))).body.data.id;
     await api(HEAD).post('/', form([mine(SELLER2)]));
-    expect((await api(SELLER).del(`/${a}`)).status).toBe(403);
-    expect((await api(SELLER).del()).status).toBe(403);
-    expect((await api(HEAD).del(`/${a}`)).status).toBe(200);
+    expect((await api(SELLER).del(`/${a}`)).status).toBe(200);
     expect(db.stations).toHaveLength(1);
     expect(db.assignments).toHaveLength(1);
     expect((await api(SA).del()).status).toBe(200);

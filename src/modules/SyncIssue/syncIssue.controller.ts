@@ -12,8 +12,10 @@ const query = paginationQuery.extend({
     .default('false')
     .transform((v) => v === 'true'),
   reason: z
-    .enum(['DUPLICATE_ORDER_NUMBER', 'UNKNOWN_TEAM', 'UNKNOWN_EMPLOYEE', 'MISSING_REQUIRED_VALUE', 'BAD_VALUE'])
+    .enum(['DUPLICATE_ORDER_NUMBER', 'UNKNOWN_TEAM', 'UNKNOWN_EMPLOYEE', 'MISSING_REQUIRED_VALUE', 'BAD_VALUE', 'MISSING_INSTRUCTION_SHEET', 'BAD_AMOUNT'])
     .optional(),
+  // `main` is the three problems the Sheet problems tab shows; `other` is everything else.
+  scope: z.enum(['main', 'other']).optional(),
 });
 
 const context = (req: Request) => {

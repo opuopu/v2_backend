@@ -56,13 +56,13 @@ const view = (r: Row, actorId: string) => ({
   notInSheetAt: r.notInSheetAt,
   team: r.team,
   serviceLine: r.serviceLine,
-  salesPerson: toSafeUser(r.salesPerson),
+  salesPerson: r.salesPerson ? toSafeUser(r.salesPerson) : null,
   assignees: r.assignees.map((a) => toSafeUser(a.user)),
   assignedToMe: r.assignees.some((a) => a.user.id === actorId),
   openIssues: r._count.issues,
 });
 
-const refOf = (r: { teamId: string; salesPersonId: string; assignees: { userId: string }[] }): ProjectRef => ({
+const refOf = (r: { teamId: string; salesPersonId: string | null; assignees: { userId: string }[] }): ProjectRef => ({
   teamId: r.teamId,
   salesPersonId: r.salesPersonId,
   assigneeIds: r.assignees.map((a) => a.userId),

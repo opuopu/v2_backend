@@ -91,7 +91,7 @@ const { db, fake, broadcastMock } = vi.hoisted(() => {
         }
         if (s.includes('"status":"GIVEN"') && where.AND) return db.queues.filter((q) => q.status === 'GIVEN').length;
         if (where.status === 'REQUESTED') {
-          return db.queues.filter((q) => q.status === 'REQUESTED' && where.profileId.in.includes(q.profileId)).length;
+          return db.queues.filter((q) => q.status === 'REQUESTED' && (!where.profileId || where.profileId.in.includes(q.profileId))).length;
         }
         return db.queues.length;
       },
@@ -317,14 +317,11 @@ describe('submit links', () => {
 });
 
 describe('list and pending count', () => {
-  it('limits Operation to their own queues, and a head to their people', async () => {
-    await api(OPS1).get();
-    expect(db.lastWhere!.AND[0]).toEqual({ OR: [{ requestedById: OPS1 }] });
-    await api(OPS_LEAD).get();
-    const or = db.lastWhere!.AND[0].OR;
-    expect(or[0]).toEqual({ requestedById: OPS_LEAD });
-    expect(or[1].requestedBy.memberships.some.unitId.in).toContain(TEAM);
-    expect(or[1].requestedBy.memberships.some.unitId.in).not.toContain(OPS);
+  it('shows Operation people and their leads every queue (client decision 2026-11-26)', async () => {
+    for (const as of [OPS1, OPS_LEAD]) {
+      expect((await api(as).get()).status).toBe(200);
+      expect(db.lastWhere!.AND[0]).toEqual({});
+    }
   });
 
   it('shows Sales, a Super Admin and a Viewer everything, and refuses others', async () => {
@@ -342,14 +339,10 @@ describe('list and pending count', () => {
     expect(res.body.meta.counts).toEqual({ all: 1, requested: 1, given: 0 });
   });
 
-  it('counts open requests for the profiles on a sales station only', async () => {
+  it('counts every open request for anyone who can open the Queue (client decision 2026-11-26)', async () => {
     await api(OPS1).post('/', body());
-    db.stationProfiles = () => [{ profileId: P1 }];
-    expect((await api(SELLER).get('/pending-count')).body.data.count).toBe(1);
-    expect((await api(OPS1).get('/pending-count')).body.data.count).toBe(0);
-    expect((await api(SA).get('/pending-count')).body.data.count).toBe(0);
-    db.stationProfiles = () => [];
-    expect((await api(SELLER).get('/pending-count')).body.data.count).toBe(0);
+    for (const as of [SELLER, OPS1, SA]) expect((await api(as).get('/pending-count')).body.data.count).toBe(1);
+    expect((await api(NOBODY).get('/pending-count')).body.data.count).toBe(0);
   });
 
   it('checks a typed profile name', async () => {

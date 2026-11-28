@@ -3,7 +3,8 @@ import crypto from 'crypto';
 import config from '../../config';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
-import { createRateLimiter, MemoryRateLimitStore } from '../../lib/rateLimiter';
+import { PgRateLimitStore } from '../../lib/pgRateLimitStore';
+import { createRateLimiter, FallbackRateLimitStore, MemoryRateLimitStore } from '../../lib/rateLimiter';
 import { safeUserSelect, SafeUser, toSafeUser } from '../../lib/safeUser';
 import type { AccessTokenPayload } from '../../middlewares/requireActor';
 import { writeAudit } from '../../lib/audit';
@@ -31,11 +32,20 @@ export const INVALID_LOGIN = 'Invalid employee ID or password';
 const NO_SESSION = 'You are not logged in';
 const TOO_MANY = 'Too many login attempts. Try again later.';
 
+// ADR 0015: failures count per employee ID + IP (so one person's typos do not lock out colleagues
+// behind the same office IP) and, more loosely, per employee ID across all IPs (distributed guessing).
+// Counters live in Postgres so every API process shares them; on a database fault each process
+// falls back to its own in-memory counters.
 export const LOGIN_LIMIT = { max: 5, windowMs: 15 * 60 * 1000 };
-export const loginRateLimitStore = new MemoryRateLimitStore();
+export const LOGIN_ID_LIMIT = { max: 20, windowMs: 15 * 60 * 1000 };
+export const loginRateLimitStore = new FallbackRateLimitStore(new PgRateLimitStore(prisma), new MemoryRateLimitStore());
 const loginLimiter = createRateLimiter(loginRateLimitStore, LOGIN_LIMIT);
+const loginIdLimiter = createRateLimiter(loginRateLimitStore, LOGIN_ID_LIMIT);
 
-const accountKey = (employeeId: string) => `login:account:${employeeId.toLowerCase()}`;
+const normId = (employeeId: string) => employeeId.toLowerCase();
+const pairKey = (employeeId: string, ip: string) => `login:pair:${normId(employeeId)}:${ip}`;
+const idKey = (employeeId: string) => `login:id:${normId(employeeId)}`;
+// Only a malformed body, which has no employee ID, counts against the bare IP.
 const ipKey = (ip: string) => `login:ip:${ip}`;
 
 const credentialSelect = {
@@ -75,16 +85,24 @@ export const verifyCredentials = async (employeeId: string, password: string) =>
 export type LoginResult = { accessToken: string; refreshToken: string; user: SafeUser };
 
 export const login = async (input: LoginInput | null, ip: string): Promise<LoginResult> => {
-  const keys = [ipKey(ip)];
-  if (input) keys.push(accountKey(input.employeeId));
-  const limits = await Promise.all(keys.map((key) => loginLimiter.consume(key)));
+  // Known and unknown employee IDs take exactly the same path, so the limits reveal nothing.
+  const limits = input
+    ? await Promise.all([
+        loginLimiter.consume(pairKey(input.employeeId, ip)),
+        loginIdLimiter.consume(idKey(input.employeeId)),
+      ])
+    : [await loginLimiter.consume(ipKey(ip))];
   if (limits.some((l) => !l.allowed)) throw new AppError(429, TOO_MANY);
 
   const user = input ? await verifyCredentials(input.employeeId, input.password) : null;
   if (!user || !input) throw new AppError(401, INVALID_LOGIN);
 
-  // A successful login does not count against the shared IP and clears the account's failures.
-  await Promise.all([loginLimiter.refund(ipKey(ip)), loginLimiter.reset(accountKey(input.employeeId))]);
+  // Success clears this employee + IP and takes back its own count on the ID, but does not wipe
+  // the ID's earlier failures from other IPs.
+  await Promise.all([
+    loginLimiter.reset(pairKey(input.employeeId, ip)),
+    loginIdLimiter.refund(idKey(input.employeeId)),
+  ]);
 
   const payload: AccessTokenPayload = { userId: user.id, sessionVersion: user.sessionVersion };
   return {

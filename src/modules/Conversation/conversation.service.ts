@@ -3,6 +3,8 @@ import {
   canAddConversationMember,
   canCreateConversation,
   canLeaveConversation,
+  canTransferOwnership,
+  chatRoleOf,
   canPromoteToAdmin,
   canRemoveConversationMember,
   canRenameConversation,
@@ -345,16 +347,48 @@ export const promoteMember = async (actor: Actor, id: string, targetUserId: stri
   return loadView(id, actor.id);
 };
 
+export const TRANSFER_FIRST = 'Make another member the owner before you leave';
+
 export const leave = async (actor: Actor, id: string) => {
   const { ref } = await requireMember(actor, id);
+  if (ref.type === 'GROUP' && chatRoleOf(actor, ref) === 'OWNER' && ref.members.length > 1) {
+    throw new AppError(409, TRANSFER_FIRST);
+  }
   if (!canLeaveConversation(actor, ref)) throw new AppError(403, FORBIDDEN);
+  const others = ref.members.filter((m) => m.userId !== actor.id);
+  if (others.length === 0) {
+    // The last member is leaving: the group and its messages are deleted for good.
+    await prisma.$transaction([
+      prisma.message.deleteMany({ where: { conversationId: id } }),
+      prisma.conversation.delete({ where: { id } }),
+    ]);
+    await announce([actor.id], id, 'removed');
+    return { left: true, deleted: true };
+  }
   await prisma.conversationMember.update({
     where: { conversationId_userId: { conversationId: id, userId: actor.id } },
     data: { leftAt: new Date() },
   });
   await announce([actor.id], id, 'removed');
   await announce(await activeMemberIds(id), id, 'members');
-  return { left: true };
+  return { left: true, deleted: false };
+};
+
+export const transferOwnership = async (actor: Actor, id: string, targetUserId: string) => {
+  const { ref } = await requireMember(actor, id);
+  if (!canTransferOwnership(actor, ref, targetUserId)) throw new AppError(403, FORBIDDEN);
+  await prisma.$transaction([
+    prisma.conversationMember.update({
+      where: { conversationId_userId: { conversationId: id, userId: actor.id } },
+      data: { role: 'ADMIN' },
+    }),
+    prisma.conversationMember.update({
+      where: { conversationId_userId: { conversationId: id, userId: targetUserId } },
+      data: { role: 'OWNER' },
+    }),
+  ]);
+  await announce(await activeMemberIds(id), id, 'members');
+  return loadView(id, actor.id);
 };
 
 /** Hiding is for one-to-one chats only (C-3). A new message brings the chat back (T-068). */

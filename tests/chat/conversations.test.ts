@@ -144,14 +144,34 @@ describe('members', () => {
     expect(tooMany.status).toBe(400);
   });
 
-  it('lets a member leave, but not the Owner', async () => {
+  it('lets a member leave, but the Owner only after handing over', async () => {
     const g = await group('Leave', [member.id]);
-    expect((await request(app).post(`${api}/${g.id}/leave`).set(auth(owner.id))).status).toBe(403);
+    expect((await request(app).post(`${api}/${g.id}/leave`).set(auth(owner.id))).status).toBe(409);
     expect((await request(app).post(`${api}/${g.id}/leave`).set(auth(member.id))).status).toBe(200);
     expect((await request(app).get(`${api}/${g.id}`).set(auth(member.id))).status).toBe(404);
     // They can be added back and see the group again.
     await request(app).post(`${api}/${g.id}/members`).set(auth(owner.id)).send({ userIds: [member.id] });
     expect((await request(app).get(`${api}/${g.id}`).set(auth(member.id))).status).toBe(200);
+  });
+
+  it('transfers ownership, then the old Owner can leave', async () => {
+    const g = await group('Handover', [member.id]);
+    const tr = (who: string, to: string) => request(app).post(`${api}/${g.id}/transfer-owner`).set(auth(who)).send({ userId: to });
+    expect((await tr(member.id, member.id)).status).toBe(403);
+    expect((await tr(owner.id, owner.id)).status).toBe(403);
+    expect((await tr(owner.id, member.id)).status).toBe(200);
+    const view = (await request(app).get(`${api}/${g.id}`).set(auth(member.id))).body.data;
+    expect(view.myRole).toBe('OWNER');
+    expect(view.members.find((m: any) => m.userId === owner.id).role).toBe('ADMIN');
+    expect((await request(app).post(`${api}/${g.id}/leave`).set(auth(owner.id))).status).toBe(200);
+  });
+
+  it('deletes the group for good when the last member leaves', async () => {
+    const g = await group('Alone', []);
+    const res = await request(app).post(`${api}/${g.id}/leave`).set(auth(owner.id));
+    expect(res.status).toBe(200);
+    expect(res.body.data.deleted).toBe(true);
+    expect(await prisma.conversation.count({ where: { id: g.id } })).toBe(0);
   });
 
   it('renames and archives for managers only', async () => {

@@ -212,15 +212,13 @@ describe('departments and service lines', () => {
 describe('sub-teams', () => {
   it('P-029: Super Admin creates and closes a sub-team anywhere', async () => {
     expect((await create(SA, team(LINE_B))).status).toBe(201);
-    expect((await create(SA, team(SALES))).status).toBe(201);
+    expect((await create(SA, team(SALES))).status).toBe(400); // ADR 0018: teams go under sub-departments
     expect((await close(SA, emptyTeam(LINE_A))).status).toBe(200);
   });
 
-  it('P-030 and P-031: Sales Lead creates, renames and closes a sales team', async () => {
-    const res = await create(SALES_LEAD, team(SALES));
-    expect(res.status).toBe(201);
-    expect((await rename(SALES_LEAD, res.body.data.id)).status).toBe(200);
-    expect((await close(SALES_LEAD, res.body.data.id)).status).toBe(200);
+  it('P-030 and P-031 (ADR 0018): Sales Lead adds no team straight under Sales, but renames an existing one', async () => {
+    expect((await create(SALES_LEAD, team(SALES))).status).toBe(400);
+    expect((await rename(SALES_LEAD, SALES_TEAM)).status).toBe(200);
   });
 
   it('P-032: Ops Head creates a sub-team inside a service line', async () => {
@@ -260,7 +258,7 @@ describe('sub-teams', () => {
 
   it('P-038: members cannot create or close a team', async () => {
     expect((await create(MEMBER, team(LINE_A))).status).toBe(403);
-    expect((await create(SMEMBER, team(SALES))).status).toBe(403);
+    expect((await create(SMEMBER, team(LINE_A))).status).toBe(403);
     expect((await close(MEMBER, TEAM_A1)).status).toBe(403);
     expect((await close(SMEMBER, SALES_TEAM)).status).toBe(403);
   });
@@ -275,14 +273,14 @@ describe('tree shape', () => {
   it('refuses a team under the wrong parent type', async () => {
     const operation = await create(SA, team(OPS));
     expect(operation.status).toBe(400);
-    expect(operation.body.message).toMatch(/service line or the Sales department/);
+    expect(operation.body.message).toMatch(/sub-department/);
     expect((await create(SA, team(TEAM_A1))).status).toBe(400);
     expect(db.units).toHaveLength(7);
   });
 
-  it('refuses a service line outside Operation', async () => {
-    expect((await create(SA, { type: 'SERVICE_LINE', name: 'X', parentId: SALES })).status).toBe(400);
-    expect((await create(SA, { type: 'SERVICE_LINE', name: 'X', parentId: LINE_A })).status).toBe(400);
+  it('puts a sub-department under any department, never under another sub-department', async () => {
+    expect((await create(SA, { type: 'SERVICE_LINE', name: 'X', parentId: SALES })).status).toBe(201);
+    expect((await create(SA, { type: 'SERVICE_LINE', name: 'Y', parentId: LINE_A })).status).toBe(400);
   });
 
   it('refuses a closed parent and a duplicate name', async () => {

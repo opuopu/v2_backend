@@ -106,7 +106,7 @@ export const sendMessage = async (actor: Actor, conversationId: string, input: S
         data: { lastReadMessageId: created.id, unreadCount: newer },
       });
       return created;
-    });
+    }, { maxWait: 5000, timeout: 10000 });
   } catch (err) {
     // A second send with the same clientId won the race: return the saved one.
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {

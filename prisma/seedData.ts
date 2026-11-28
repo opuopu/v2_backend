@@ -14,6 +14,7 @@ const required = (env: SeedEnv, key: string): string => {
 const DEPARTMENTS = [
   { kind: 'SALES', name: 'Sales' },
   { kind: 'OPERATION', name: 'Operation' },
+  { kind: 'BDT', name: 'BDT' },
 ] as const;
 
 // Safe to run more than once: existing departments and an existing admin are left as they are.

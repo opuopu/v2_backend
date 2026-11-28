@@ -30,6 +30,8 @@ vi.mock('../../src/lib/jobQueue', () => ({
 
 import app from '../../src/app';
 import { prisma } from '../../src/lib/prisma';
+import globalErrorHandler from '../../src/middlewares/globalErrorhandler';
+import { Prisma } from '../../generated/prisma/client';
 import { chatCleanup } from '../../src/modules/Message/message.job';
 
 const tag = randomUUID().slice(0, 8);
@@ -127,6 +129,29 @@ describe('send', () => {
     const [x, y, z] = await Promise.all([send(bob, 'race', 'race-' + tag), send(bob, 'race', 'race-' + tag), send(bob, 'race', 'race-' + tag)]);
     expect(new Set([x.body.data.id, y.body.data.id, z.body.data.id]).size).toBe(1);
     expect(await prisma.message.count({ where: { senderId: bob.id, clientId: 'race-' + tag } })).toBe(1);
+  });
+
+  it('maps overload errors to 503 with Retry-After and no SQL, leaves other errors alone', () => {
+    const run = (err: unknown) => {
+      const out: { code?: number; headers: Record<string, string>; body?: any } = { headers: {} };
+      const res: any = {
+        status: (c: number) => ((out.code = c), res),
+        set: (k: string, v: string) => ((out.headers[k] = v), res),
+        json: (b: unknown) => ((out.body = b), res),
+      };
+      globalErrorHandler(err, {} as never, res, () => undefined);
+      return out;
+    };
+    for (const code of ['P2024', 'P2028', 'P1001', 'P1002', 'P1008', 'P1017']) {
+      const r = run(new Prisma.PrismaClientKnownRequestError('SELECT secret FROM x timed out', { code, clientVersion: 'test' }));
+      expect(r.code).toBe(503);
+      expect(r.headers['Retry-After']).toBe('2');
+      expect(r.body.message).toBe('The server is busy. Please try again.');
+      expect(JSON.stringify(r.body)).not.toMatch(/SELECT|secret/);
+    }
+    expect(run(new Error('timeout exceeded when trying to connect')).code).toBe(503);
+    expect(run(new Prisma.PrismaClientKnownRequestError('x', { code: 'P2002', clientVersion: 'test' })).code).toBe(409);
+    expect(run(new Prisma.PrismaClientKnownRequestError('x', { code: 'P2010', clientVersion: 'test' })).code).toBe(400);
   });
 
   it('refuses non-members, Super Admin, blocked users and a removed member', async () => {

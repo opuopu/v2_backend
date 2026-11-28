@@ -107,37 +107,69 @@ describe('POST /auth/login', () => {
     for (const r of responses) expect(r).toEqual(responses[0]);
   });
 
-  it('refuses the sixth attempt in 15 minutes for the same account', async () => {
+  // The mocked prisma has no $queryRaw, so these also prove the in-process fallback (ADR 0015):
+  // with the shared store failing, login still counts attempts and checks the password.
+  it('refuses the sixth attempt in 15 minutes for the same employee and IP', async () => {
     findUnique.mockResolvedValue(dbUser());
     for (let i = 0; i < 5; i += 1) {
-      const res = await login({ employeeId: 'E100', password: 'wrong' }, `10.0.1.${i}`);
+      const res = await login({ employeeId: 'E100', password: 'wrong' }, '10.0.1.1');
       expect(res.status).toBe(401);
     }
-    const sixth = await login({ employeeId: 'E100', password: PASSWORD }, '10.0.1.99');
+    const sixth = await login({ employeeId: 'E100', password: PASSWORD }, '10.0.1.1');
     expect(sixth.status).toBe(429);
+    expect(sixth.body.message).toBe('Too many login attempts. Try again later.');
     noPrivateFields(sixth);
   });
 
-  it('refuses the sixth attempt in 15 minutes from the same IP', async () => {
+  it('does not block a different employee on the same IP', async () => {
     findUnique.mockResolvedValue(null);
-    for (let i = 0; i < 5; i += 1) {
-      const res = await login({ employeeId: `X${i}`, password: 'wrong' }, '10.0.2.1');
-      expect(res.status).toBe(401);
-    }
-    const sixth = await login({ employeeId: 'X9', password: 'wrong' }, '10.0.2.1');
-    expect(sixth.status).toBe(429);
+    for (let i = 0; i < 6; i += 1) await login({ employeeId: 'X1', password: 'wrong' }, '10.0.2.1');
+    expect((await login({ employeeId: 'X1', password: 'wrong' }, '10.0.2.1')).status).toBe(429);
+
+    findUnique.mockResolvedValue(dbUser());
+    const colleague = await login({ employeeId: 'E100', password: PASSWORD }, '10.0.2.1');
+    expect(colleague.status).toBe(200);
   });
 
-  it('gives the same 429 for an unknown account as for a real one', async () => {
+  it('caps one employee ID at 20 failures across all IPs', async () => {
+    findUnique.mockResolvedValue(dbUser());
+    for (let i = 0; i < 20; i += 1) {
+      const res = await login({ employeeId: 'E100', password: 'wrong' }, `10.0.3.${i}`);
+      expect(res.status).toBe(401);
+    }
+    const fresh = await login({ employeeId: 'E100', password: PASSWORD }, '10.0.3.200');
+    expect(fresh.status).toBe(429);
+  });
+
+  it('a success clears the employee+IP counter but not the per-ID failures', async () => {
+    findUnique.mockResolvedValue(dbUser());
+    for (let i = 0; i < 4; i += 1) await login({ employeeId: 'E100', password: 'wrong' }, '10.0.4.1');
+    expect((await login({ employeeId: 'E100', password: PASSWORD }, '10.0.4.1')).status).toBe(200);
+    // The pair counter starts again: five more failures are allowed from this IP.
+    for (let i = 0; i < 5; i += 1) {
+      expect((await login({ employeeId: 'E100', password: 'wrong' }, '10.0.4.1')).status).toBe(401);
+    }
+    expect((await login({ employeeId: 'E100', password: 'wrong' }, '10.0.4.1')).status).toBe(429);
+
+    // Per ID: 4 + 5 failures counted (+1 refused). Ten more from other IPs reach the cap of 20.
+    for (let i = 0; i < 10; i += 1) await login({ employeeId: 'E100', password: 'wrong' }, `10.0.5.${i}`);
+    expect((await login({ employeeId: 'E100', password: PASSWORD }, '10.0.5.200')).status).toBe(429);
+  });
+
+  it('gives the same 401 and 429 for an unknown account as for a wrong password', async () => {
     findUnique.mockResolvedValue(null);
-    for (let i = 0; i < 6; i += 1) await login({ employeeId: 'GHOST', password: 'x' }, `10.0.3.${i}`);
-    const ghost = await login({ employeeId: 'GHOST', password: 'x' }, '10.0.3.50');
+    const ghostFail = await login({ employeeId: 'GHOST', password: 'x' }, '10.0.6.1');
+    for (let i = 0; i < 5; i += 1) await login({ employeeId: 'GHOST', password: 'x' }, '10.0.6.1');
+    const ghost = await login({ employeeId: 'GHOST', password: 'x' }, '10.0.6.1');
 
     loginRateLimitStore.clear();
     findUnique.mockResolvedValue(dbUser());
-    for (let i = 0; i < 6; i += 1) await login({ employeeId: 'E100', password: 'x' }, `10.0.4.${i}`);
-    const real = await login({ employeeId: 'E100', password: 'x' }, '10.0.4.50');
+    const realFail = await login({ employeeId: 'E100', password: 'x' }, '10.0.6.1');
+    for (let i = 0; i < 5; i += 1) await login({ employeeId: 'E100', password: 'x' }, '10.0.6.1');
+    const real = await login({ employeeId: 'E100', password: 'x' }, '10.0.6.1');
 
+    expect(ghostFail.status).toBe(401);
+    expect({ status: realFail.status, body: realFail.body }).toEqual({ status: ghostFail.status, body: ghostFail.body });
     expect(ghost.status).toBe(429);
     expect({ status: real.status, body: real.body }).toEqual({ status: ghost.status, body: ghost.body });
   });

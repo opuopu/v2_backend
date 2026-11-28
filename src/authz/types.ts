@@ -4,7 +4,7 @@
 export type SystemRole = 'SUPER_ADMIN' | 'VIEWER' | 'USER';
 export type AccountStatus = 'INVITED' | 'ACTIVE' | 'BLOCKED';
 export type UnitType = 'DEPARTMENT' | 'SERVICE_LINE' | 'TEAM';
-export type DepartmentKind = 'SALES' | 'OPERATION';
+export type DepartmentKind = 'SALES' | 'OPERATION' | 'BDT';
 export type Position = 'HEAD' | 'DEPUTY' | 'MEMBER';
 export type ChatRole = 'OWNER' | 'ADMIN' | 'MEMBER';
 export type ConversationType = 'GROUP' | 'DIRECT' | 'PROJECT';

@@ -76,7 +76,7 @@ const { db, fake, notify } = vi.hoisted(() => {
             const hit = (where.OR as Row[]).some(
               (c) =>
                 c.unitId === m.unitId &&
-                (typeof c.position === 'string' ? c.position === m.position : c.position.in.includes(m.position)),
+                (c.position === undefined || (typeof c.position === 'string' ? c.position === m.position : c.position.in.includes(m.position))),
             );
             if (hit) out.push({ userId });
           }
@@ -281,11 +281,11 @@ describe('raising an issue', () => {
     expect(db.issues).toHaveLength(0);
   });
 
-  it('notifies the Manager, Leader, Co-leader and assignees, never the person who raised it', async () => {
+  it('notifies the Manager and every member of the team, never the person who raised it (ADR 0019)', async () => {
     await api(SALES_PERSON).post('/', raise);
     expect(db.sent).toHaveLength(1);
     expect(db.sent[0].type).toBe('ISSUE_RAISED');
-    expect(db.sent[0].to).toEqual([MGR_A, TL_A1, CO_A1, DEV_ASSIGNED].sort());
+    expect(db.sent[0].to).toEqual([MGR_A, TL_A1, CO_A1, DEV_ASSIGNED, DEV_OTHER].sort());
 
     db.sent = [];
     await api(TL_A1).post('/', raise);
@@ -322,7 +322,6 @@ describe('changing status (ISS-05, ISS-06)', () => {
   });
 
   it.each([
-    ['developer not assigned', DEV_OTHER],
     ['developer of another service line', DEV_B1],
     ['Viewer', VIEWER],
     ['person with no team', OUTSIDER],
@@ -367,7 +366,7 @@ describe('changing status (ISS-05, ISS-06)', () => {
     db.sent = [];
     await change(TL_A1, id, { version: 0, status: 'WIP', note: 'On it' });
     expect(db.sent[0].type).toBe('ISSUE_STATUS_CHANGED');
-    expect(db.sent[0].to).toEqual([MGR_A, CO_A1, DEV_ASSIGNED, SALES_PERSON].sort());
+    expect(db.sent[0].to).toEqual([MGR_A, CO_A1, DEV_ASSIGNED, DEV_OTHER, SALES_PERSON].sort());
   });
 
   it('refuses a stale version with 409 and the newer row, and changes nothing', async () => {
@@ -403,7 +402,8 @@ describe('editing a row', () => {
 
   it('refuses someone who neither raised it nor can resolve it', async () => {
     const { id } = await raised();
-    expect((await api(DEV_OTHER).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(403);
+    // A team member who is not assigned can resolve and so edit (ADR 0019).
+    expect((await api(DEV_OTHER).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(200);
     expect((await api(VIEWER).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(403);
     expect((await api(DEV_B1).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(404);
   });
@@ -459,7 +459,7 @@ describe('what the row says the person may do', () => {
     };
     expect(await flags(SALES_PERSON)).toEqual({ canEdit: true, canChangeStatus: true });
     expect(await flags(TL_A1)).toEqual({ canEdit: true, canChangeStatus: true });
-    expect(await flags(DEV_OTHER)).toEqual({ canEdit: false, canChangeStatus: false });
+    expect(await flags(DEV_OTHER)).toEqual({ canEdit: true, canChangeStatus: true }); // a team member (ADR 0019)
     expect(await flags(VIEWER)).toEqual({ canEdit: false, canChangeStatus: false });
     db.grants[TL_A1] = ['ISSUE_CREATE'];
     expect(await flags(TL_A1)).toEqual({ canEdit: false, canChangeStatus: false });

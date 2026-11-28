@@ -347,8 +347,8 @@ describe('Heads and Deputies', () => {
     expect(heads(SALES_TEAM)).toHaveLength(1);
   });
 
-  it('P-041 and P-042 and P-043: nobody but Super Admin appoints a Sales Team Lead', async () => {
-    for (const as of [SALES_LEAD, STL, OPS_HEAD]) {
+  it('P-042 and P-043 (ADR 0018): a Sales Team Lead and the Ops Head do not appoint a Sales Team Lead', async () => {
+    for (const as of [STL, OPS_HEAD]) {
       expect((await setPos(as, mid(SMEMBER, SALES_TEAM), 'HEAD')).status).toBe(403);
     }
     expect(heads(SALES_TEAM)[0].userId).toBe(STL);
@@ -364,8 +364,9 @@ describe('Heads and Deputies', () => {
     expect((await setPos(CO, mid(TL, TEAM_A1), 'MEMBER')).status).toBe(403);
   });
 
-  it('P-050: SL Manager appoints a Co-leader on a team in own line', async () => {
-    expect((await setPos(SLM, mid(MEMBER, TEAM_A1), 'DEPUTY')).status).toBe(200);
+  it('P-050 (ADR 0017): nobody appoints a Co-leader; a team has a Leader and members only', async () => {
+    expect((await setPos(SLM, mid(MEMBER, TEAM_A1), 'DEPUTY')).status).toBe(403);
+    expect((await setPos(SA, mid(MEMBER, TEAM_A1), 'DEPUTY')).status).toBe(403);
   });
 
   it('P-051 (U-03) and P-052 (U-04): Team Leader and Sales Lead appointing a Deputy are refused', async () => {
@@ -433,8 +434,13 @@ describe('removing a member', () => {
     expect((await remove(SALES_LEAD, mid(MEMBER, TEAM_A1))).status).toBe(403);
   });
 
-  it('P-073 and P-074 (U-07): everyone else is refused', async () => {
-    for (const as of [SLM, OPS_HEAD, TL, CO, STL]) {
+  it('P-073 (ADR 0018): the Manager and the department Head remove people below them', async () => {
+    expect((await remove(SLM, mid(MEMBER, TEAM_A1))).status).toBe(200);
+    expect((await remove(OPS_HEAD, mid(TL, TEAM_A1))).status).toBe(200);
+  });
+
+  it('P-074: a Team Leader or Co-leader removes nobody; a Sales Team Lead removes nobody', async () => {
+    for (const as of [TL, CO, STL]) {
       expect((await remove(as, mid(MEMBER, TEAM_A1))).status).toBe(403);
     }
     expect((await remove(STL, mid(SMEMBER, SALES_TEAM))).status).toBe(403);

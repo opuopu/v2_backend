@@ -26,7 +26,7 @@ import { invalidateOrgTree } from '../../src/authz/orgTree';
 import app from '../../src/app';
 import { prisma } from '../../src/lib/prisma';
 import { syncProjectGroup } from '../../src/modules/Conversation/projectGroup';
-import { postIssueLine } from '../../src/modules/Issue/issue.chat';
+import { postIssueLine, postStatusLine } from '../../src/modules/Issue/issue.chat';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -118,12 +118,12 @@ afterAll(async () => {
 }, 60_000);
 
 describe('group creation', () => {
-  it('creates the group with the sales person and the team Leader and Co-leader', async () => {
+  it('creates the group with the sales person and the whole team (ADR 0019)', async () => {
     const result = await syncProjectGroup(projectId);
     const g = await groupOf(projectId);
     expect(result?.conversationId).toBe(g.id);
     expect(g).toMatchObject({ type: 'PROJECT', name: `Project ${orderNumber}`, createdById: sales.id });
-    expect(await members(g.id)).toEqual([sales.id, head.id, deputy.id].sort());
+    expect(await members(g.id)).toEqual([sales.id, head.id, deputy.id, a1.id, a2.id].sort());
     // Running it again changes nothing.
     const again = await syncProjectGroup(projectId);
     expect(again).toMatchObject({ added: [], removed: [] });
@@ -142,7 +142,7 @@ describe('group creation', () => {
 });
 
 describe('members follow assignments', () => {
-  it('adds an assignee and removes them when unassigned', async () => {
+  it('assigning or unassigning a team member changes nothing: the whole team is in the group already (ADR 0019)', async () => {
     const g = await groupOf(projectId);
     const put = await request(app).put(`/api/v1/projects/${projectId}/assignees/${a1.id}`).set(auth(head.id));
     expect(put.status).toBe(200);
@@ -151,15 +151,14 @@ describe('members follow assignments', () => {
 
     const del = await request(app).delete(`/api/v1/projects/${projectId}/assignees/${a1.id}`).set(auth(head.id));
     expect(del.status).toBe(200);
-    expect(await members(g.id)).not.toContain(a1.id);
-    expect((await request(app).get(`/api/v1/conversations/${g.id}`).set(auth(a1.id))).status).toBe(404);
-    expect(state.sent.some((s) => s.event.action === 'removed' && s.users.includes(a1.id))).toBe(true);
+    expect(await members(g.id)).toContain(a1.id);
+    expect((await request(app).get(`/api/v1/conversations/${g.id}`).set(auth(a1.id))).status).toBe(200);
   });
 
   it('follows a change of team Leader and drops people who were blocked', async () => {
     const p = await makeProject('moved');
     const first = await syncProjectGroup(p.id);
-    expect(await members(first!.conversationId)).toEqual([sales.id, head.id, deputy.id].sort());
+    expect(await members(first!.conversationId)).toEqual([sales.id, head.id, deputy.id, a1.id, a2.id].sort());
     await prisma.project.update({ where: { id: p.id }, data: { teamId: team2Id } });
     await syncProjectGroup(p.id);
     expect(await members(first!.conversationId)).toEqual([sales.id, head2.id].sort());
@@ -238,5 +237,23 @@ describe('issue lines', () => {
     const before = await prisma.message.count({ where: { type: 'SYSTEM', sender: { employeeId: { startsWith: `C73-${tag}-` } } } });
     await postIssueLine({ id: randomUUID(), projectId: null, orderNumber: 'X', summary: 's', riskLevel: 'LOW', createdById: head.id });
     expect(await prisma.message.count({ where: { type: 'SYSTEM', sender: { employeeId: { startsWith: `C73-${tag}-` } } } })).toBe(before);
+  });
+
+  it('posts one line when an issue status changes, once per version, and never throws', async () => {
+    const g = await groupOf(projectId);
+    const issueId = randomUUID();
+    const input = { issueId, projectId, orderNumber, actorId: head.id, from: 'WIP', to: 'RESOLVED', note: 'Client confirmed the file', version: 3 };
+    const count = () => prisma.message.count({ where: { conversationId: g.id, type: 'SYSTEM', clientId: { startsWith: `issue-${issueId}` } } });
+    await postStatusLine(input);
+    await postStatusLine(input);
+    expect(await count()).toBe(1);
+    const line = await prisma.message.findFirstOrThrow({ where: { conversationId: g.id, clientId: `issue-${issueId}-v3` } });
+    expect(line.body).toContain('from WIP to Resolved: Client confirmed the file');
+    await postStatusLine({ ...input, version: 4, from: 'RESOLVED', to: 'OPEN' });
+    expect(await count()).toBe(2);
+    // No project, or a chat problem: nothing is posted and nothing throws.
+    await postStatusLine({ ...input, projectId: null, version: 5 });
+    await expect(postStatusLine({ ...input, actorId: randomUUID(), version: 6 })).resolves.toBeUndefined();
+    expect(await count()).toBe(2);
   });
 });

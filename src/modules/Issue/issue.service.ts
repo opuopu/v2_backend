@@ -15,7 +15,7 @@ import { prisma } from '../../lib/prisma';
 import { safeUserSelect, toSafeUser } from '../../lib/safeUser';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
-import { postIssueLine } from './issue.chat';
+import { postIssueLine, postStatusLine } from './issue.chat';
 import type { ChangeStatusInput, CreateIssueInput, UpdateIssueInput } from './issue.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -73,7 +73,7 @@ export const issueSelect = {
 
 type IssueRow = Prisma.IssueEntryGetPayload<{ select: typeof issueSelect }>;
 
-const projectRef = (p: { teamId: string; salesPersonId: string; assignees: { userId: string }[] }): ProjectRef => ({
+const projectRef = (p: { teamId: string; salesPersonId: string | null; assignees: { userId: string }[] }): ProjectRef => ({
   teamId: p.teamId,
   salesPersonId: p.salesPersonId,
   assigneeIds: p.assignees.map((a) => a.userId),
@@ -123,7 +123,7 @@ const requireServiceLine = (tree: OrgTree, id: string | undefined): string => {
 
 // ───────────────────────── Notifications ─────────────────────────
 
-/** The service line's Manager, the team's Leader and Co-leader and the project's assignees, never the actor. */
+/** The service line's Manager, every member of the team (Leader included) and the project's assignees, never the actor (ADR 0019). */
 export const recipientsFor = async (
   issue: { serviceLineId: string; teamId: string | null },
   assigneeIds: string[],
@@ -134,7 +134,7 @@ export const recipientsFor = async (
     where: {
       OR: [
         { unitId: issue.serviceLineId, position: 'HEAD' },
-        ...(issue.teamId ? [{ unitId: issue.teamId, position: { in: ['HEAD', 'DEPUTY'] as ('HEAD' | 'DEPUTY')[] } }] : []),
+        ...(issue.teamId ? [{ unitId: issue.teamId }] : []),
       ],
     },
     select: { userId: true },
@@ -293,7 +293,7 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
   const recipients = await recipientsFor(
     row,
     row.project?.assignees.map((a) => a.userId) ?? [],
-    row.project ? [row.project.salesPersonId] : [],
+    row.project?.salesPersonId ? [row.project.salesPersonId] : [],
     actor.id,
   );
 
@@ -333,7 +333,19 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
     });
     return { ok: true as const, issue: await current(tx, actor, tree, id), publish: sent.publish };
   });
-  if (result.ok) await result.publish();
+  if (result.ok) {
+    await result.publish();
+    await postStatusLine({
+      issueId: id,
+      projectId: row.projectId,
+      orderNumber: row.orderNumber,
+      actorId: actor.id,
+      from: row.status,
+      to: input.status,
+      note: input.note,
+      version: input.version + 1,
+    });
+  }
   return result.ok ? { ok: true, issue: result.issue } : result;
 };
 

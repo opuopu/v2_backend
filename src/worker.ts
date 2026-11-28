@@ -9,6 +9,7 @@ import './modules/Station/station.job';
 import './modules/Queue/queue.job';
 import './modules/Sync/kam.job';
 import './modules/Project/project.job';
+import './modules/Auth/auth.job';
 import { startChatPublishWorker } from './modules/Message/message.job';
 
 async function main() {

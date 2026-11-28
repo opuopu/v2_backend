@@ -23,19 +23,27 @@ const desiredMembers = async (projectId: string) => {
     },
   });
   if (!project) return null;
-  const leaders = await prisma.membership.findMany({
-    where: { unitId: project.teamId, position: { in: ['HEAD', 'DEPUTY'] } },
+  // The whole team belongs to its projects' groups (ADR 0019): Leader first, then everyone else, so the cap keeps leaders.
+  const team = await prisma.membership.findMany({
+    where: { unitId: project.teamId },
     select: { userId: true, position: true },
     orderBy: { position: 'asc' },
   });
-  const ordered = [project.salesPersonId, ...leaders.map((l) => l.userId), ...project.assignees.map((a) => a.userId)];
+  const ordered = [
+    ...(project.salesPersonId ? [project.salesPersonId] : []),
+    ...team.map((l) => l.userId),
+    ...project.assignees.map((a) => a.userId),
+  ];
   const live = await prisma.user.findMany({
     where: { id: { in: ordered }, accountStatus: 'ACTIVE', deletedAt: null },
     select: { id: true },
   });
   const liveIds = new Set(live.map((u) => u.id));
   const unique = [...new Set(ordered)].filter((id) => liveIds.has(id));
-  return { project, memberIds: unique.slice(0, MAX_GROUP_MEMBERS) };
+  // A group needs someone to be its creator: the seller when known, otherwise the first member.
+  const creatorId = project.salesPersonId && liveIds.has(project.salesPersonId) ? project.salesPersonId : unique[0];
+  if (!creatorId) return null;
+  return { project, memberIds: unique.slice(0, MAX_GROUP_MEMBERS), creatorId };
 };
 
 /**
@@ -45,7 +53,7 @@ const desiredMembers = async (projectId: string) => {
 export const syncProjectGroup = async (projectId: string): Promise<ProjectGroupResult | null> => {
   const wanted = await desiredMembers(projectId);
   if (!wanted) return null;
-  const { project, memberIds } = wanted;
+  const { project, memberIds, creatorId } = wanted;
 
   let conversation = await prisma.conversation.findUnique({ where: { projectId }, select: { id: true } });
   if (!conversation) {
@@ -55,7 +63,7 @@ export const syncProjectGroup = async (projectId: string): Promise<ProjectGroupR
           type: 'PROJECT',
           name: `Project ${project.orderNumber}`,
           projectId,
-          createdById: project.salesPersonId,
+          createdById: creatorId,
         },
         select: { id: true },
       });
