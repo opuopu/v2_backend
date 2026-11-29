@@ -21,5 +21,22 @@ const filters = {
 export const listProjectsQuery = paginationQuery.extend({ ...filters, status: status.optional() });
 export const countProjectsQuery = z.object(filters);
 
+export const findProjectsQuery = z.object({
+  client: z.string().trim().min(1).max(200).optional(),
+  profile: z.string().trim().min(1).max(200).optional(),
+  q: z.string().trim().min(1).max(100).optional(),
+});
+
+export const clientGroupBody = z.object({
+  client: z.string().trim().min(1).max(200),
+  profile: z.string().trim().min(1).max(200),
+  // Typed by the team: a positive amount with up to 2 decimals.
+  amount: z
+    .string()
+    .trim()
+    .regex(/^\d{1,9}(\.\d{1,2})?$/, 'Enter the amount as a number, for example 1200 or 1200.50')
+    .refine((v) => Number(v) > 0, 'The amount must be more than zero'),
+});
+
 export type ListProjectsInput = z.infer<typeof listProjectsQuery>;
 export type CountProjectsInput = z.infer<typeof countProjectsQuery>;

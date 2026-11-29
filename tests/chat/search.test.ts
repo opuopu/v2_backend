@@ -133,19 +133,19 @@ describe('message search', () => {
   it('filters by sender, chat, file, mention and date', async () => {
     const fromBob = await say(bob, groupA, `filter probe ${tag} bob`);
     const fromAlice = await say(alice, groupA, `filter probe ${tag} alice`, { mentionIds: [bob.id] });
-    const withFile = await say(alice, directAB, `filter probe ${tag} file`);
+    const withFile = await say(alice, groupA, `filter probe ${tag} file`);
+    // ADR 0030: a message in an old one-to-one chat is never found, and that chat cannot be searched.
+    await say(alice, directAB, `filter probe ${tag} direct`);
     await prisma.messageAttachment.create({ data: { messageId: withFile.id, fileKey: `CHAT_ATTACHMENT/${alice.id}/${randomUUID()}-a.png`, name: 'a.png', mimeType: 'image/png', sizeBytes: 5 } });
     const q = `filter probe ${tag}`;
     expect(ids(await find(alice, { q, type: 'messages', from: bob.id }))).toEqual([fromBob.id.toString()]);
-    expect(ids(await find(alice, { q, type: 'messages', in: directAB }))).toEqual([withFile.id.toString()]);
+    expect((await find(alice, { q, type: 'messages', in: directAB })).status).toBe(404);
     expect(ids(await find(alice, { q, type: 'messages', hasFile: 'true' }))).toEqual([withFile.id.toString()]);
     expect(ids(await find(bob, { q, type: 'messages', mentionsMe: 'true' }))).toEqual([fromAlice.id.toString()]);
     const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
     expect(ids(await find(alice, { q, type: 'messages', after: tomorrow }))).toEqual([]);
     expect(ids(await find(alice, { q, type: 'messages', before: tomorrow })).length).toBe(3);
-    // A one-to-one result is labelled with the other person.
-    const direct = (await find(alice, { q, type: 'messages', in: directAB })).body.data.messages[0];
-    expect(direct.conversationName).toBe(`Zorlandia Bobby ${tag}`);
+    expect(ids(await find(bob, { q, type: 'messages' })).length).toBe(3);
   });
 
   it('validates the query', async () => {
@@ -176,19 +176,19 @@ describe('group and people search', () => {
     expect(list.findIndex((g: any) => g.id === groupA)).toBeLessThan(list.findIndex((g: any) => g.id === old.id));
   });
 
-  it('finds active colleagues with safe fields, and the open chat with them', async () => {
+  // ADR 0030: people are found for the "from one person" filter only; no one-to-one chat id is returned.
+  it('finds active colleagues with safe fields only', async () => {
     const res = await find(alice, { q: `Zorlandia Bob`, type: 'people' });
     const people = res.body.data.people;
     expect(people.map((p: any) => p.id)).toContain(bob.id);
     const bobHit = people.find((p: any) => p.id === bob.id);
-    expect(Object.keys(bobHit).sort()).toEqual(['directConversationId', 'employeeId', 'fullName', 'id']);
-    expect(bobHit.directConversationId).toBe(directAB);
+    expect(Object.keys(bobHit).sort()).toEqual(['employeeId', 'fullName', 'id']);
+    expect(JSON.stringify(res.body)).not.toContain(directAB);
     const names = people.map((p: any) => p.id);
     expect(names).not.toContain(alice.id);
     expect(names).not.toContain(blockedUser.id);
     const partial = await find(alice, { q: `Carl ${tag}`, type: 'people' });
     expect(partial.body.data.people.map((p: any) => p.id)).toContain(carol.id);
-    expect(partial.body.data.people.find((p: any) => p.id === carol.id).directConversationId).toBeNull();
   });
 });
 

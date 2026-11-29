@@ -22,6 +22,12 @@ const orgTreeView = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Org tree', data });
 });
 
+const teamView = catchAsync(async (req, res) => {
+  const c = caller(req);
+  const data = await OrgUnitService.getTeamView(c.actor, c.tree);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Team', data });
+});
+
 const create = catchAsync(async (req, res) => {
   const { actor, tree } = caller(req);
   const input = createUnitBodySchema.parse(req.body);
@@ -43,4 +49,4 @@ const close = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Unit closed', data });
 });
 
-export const OrgUnitController = { tree: orgTreeView, create, rename, close };
+export const OrgUnitController = { tree: orgTreeView, team: teamView, create, rename, close };

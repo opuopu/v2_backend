@@ -3,6 +3,7 @@ import { Prisma } from '../../../generated/prisma/client';
 import {
   canAddConversationMember,
   canCreateConversation,
+  canDemoteAdmin,
   canLeaveConversation,
   canTransferOwnership,
   chatRoleOf,
@@ -15,8 +16,9 @@ import type { Actor, Person } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { broadcast } from '../../lib/realtime';
+import { checkAvatarKey } from '../File/avatar';
 import { postSystemMessage } from '../Message/systemMessage';
-import { activeMemberIds, NOT_FOUND, requireMember } from './conversation.access';
+import { activeMemberIds, NOT_FOUND, OPEN_CHAT, removeFromGroup, requireMember } from './conversation.access';
 import {
   MAX_GROUP_MEMBERS,
   MAX_GROUPS_PER_DAY,
@@ -40,7 +42,20 @@ const personOf = (u: PersonRow): Person => ({
   memberships: [],
 });
 
-const memberUserSelect = { id: true, fullName: true, employeeId: true } as const;
+const memberUserSelect = {
+  id: true,
+  fullName: true,
+  employeeId: true,
+  avatarKey: true,
+  accountStatus: true,
+  deletedAt: true,
+  designation: { select: { name: true } },
+} as const;
+type MemberUser = Prisma.UserGetPayload<{ select: typeof memberUserSelect }>;
+
+/** A blocked or deleted person's photo is not offered (the file rule refuses it too). */
+const photoOf = (u: { avatarKey: string | null; accountStatus: string; deletedAt: Date | null }) =>
+  u.accountStatus === 'ACTIVE' && u.deletedAt === null ? u.avatarKey : null;
 
 /** Tells the named users that their conversation list or a conversation changed. Clients refetch. */
 const announce = (userIds: string[], conversationId: string, action: string) =>
@@ -61,13 +76,15 @@ const note = async (conversationId: string, aboutUserId: string, text: (n: Map<s
   }
 };
 
-const directKeyOf = (a: string, b: string): string => (a < b ? `${a}:${b}` : `${b}:${a}`);
-
 const conversationSelect = {
   id: true,
   type: true,
   name: true,
+  description: true,
+  avatarKey: true,
   projectId: true,
+  // Only the Operation team's name is read from the project; the label follows the sheet and the Projects page.
+  project: { select: { team: { select: { name: true } } } },
   isArchived: true,
   lastMessageId: true,
   lastMessageAt: true,
@@ -80,9 +97,10 @@ type MyState = {
   unreadCount: number;
   mutedUntil: Date | null;
   hiddenAt: Date | null;
+  pinnedAt: Date | null;
   lastReadMessageId: bigint | null;
 };
-type MemberRow = { userId: string; role: string; lastReadMessageId: bigint | null; user: { id: string; fullName: string; employeeId: string } };
+type MemberRow = { userId: string; role: string; lastReadMessageId: bigint | null; addedById?: string | null; user: MemberUser };
 type LastMessage = {
   id: bigint;
   body: string | null;
@@ -94,11 +112,46 @@ type LastMessage = {
 
 const lastMessageSelect = { id: true, body: true, type: true, senderId: true, deletedAt: true, createdAt: true } as const;
 
+/**
+ * The chat-list preview for one reader: each conversation's last message, unless the reader hid it
+ * ("Delete for me"), in which case the newest message they did not hide (ADR 0028).
+ */
+const lastMessagesFor = async (userId: string, convs: { id: string; lastMessageId: bigint | null }[]) => {
+  const ids = convs.map((c) => c.lastMessageId).filter((v): v is bigint => v !== null);
+  const result = new Map<string, LastMessage | null>();
+  if (ids.length === 0) return result;
+  const [lasts, hidden] = await Promise.all([
+    prisma.message.findMany({ where: { id: { in: ids } }, select: lastMessageSelect }),
+    prisma.messageHidden.findMany({ where: { userId, messageId: { in: ids } }, select: { messageId: true } }),
+  ]);
+  const byId = new Map(lasts.map((m) => [m.id, m]));
+  const hiddenIds = new Set(hidden.map((h) => h.messageId));
+  await Promise.all(
+    convs.map(async (c) => {
+      if (c.lastMessageId === null) return;
+      if (!hiddenIds.has(c.lastMessageId)) {
+        result.set(c.id, byId.get(c.lastMessageId) ?? null);
+        return;
+      }
+      const visible = await prisma.message.findFirst({
+        where: { conversationId: c.id, hiddenBy: { none: { userId } } },
+        orderBy: { id: 'desc' },
+        select: lastMessageSelect,
+      });
+      result.set(c.id, visible);
+    }),
+  );
+  return result;
+};
+
 const shape = (c: ConversationRow, me: MyState, members: MemberRow[], last: LastMessage | null) => ({
   id: c.id,
   type: c.type,
   name: c.name,
+  description: c.description,
+  avatarKey: c.avatarKey,
   projectId: c.projectId,
+  project: c.project ? { teamName: c.project.team?.name ?? null } : null,
   isArchived: c.isArchived,
   lastMessageAt: c.lastMessageAt,
   createdAt: c.createdAt,
@@ -106,14 +159,19 @@ const shape = (c: ConversationRow, me: MyState, members: MemberRow[], last: Last
   unreadCount: me.unreadCount,
   mutedUntil: me.mutedUntil,
   hidden: me.hiddenAt !== null,
+  pinnedAt: me.pinnedAt,
   lastReadMessageId: me.lastReadMessageId === null ? null : me.lastReadMessageId.toString(),
   members: members.map((m) => ({
     userId: m.userId,
     role: m.role,
     fullName: m.user.fullName,
     employeeId: m.user.employeeId,
+    designation: m.user.designation?.name ?? null,
+    avatarKey: photoOf(m.user),
     // Where this person has read up to, for "Seen by". Members of a chat can see each other's.
     lastReadMessageId: m.lastReadMessageId === null ? null : m.lastReadMessageId.toString(),
+    // ADR 0032: added by a person, not by the project sync; only these can be removed from a project group.
+    addedByHand: !!m.addedById,
   })),
   lastMessage: last
     ? {
@@ -140,7 +198,9 @@ export const loadView = async (conversationId: string, userId: string) => {
           unreadCount: true,
           mutedUntil: true,
           hiddenAt: true,
+          pinnedAt: true,
           lastReadMessageId: true,
+          addedById: true,
           user: { select: memberUserSelect },
         },
       },
@@ -148,9 +208,7 @@ export const loadView = async (conversationId: string, userId: string) => {
   });
   const mine = c.members.find((m) => m.userId === userId);
   if (!mine) throw new AppError(404, NOT_FOUND);
-  const last = c.lastMessageId
-    ? await prisma.message.findUnique({ where: { id: c.lastMessageId }, select: lastMessageSelect })
-    : null;
+  const last = (await lastMessagesFor(userId, [c])).get(c.id) ?? null;
   return shape(c, mine, c.members, last);
 };
 
@@ -200,45 +258,9 @@ export const createGroup = async (actor: Actor, input: CreateGroupInput) => {
   return loadView(created.id, actor.id);
 };
 
-export const findOrCreateDirect = async (actor: Actor, userId: string) => {
-  requireCreator(actor);
-  if (userId === actor.id) throw new AppError(400, 'You cannot start a chat with yourself');
-  const live = await liveUsers([userId]);
-  if (live.length !== 1) throw new AppError(404, 'Person not found');
-
-  const directKey = directKeyOf(actor.id, userId);
-  let existing = await prisma.conversation.findUnique({ where: { directKey }, select: { id: true } });
-  let isNew = false;
-  if (!existing) {
-    try {
-      existing = await prisma.conversation.create({
-        data: {
-          type: 'DIRECT',
-          directKey,
-          createdById: actor.id,
-          members: { create: [{ userId: actor.id }, { userId }] },
-        },
-        select: { id: true },
-      });
-      isNew = true;
-    } catch (err) {
-      // Two people opening the chat at the same moment: the unique key lets one win.
-      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-        existing = await prisma.conversation.findUnique({ where: { directKey }, select: { id: true } });
-      } else {
-        throw err;
-      }
-    }
-  }
-  if (!existing) throw new AppError(500, 'Could not open the chat');
-
-  // Opening a chat the caller hid brings it back.
-  await prisma.conversationMember.updateMany({
-    where: { conversationId: existing.id, userId: actor.id, hiddenAt: { not: null } },
-    data: { hiddenAt: null },
-  });
-  if (isNew) await announce([actor.id, userId], existing.id, 'created');
-  return loadView(existing.id, actor.id);
+/** One-to-one chats were removed (ADR 0030): nobody can start one. */
+export const refuseDirect = (): never => {
+  throw new AppError(403, 'One-to-one chats are not available. Use a group.');
 };
 
 export const listMine = async (actor: Actor, query: ListConversationsQuery) => {
@@ -247,13 +269,15 @@ export const listMine = async (actor: Actor, query: ListConversationsQuery) => {
     userId: actor.id,
     leftAt: null,
     hiddenAt: null,
-    conversation: { isArchived: query.archived === 'true' },
+    conversation: { ...OPEN_CHAT, isArchived: query.archived === 'true' },
   };
   const [total, rows] = await Promise.all([
     prisma.conversationMember.count({ where }),
     prisma.conversationMember.findMany({
       where,
       orderBy: [
+        // Pinned chats first, the earliest pin on top. The archived list ignores pins.
+        ...(query.archived === 'true' ? [] : [{ pinnedAt: { sort: 'asc' as const, nulls: 'last' as const } }]),
         { conversation: { lastMessageAt: { sort: 'desc', nulls: 'last' } } },
         { conversation: { createdAt: 'desc' } },
       ],
@@ -264,6 +288,7 @@ export const listMine = async (actor: Actor, query: ListConversationsQuery) => {
         unreadCount: true,
         mutedUntil: true,
         hiddenAt: true,
+        pinnedAt: true,
         lastReadMessageId: true,
         conversation: {
           select: {
@@ -277,14 +302,10 @@ export const listMine = async (actor: Actor, query: ListConversationsQuery) => {
       },
     }),
   ]);
-  const lastIds = rows.map((r) => r.conversation.lastMessageId).filter((v): v is bigint => v !== null);
-  const lasts = lastIds.length
-    ? await prisma.message.findMany({ where: { id: { in: lastIds } }, select: lastMessageSelect })
-    : [];
-  const lastById = new Map(lasts.map((m) => [m.id, m]));
+  const lastByConv = await lastMessagesFor(actor.id, rows.map((r) => r.conversation));
   const data = rows.map((r) => {
     const { members, ...c } = r.conversation;
-    return shape(c, r, members, c.lastMessageId ? (lastById.get(c.lastMessageId) ?? null) : null);
+    return shape(c, r, members, lastByConv.get(c.id) ?? null);
   });
   return {
     data,
@@ -299,16 +320,27 @@ export const getOne = async (actor: Actor, id: string) => {
 
 export const updateConversation = async (actor: Actor, id: string, input: UpdateConversationInput) => {
   const { ref } = await requireMember(actor, id);
+  // Owner and Admins of an ordinary group change its name, photo and description (T-142).
   if (!canRenameConversation(actor, ref)) throw new AppError(403, FORBIDDEN);
+  const avatarKey = input.avatarKey ? await checkAvatarKey(actor, input.avatarKey) : input.avatarKey;
+  const before = await prisma.conversation.findUniqueOrThrow({ where: { id }, select: { description: true, avatarKey: true } });
   await prisma.conversation.update({
     where: { id },
     data: {
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.isArchived !== undefined ? { isArchived: input.isArchived } : {}),
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      ...(avatarKey !== undefined ? { avatarKey } : {}),
     },
   });
   await announce(await activeMemberIds(id), id, 'updated');
   if (input.name !== undefined && input.isArchived !== true) await note(id, actor.id, (n) => `${n.get(actor.id)} renamed the group to "${input.name}"`, [actor.id]);
+  if (input.description !== undefined && input.description !== before.description) {
+    await note(id, actor.id, (n) => `${n.get(actor.id)} ${input.description === null ? 'removed' : 'changed'} the group description`, [actor.id]);
+  }
+  if (avatarKey !== undefined && avatarKey !== before.avatarKey) {
+    await note(id, actor.id, (n) => `${n.get(actor.id)} ${avatarKey === null ? 'removed' : 'changed'} the group photo`, [actor.id]);
+  }
   return loadView(id, actor.id);
 };
 
@@ -333,7 +365,7 @@ export const addMembers = async (actor: Actor, id: string, userIds: string[]) =>
       await tx.conversationMember.upsert({
         where: { conversationId_userId: { conversationId: id, userId } },
         create: { conversationId: id, userId, addedById: actor.id },
-        update: { leftAt: null, role: 'MEMBER', addedById: actor.id, joinedAt: new Date(), unreadCount: 0, hiddenAt: null },
+        update: { leftAt: null, role: 'MEMBER', addedById: actor.id, joinedAt: new Date(), unreadCount: 0, hiddenAt: null, pinnedAt: null },
       });
     }
   });
@@ -345,12 +377,10 @@ export const addMembers = async (actor: Actor, id: string, userIds: string[]) =>
 export const removeMember = async (actor: Actor, id: string, targetUserId: string) => {
   const { ref } = await requireMember(actor, id);
   if (!canRemoveConversationMember(actor, ref, targetUserId)) throw new AppError(403, FORBIDDEN);
-  await prisma.conversationMember.update({
-    where: { conversationId_userId: { conversationId: id, userId: targetUserId } },
-    data: { leftAt: new Date() },
-  });
+  // The removed person loses the group completely: their own rows for it go in the same transaction (ADR 0030).
+  await prisma.$transaction((tx) => removeFromGroup(tx, id, [targetUserId]));
   // Events go only to named users, so the removed person stops receiving this group at once.
-  // They get one last event so their client drops it from the list.
+  // They get one last event so their open tabs drop it (list, open chat, draft, notifications on screen).
   await announce([targetUserId], id, 'removed');
   await announce(await activeMemberIds(id), id, 'members');
   await note(id, actor.id, (n) => `${n.get(actor.id)} removed ${n.get(targetUserId)}`, [actor.id, targetUserId]);
@@ -369,13 +399,32 @@ export const promoteMember = async (actor: Actor, id: string, targetUserId: stri
   return loadView(id, actor.id);
 };
 
-/** Everyone a manager can still add to this group: active colleagues who are not already in it. */
+/** The Owner or an Admin dismisses another Admin, who stays in the group as a Member (T-149). */
+export const demoteMember = async (actor: Actor, id: string, targetUserId: string) => {
+  const { ref } = await requireMember(actor, id);
+  if (!canDemoteAdmin(actor, ref, targetUserId)) throw new AppError(403, FORBIDDEN);
+  await prisma.conversationMember.update({
+    where: { conversationId_userId: { conversationId: id, userId: targetUserId } },
+    data: { role: 'MEMBER' },
+  });
+  await announce(await activeMemberIds(id), id, 'members');
+  await note(id, actor.id, (n) => `${n.get(actor.id)} dismissed ${n.get(targetUserId)} as admin`, [actor.id, targetUserId]);
+  return loadView(id, actor.id);
+};
+
+/**
+ * Everyone a manager can still add to this group: active colleagues who are not already in it, with
+ * their designation and whether they share a team with the caller (the "Your team" section).
+ */
 export const listAddable = async (actor: Actor, id: string, q: string) => {
   const { ref } = await requireMember(actor, id);
   const role = chatRoleOf(actor, ref);
   if (ref.type !== 'GROUP' || (role !== 'OWNER' && role !== 'ADMIN')) throw new AppError(403, FORBIDDEN);
   const term = q.trim();
-  return prisma.user.findMany({
+  const myTeams = (
+    await prisma.membership.findMany({ where: { userId: actor.id, unit: { type: 'TEAM' } }, select: { unitId: true } })
+  ).map((m) => m.unitId);
+  const rows = await prisma.user.findMany({
     where: {
       accountStatus: 'ACTIVE',
       deletedAt: null,
@@ -384,10 +433,25 @@ export const listAddable = async (actor: Actor, id: string, q: string) => {
         ? { OR: [{ fullName: { contains: term, mode: 'insensitive' } }, { employeeId: { contains: term, mode: 'insensitive' } }] }
         : {}),
     },
-    select: { id: true, fullName: true, employeeId: true },
+    select: {
+      id: true,
+      fullName: true,
+      employeeId: true,
+      avatarKey: true,
+      designation: { select: { name: true } },
+      memberships: { where: { unitId: { in: myTeams } }, select: { unitId: true }, take: 1 },
+    },
     orderBy: { fullName: 'asc' },
     take: 200,
   });
+  return rows.map((u) => ({
+    id: u.id,
+    fullName: u.fullName,
+    employeeId: u.employeeId,
+    avatarKey: u.avatarKey,
+    designation: u.designation?.name ?? null,
+    sharesTeam: u.memberships.length > 0,
+  }));
 };
 
 export const TRANSFER_FIRST = 'Make another member the owner before you leave';
@@ -436,15 +500,26 @@ export const transferOwnership = async (actor: Actor, id: string, targetUserId: 
   return loadView(id, actor.id);
 };
 
-/** Hiding is for one-to-one chats only (C-3). A new message brings the chat back (T-068). */
-export const setHidden = async (actor: Actor, id: string, hidden: boolean) => {
-  const { ref } = await requireMember(actor, id);
-  if (ref.type !== 'DIRECT') throw new AppError(400, 'Only one-to-one chats can be hidden');
-  await prisma.conversationMember.update({
-    where: { conversationId_userId: { conversationId: id, userId: actor.id } },
-    data: { hiddenAt: hidden ? new Date() : null },
+export const MAX_PINNED_CHATS = 3;
+
+/** Pins a chat to the top of the caller's own list, or removes the pin. Nobody else's list changes (ADR 0022). */
+export const setPinned = async (actor: Actor, id: string, pinned: boolean) => {
+  await requireMember(actor, id);
+  const key = { conversationId_userId: { conversationId: id, userId: actor.id } };
+  if (!pinned) {
+    await prisma.conversationMember.update({ where: key, data: { pinnedAt: null } });
+    return loadView(id, actor.id);
+  }
+  await prisma.$transaction(async (tx) => {
+    // Lock the caller's memberships so two pins at once cannot both pass the limit.
+    await tx.$queryRaw`SELECT id FROM conversation_members WHERE "userId" = ${actor.id}::uuid AND "leftAt" IS NULL FOR UPDATE`;
+    const mine = await tx.conversationMember.findUniqueOrThrow({ where: key, select: { pinnedAt: true, conversation: { select: { isArchived: true } } } });
+    if (mine.pinnedAt) return;
+    if (mine.conversation.isArchived) throw new AppError(409, 'An archived chat cannot be pinned');
+    const count = await tx.conversationMember.count({ where: { userId: actor.id, leftAt: null, pinnedAt: { not: null }, conversation: { ...OPEN_CHAT, isArchived: false } } });
+    if (count >= MAX_PINNED_CHATS) throw new AppError(409, `You can pin up to ${MAX_PINNED_CHATS} chats`);
+    await tx.conversationMember.update({ where: key, data: { pinnedAt: new Date() } });
   });
-  await announce([actor.id], id, hidden ? 'removed' : 'created');
   return loadView(id, actor.id);
 };
 

@@ -1,6 +1,6 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
-import { canAssign, canSeeProject } from '../../authz/rules';
+import { canAssign, canSeeProject, salesTeamScope } from '../../authz/rules';
 import type { Actor, OrgTree, Person, ProjectRef } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -31,6 +31,7 @@ const select = {
   notInSheetAt: true,
   teamId: true,
   salesPersonId: true,
+  profile: { select: { salesTeamId: true } },
   team: { select: { id: true, name: true } },
   serviceLine: { select: { id: true, name: true } },
   salesPerson: { select: safeUserSelect },
@@ -62,23 +63,38 @@ const view = (r: Row, actorId: string) => ({
   openIssues: r._count.issues,
 });
 
-const refOf = (r: { teamId: string; salesPersonId: string | null; assignees: { userId: string }[] }): ProjectRef => ({
+type RefSource = {
+  teamId: string;
+  salesPersonId: string | null;
+  profile: { salesTeamId: string | null } | null;
+  assignees: { userId: string }[];
+};
+
+export const refOf = (r: RefSource): ProjectRef => ({
   teamId: r.teamId,
+  salesTeamId: r.profile?.salesTeamId ?? null,
   salesPersonId: r.salesPersonId,
   assigneeIds: r.assignees.map((a) => a.userId),
 });
 
 /**
  * The projects the actor may see, as a database filter. It asks the same rule as a single project
- * (`canSeeProject`), once with no team for the people who see everything, then once per team.
+ * (`canSeeProject`): once with nothing set for the people who see everything, then once per delivering team,
+ * and adds the projects whose profile belongs to one of the actor's sales teams (ADR 0025).
  */
 export const visibleWhere = (actor: Actor, tree: OrgTree): Prisma.ProjectWhereInput => {
-  const none: ProjectRef = { teamId: null, salesPersonId: null, assigneeIds: [] };
+  const none: ProjectRef = { teamId: null, salesTeamId: null, salesPersonId: null, assigneeIds: [] };
   if (canSeeProject(actor, tree, none)) return {};
   const teamIds = [...tree.values()]
     .filter((n) => n.type === 'TEAM' && canSeeProject(actor, tree, { ...none, teamId: n.id }))
     .map((n) => n.id);
-  return { teamId: { in: teamIds } };
+  const salesTeamIds = salesTeamScope(actor, tree).teamIds;
+  return {
+    OR: [
+      { teamId: { in: teamIds } },
+      ...(salesTeamIds.length > 0 ? [{ profile: { salesTeamId: { in: salesTeamIds } } }] : []),
+    ],
+  };
 };
 
 // Current month only (KAM-24). Rows the sheet dropped are hidden unless asked for.
@@ -132,7 +148,13 @@ export const countProjects = async (actor: Actor, tree: OrgTree, input: CountPro
 const loadRef = async (id: string) =>
   prisma.project.findUnique({
     where: { id },
-    select: { id: true, teamId: true, salesPersonId: true, assignees: { select: { userId: true } } },
+    select: {
+      id: true,
+      teamId: true,
+      salesPersonId: true,
+      profile: { select: { salesTeamId: true } },
+      assignees: { select: { userId: true } },
+    },
   });
 
 export const getProject = async (actor: Actor, tree: OrgTree, id: string) => {

@@ -90,9 +90,25 @@ const publishChangedTeams = async (plan: Plan): Promise<void> => {
 };
 
 export const runKamSync = async (deps: SyncDeps): Promise<SyncOutcome> => {
-  const now = (deps.now ?? (() => new Date()))();
   const source = await prisma.sheetSource.findFirst({ where: { isCurrent: true } });
   if (!source) return { status: 'no-source' };
+  return syncSource(source, deps, false);
+};
+
+/**
+ * Syncs one registered older tab once (ADR 0027). It never touches isCurrent. An order already known from another
+ * tab is left as that tab has it, and only orders that came from this tab can be marked "not in sheet".
+ */
+export const runOlderSync = async (sourceId: string, deps: SyncDeps): Promise<SyncOutcome> => {
+  const source = await prisma.sheetSource.findUnique({ where: { id: sourceId } });
+  if (!source || source.isCurrent) return { status: 'no-source' };
+  return syncSource(source, deps, true);
+};
+
+type Source = { id: string; spreadsheetId: string; tabName: string; lastError: string | null };
+
+const syncSource = async (source: Source, deps: SyncDeps, older: boolean): Promise<SyncOutcome> => {
+  const now = (deps.now ?? (() => new Date()))();
 
   let rows: string[][];
   try {
@@ -118,6 +134,12 @@ export const runKamSync = async (deps: SyncDeps): Promise<SyncOutcome> => {
   const existing = new Map<string, ExistingProject>(found.map((p) => [p.orderNumber, p]));
 
   const plan = planSync(rows, headers, lookups, existing, source.id);
+  if (older) {
+    // An order that came from another tab stays as that tab has it: no rewrite, no team change.
+    const foreign = new Set(found.filter((p) => p.sourceId !== source.id).map((p) => p.orderNumber));
+    plan.writes = plan.writes.filter((w) => !foreign.has(w.project.orderNumber));
+    plan.teamChanges = plan.teamChanges.filter((c) => !foreign.has(c.orderNumber));
+  }
 
   // The new team's Leader and Co-leader hear about a project that moved to them (KAM-22).
   const newTeamIds = [...new Set(plan.teamChanges.map((c) => c.toTeamId))];

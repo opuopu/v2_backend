@@ -403,8 +403,9 @@ describe('designations, sheet tab, team names, sync (P-136 to P-161)', () => {
   });
 });
 
-const projT1: ProjectRef = { teamId: 'T1', salesPersonId: 'salesMember', assigneeIds: ['dev1'] };
-const projT3: ProjectRef = { teamId: 'T3', salesPersonId: 'someoneElse', assigneeIds: ['dev3'] };
+// projT1 is on a sales team 1 profile, projT3 on a sales team 2 profile (ADR 0025).
+const projT1: ProjectRef = { teamId: 'T1', salesTeamId: 'ST1', salesPersonId: 'salesMember', assigneeIds: ['dev1'] };
+const projT3: ProjectRef = { teamId: 'T3', salesTeamId: 'ST2', salesPersonId: 'someoneElse', assigneeIds: ['dev3'] };
 
 describe('canAssign (P-162 to P-173)', () => {
   it('P-162 to P-164, P-166, P-167 Super Admin and managers of the team assign', () => {
@@ -432,11 +433,16 @@ describe('canAssign (P-162 to P-173)', () => {
 
 describe('canSeeProject (P-174 to P-186)', () => {
   it('P-174 to P-182 broad readers and own-team developers see it', () => {
-    for (const a of [sa, viewer, salesLead, stl1, salesMember, opsHead]) {
+    for (const a of [sa, viewer, salesLead, opsHead]) {
       expect(r.canSeeProject(a, tree, projT3)).toBe(true);
     }
-    expect(r.canSeeProject(fsdMgr, tree, projT3)).toBe(true);
-    expect(r.canSeeProject(tl1, tree, projT3)).toBe(true);
+    // ADR 0025: sales team 1 sees its own profile's project, not sales team 2's; a Head position elsewhere opens nothing.
+    for (const a of [stl1, salesMember]) {
+      expect(r.canSeeProject(a, tree, projT1)).toBe(true);
+      expect(r.canSeeProject(a, tree, projT3)).toBe(false);
+    }
+    expect(r.canSeeProject(fsdMgr, tree, projT3)).toBe(false);
+    expect(r.canSeeProject(tl1, tree, projT3)).toBe(false);
     expect(r.canSeeProject(dev2, tree, { ...projT1, assigneeIds: [] })).toBe(false);
     expect(r.canSeeProject(dev1, tree, { ...projT1, assigneeIds: [] })).toBe(true);
   });
@@ -451,9 +457,8 @@ describe('canSeeProject (P-174 to P-186)', () => {
 
 describe('canRaiseIssue (P-187 to P-193)', () => {
   it('P-187 to P-192 every active non-Viewer raises an issue', () => {
-    for (const a of [sa, salesLead, opsHead, fsdMgr, tl1, stl1, salesMember]) {
-      expect(r.canRaiseIssue(a, tree, projT3)).toBe(true);
-    }
+    for (const a of [sa, salesLead, opsHead]) expect(r.canRaiseIssue(a, tree, projT3)).toBe(true);
+    for (const a of [fsdMgr, tl1, stl1, salesMember]) expect(r.canRaiseIssue(a, tree, projT1)).toBe(true);
     expect(r.canRaiseIssue(dev1, tree, projT1)).toBe(true);
   });
   it('P-193 a Viewer never raises one', () => {
@@ -499,7 +504,7 @@ describe('canResolveIssue (P-194 to P-211)', () => {
     expect(r.canResolveIssue(dev2, tree, issue(projT1))).toBe(false);
   });
   it('P-206 an ended assignment does not count', () => {
-    const moved: ProjectRef = { teamId: 'T2', salesPersonId: 'x', assigneeIds: [] };
+    const moved: ProjectRef = { teamId: 'T2', salesTeamId: null, salesPersonId: 'x', assigneeIds: [] };
     expect(r.canResolveIssue(dev1, tree, issue(moved))).toBe(false);
   });
   it('P-208 a Viewer never resolves', () => {

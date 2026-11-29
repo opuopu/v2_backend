@@ -38,13 +38,15 @@ export const checkAttachments = async (actor: Actor, files: AttachmentInput[]): 
 };
 
 // Who may open a chat file: the uploader until it is sent; after that, current members of the
-// conversation it was sent in, unless the message was deleted. Super Admin gets no exception (CHAT-18).
+// conversation it was sent in, unless the message was deleted or the chat is an old one-to-one chat (ADR 0030). Super Admin gets no exception (CHAT-18).
 registerDownloadCheck('CHAT_ATTACHMENT', async (actor, file) => {
   const attached = await prisma.messageAttachment.findFirst({
     where: { fileKey: file.key },
-    select: { message: { select: { deletedAt: true, conversationId: true } } },
+    select: { message: { select: { deletedAt: true, conversationId: true, conversation: { select: { type: true } } } } },
   });
   if (!attached) return actor.id === file.uploaderId;
+  // A file of an old one-to-one chat is gone for everyone, like the chat itself (ADR 0030).
+  if (attached.message.conversation.type === 'DIRECT') throw new AppError(404, 'File not found');
   if (attached.message.deletedAt) return false;
   const member = await prisma.conversationMember.findFirst({
     where: { conversationId: attached.message.conversationId, userId: actor.id, leftAt: null },

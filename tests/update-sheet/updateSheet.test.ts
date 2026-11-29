@@ -12,8 +12,8 @@ const { db, fake, broadcastMock } = vi.hoisted(() => {
     profiles: [] as Row[],
     entries: [] as Row[],
     activities: [] as Row[],
-    stations: [] as string[], // user ids with a station assignment
-    sellers: [] as string[], // user ids assigned to the profile
+    sellers: [] as string[], // user ids in the profile's sales team
+    sellerWhere: null as Row | null,
     notes: [] as Row[],
     lastWhere: null as Row | null,
   };
@@ -44,11 +44,13 @@ const { db, fake, broadcastMock } = vi.hoisted(() => {
     },
     orgUnit: { findMany: async () => db.units },
     profile: { findUnique: async ({ where }: Row) => db.profiles.find((p) => p.id === where.id) ?? null },
-    stationAssignment: {
-      findFirst: async ({ where }: Row) => (db.stations.includes(where.userId) ? { id: 's' } : null),
-    },
-    stationAssignmentProfile: {
-      findMany: async () => db.sellers.map((userId) => ({ assignment: { userId } })),
+    // A Sales request needs its order in the portal (ADR 0026); none is here.
+    project: { findUnique: async () => null },
+    membership: {
+      findMany: async ({ where }: Row) => {
+        db.sellerWhere = where;
+        return db.sellers.map((userId) => ({ userId }));
+      },
     },
     updateSheetEntry: {
       create: async ({ data }: Row) => {
@@ -57,6 +59,14 @@ const { db, fake, broadcastMock } = vi.hoisted(() => {
         return shape(row);
       },
       findUnique: async ({ where }: Row) => db.entries.find((e) => e.id === where.id) ?? null,
+      // { AND: [{ id }, scope] }: the scope limits a Sales person to their team's profiles (ADR 0025).
+      findFirst: async ({ where, select }: Row) => {
+        const [{ id }, scope] = where.AND;
+        const row = db.entries.find((e) => e.id === id);
+        const teams: string[] | undefined = scope?.profile?.salesTeamId?.in;
+        if (!row || (teams && !teams.includes(db.profiles.find((p) => p.id === row.profileId)?.salesTeamId))) return null;
+        return select?.createdBy ? shape(row) : row;
+      },
       update: async ({ where, data }: Row) => {
         const row = db.entries.find((e) => e.id === where.id)!;
         Object.assign(row, data);
@@ -66,7 +76,7 @@ const { db, fake, broadcastMock } = vi.hoisted(() => {
         db.entries = db.entries.filter((e) => e.id !== where.id);
       },
       findMany: async ({ where }: Row) => {
-        db.lastWhere = where;
+        db.lastWhere = where.AND ? where.AND[0] : where;
         return db.entries.map(shape);
       },
       count: async () => db.entries.length,
@@ -188,8 +198,8 @@ beforeEach(() => {
   db.entries = [];
   db.activities = [];
   db.notes = [];
-  db.stations = [];
   db.sellers = [SELLER];
+  db.sellerWhere = null;
   db.lastWhere = null;
   db.units = [
     unit(SALES, 'DEPARTMENT', null, 'SALES'),
@@ -199,7 +209,7 @@ beforeEach(() => {
     unit(TEAM, 'TEAM', LINE),
     unit(LINE2, 'SERVICE_LINE', OPS),
   ];
-  db.profiles = [{ id: PROFILE, name: 'app_oreo_fiverr', isActive: true }];
+  db.profiles = [{ id: PROFILE, name: 'app_oreo_fiverr', isActive: true, salesTeamId: SALES_TEAM }];
   db.users = [WRITER, WRITER2, LEAD, OTHER_LEAD, DONER, SELLER, VIEWER, PLAIN].map((id) =>
     person(id, id === VIEWER ? 'VIEWER' : 'USER'),
   );
@@ -236,10 +246,8 @@ describe('create', () => {
 
   it('lets a Sales member and a head create without a grant (client decision 2026-11-26)', async () => {
     expect((await api(LEAD).post('/', body())).status).toBe(201);
-    // A Sales member needs no grant, only a place on a station (the station-update gate); the entry data is then checked.
-    expect((await api(SELLER).post('/', body())).status).toBe(403);
-    db.stations = [SELLER];
-    expect((await api(SELLER).post('/', body())).status).not.toBe(403);
+    // A Sales member needs no grant and no station update (ADR 0026); the entry data is then checked.
+    expect((await api(SELLER).post('/', body())).status).toBe(400);
   });
 
   it('saves the entry with its team and line, logs the activity and notifies sellers after commit', async () => {
@@ -249,6 +257,8 @@ describe('create', () => {
     expect(db.activities.map((a) => a.type)).toEqual(['ENTRY_CREATED']);
     expect(db.notes).toHaveLength(1);
     expect(db.notes[0]).toMatchObject({ recipientId: SELLER, type: 'UPDATE_SHEET_CREATED' });
+    // The sellers are the people in the sales team that holds the profile (ADR 0025).
+    expect(db.sellerWhere).toMatchObject({ unit: { salesProfiles: { some: { id: db.entries[0].profileId } } } });
     expect(broadcastMock).toHaveBeenCalledTimes(1);
   });
 
@@ -283,23 +293,15 @@ describe('create', () => {
   });
 });
 
-describe('station-update gate', () => {
-  it('blocks a sales user with no station on every read and action', async () => {
+describe('no station-update gate (ADR 0026)', () => {
+  it('lets a sales user with no station read and act', async () => {
     const e = seedEntry();
-    const res = await api(SELLER).get('/');
-    expect(res.status).toBe(403);
-    expect(res.body.message).toMatch(/station update/i);
-    expect((await api(SELLER).get(`/${e.id}/activities`)).status).toBe(403);
-    expect((await api(SELLER).post(`/${e.id}/sales-note`, { note: 'late' })).status).toBe(403);
-    expect((await api(SELLER).post(`/${e.id}/activities`, { content: 'hi' })).status).toBe(403);
-  });
-
-  it('lets a sales user in once a station is assigned', async () => {
-    db.stations = [SELLER];
     expect((await api(SELLER).get('/')).status).toBe(200);
+    expect((await api(SELLER).get(`/${e.id}/activities`)).status).toBe(200);
+    expect((await api(SELLER).post(`/${e.id}/sales-note`, { note: 'late' })).status).toBe(200);
   });
 
-  it('does not gate operation staff or a Viewer', async () => {
+  it('still lets operation staff and a Viewer read', async () => {
     expect((await api(PLAIN).get('/')).status).toBe(200);
     expect((await api(VIEWER).get('/')).status).toBe(200);
   });
@@ -370,9 +372,8 @@ describe('mark as sent and sales note', () => {
     expect(db.activities[0]).toMatchObject({ type: 'MARKED_AS_SENT', meta: { reference: 'R-1' } });
   });
 
-  it('lets sales (with a station) and a Super Admin add a sales note, nobody else', async () => {
+  it('lets sales and a Super Admin add a sales note, nobody else', async () => {
     const e = seedEntry();
-    db.stations = [SELLER];
     expect((await api(PLAIN).post(`/${e.id}/sales-note`, { note: 'x' })).status).toBe(403);
     expect((await api(SELLER).post(`/${e.id}/sales-note`, { note: 'Client upset' })).status).toBe(200);
     expect(db.entries[0].salesComment).toBe('Client upset');

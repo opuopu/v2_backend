@@ -3,9 +3,12 @@ import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import * as Service from './project.service';
+import { createClientGroup, findProjects } from './project.finder';
 import {
   assigneeParamsSchema,
   countProjectsQuery,
+  clientGroupBody,
+  findProjectsQuery,
   listProjectsQuery,
   projectIdSchema,
 } from './project.validation';
@@ -25,6 +28,18 @@ const counts = catchAsync(async (req, res) => {
   const { actor, tree } = context(req);
   const data = await Service.countProjects(actor, tree, countProjectsQuery.parse(req.query));
   sendResponse(res, { statusCode: 200, success: true, message: 'Project counts retrieved', data });
+});
+
+const find = catchAsync(async (req, res) => {
+  const { actor, tree } = context(req);
+  const data = await findProjects(actor, tree, findProjectsQuery.parse(req.query));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Projects found', data });
+});
+
+const clientGroup = catchAsync(async (req, res) => {
+  const { actor, tree } = context(req);
+  const data = await createClientGroup(actor, tree, clientGroupBody.parse(req.body));
+  sendResponse(res, { statusCode: data.created ? 201 : 200, success: true, message: data.created ? 'Group created' : 'Group already exists', data });
 });
 
 const get = catchAsync(async (req, res) => {
@@ -55,4 +70,4 @@ const unassign = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Member unassigned', data: null });
 });
 
-export const ProjectController = { list, counts, get, assign, unassign };
+export const ProjectController = { list, counts, find, clientGroup, get, assign, unassign };

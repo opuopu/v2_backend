@@ -234,13 +234,8 @@ describe('unread and read', () => {
     expect(back.body.data.lastReadMessageId).toBe(ids[1]);
   });
 
-  it('brings a hidden one-to-one chat and an archived group back on a new message', async () => {
-    const d = (await request(app).post(`${conv}/direct`).set(auth(alice.id)).send({ userId: bob.id })).body.data;
-    await request(app).put(`${conv}/${d.id}/hide`).set(auth(bob.id)).send({ hidden: true });
-    await send(alice, 'ping', cid(), d.id);
-    const list = await request(app).get(conv).set(auth(bob.id));
-    expect(list.body.data.some((c: { id: string }) => c.id === d.id)).toBe(true);
-
+  // The hidden one-to-one chat half of this test went with ADR 0030 (no one-to-one chats, no hiding).
+  it('brings an archived group back on a new message', async () => {
     const g = await prisma.conversation.create({
       data: { type: 'GROUP', name: 'Old', isArchived: true, createdById: alice.id, members: { create: [{ userId: alice.id, role: 'OWNER' }] } },
     });

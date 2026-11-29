@@ -7,13 +7,14 @@ import { visibleWhere } from '../Project/project.service';
 import { issueSelect, present } from './issue.service';
 import type { IssueFilters, ListIssuesInput } from './issue.validation';
 
-const ACTIVE = ['OPEN', 'WIP', 'DISPUTE'] as const;
+export const ACTIVE = ['OPEN', 'WIP', 'DISPUTE'] as const;
 
 /**
  * The issues the actor may see, as a database filter. It uses the same rules as a single issue:
- * linked issues follow their project (`canSeeProject`), unlinked ones follow `canSeeIssue`.
+ * linked issues follow `canSeeProjectIssue` (today the same set as the project filter), unlinked ones
+ * follow `canSeeIssue`. The My Work inbox uses it too.
  */
-const visible = (actor: Actor, tree: OrgTree): Prisma.IssueEntryWhereInput => {
+export const visible = (actor: Actor, tree: OrgTree): Prisma.IssueEntryWhereInput => {
   const noProject = { teamId: null, project: null };
   // People who see every unlinked issue (Super Admin, Viewer, Sales Head) pass with no service line at all.
   const seesAllUnlinked = canSeeIssue(actor, tree, { ...noProject, serviceLineId: null }, '');

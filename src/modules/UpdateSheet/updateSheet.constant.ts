@@ -1,6 +1,3 @@
-export const STATION_UPDATE_REQUIRED_MESSAGE =
-  'Please submit your station update with your name before using the Update Sheet.';
-
 export const MESSAGE_MAX_CHARACTERS = 2500;
 
 // Carried over from the current portal as they are: a message containing any of these is refused.

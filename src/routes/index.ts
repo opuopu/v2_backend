@@ -13,7 +13,9 @@ import { FileRoutes } from '../modules/File/file.route';
 import { InviteRoutes } from '../modules/Invite/invite.route';
 import { NotificationRoutes } from '../modules/Notification/notification.route';
 import { ProjectRoutes } from '../modules/Project/project.route';
+import { PushRoutes } from '../modules/Push/push.route';
 import { ProfileRoutes } from '../modules/Profile/profile.route';
+import { ProfileStationRoutes } from '../modules/ProfileStation/profileStation.route';
 import { IssueRoutes } from '../modules/Issue/issue.route';
 import { MembershipRoutes } from '../modules/Membership/membership.route';
 import { OrgUnitRoutes } from '../modules/OrgUnit/orgUnit.route';
@@ -23,9 +25,8 @@ import { SyncRoutes } from '../modules/Sync/sync.route';
 import { SyncIssueRoutes } from '../modules/SyncIssue/syncIssue.route';
 import { TeamAliasRoutes } from '../modules/TeamAlias/teamAlias.route';
 import { ToolPermissionRoutes } from '../modules/ToolPermission/toolPermission.route';
-import { QueueRoutes } from '../modules/Queue/queue.route';
-import { StationRoutes } from '../modules/Station/station.route';
 import { UpdateSheetRoutes } from '../modules/UpdateSheet/updateSheet.route';
+import { UpdateThreadRoutes } from '../modules/UpdateSheet/updateThread.route';
 import { UserRoutes } from '../modules/User/user.route';
 
 type TModuleRoutes = {
@@ -50,11 +51,11 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/conversations', route: MessageRoutes },
   { path: '/messages', route: MessageActionRoutes },
   { path: '/complaints', route: ComplaintRoutes },
-  { path: '/queues', route: QueueRoutes },
-  { path: '/stations', route: StationRoutes },
   { path: '/update-sheet', route: UpdateSheetRoutes },
+  { path: '/updates', route: UpdateThreadRoutes },
   { path: '/announcements', route: AnnouncementRoutes },
   { path: '/profiles', route: ProfileRoutes },
+  { path: '/profile-stations', route: ProfileStationRoutes },
   { path: '/files', route: FileRoutes },
   { path: '/notifications', route: NotificationRoutes },
   { path: '/data-tools', route: DataToolRoutes },
@@ -65,6 +66,7 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/sync', route: SyncRoutes },
   { path: '/sync-issues', route: SyncIssueRoutes },
   { path: '/team-aliases', route: TeamAliasRoutes },
+  { path: '/push', route: PushRoutes },
 ];
 
 router.get('/health', (_req, res) => {

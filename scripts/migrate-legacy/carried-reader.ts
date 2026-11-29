@@ -14,13 +14,11 @@ export const readCarried = async (url: string): Promise<CarriedLegacyData> => {
   try {
     const db = client.db();
     const all = (name: string): Promise<Document[]> => db.collection(name).find({}).toArray();
-    const [us, ua, is, ia, qs, ql, cs, cm, au] = await Promise.all([
+    const [us, ua, is, ia, cs, cm, au] = await Promise.all([
       all('UpdateSheet'),
       all('UpdateActivity'),
       all('IssueSheet'),
       all('IssueActivity'),
-      all('Queue'),
-      all('QueueLink'),
       all('Complaint'),
       all('ComplaintManager'),
       all('AuditLog'),
@@ -84,27 +82,6 @@ export const readCarried = async (url: string): Promise<CarriedLegacyData> => {
         content: str(r.content),
         meta: r.meta ?? null,
         actorId: id(r.actorId),
-        createdAt: date(r.createdAt),
-      })),
-      queues: qs.map((r) => ({
-        _id: id(r._id),
-        queueKey: String(r.queueKey),
-        profileId: id(r.profileId),
-        clientName: String(r.clientName),
-        orderId: str(r.orderId),
-        message: String(r.message),
-        status: String(r.status),
-        serviceId: optId(r.serviceId),
-        requestedById: id(r.requestedById),
-        assignedToId: optId(r.assignedToId),
-        createdAt: date(r.createdAt),
-        updatedAt: date(r.updatedAt),
-      })),
-      queueLinks: ql.map((r) => ({
-        _id: id(r._id),
-        queueId: id(r.queueId),
-        title: String(r.title),
-        url: String(r.url),
         createdAt: date(r.createdAt),
       })),
       complaints: cs.map((r) => ({

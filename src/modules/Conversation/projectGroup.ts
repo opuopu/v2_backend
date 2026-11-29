@@ -3,9 +3,9 @@ import { prisma } from '../../lib/prisma';
 import { broadcast } from '../../lib/realtime';
 import { MAX_GROUP_MEMBERS } from './conversation.validation';
 
-// A project group is managed by the system. Its members are the sales person, the team's Leader
-// and Co-leader, and the people assigned to the project, in that order of priority, up to the
-// 15-member limit. Hand edits are refused by the rules (they only allow GROUP conversations).
+// A project group always holds the sales person, the delivering team (Leader first) and the people
+// assigned to the project, in that order of priority, up to the 30-member limit. ADR 0032: any member
+// may add anyone else by hand, and the sync only adds: it never removes anyone.
 
 const OPEN_STATUSES = ['NRA', 'WIP', 'REVISION', 'ISSUES'] as const;
 
@@ -80,29 +80,24 @@ export const syncProjectGroup = async (projectId: string): Promise<ProjectGroupR
     select: { userId: true },
   });
   const currentIds = new Set(current.map((m) => m.userId));
-  const wantedIds = new Set(memberIds);
-  const added = memberIds.filter((id) => !currentIds.has(id));
-  const removed = [...currentIds].filter((id) => !wantedIds.has(id));
+  // Only add, in priority order, while there is room; hand-added people count towards the limit too.
+  const room = Math.max(0, MAX_GROUP_MEMBERS - currentIds.size);
+  const added = memberIds.filter((id) => !currentIds.has(id)).slice(0, room);
+  const removed: string[] = [];
 
-  if (added.length > 0 || removed.length > 0) {
+  if (added.length > 0) {
     await prisma.$transaction(async (tx) => {
       for (const userId of added) {
         await tx.conversationMember.upsert({
           where: { conversationId_userId: { conversationId, userId } },
+          // addedById stays empty: the system added them, so nobody removes them by hand (ADR 0032).
           create: { conversationId, userId },
-          update: { leftAt: null, role: 'MEMBER', joinedAt: new Date(), unreadCount: 0 },
-        });
-      }
-      if (removed.length > 0) {
-        await tx.conversationMember.updateMany({
-          where: { conversationId, userId: { in: removed }, leftAt: null },
-          data: { leftAt: new Date() },
+          update: { leftAt: null, role: 'MEMBER', addedById: null, joinedAt: new Date(), unreadCount: 0 },
         });
       }
     });
-    if (added.length > 0) await broadcast(added, { type: 'conversation', action: 'created', conversationId });
-    if (removed.length > 0) await broadcast(removed, { type: 'conversation', action: 'removed', conversationId });
-    const stay = memberIds.filter((id) => currentIds.has(id));
+    await broadcast(added, { type: 'conversation', action: 'created', conversationId });
+    const stay = [...currentIds];
     if (stay.length > 0) await broadcast(stay, { type: 'conversation', action: 'members', conversationId });
   }
   return { conversationId, added, removed };

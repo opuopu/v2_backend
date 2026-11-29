@@ -25,6 +25,7 @@ const { db, fake } = vi.hoisted(() => {
         const p = db.projects.find((x) => x.id === i.projectId);
         return !!p && matches(p, cond);
       }
+      if (key === 'profile') return !!i.profile && matches(i.profile, cond);
       if (cond === null) return i[key] === null;
       if (cond && typeof cond === 'object' && 'not' in cond) return i[key] !== cond.not;
       if (cond && typeof cond === 'object' && 'in' in cond) return cond.in.includes(i[key]);
@@ -53,6 +54,8 @@ const { db, fake } = vi.hoisted(() => {
         { id: '34000000-0000-4000-8000-000000000004', type: 'SERVICE_LINE', departmentKind: null, parentId: '34000000-0000-4000-8000-000000000002', isActive: true },
         { id: '34000000-0000-4000-8000-000000000005', type: 'TEAM', departmentKind: null, parentId: '34000000-0000-4000-8000-000000000003', isActive: true },
         { id: '34000000-0000-4000-8000-000000000006', type: 'TEAM', departmentKind: null, parentId: '34000000-0000-4000-8000-000000000004', isActive: true },
+        { id: '34000000-0000-4000-8000-000000000007', type: 'TEAM', departmentKind: null, parentId: '34000000-0000-4000-8000-000000000001', isActive: true },
+        { id: '34000000-0000-4000-8000-000000000008', type: 'TEAM', departmentKind: null, parentId: '34000000-0000-4000-8000-000000000001', isActive: true },
       ],
     },
     issueEntry: {
@@ -104,11 +107,12 @@ const DEV_A1 = u(6);
 const DEV_B1 = u(7);
 
 const O = (n: string) => `34000000-0000-4000-8000-0000000000${n}`;
-const SALES_DEPT = O('01');
 const SL_A = O('03');
 const SL_B = O('04');
 const TEAM_A1 = O('05');
 const TEAM_B1 = O('06');
+const SALES_TEAM_1 = O('07');
+const SALES_TEAM_2 = O('08');
 const PA = '35000000-0000-4000-8000-000000000001'; // project of team A1
 const PB = '35000000-0000-4000-8000-000000000002'; // project of team B1
 
@@ -139,8 +143,9 @@ beforeEach(() => {
   invalidateOrgTree();
   db.views = [];
   db.projects = [
-    { id: PA, teamId: TEAM_A1 },
-    { id: PB, teamId: TEAM_B1 },
+    // ADR 0025: PA is on a sales team 1 profile, PB on a sales team 2 profile.
+    { id: PA, teamId: TEAM_A1, profile: { salesTeamId: SALES_TEAM_1 } },
+    { id: PB, teamId: TEAM_B1, profile: { salesTeamId: SALES_TEAM_2 } },
   ];
   db.issues = [
     issue('I1', { projectId: PA, teamId: TEAM_A1, valueCents: 10000n, riskLevel: 'HIGH' }),
@@ -151,7 +156,7 @@ beforeEach(() => {
   ];
   db.users = [person(ADMIN, 'SUPER_ADMIN'), person(VIEWER, 'VIEWER'), person(SALES_PERSON), person(MGR_A), person(MGR_B), person(DEV_A1), person(DEV_B1)];
   db.members = {
-    [SALES_PERSON]: [{ unitId: SALES_DEPT, position: 'MEMBER' }],
+    [SALES_PERSON]: [{ unitId: SALES_TEAM_1, position: 'MEMBER' }],
     [MGR_A]: [{ unitId: SL_A, position: 'HEAD' }],
     [MGR_B]: [{ unitId: SL_B, position: 'HEAD' }],
     [DEV_A1]: [{ unitId: TEAM_A1, position: 'MEMBER' }],
@@ -163,9 +168,10 @@ describe('issue list visibility (ISS-08)', () => {
   it.each([
     ['Super Admin', ADMIN, ['I1', 'I2', 'I3', 'I4', 'I5']],
     ['Viewer', VIEWER, ['I1', 'I2', 'I3', 'I4', 'I5']],
-    ['sales person who raised I4', SALES_PERSON, ['I1', 'I2', 'I3', 'I4', 'I5']],
-    ['Manager of service line A (also sees the unlinked issue of A)', MGR_A, ['I1', 'I2', 'I3', 'I4', 'I5']],
-    ['Manager of service line B (not the unlinked issue of A)', MGR_B, ['I1', 'I2', 'I3', 'I5']],
+    // ADR 0025: Sales sees its own team's profile issues and the ones it raised; a Head position opens nothing else.
+    ['sales person of team 1 who raised I4', SALES_PERSON, ['I1', 'I2', 'I4']],
+    ['Manager of service line A (also sees the unlinked issue of A)', MGR_A, ['I1', 'I2', 'I4']],
+    ['Manager of service line B (not the unlinked issue of A)', MGR_B, ['I3', 'I5']],
     ['developer of team A1', DEV_A1, ['I1', 'I2']],
     ['developer of team B1', DEV_B1, ['I3', 'I5']],
   ])('%s sees %j', async (_n, who, expected) => {

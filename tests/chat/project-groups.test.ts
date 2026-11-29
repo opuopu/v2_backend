@@ -155,17 +155,18 @@ describe('members follow assignments', () => {
     expect((await request(app).get(`/api/v1/conversations/${g.id}`).set(auth(a1.id))).status).toBe(200);
   });
 
-  it('follows a change of team Leader and drops people who were blocked', async () => {
+  it('adds the new team when the order moves, and removes nobody (ADR 0032)', async () => {
     const p = await makeProject('moved');
     const first = await syncProjectGroup(p.id);
     expect(await members(first!.conversationId)).toEqual([sales.id, head.id, deputy.id, a1.id, a2.id].sort());
     await prisma.project.update({ where: { id: p.id }, data: { teamId: team2Id } });
-    await syncProjectGroup(p.id);
-    expect(await members(first!.conversationId)).toEqual([sales.id, head2.id].sort());
+    const moved = await syncProjectGroup(p.id);
+    expect(moved).toMatchObject({ added: [head2.id], removed: [] });
+    expect(await members(first!.conversationId)).toEqual([sales.id, head.id, deputy.id, a1.id, a2.id, head2.id].sort());
 
+    // A blocked person cannot log in or read anything; the sync does not need to take them out.
     await prisma.user.update({ where: { id: head2.id }, data: { accountStatus: 'BLOCKED' } });
-    await syncProjectGroup(p.id);
-    expect(await members(first!.conversationId)).toEqual([sales.id]);
+    expect(await syncProjectGroup(p.id)).toMatchObject({ added: [], removed: [] });
     await prisma.user.update({ where: { id: head2.id }, data: { accountStatus: 'ACTIVE' } });
   });
 
@@ -181,18 +182,46 @@ describe('members follow assignments', () => {
   });
 });
 
-describe('hand edits are refused', () => {
-  it('refuses add, remove, rename, leave and archive by anyone in the group', async () => {
-    const g = await groupOf(projectId);
-    for (const who of [sales, head, deputy]) {
-      const base = `/api/v1/conversations/${g.id}`;
-      expect((await request(app).post(`${base}/members`).set(auth(who.id)).send({ userIds: [outsider.id] })).status).toBe(403);
-      expect((await request(app).delete(`${base}/members/${deputy.id}`).set(auth(who.id))).status).toBe(403);
-      expect((await request(app).patch(base).set(auth(who.id)).send({ name: 'Mine' })).status).toBe(403);
-      expect((await request(app).post(`${base}/leave`).set(auth(who.id))).status).toBe(403);
-      expect((await request(app).put(`${base}/hide`).set(auth(who.id)).send({ hidden: true })).status).toBe(400);
-    }
-    expect(await members(g.id)).toEqual(expect.arrayContaining([sales.id, head.id, deputy.id]));
+describe('hand edits (ADR 0032)', () => {
+  it('any member adds anyone; the sync keeps them; only hand-added people can be removed or leave', async () => {
+    // The small second team, so the group has room: its members are the sales person and head2.
+    const p = await makeProject('hand');
+    await prisma.project.update({ where: { id: p.id }, data: { teamId: team2Id } });
+    const g = (await syncProjectGroup(p.id))!;
+    expect(await members(g.conversationId)).toEqual([sales.id, head2.id].sort());
+    const base = `/api/v1/conversations/${g.conversationId}`;
+
+    // A plain member (not an Owner or Admin) adds someone from outside the order.
+    expect((await request(app).post(`${base}/members`).set(auth(head2.id)).send({ userIds: [outsider.id] })).status).toBe(200);
+    expect((await request(app).get(base).set(auth(outsider.id))).status).toBe(200);
+    expect((await request(app).post(`${base}/members`).set(auth(head2.id)).send({ userIds: [outsider.id] })).status).toBe(409);
+    // A later sync (an issue, a status change, the KAM sync) keeps them.
+    expect(await syncProjectGroup(p.id)).toMatchObject({ added: [], removed: [] });
+    expect(await members(g.conversationId)).toContain(outsider.id);
+
+    // The member view says who was added by hand.
+    const view = (await request(app).get(base).set(auth(sales.id))).body.data.members as { userId: string; addedByHand: boolean }[];
+    expect(view.find((m) => m.userId === outsider.id)?.addedByHand).toBe(true);
+    expect(view.find((m) => m.userId === head2.id)?.addedByHand).toBe(false);
+
+    // System-added people cannot be removed by hand, nor leave.
+    expect((await request(app).delete(`${base}/members/${head2.id}`).set(auth(sales.id))).status).toBe(403);
+    expect((await request(app).post(`${base}/leave`).set(auth(head2.id))).status).toBe(403);
+    // Renaming stays with normal groups; hiding went with one-to-one chats.
+    expect((await request(app).patch(base).set(auth(head2.id)).send({ name: 'Mine' })).status).toBe(403);
+    expect((await request(app).put(`${base}/hide`).set(auth(head2.id)).send({ hidden: true })).status).toBe(404);
+
+    // Any member removes someone added by hand.
+    expect((await request(app).delete(`${base}/members/${outsider.id}`).set(auth(sales.id))).status).toBe(200);
+    expect((await request(app).get(base).set(auth(outsider.id))).status).toBe(404);
+
+    // Someone added by hand may leave.
+    expect((await request(app).post(`${base}/members`).set(auth(sales.id)).send({ userIds: [outsider.id] })).status).toBe(200);
+    expect((await request(app).post(`${base}/leave`).set(auth(outsider.id))).status).toBe(200);
+    expect(await members(g.conversationId)).not.toContain(outsider.id);
+
+    // Someone who is not a member adds nobody.
+    expect((await request(app).post(`${base}/members`).set(auth(a1.id)).send({ userIds: [outsider.id] })).status).toBe(404);
   });
 });
 

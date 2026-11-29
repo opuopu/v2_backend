@@ -6,7 +6,9 @@ import { ChatController } from './chat.controller';
 const router = Router();
 
 router.get('/token', requireActor(), ChatController.token);
+router.post('/seen', requireActor(), ChatController.seen);
 router.get('/unread', requireActor(), MessageController.unread);
 router.get('/search', requireActor(), MessageController.search);
+router.get('/starred', requireActor(), MessageController.starred);
 
 export const ChatRoutes = router;

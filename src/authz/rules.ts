@@ -85,6 +85,42 @@ export const manages = (actor: Actor, tree: OrgTree, unitId: string | null): boo
   return actor.memberships.some((m) => m.position !== 'MEMBER' && above.has(m.unitId));
 };
 
+// ───────────────────────── Team page scope ─────────────────────────
+
+export type TeamScope = { all: boolean; unitIds: Set<string> };
+
+/**
+ * Which units the Team page shows (client decision 2026-11-28). Super Admin and Viewer see all.
+ * A Head (or legacy Deputy) of a department or sub-department sees it and every active unit below it;
+ * a Team Leader sees only their own team; a plain member sees nothing. Only active units count.
+ */
+export const teamScope = (actor: Actor, tree: OrgTree): TeamScope => {
+  const unitIds = new Set<string>();
+  if (!isLive(actor)) return { all: false, unitIds };
+  if (actor.systemRole === 'SUPER_ADMIN' || actor.systemRole === 'VIEWER') return { all: true, unitIds };
+  const leads = actor.memberships.filter((m) => m.position !== 'MEMBER' && tree.get(m.unitId)?.isActive);
+  for (const m of leads) {
+    const unit = tree.get(m.unitId)!;
+    if (unit.type === 'TEAM') {
+      unitIds.add(unit.id);
+      continue;
+    }
+    for (const n of tree.values()) {
+      // A unit counts only when it and every unit between it and the led unit are active.
+      if (!n.isActive) continue;
+      const chain = ancestorsOf(tree, n.id);
+      const idx = chain.findIndex((u) => u.id === unit.id);
+      if (idx >= 0 && chain.slice(0, idx + 1).every((u) => u.isActive)) unitIds.add(n.id);
+    }
+  }
+  return { all: false, unitIds };
+};
+
+export const canSeeTeamPage = (actor: Actor, tree: OrgTree): boolean => {
+  const s = teamScope(actor, tree);
+  return s.all || s.unitIds.size > 0;
+};
+
 // ───────────────────────── Departments, service lines, teams ─────────────────────────
 
 export const canCreateDepartmentOrServiceLine = (actor: Actor): boolean => isSuperAdmin(actor);
@@ -299,7 +335,7 @@ export const canEditDesignations = (actor: Actor): boolean => isSuperAdmin(actor
 /** Where an Update Sheet entry belongs: who wrote it and which team and service line. */
 export type UpdateEntryRef = { createdById: string; teamId: string | null; serviceLineId: string | null };
 
-/** In a Sales department. Sales people must submit a station update before using the sheet. */
+/** In a Sales department. */
 export const isSalesMember = (actor: Actor, tree: OrgTree): boolean =>
   actor.memberships.some((m) => departmentKindOf(tree, m.unitId) === 'SALES');
 
@@ -341,44 +377,54 @@ export const canMarkSent = (actor: Actor): boolean => hasTool(actor, 'UPDATE_SHE
 export const canAddSalesNote = (actor: Actor, tree: OrgTree): boolean =>
   isWriter(actor) && (isSuperAdmin(actor) || isSalesMember(actor, tree));
 
-// ───────────────────────── Station Update ─────────────────────────
+// ───────────────────────── Two-way updates (ADR 0026) ─────────────────────────
 
-/** Client decision (2026-11-26): Super Admin, any Sales member, or a head or deputy of a Sales department edits any station and assignment. */
-export const canManageStations = (actor: Actor, tree: OrgTree): boolean =>
-  isSuperAdmin(actor) ||
-  (isWriter(actor) && isSalesMember(actor, tree)) ||
-  [...tree.values()].some((n) => n.type === 'DEPARTMENT' && n.departmentKind === 'SALES' && manages(actor, tree, n.id));
+export type UpdateSideName = 'SALES' | 'OPERATION';
 
-/** Sales people join, leave and edit their own assignment. */
-export const canJoinStation = (actor: Actor, tree: OrgTree): boolean => isWriter(actor) && isSalesMember(actor, tree);
+/** The side a person acts for. Someone in both departments, or in neither (Super Admin), has no fixed side. */
+export const sideOf = (actor: Actor, tree: OrgTree): UpdateSideName | null => {
+  const sales = isSalesMember(actor, tree);
+  const ops = isOperationMember(actor, tree);
+  if (sales && !ops) return 'SALES';
+  if (ops && !sales) return 'OPERATION';
+  return null;
+};
 
-export const canCreateStation = (actor: Actor, tree: OrgTree): boolean =>
-  canManageStations(actor, tree) || canJoinStation(actor, tree);
+export type UpdateScope = { all: boolean; salesTeamIds: string[]; opsTeamIds: string[]; opsLineIds: string[] };
 
-// ───────────────────────── Queue ─────────────────────────
+/**
+ * Who sees an update (ADR 0026): the sales team that owns the profile (ADR 0025), and the Operation team the
+ * update is for with its Leader, Manager and Head (ADR 0024). Super Admin, Viewer and the Sales Head see all.
+ * Operation members of a team see that team's updates; a Head or Deputy of an Operation line or department sees
+ * every team and line below. Lines count only for updates with no team.
+ */
+export const updateScope = (actor: Actor, tree: OrgTree): UpdateScope => {
+  const sales = salesTeamScope(actor, tree);
+  if (sales.all) return { all: true, salesTeamIds: [], opsTeamIds: [], opsLineIds: [] };
+  const teams = new Set<string>();
+  const lines = new Set<string>();
+  if (isLive(actor)) {
+    for (const m of actor.memberships) {
+      const u = tree.get(m.unitId);
+      if (!u || departmentKindOf(tree, u.id) !== 'OPERATION') continue;
+      if (u.type === 'TEAM') teams.add(u.id);
+      if (u.type === 'SERVICE_LINE') lines.add(u.id);
+      if (m.position === 'MEMBER' || u.type === 'TEAM') continue;
+      for (const n of tree.values()) {
+        if (n.id === u.id || !isAtOrBelow(tree, n.id, u.id)) continue;
+        if (n.type === 'TEAM') teams.add(n.id);
+        if (n.type === 'SERVICE_LINE') lines.add(n.id);
+      }
+    }
+  }
+  return { all: false, salesTeamIds: sales.teamIds, opsTeamIds: [...teams], opsLineIds: [...lines] };
+};
+
+// ───────────────────────── Operation side ─────────────────────────
 
 /** In an Operation department. */
 export const isOperationMember = (actor: Actor, tree: OrgTree): boolean =>
   actor.memberships.some((m) => departmentKindOf(tree, m.unitId) === 'OPERATION');
-
-/** Sales, Operation, Super Admin and Viewer (read only) can open the Queue page. */
-export const canOpenQueue = (actor: Actor, tree: OrgTree): boolean =>
-  isLive(actor) &&
-  (actor.systemRole !== 'USER' || isSalesMember(actor, tree) || isOperationMember(actor, tree));
-
-/** Anyone who can open the Queue and write may request links. */
-export const canRequestQueue = (actor: Actor, tree: OrgTree): boolean => isWriter(actor) && canOpenQueue(actor, tree);
-
-/** Sales people (and a Super Admin) give the links. */
-export const canGiveQueueLinks = (actor: Actor, tree: OrgTree): boolean =>
-  isWriter(actor) && (isSuperAdmin(actor) || isSalesMember(actor, tree));
-
-/** Everyone who can use the portal sees every request (client decision). */
-export const seesAllQueues = (actor: Actor, _tree: OrgTree): boolean => isLive(actor);
-
-/** Only the person who asked can edit or delete a request, and only while it is still REQUESTED. */
-export const canChangeQueue = (actor: Actor, queue: { requestedById: string }): boolean =>
-  isWriter(actor) && actor.id === queue.requestedById;
 
 /** Super Admin, or a Head or Deputy of a Sales department (client decision). */
 export const canEditProfiles = (actor: Actor, tree: OrgTree): boolean =>
@@ -429,11 +475,100 @@ export const canAssign = (
   return true;
 };
 
+// ───────────────────────── Sales team scope (ADR 0025) ─────────────────────────
+
+export type SalesScope = { all: boolean; teamIds: string[] };
+
+/**
+ * Which sales teams' profiles the person sees through Sales. Super Admin, Viewer and the Sales Head see every
+ * profile, including ones with no team. A Sales sub-department Manager sees the teams below their unit. Every
+ * member of a sales team (Lead, station leaders and members alike) sees that team's profiles. Nobody else any.
+ */
+export const salesTeamScope = (actor: Actor, tree: OrgTree): SalesScope => {
+  if (!isLive(actor)) return { all: false, teamIds: [] };
+  if (actor.systemRole === 'SUPER_ADMIN' || actor.systemRole === 'VIEWER' || isHeadOfDepartment(actor, tree, 'SALES')) {
+    return { all: true, teamIds: [] };
+  }
+  const ids = new Set<string>();
+  for (const m of actor.memberships) {
+    const u = tree.get(m.unitId);
+    if (!u || departmentKindOf(tree, u.id) !== 'SALES') continue;
+    if (u.type === 'TEAM') ids.add(u.id);
+    else if (u.type === 'SERVICE_LINE' && m.position === 'HEAD') {
+      for (const n of tree.values()) if (n.type === 'TEAM' && isAtOrBelow(tree, n.id, u.id)) ids.add(n.id);
+    }
+  }
+  return { all: false, teamIds: [...ids] };
+};
+
+/**
+ * For the Sales tools (Update Sheet): null means no profile limit; otherwise only profiles of these
+ * sales teams. Operation people and everyone outside Sales keep what they saw before.
+ */
+export const salesProfileLimit = (actor: Actor, tree: OrgTree): string[] | null => {
+  if (!isSalesMember(actor, tree) || isOperationMember(actor, tree)) return null;
+  const s = salesTeamScope(actor, tree);
+  return s.all ? null : s.teamIds;
+};
+
+/** An active team inside a Sales department. */
+export const isSalesTeam = (tree: OrgTree, teamId: string): boolean => {
+  const u = tree.get(teamId);
+  return !!u && u.type === 'TEAM' && u.isActive && departmentKindOf(tree, teamId) === 'SALES';
+};
+
+/** Super Admin, the Sales Head, or the Lead (Head) of this exact team. No active check on the team. */
+const runsSalesTeam = (actor: Actor, tree: OrgTree, teamId: string): boolean =>
+  isWriter(actor) &&
+  (actor.systemRole === 'SUPER_ADMIN' ||
+    isHeadOfDepartment(actor, tree, 'SALES') ||
+    actor.memberships.some((m) => m.unitId === teamId && m.position === 'HEAD'));
+
+/** The team's stations and the Station page (read): everyone whose sales scope covers the team. */
+export const canSeeSalesTeam = (actor: Actor, tree: OrgTree, teamId: string): boolean => {
+  if (!isSalesTeam(tree, teamId)) return false;
+  const s = salesTeamScope(actor, tree);
+  return s.all || s.teamIds.includes(teamId);
+};
+
+/**
+ * ADR 0025, T-133: the team's Lead, the Sales Head or a Super Admin create and change the team's stations.
+ * A station leader or member gets nothing from that label.
+ */
+export const canManageSalesTeamProfiles = (actor: Actor, tree: OrgTree, teamId: string): boolean =>
+  isSalesTeam(tree, teamId) && runsSalesTeam(actor, tree, teamId);
+
+/**
+ * Profiles with no sales team: Super Admin, Viewer and the Sales Head (ADR 0025), and any sales team Lead,
+ * who needs the list to claim one (T-133).
+ */
+export const canSeeUnassignedProfiles = (actor: Actor, tree: OrgTree): boolean =>
+  isLive(actor) &&
+  (actor.systemRole !== 'USER' ||
+    isHeadOfDepartment(actor, tree, 'SALES') ||
+    actor.memberships.some((m) => m.position === 'HEAD' && isSalesTeam(tree, m.unitId)));
+
+/**
+ * Put a profile in a sales team (and maybe a station). A profile with a team moves only by the Lead of the
+ * team that holds it, the Sales Head or a Super Admin. An unassigned profile is claimed by the receiving
+ * team's Lead (or the same two above).
+ */
+export const canPlaceProfile = (actor: Actor, tree: OrgTree, fromTeamId: string | null, toTeamId: string): boolean => {
+  if (!isSalesTeam(tree, toTeamId)) return false;
+  return fromTeamId === null
+    ? canManageSalesTeamProfiles(actor, tree, toTeamId)
+    : runsSalesTeam(actor, tree, fromTeamId);
+};
+
+/**
+ * ADR 0025: Sales sees a project only through its profile's sales team. Operation sees it by the delivering
+ * team, its Manager and Head (ADR 0024). Holding a Head position elsewhere no longer opens every project.
+ */
 export const canSeeProject = (actor: Actor, tree: OrgTree, project: ProjectRef): boolean => {
   if (!isLive(actor)) return false;
-  if (actor.systemRole === 'SUPER_ADMIN' || actor.systemRole === 'VIEWER') return true;
-  if (actor.memberships.some((m) => m.position === 'HEAD')) return true;
-  if (actor.memberships.some((m) => departmentKindOf(tree, m.unitId) === 'SALES')) return true;
+  const sales = salesTeamScope(actor, tree);
+  if (sales.all) return true;
+  if (project.salesTeamId && sales.teamIds.includes(project.salesTeamId)) return true;
   const teamId = project.teamId;
   if (!teamId) return false;
   // U-21: undecided, denied until decided (Co-leader seeing other teams' projects).
@@ -454,48 +589,51 @@ export const canCreateIssue = (actor: Actor, tree: OrgTree, project: ProjectRef 
   canRaiseIssue(actor, tree, project) && hasTool(actor, 'ISSUE_CREATE');
 
 /**
- * Rule `canSeeIssue`: whoever can see the project can see its issues. An issue with no project is seen
+ * Rule `canSeeProjectIssue` (ADR 0024, ADR 0025): the issues of a project are seen by the project's team
+ * (members and Leader), the Manager or Head above that team, the people of the sales team that holds the
+ * project's profile, a Sales sub-department Manager above it, the Sales Head, Super Admin and Viewers.
+ * Holding a Head position in another department gives nothing. Today this is the same set as
+ * `canSeeProject`; it is its own rule so issue visibility can move without touching chat and projects.
+ */
+export const canSeeProjectIssue = (actor: Actor, tree: OrgTree, project: ProjectRef): boolean =>
+  canSeeProject(actor, tree, project);
+
+/**
+ * Rule `canSeeIssue`: a project's issue follows `canSeeProjectIssue`. An issue with no project is seen
  * by Super Admin, Viewers, the person who raised it, the Sales Head and the service line's Manager.
  */
 export const canSeeIssue = (actor: Actor, tree: OrgTree, issue: IssueRef, createdById: string): boolean => {
   if (!isLive(actor)) return false;
-  if (issue.project) return canSeeProject(actor, tree, issue.project);
+  if (issue.project) return canSeeProjectIssue(actor, tree, issue.project);
   if (actor.systemRole === 'SUPER_ADMIN' || actor.systemRole === 'VIEWER') return true;
   if (createdById === actor.id || isHeadOfDepartment(actor, tree, 'SALES')) return true;
   return manages(actor, tree, issue.serviceLineId);
 };
 
-/** Rule `canResolveIssue`. */
-export const canResolveIssue = (actor: Actor, tree: OrgTree, issue: IssueRef): boolean => {
-  if (!isWriter(actor)) return false;
-  if (actor.systemRole === 'SUPER_ADMIN') return true;
-  if (isHeadOfDepartment(actor, tree, 'SALES')) return true;
-  // U-23: undecided, denied until decided (issue with no team: nobody else qualifies).
-  if (manages(actor, tree, issue.teamId)) return true;
-  // ADR 0019: every member of the issue's team may resolve it (the tool grant is still checked by the route).
-  if (issue.teamId && actor.memberships.some((m) => m.unitId === issue.teamId)) return true;
-  const p = issue.project;
-  // U-22: undecided, denied until decided (sales Team Lead on their members' projects).
-  return !!p && (p.salesPersonId === actor.id || p.assigneeIds.includes(actor.id));
-};
+/**
+ * Rule `canResolveIssue` (ADR 0024): anyone who can see the issue and is a writer (not a Viewer).
+ * Every action is logged with the person; that log is the control. `createdById` matters only for an
+ * issue with no project, which its raiser may see.
+ */
+export const canResolveIssue = (actor: Actor, tree: OrgTree, issue: IssueRef, createdById = ''): boolean =>
+  isWriter(actor) && canSeeIssue(actor, tree, issue, createdById);
 
-/** What a route checks: a note, the rule and the tool grant. */
+/** What a route checks: a note and the rule. No tool grant (ADR 0024 ends U-16 for status changes). */
 export const canChangeIssueStatus = (
   actor: Actor,
   tree: OrgTree,
   issue: IssueRef,
   note: string | null | undefined,
-): boolean =>
-  !!note &&
-  note.trim().length > 0 &&
-  canResolveIssue(actor, tree, issue) &&
-  // U-16: undecided, denied until decided (changing status without ISSUE_UPDATE).
-  hasTool(actor, 'ISSUE_UPDATE');
+  createdById = '',
+): boolean => !!note && note.trim().length > 0 && canResolveIssue(actor, tree, issue, createdById);
 
 // ───────────────────────── Chat ─────────────────────────
 
+/** Chat holds groups and project groups only (ADR 0030): an old one-to-one chat gives nobody a role. */
+export const isOpenChat = (c: Pick<ConversationRef, 'type'>): boolean => c.type !== 'DIRECT';
+
 export const chatRoleOf = (actor: Actor, c: ConversationRef): ChatRole | null =>
-  c.members.find((m) => m.userId === actor.id)?.role ?? null;
+  isOpenChat(c) ? (c.members.find((m) => m.userId === actor.id)?.role ?? null) : null;
 
 const isChatManager = (actor: Actor, c: ConversationRef): boolean => {
   const role = chatRoleOf(actor, c);
@@ -513,27 +651,34 @@ export const canReadConversation = (actor: Actor, c: ConversationRef): boolean =
 export const canSendMessage = (actor: Actor, c: ConversationRef): boolean =>
   isWriter(actor) && chatRoleOf(actor, c) !== null;
 
+/** ADR 0032 (decides U-29): in a project group any member adds; in a normal group the Owner and Admins. */
 export const canAddConversationMember = (
   actor: Actor,
   c: ConversationRef,
   target: Person,
 ): boolean =>
   isWriter(actor) &&
-  // U-29: undecided, denied until decided (manual changes to project groups).
-  c.type === 'GROUP' &&
-  isChatManager(actor, c) &&
+  (c.type === 'PROJECT' ? chatRoleOf(actor, c) !== null : c.type === 'GROUP' && isChatManager(actor, c)) &&
   isLive(target) &&
   !c.members.some((m) => m.userId === target.id);
+
+/** ADR 0032: a project group member added by hand; the sales person, team and assignees are added by the system. */
+const addedByHand = (c: ConversationRef, userId: string): boolean =>
+  !!c.members.find((m) => m.userId === userId)?.addedById;
 
 export const canRemoveConversationMember = (
   actor: Actor,
   c: ConversationRef,
   targetUserId: string,
 ): boolean => {
-  if (!isWriter(actor) || c.type !== 'GROUP' || !isChatManager(actor, c)) return false;
-  if (targetUserId === actor.id) return false;
-  // U-26 (removing the Owner) and U-27 (removing an Admin): undecided, denied until decided.
-  return c.members.find((m) => m.userId === targetUserId)?.role === 'MEMBER';
+  if (!isWriter(actor) || targetUserId === actor.id) return false;
+  // ADR 0032: in a project group any member removes someone added by hand, never a system-added member.
+  if (c.type === 'PROJECT') return chatRoleOf(actor, c) !== null && addedByHand(c, targetUserId);
+  if (c.type !== 'GROUP' || !isChatManager(actor, c)) return false;
+  // WhatsApp way (U-26, U-27, decided 2026-11-28): the Owner and Admins remove Members and other
+  // Admins; nobody removes the Owner. Leaving yourself is "Exit group".
+  const role = c.members.find((m) => m.userId === targetUserId)?.role;
+  return role === 'MEMBER' || role === 'ADMIN';
 };
 
 export const canRenameConversation = (actor: Actor, c: ConversationRef): boolean =>
@@ -549,11 +694,18 @@ export const canPromoteToAdmin = (
   isChatManager(actor, c) &&
   c.members.find((m) => m.userId === targetUserId)?.role === 'MEMBER';
 
-/** U-27 and U-28: undecided, denied until decided (demoting an Admin). */
-export const canDemoteAdmin = (): boolean => false;
+/** The Owner and any Admin dismiss another Admin (U-27, U-28, decided 2026-11-28). Never the Owner, never oneself. */
+export const canDemoteAdmin = (actor: Actor, c: ConversationRef, targetUserId: string): boolean =>
+  isWriter(actor) &&
+  c.type === 'GROUP' &&
+  isChatManager(actor, c) &&
+  targetUserId !== actor.id &&
+  c.members.find((m) => m.userId === targetUserId)?.role === 'ADMIN';
 
 export const canLeaveConversation = (actor: Actor, c: ConversationRef): boolean => {
   const role = chatRoleOf(actor, c);
+  // ADR 0032: someone added to a project group by hand may leave it; the system-added members stay.
+  if (isWriter(actor) && c.type === 'PROJECT' && role !== null) return addedByHand(c, actor.id);
   if (!isWriter(actor) || c.type !== 'GROUP' || role === null) return false;
   // The Owner hands the group over first. Only a lone Owner may leave (the group is then deleted).
   return role !== 'OWNER' || c.members.length === 1;
@@ -576,9 +728,8 @@ export const canDeleteMessage = (actor: Actor, c: ConversationRef, msg: MessageR
 export const canReactToMessage = (actor: Actor, c: ConversationRef): boolean =>
   isWriter(actor) && chatRoleOf(actor, c) !== null;
 
-/** Owner and Admins pin and unpin. One-to-one chats have no roles, so nothing is pinned there. */
-export const canPinMessage = (actor: Actor, c: ConversationRef): boolean =>
-  isWriter(actor) && c.type !== 'DIRECT' && isChatManager(actor, c);
+/** Owner and Admins pin and unpin. */
+export const canPinMessage = (actor: Actor, c: ConversationRef): boolean => isWriter(actor) && isChatManager(actor, c);
 
 // ───────────────────────── Audit log and carried-over modules ─────────────────────────
 

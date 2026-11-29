@@ -1,4 +1,4 @@
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import config from '../config';
 
@@ -37,6 +37,18 @@ export const headObject = async (key: string): Promise<{ size: number; contentTy
   }
 };
 
-export const deleteObject = async (key: string): Promise<void> => {
+/** Copies an object inside the bucket. The type and the rest of its metadata are kept. */
+export const copyObject = async (sourceKey: string, destKey: string): Promise<void> => {
+  await client.send(
+    new CopyObjectCommand({ Bucket: config.s3_bucket, Key: destKey, CopySource: `${config.s3_bucket}/${encodeURIComponent(sourceKey).replace(/%2F/g, '/')}` }),
+  );
+};
+
+/** Stores bytes the server itself produced (link preview images, T-146). */
+export const putObject = async (key: string, bytes: Buffer, contentType: string): Promise<void> => {
+  await client.send(new PutObjectCommand({ Bucket: config.s3_bucket, Key: key, Body: bytes, ContentType: contentType, ContentLength: bytes.length }));
+};
+
+export const deleteObject =async (key: string): Promise<void> => {
   await client.send(new DeleteObjectCommand({ Bucket: config.s3_bucket, Key: key }));
 };

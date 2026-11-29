@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { applyCarriedPlan, type CarriedDb } from '../../scripts/migrate-legacy/carried-apply';
 import { buildCarriedPlan, mapAuditAction, mapAuditEntity, mapIssueStatus } from '../../scripts/migrate-legacy/carried-plan';
-import type { CarriedLegacyData, LegacyActivity, LegacyIssue, LegacyQueue, LegacyUpdateEntry } from '../../scripts/migrate-legacy/carried-types';
+import type { CarriedLegacyData, LegacyActivity, LegacyIssue, LegacyUpdateEntry } from '../../scripts/migrate-legacy/carried-types';
 
 const NOW = new Date('2026-11-26T12:00:00Z');
-const hoursAgo = (h: number) => new Date(NOW.getTime() - h * 3600_000);
 
 const entry = (over: Partial<LegacyUpdateEntry> = {}): LegacyUpdateEntry => ({
   _id: 'e1',
@@ -50,21 +49,6 @@ const issue = (over: Partial<LegacyIssue> = {}): LegacyIssue => ({
   updatedAt: new Date('2026-10-03T00:00:00Z'),
   ...over,
 });
-const queue = (over: Partial<LegacyQueue> = {}): LegacyQueue => ({
-  _id: 'q1',
-  queueKey: 'k1',
-  profileId: 'pr1',
-  clientName: 'Client C',
-  orderId: null,
-  message: 'need link',
-  status: 'REQUESTED',
-  serviceId: 's1',
-  requestedById: 'u1',
-  assignedToId: null,
-  createdAt: hoursAgo(100),
-  updatedAt: hoursAgo(100),
-  ...over,
-});
 const act = (over: Partial<LegacyActivity> = {}): LegacyActivity => ({
   _id: 'a1',
   parentId: 'e1',
@@ -81,16 +65,6 @@ const fixture = (): CarriedLegacyData => ({
   updateActivities: [act(), act({ _id: 'a2', parentId: 'e2', createdAt: new Date('2026-10-06T00:00:00Z') })],
   issues: [issue(), issue({ _id: 'i2', status: 'open', assignedPersons: 'Ann, Bob', inboxPageUrl: 'https://files.edgestore.dev/i.png', specialNotes: 'Bad review' })],
   issueActivities: [act({ _id: 'ia1', parentId: 'i1', type: 'ISSUE_CREATED' })],
-  queues: [
-    queue({ _id: 'q1', queueKey: 'k1', status: 'REQUESTED' }),
-    queue({ _id: 'q2', queueKey: 'k2', status: 'GIVEN', updatedAt: hoursAgo(72) }),
-    queue({ _id: 'q3', queueKey: 'k3', status: 'GIVEN', updatedAt: hoursAgo(5) }),
-  ],
-  queueLinks: [
-    { _id: 'l1', queueId: 'q1', title: 'A', url: 'https://a.test', createdAt: hoursAgo(90) },
-    { _id: 'l2', queueId: 'q2', title: 'B', url: 'https://b.test', createdAt: hoursAgo(90) },
-    { _id: 'l3', queueId: 'q3', title: 'C', url: 'https://c.test', createdAt: hoursAgo(90) },
-  ],
   complaints: [
     {
       _id: 'c1',
@@ -149,12 +123,6 @@ describe('buildCarriedPlan rules', () => {
     expect(i2.summary).toBe('Bad review\nAssigned: Ann, Bob');
   });
 
-  it('skips GIVEN queues older than 48h, keeps REQUESTED and fresh GIVEN, and drops links of skipped queues', () => {
-    expect(plan.queues.map((q) => q.queueKey).sort()).toEqual(['k1', 'k3']);
-    expect(plan.queueLinks.map((l) => l.queueKey).sort()).toEqual(['k1', 'k3']);
-    expect(plan.warnings.join()).toContain('older than 48 hours');
-  });
-
   it('maps audit entities and actions, drops project rows', () => {
     expect(mapAuditEntity('updateSheet')).toBe('UPDATE_SHEET');
     expect(mapAuditEntity('issueSheet')).toBe('ISSUE');
@@ -194,7 +162,7 @@ describe('buildCarriedPlan rules', () => {
 // ── An in-memory database with the few calls the writer uses ──
 const memoryDb = () => {
   type Row = Record<string, any>;
-  const names = ['user', 'orgUnit', 'profile', 'updateSheetEntry', 'updateActivity', 'issueEntry', 'issueActivity', 'queue', 'queueLink', 'complaint', 'complaintManager', 'auditLog'];
+  const names = ['user', 'orgUnit', 'profile', 'updateSheetEntry', 'updateActivity', 'issueEntry', 'issueActivity', 'complaint', 'complaintManager', 'auditLog'];
   const t: Record<string, Row[]> = Object.fromEntries(names.map((n) => [n, []]));
   let n = 0;
   const delegate = (name: string) => ({
@@ -237,8 +205,6 @@ describe('applyCarriedPlan', () => {
     expect(sizes(t)).toEqual(before);
     expect(counts.updateEntries).toEqual({ planned: 2, created: 2, existing: 0, skipped: 0 });
     expect(counts.issues.created).toBe(2);
-    expect(counts.queues.created).toBe(2);
-    expect(counts.queueLinks.created).toBe(2);
   });
 
   it('apply creates the rows with new field names and kept old ids', async () => {
@@ -249,8 +215,6 @@ describe('applyCarriedPlan', () => {
     expect(t.updateActivity).toHaveLength(2);
     expect(t.issueEntry.find((r) => r.legacyId === 'i1')).toMatchObject({ status: 'RESOLVED', projectId: null, profileName: 'app_one' });
     expect(t.issueActivity).toHaveLength(1);
-    expect(t.queue.map((q) => q.queueKey).sort()).toEqual(['k1', 'k3']);
-    expect(t.queueLink).toHaveLength(2);
     expect(t.complaint).toHaveLength(1);
     expect(t.complaintManager).toHaveLength(1);
     expect(t.auditLog).toHaveLength(4);
@@ -282,12 +246,10 @@ describe('applyCarriedPlan', () => {
     const data = fixture();
     data.updateEntries.push(entry({ _id: 'e3', updateById: 'ghost' }));
     data.complaints[0].creatorId = 'ghost';
-    data.queues[0].requestedById = 'ghost';
     const { counts } = await applyCarriedPlan(db, buildCarriedPlan(data, NOW), true);
     expect(counts.updateEntries.skipped).toBe(1);
     expect(counts.updateEntries.created).toBe(2);
     expect(counts.complaints.skipped).toBe(1);
-    expect(counts.queues.skipped).toBe(1);
     expect(t.updateSheetEntry.some((r) => r.legacyId === 'e3')).toBe(false);
   });
 

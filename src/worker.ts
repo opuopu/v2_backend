@@ -5,12 +5,12 @@ import { getJobs } from './jobs/registry';
 import { startJobs, type JobQueue } from './jobs/runner';
 
 // Later tasks import their job modules here so they register before start.
-import './modules/Station/station.job';
-import './modules/Queue/queue.job';
 import './modules/Sync/kam.job';
 import './modules/Project/project.job';
 import './modules/Auth/auth.job';
+import './modules/UpdateSheet/updateMeeting.job';
 import { startChatPublishWorker } from './modules/Message/message.job';
+import { startChatPushWorker } from './modules/Push/push.job';
 
 async function main() {
   const boss = new PgBoss(config.database_url);
@@ -24,6 +24,7 @@ async function main() {
   };
   await startJobs(queue, getJobs(), notifyAlertHook);
   await startChatPublishWorker(boss);
+  await startChatPushWorker(boss);
   console.log(`Worker started with ${getJobs().length} job(s)`);
 
   const stop = async () => {

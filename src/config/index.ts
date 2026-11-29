@@ -33,6 +33,10 @@ const envSchema = z.object({
   GOOGLE_SERVICE_ACCOUNT_JSON: z.string().optional(),
   // Shared secret for the optional Apps Script webhook. Without it the webhook refuses every call.
   SYNC_WEBHOOK_SECRET: z.string().optional(),
+  // Web Push (ADR 0029). All three, or push is off. Subject is a mailto: or https: contact address.
+  VAPID_PUBLIC_KEY: z.string().optional(),
+  VAPID_PRIVATE_KEY: z.string().optional(),
+  VAPID_SUBJECT: z.string().optional(),
 });
 
 export const loadConfig = (env: NodeJS.ProcessEnv) => {
@@ -44,6 +48,17 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     throw new Error(`Invalid environment configuration: ${details}`);
   }
   const e = parsed.data;
+  const vapidPublic = e.VAPID_PUBLIC_KEY?.trim() || null;
+  const vapidPrivate = e.VAPID_PRIVATE_KEY?.trim() || null;
+  const vapidSubject = e.VAPID_SUBJECT?.trim() || null;
+  const vapidSet = [vapidPublic, vapidPrivate, vapidSubject].filter(Boolean).length;
+  // Half a setup is a mistake, not "off": say so at startup. A bad subject would fail every push.
+  if (vapidSet > 0 && vapidSet < 3) {
+    throw new Error('Invalid environment configuration: set all of VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT, or none');
+  }
+  if (vapidSubject && !/^(mailto:|https:\/\/)/.test(vapidSubject)) {
+    throw new Error('Invalid environment configuration: VAPID_SUBJECT must start with mailto: or https://');
+  }
   const resendApiKey = e.RESEND_API_KEY?.trim() || null;
   const mailFrom = e.MAIL_FROM?.trim() || null;
   if (e.NODE_ENV === 'production' && (!resendApiKey || !mailFrom)) {
@@ -75,6 +90,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     centrifugo_api_url: e.CENTRIFUGO_API_URL.replace(/\/+$/, ''),
     google_service_account_json: e.GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || null,
     sync_webhook_secret: e.SYNC_WEBHOOK_SECRET?.trim() || null,
+    vapid: vapidPublic && vapidPrivate && vapidSubject ? { publicKey: vapidPublic, privateKey: vapidPrivate, subject: vapidSubject } : null,
   };
 };
 

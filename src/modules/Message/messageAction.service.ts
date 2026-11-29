@@ -14,7 +14,7 @@ const FORBIDDEN = 'You are not allowed to do this';
 const NOT_FOUND = 'Message not found';
 
 /** The message and the caller's membership. A non-member gets the same 404 as a missing message. */
-const loadFor = async (actor: Actor, id: string): Promise<{ ctx: LoadedConversation; row: MessageRow }> => {
+export const loadFor = async (actor: Actor, id: string): Promise<{ ctx: LoadedConversation; row: MessageRow }> => {
   const row = await fetchRow(BigInt(id));
   if (!row) throw new AppError(404, NOT_FOUND);
   const ctx = await requireMember(actor, row.conversationId).catch(() => {
@@ -81,6 +81,24 @@ export const deleteMessage = async (actor: Actor, id: string) => {
   const message = await viewOf(row.id);
   await publishMessage(row.conversationId, 'deleted', message);
   return message;
+};
+
+/**
+ * "Delete for me": hides messages from the caller's own view only. Every message must be in a chat the
+ * caller belongs to (otherwise 404, as for any message). Repeating it changes nothing. Nobody else is told;
+ * only the caller's own other tabs get an event, so they drop the messages too.
+ */
+export const hideMessages = async (actor: Actor, ids: string[]) => {
+  await limitActions(actor.id);
+  const unique = [...new Set(ids)];
+  const rows = await Promise.all(unique.map((id) => loadFor(actor, id)));
+  await prisma.messageHidden.createMany({ data: rows.map(({ row }) => ({ messageId: row.id, userId: actor.id })), skipDuplicates: true });
+  const byConversation = new Map<string, string[]>();
+  for (const { row } of rows) byConversation.set(row.conversationId, [...(byConversation.get(row.conversationId) ?? []), row.id.toString()]);
+  for (const [conversationId, messageIds] of byConversation) {
+    await publishChat([actor.id], { type: 'hidden', conversationId, messageIds });
+  }
+  return { messageIds: unique };
 };
 
 export const addReaction = async (actor: Actor, id: string, emoji: string) => {
@@ -159,11 +177,35 @@ export const unpinMessage = async (actor: Actor, id: string) => {
   return viewOf(row.id);
 };
 
+const MAX_VERSIONS = 100;
+
+/**
+ * Every version of a message, newest first: the current text, then the earlier ones. Each version carries
+ * the time it was written. Members only, and a deleted message shows no history.
+ */
+export const listEdits = async (actor: Actor, id: string) => {
+  await limitActions(actor.id);
+  const { row } = await loadFor(actor, id);
+  if (row.deletedAt || row.type === 'SYSTEM' || row.body === null) return { versions: [] };
+  // Each saved row holds the text that was replaced, and when it was replaced. Edits older than 90 days are erased.
+  const edits = await prisma.messageEdit.findMany({
+    where: { messageId: row.id },
+    orderBy: { editedAt: 'asc' },
+    take: MAX_VERSIONS,
+    select: { body: true, editedAt: true },
+  });
+  if (edits.length === 0) return { versions: [] };
+  const versions = edits.map((e, i) => ({ body: e.body, at: i === 0 ? row.createdAt : edits[i - 1].editedAt }));
+  versions.push({ body: row.body, at: edits[edits.length - 1].editedAt });
+  return { versions: versions.reverse().map((v, i) => ({ body: v.body, at: v.at, current: i === 0 })) };
+};
+
 /** Pinned messages of a conversation, newest pin first. Members only. */
 export const listPins = async (actor: Actor, conversationId: string) => {
   await requireMember(actor, conversationId);
   const rows = await prisma.message.findMany({
-    where: { conversationId, pin: { isNot: null }, deletedAt: null },
+    // A pinned message the caller hid ("Delete for me") is left out of their pins (ADR 0028).
+    where: { conversationId, pin: { isNot: null }, deletedAt: null, hiddenBy: { none: { userId: actor.id } } },
     orderBy: { pin: { createdAt: 'desc' } },
     select: messageSelect,
   });

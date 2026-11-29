@@ -1,9 +1,16 @@
+import type { Prisma } from '../../../generated/prisma/client';
 import { canReadConversation } from '../../authz/rules';
 import type { Actor, ConversationRef } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 
 export const NOT_FOUND = 'Conversation not found';
+
+/**
+ * Prisma filter for conversations that still exist for their members: groups and project groups.
+ * Old one-to-one chats stay in the database but leave every list, count and event (ADR 0030).
+ */
+export const OPEN_CHAT = { type: { not: 'DIRECT' } } as const;
 
 export type LoadedConversation = {
   conversation: {
@@ -26,7 +33,7 @@ export const loadConversation = async (id: string): Promise<LoadedConversation |
       name: true,
       isArchived: true,
       createdById: true,
-      members: { where: { leftAt: null }, select: { userId: true, role: true } },
+      members: { where: { leftAt: null }, select: { userId: true, role: true, addedById: true } },
     },
   });
   if (!conversation) return null;
@@ -44,11 +51,36 @@ export const requireMember = async (actor: Actor, id: string): Promise<LoadedCon
   return loaded;
 };
 
-/** Current members who can receive events: active, not deleted. Blocked users are never named. */
+/**
+ * Current members who can receive events: active, not deleted. Blocked users are never named.
+ * An old one-to-one chat has nobody to tell (ADR 0030).
+ */
 export const activeMemberIds = async (conversationId: string): Promise<string[]> => {
   const rows = await prisma.conversationMember.findMany({
-    where: { conversationId, leftAt: null, user: { accountStatus: 'ACTIVE', deletedAt: null } },
+    where: { conversationId, leftAt: null, user: { accountStatus: 'ACTIVE', deletedAt: null }, conversation: OPEN_CHAT },
     select: { userId: true },
   });
   return rows.map((r) => r.userId);
+};
+
+/**
+ * Takes people out of a group so that nothing of it is left on their side (ADR 0030, T-151): the
+ * membership keeps `leftAt` (audit, and it stops access), and in the same transaction their stars on
+ * the group's messages, their "deleted for me" rows, their stored notifications that name the group,
+ * and their pin, mute and unread state are cleared. The messages they sent stay for the others.
+ * "Exit group" does not use this. Returns the people who were still members.
+ */
+export const removeFromGroup = async (tx: Prisma.TransactionClient, conversationId: string, userIds: string[]): Promise<number> => {
+  if (userIds.length === 0) return 0;
+  const { count } = await tx.conversationMember.updateMany({
+    where: { conversationId, userId: { in: userIds }, leftAt: null },
+    data: { leftAt: new Date(), pinnedAt: null, mutedUntil: null, hiddenAt: null, unreadCount: 0, lastReadMessageId: null },
+  });
+  const forUsers = { userId: { in: userIds }, message: { conversationId } };
+  await tx.messageStar.deleteMany({ where: forUsers });
+  await tx.messageHidden.deleteMany({ where: forUsers });
+  await tx.notification.deleteMany({
+    where: { recipientId: { in: userIds }, payload: { path: ['conversationId'], equals: conversationId } },
+  });
+  return count;
 };

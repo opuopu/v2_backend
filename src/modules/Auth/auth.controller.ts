@@ -4,14 +4,10 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { menuFor } from '../../authz/menu';
 import {
-  canGiveQueueLinks,
-  canJoinStation,
-  canManageStations,
   canMapTeamAlias,
-  canOpenQueue,
   canReadAuditLog,
   canRegisterSheetTab,
-  canRequestQueue,
+  canSeeSalesTeam,
   canSyncNow,
 } from '../../authz/rules';
 import * as AuthService from './auth.service';
@@ -68,14 +64,10 @@ const access = catchAsync(async (req, res) => {
       canReadAuditLog: canReadAuditLog(req.actor),
       ...(tree
         ? {
-            canOpenQueue: canOpenQueue(req.actor, tree),
-            canRequestQueue: canRequestQueue(req.actor, tree),
-            canGiveQueueLinks: canGiveQueueLinks(req.actor, tree),
-            canManageStations: canManageStations(req.actor, tree),
-            canJoinStation: canJoinStation(req.actor, tree),
             canRegisterSheet: canRegisterSheetTab(req.actor, tree),
             canSyncNow: canSyncNow(req.actor, tree),
             canMapTeamNames: [...tree.values()].some((n) => n.type === 'TEAM' && canMapTeamAlias(req.actor!, tree, n.id)),
+            canOpenStations: [...tree.values()].some((n) => canSeeSalesTeam(req.actor!, tree, n.id)),
           }
         : {}),
     },

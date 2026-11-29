@@ -44,6 +44,8 @@
     "pg": "^8.18.0",
     "pg-boss": "12.40.0",
     "sanitize-html": "2.17.7",
+    "sharp": "0.33.5",
+    "web-push": "3.6.7",
     "zod": "^3.22.4"
   },
   "devDependencies": {
@@ -56,6 +58,7 @@
     "@types/pg": "^8.16.0",
     "@types/sanitize-html": "2.16.2",
     "@types/supertest": "6.0.3",
+    "@types/web-push": "3.6.4",
     "@typescript-eslint/eslint-plugin": "^6.11.0",
     "@typescript-eslint/parser": "^6.11.0",
     "eslint": "^8.53.0",

@@ -45,6 +45,8 @@ export type OrgTree = ReadonlyMap<string, OrgNode>;
 
 export type ProjectRef = {
   teamId: string | null;
+  /** The sales team of the project's profile (ADR 0025); null when the profile has no team or is not linked. */
+  salesTeamId: string | null;
   salesPersonId: string | null;
   /** Current assignees only; ended assignments are not listed. */
   assigneeIds: string[];
@@ -58,8 +60,8 @@ export type IssueRef = {
 
 export type ConversationRef = {
   type: ConversationType;
-  /** Current members only. */
-  members: { userId: string; role: ChatRole }[];
+  /** Current members only. `addedById` is set for people added by hand (ADR 0032); the project sync leaves it empty. */
+  members: { userId: string; role: ChatRole; addedById?: string | null }[];
 };
 
 export type MessageRef = { senderId: string };

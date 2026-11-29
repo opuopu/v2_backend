@@ -96,11 +96,18 @@ const designated = (unitId: string, target: Person | null, position: Position = 
 
 // ───────────────────────── Fixture: projects, issues, chat ─────────────────────────
 
-const project = (teamId: string | null, salesPersonId: string | null, assigneeIds: string[]): ProjectRef => ({
+const project = (
+  teamId: string | null,
+  salesPersonId: string | null,
+  assigneeIds: string[],
+  salesTeamId: string | null = salesPersonId === 'sm1' ? 'ST1' : salesPersonId === 'sm2' ? 'ST2' : null,
+): ProjectRef => ({
   teamId,
+  salesTeamId,
   salesPersonId,
   assigneeIds,
 });
+// Profiles: projT1 is on a sales team 1 profile, projT2 and projT3 on sales team 2 profiles (ADR 0025).
 const projT1 = project('T1', 'sm1', ['dev1']);
 const projT1Unassigned = project('T1', 'sm1', []);
 const projT2 = project('T2', 'sm2', ['dev2']);
@@ -500,9 +507,9 @@ describe('Using tool permissions', () => {
     // U-15: undecided, denied until decided
     it('P-132 raising an issue without ISSUE_CREATE', () =>
       expect(R.canCreateIssue(sm1, tree, projT1)).toBe(false));
-    // U-16: undecided, denied until decided
-    it('P-133 changing status without ISSUE_UPDATE', () =>
-      expect(R.canChangeIssueStatus(dev1, tree, issueOf(projT1), 'Fixed the layout')).toBe(false));
+    // ADR 0024 ends U-16: a status change needs no ISSUE_UPDATE grant.
+    it('P-133 (ADR 0024) changing status without ISSUE_UPDATE is allowed', () =>
+      expect(R.canChangeIssueStatus(dev1, tree, issueOf(projT1), 'Fixed the layout')).toBe(true));
     // U-17: undecided, denied until decided
     it('P-134 Super Admin with no grant uses a tool', () =>
       expect(R.hasTool(sa, 'UPDATE_SHEET_CREATE') || R.canPostAnnouncement(sa)).toBe(false));
@@ -587,11 +594,27 @@ describe('Seeing projects', () => {
   it('P-174 Super Admin sees any project', () => expect(R.canSeeProject(sa, tree, projT3)).toBe(true));
   it('P-175 Viewer sees any project', () => expect(R.canSeeProject(viewer, tree, projT3)).toBe(true));
   it('P-176 Sales Lead sees any project', () => expect(R.canSeeProject(salesLead, tree, projT3)).toBe(true));
-  it('P-177 Sales Team Lead sees any project', () => expect(R.canSeeProject(stl1, tree, projT3)).toBe(true));
-  it('P-178 Sales member sees any project', () => expect(R.canSeeProject(sm1, tree, projT3)).toBe(true));
-  it('P-179 Ops Head sees any project', () => expect(R.canSeeProject(opsHead, tree, projT3)).toBe(true));
-  it('P-180 SL Manager sees another line project', () => expect(R.canSeeProject(fsdMgr, tree, projT3)).toBe(true));
-  it('P-181 Team Leader sees another team project', () => expect(R.canSeeProject(tl1, tree, projT2)).toBe(true));
+  // ADR 0025: Sales sees a project only through its profile's sales team.
+  it('P-177 Sales Team Lead sees own team profile projects only', () =>
+    expect([R.canSeeProject(stl1, tree, projT1), R.canSeeProject(stl1, tree, projT3)]).toEqual([true, false]));
+  it('P-178 Sales member sees own team profile projects only', () =>
+    expect([R.canSeeProject(sm1, tree, projT1), R.canSeeProject(sm1, tree, projT3)]).toEqual([true, false]));
+  it('P-179 Ops Head sees any ops project', () => expect(R.canSeeProject(opsHead, tree, projT3)).toBe(true));
+  // ADR 0025: a Head position no longer opens projects outside the person's own scope.
+  it('P-180 SL Manager sees own line, not another line', () =>
+    expect([R.canSeeProject(fsdMgr, tree, projT1), R.canSeeProject(fsdMgr, tree, projT3)]).toEqual([true, false]));
+  it('P-181 Team Leader sees own team, not another team', () =>
+    expect([R.canSeeProject(tl1, tree, projT1), R.canSeeProject(tl1, tree, projT2)]).toEqual([true, false]));
+  it('a Sales member sees nothing on a profile with no team; the Sales Head does', () => {
+    const unclaimed = project('T1', 'sm1', [], null);
+    expect(R.canSeeProject(sm1, tree, unclaimed)).toBe(false);
+    expect(R.canSeeProject(stl1, tree, unclaimed)).toBe(false);
+    expect(R.canSeeProject(salesLead, tree, unclaimed)).toBe(true);
+  });
+  it('moving the profile to another team moves visibility with it', () => {
+    const moved = { ...projT1, salesTeamId: 'ST2' };
+    expect([R.canSeeProject(sm1, tree, moved), R.canSeeProject(sm2, tree, moved)]).toEqual([false, true]);
+  });
   it('P-182 Ops member sees own team project not assigned to them', () =>
     expect(R.canSeeProject(dev1, tree, projT1Unassigned)).toBe(true));
   it('P-183 Ops member may not see another team project', () =>
@@ -611,10 +634,12 @@ describe('Raising issues', () => {
   it('P-187 Super Admin raises an issue', () => expect(R.canRaiseIssue(sa, tree, projT3)).toBe(true));
   it('P-188 department Heads raise an issue', () =>
     expect(R.canRaiseIssue(salesLead, tree, projT3) && R.canRaiseIssue(opsHead, tree, projT3)).toBe(true));
-  it('P-189 SL Manager raises an issue', () => expect(R.canRaiseIssue(fsdMgr, tree, projT3)).toBe(true));
+  it('P-189 SL Manager raises an issue', () => expect(R.canRaiseIssue(fsdMgr, tree, projT1)).toBe(true));
   it('P-190 team Heads raise an issue', () =>
-    expect(R.canRaiseIssue(tl1, tree, projT3) && R.canRaiseIssue(stl1, tree, projT3)).toBe(true));
-  it('P-191 Sales member raises an issue', () => expect(R.canRaiseIssue(sm1, tree, projT3)).toBe(true));
+    expect(R.canRaiseIssue(tl1, tree, projT1) && R.canRaiseIssue(stl1, tree, projT1)).toBe(true));
+  it('P-191 Sales member raises an issue', () => expect(R.canRaiseIssue(sm1, tree, projT1)).toBe(true));
+  it('a Sales member may not raise an issue on another team profile', () =>
+    expect(R.canRaiseIssue(sm1, tree, projT3)).toBe(false));
   it('P-192 Ops member raises an issue on own team project', () =>
     expect(R.canRaiseIssue(dev1, tree, projT1)).toBe(true));
   it('P-193 Viewer may not raise an issue', () =>
@@ -658,17 +683,30 @@ describe('Changing issue status', () => {
     expect(R.canChangeIssueStatus(lead, tree, issueOf(projT1), '   ')).toBe(false);
     expect(R.canChangeIssueStatus(lead, tree, issueOf(projT1), null)).toBe(false);
   });
-  describe('undecided — denied', () => {
+  describe('ADR 0024: whoever sees the issue and writes may resolve (U-22, U-23 end)', () => {
     const noProject: IssueRef = { teamId: null, serviceLineId: 'FSD', project: null };
-    // U-22: undecided, denied until decided
-    it('P-207 Sales Team Lead resolves on a project sold by own team member', () =>
-      expect(R.canResolveIssue(stl2, tree, issueOf(projT3))).toBe(false));
-    // U-23: undecided, denied until decided
-    it('P-209 SL Manager resolves an issue saved with no project', () =>
-      expect(R.canResolveIssue(fsdMgr, tree, noProject)).toBe(false));
-    // U-23: undecided, denied until decided
-    it('P-210 the raiser resolves an issue saved with no project', () =>
-      expect(R.canResolveIssue(dev1, tree, noProject)).toBe(false));
+    it('P-207 Sales Team Lead resolves on a project their sales team sees', () =>
+      expect(R.canResolveIssue(stl2, tree, issueOf(projT3))).toBe(R.canSeeProjectIssue(stl2, tree, projT3)));
+    it('P-209 SL Manager resolves an issue saved with no project in own line', () =>
+      expect(R.canResolveIssue(fsdMgr, tree, noProject)).toBe(true));
+    it('P-210 the raiser resolves an issue saved with no project; someone else does not', () => {
+      expect(R.canResolveIssue(dev1, tree, noProject, dev1.id)).toBe(true);
+      expect(R.canResolveIssue(dev1, tree, noProject)).toBe(false);
+    });
+    it('resolving is exactly seeing plus writing', () => {
+      for (const a of [sa, salesLead, opsHead, fsdMgr, tl1, co1, sm1, dev1, stl2]) {
+        for (const p of [projT1, projT2, projT3]) {
+          expect(R.canResolveIssue(a, tree, issueOf(p))).toBe(R.canSeeProjectIssue(a, tree, p));
+        }
+      }
+      expect(R.canSeeProjectIssue(viewer, tree, projT1)).toBe(true);
+      expect(R.canResolveIssue(viewer, tree, issueOf(projT1))).toBe(false);
+    });
+    it('canSeeProjectIssue matches canSeeProject (ADR 0025 rule from T-132)', () => {
+      for (const a of [sa, viewer, salesLead, opsHead, fsdMgr, tl1, co1, sm1, dev1, stl2]) {
+        for (const p of [projT1, projT2, projT3]) expect(R.canSeeProjectIssue(a, tree, p)).toBe(R.canSeeProject(a, tree, p));
+      }
+    });
   });
 });
 
@@ -696,6 +734,21 @@ describe('Chat groups', () => {
   it('P-223 Owner and Admin promote a Member', () =>
     expect(R.canPromoteToAdmin(owner, group, 'sm1') && R.canPromoteToAdmin(admin, group, 'sm1')).toBe(true));
   it('P-224 Member may not promote', () => expect(R.canPromoteToAdmin(member, group, 'sm1')).toBe(false));
+  // U-26, U-27, U-28 decided 2026-11-28 (WhatsApp way).
+  it('P-227 nobody removes or demotes the Owner', () =>
+    expect(R.canRemoveConversationMember(admin, group, 'dev1') || R.canDemoteAdmin(admin, group, 'dev1')).toBe(false));
+  it('P-228 Admin removes or demotes another Admin', () =>
+    expect(R.canRemoveConversationMember(admin, group, 'co1') && R.canDemoteAdmin(admin, group, 'co1')).toBe(true));
+  it('P-229 Owner demotes or removes an Admin', () =>
+    expect(R.canDemoteAdmin(owner, group, 'co1') && R.canRemoveConversationMember(owner, group, 'co1')).toBe(true));
+  it('nobody dismisses or removes themselves; a Member cannot be dismissed; a Member cannot act', () =>
+    expect(
+      R.canDemoteAdmin(admin, group, 'dev2') ||
+        R.canRemoveConversationMember(admin, group, 'dev2') ||
+        R.canDemoteAdmin(owner, group, 'sm1') ||
+        R.canDemoteAdmin(member, group, 'co1') ||
+        R.canRemoveConversationMember(member, group, 'co1'),
+    ).toBe(false));
   it('P-225 Member and Admin leave', () =>
     expect(R.canLeaveConversation(member, group) && R.canLeaveConversation(admin, group)).toBe(true));
   it('P-230 every member reads and sends', () =>
@@ -725,19 +778,26 @@ describe('Chat groups', () => {
     it('P-213 Viewer creates a group', () => expect(R.canCreateConversation(viewer)).toBe(false));
     // U-25: undecided, denied until decided
     it('P-226 Owner leaves', () => expect(R.canLeaveConversation(owner, group)).toBe(false));
-    // U-26: undecided, denied until decided
-    it('P-227 Admin removes the Owner', () => expect(R.canRemoveConversationMember(admin, group, 'dev1')).toBe(false));
-    // U-27: undecided, denied until decided
-    it('P-228 Admin removes or demotes another Admin', () =>
-      expect(R.canRemoveConversationMember(admin, group, 'co1') || R.canDemoteAdmin()).toBe(false));
-    // U-28: undecided, denied until decided
-    it('P-229 Owner demotes an Admin', () => expect(R.canDemoteAdmin()).toBe(false));
-    // U-29: undecided, denied until decided
-    it('P-237 Owner or Admin changes project group members by hand', () =>
-      expect(
-        R.canAddConversationMember(owner, projectGroup, outsider) ||
-          R.canRemoveConversationMember(admin, projectGroup, 'sm1'),
-      ).toBe(false));
+  });
+  // ADR 0032 (decided U-29, 2026-11-28): any project group member adds; only hand-added people are removed or leave.
+  describe('project groups by hand (ADR 0032)', () => {
+    const handGroup: ConversationRef = {
+      type: 'PROJECT',
+      members: [...projectGroup.members, { userId: outsider.id, role: 'MEMBER', addedById: 'sm1' }],
+    };
+    it('P-237 any member, not only an Owner or Admin, adds someone to a project group', () =>
+      expect(R.canAddConversationMember(member, projectGroup, outsider)).toBe(true));
+    it('P-237b a non-member adds nobody to a project group', () =>
+      expect(R.canAddConversationMember(outsider, projectGroup, dev1)).toBe(false));
+    it('P-237c any member removes a hand-added person, never a system-added one or themselves', () => {
+      expect(R.canRemoveConversationMember(member, handGroup, outsider.id)).toBe(true);
+      expect(R.canRemoveConversationMember(admin, handGroup, 'sm1')).toBe(false);
+      expect(R.canRemoveConversationMember(outsider, handGroup, outsider.id)).toBe(false);
+    });
+    it('P-237d a hand-added person may leave; a system-added one may not', () => {
+      expect(R.canLeaveConversation(outsider, handGroup)).toBe(true);
+      expect(R.canLeaveConversation(member, handGroup)).toBe(false);
+    });
   });
 });
 

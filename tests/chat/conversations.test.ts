@@ -209,44 +209,19 @@ describe('members', () => {
   });
 });
 
-describe('one-to-one chats', () => {
-  it('never duplicates, whoever opens it and however often', async () => {
-    const [a, b] = await Promise.all([
-      request(app).post(`${api}/direct`).set(auth(owner.id)).send({ userId: member.id }),
-      request(app).post(`${api}/direct`).set(auth(member.id)).send({ userId: owner.id }),
-    ]);
-    expect(a.status).toBe(200);
-    expect(b.status).toBe(200);
-    expect(a.body.data.id).toBe(b.body.data.id);
-    const again = await request(app).post(`${api}/direct`).set(auth(owner.id)).send({ userId: member.id });
-    expect(again.body.data.id).toBe(a.body.data.id);
-    const count = await prisma.conversation.count({ where: { type: 'DIRECT', members: { every: { userId: { in: [owner.id, member.id] } } } } });
-    expect(count).toBe(1);
+// ADR 0030 replaced the one-to-one chat tests (no duplicates, hide, reopen): nobody can start one now.
+describe('one-to-one chats are gone', () => {
+  it('refuses to start one, with anyone, and creates nothing', async () => {
+    const before = await prisma.conversation.count({ where: { type: 'DIRECT', createdById: owner.id } });
+    for (const userId of [member.id, owner.id, blocked.id, randomUUID()]) {
+      expect((await request(app).post(`${api}/direct`).set(auth(owner.id)).send({ userId })).status).toBe(403);
+    }
+    expect(await prisma.conversation.count({ where: { type: 'DIRECT', createdById: owner.id } })).toBe(before);
   });
 
-  it('refuses a chat with yourself, a blocked person or an unknown id', async () => {
-    expect((await request(app).post(`${api}/direct`).set(auth(owner.id)).send({ userId: owner.id })).status).toBe(400);
-    expect((await request(app).post(`${api}/direct`).set(auth(owner.id)).send({ userId: blocked.id })).status).toBe(404);
-    expect((await request(app).post(`${api}/direct`).set(auth(owner.id)).send({ userId: randomUUID() })).status).toBe(404);
-  });
-
-  it('has no member management, can be hidden and comes back when opened', async () => {
-    const d = (await request(app).post(`${api}/direct`).set(auth(owner.id)).send({ userId: admin.id })).body.data;
-    expect((await request(app).post(`${api}/${d.id}/members`).set(auth(owner.id)).send({ userIds: [outsider.id] })).status).toBe(403);
-    expect((await request(app).post(`${api}/${d.id}/leave`).set(auth(owner.id))).status).toBe(403);
-    expect((await request(app).put(`${api}/${d.id}/hide`).set(auth(owner.id)).send({ hidden: true })).status).toBe(200);
-    const list = await request(app).get(api).set(auth(owner.id));
-    expect(list.body.data.some((c: { id: string }) => c.id === d.id)).toBe(false);
-    // The other person still sees it.
-    const theirs = await request(app).get(api).set(auth(admin.id));
-    expect(theirs.body.data.some((c: { id: string }) => c.id === d.id)).toBe(true);
-    const reopened = await request(app).post(`${api}/direct`).set(auth(owner.id)).send({ userId: admin.id });
-    expect(reopened.body.data).toMatchObject({ id: d.id, hidden: false });
-  });
-
-  it('refuses to hide a group', async () => {
+  it('has no hide route any more, for a group or anything else', async () => {
     const g = await group('NoHide');
-    expect((await request(app).put(`${api}/${g.id}/hide`).set(auth(owner.id)).send({ hidden: true })).status).toBe(400);
+    expect((await request(app).put(`${api}/${g.id}/hide`).set(auth(owner.id)).send({ hidden: true })).status).toBe(404);
   });
 });
 

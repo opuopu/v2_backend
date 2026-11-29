@@ -31,6 +31,7 @@ const { db, fake, broadcast } = vi.hoisted(() => {
       if (key === 'AND') return (cond as Row[]).every((c) => matches(p, c));
       if (key === 'OR') return (cond as Row[]).some((c) => matches(p, c));
       if (key === 'source') return true;
+      if (key === 'profile') return cond.salesTeamId.in.includes(p.profile?.salesTeamId);
       if (key === 'assignees') return p.assignees.some((a: Row) => a.userId === cond.some.userId);
       if (key === 'notInSheetAt') return cond === null ? p.notInSheetAt === null : true;
       if (cond && typeof cond === 'object' && 'in' in cond) return cond.in.includes(p[key]);
@@ -148,6 +149,7 @@ const OUTSIDER = u(15);
 const P1 = '30000000-0000-4000-8000-000000000001'; // team-a1
 const P2 = '30000000-0000-4000-8000-000000000002'; // team-a2
 const P3 = '30000000-0000-4000-8000-000000000003'; // team-b1
+const SALES_TEAM = '31000000-0000-4000-8000-0000000000b2';
 
 const auth = (userId: string) => `Bearer ${jwt.sign({ userId, sessionVersion: 0 }, 'test_access_secret')}`;
 const person = (id: string, systemRole = 'USER') => ({
@@ -174,6 +176,8 @@ const project = (id: string, teamId: string, serviceLineId: string, status: stri
   teamId,
   serviceLineId,
   salesPersonId: SALES_MEMBER,
+  // ADR 0025: P1 and P2 are on the sales team's profile; P3's profile has no sales team yet.
+  profile: { salesTeamId: id === P3 ? null : SALES_TEAM } as { salesTeamId: string | null } | null,
   assignees: [] as { userId: string }[],
   ...extra,
 });
@@ -225,16 +229,18 @@ describe('who sees which projects (KAM-23)', () => {
     ['Super Admin', ADMIN],
     ['Viewer', VIEWER],
     ['Sales Lead', SALES_LEAD],
-    ['sales Team Lead', SALES_TL],
-    ['sales member', SALES_MEMBER],
     ['Ops Head', OPS_HEAD],
-    ['Manager of another service line', MGR_B],
-    ['Team Leader of another team', TL_A2],
   ])('%s sees every project', async (_name, who) => {
     expect(ids(await list(who))).toEqual([P1, P2, P3]);
   });
 
   it.each([
+    // ADR 0025: Sales sees the projects on its own team's profiles, never one whose profile has no team.
+    ['sales Team Lead', SALES_TL, [P1, P2]],
+    ['sales member', SALES_MEMBER, [P1, P2]],
+    // ADR 0025: a Head position no longer opens another line's or team's projects.
+    ['Manager of another service line', MGR_B, [P3]],
+    ['Team Leader of another team', TL_A2, [P2]],
     ['developer', DEV_A1, [P1]],
     ['Co-leader (U-21: own team only)', CO_A1, [P1]],
     ['developer of another service line', DEV_B1, [P3]],
@@ -306,6 +312,12 @@ describe('assigning members (KAM-21)', () => {
   it.each([
     ['Manager of another service line', MGR_B],
     ['Team Leader of another team', TL_A2],
+  ])('%s cannot see the project, so gets 404', async (_name, who) => {
+    expect((await assign(who, P1, DEV_A1_SPARE)).status).toBe(404);
+    expect(db.assignees).toHaveLength(0);
+  });
+
+  it.each([
     ['Sales Lead', SALES_LEAD],
     ['sales Team Lead', SALES_TL],
     ['sales member', SALES_MEMBER],
@@ -347,7 +359,7 @@ describe('assigning members (KAM-21)', () => {
   it('unassigns with the same rule, audits, and 404s when nobody is assigned', async () => {
     await assign(TL_A1, P1, DEV_A1_SPARE);
     expect((await unassign(DEV_A1, P1, DEV_A1_SPARE)).status).toBe(403);
-    expect((await unassign(TL_A2, P1, DEV_A1_SPARE)).status).toBe(403);
+    expect((await unassign(TL_A2, P1, DEV_A1_SPARE)).status).toBe(404);
     expect((await unassign(TL_A1, P1, DEV_A1_SPARE)).status).toBe(200);
     expect(db.assignees).toHaveLength(0);
     expect(db.audits.map((a) => a.action)).toEqual(['CREATE', 'DELETE']);

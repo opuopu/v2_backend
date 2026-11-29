@@ -8,8 +8,6 @@ import type {
   PlannedIssue,
 } from './carried-types';
 
-const GIVEN_KEEP_MS = 48 * 60 * 60 * 1000;
-
 const UPDATE_TO = new Set([
   'ORDER_PAGE_UPDATE',
   'INBOX_PAGE_UPDATE',
@@ -65,7 +63,7 @@ const urlsIn = (text: string | null): string[] => (text ? (text.match(URL_RE) ??
 const byTime = <T extends { createdAt: Date }>(rows: T[]): T[] => [...rows].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 
 /** Turns part-2 collections into rows to write. Pure: no database, nothing logged. */
-export const buildCarriedPlan = (data: CarriedLegacyData, now: Date = new Date()): CarriedPlan => {
+export const buildCarriedPlan = (data: CarriedLegacyData, _now: Date = new Date()): CarriedPlan => {
   const warnings: string[] = [];
   const edgeStore: EdgeStoreHit[] = [];
   const hit = (table: string, legacyId: string, field: string, url: string) => edgeStore.push({ table, legacyId, field, url });
@@ -176,40 +174,6 @@ export const buildCarriedPlan = (data: CarriedLegacyData, now: Date = new Date()
   if (folded > 0) warnings.push(`${folded} issue(s) had assigned persons text. It was added to the end of the summary.`);
   const issueActivities = toActivities(data.issueActivities, issueIds, ISSUE_ACTIVITY, 'Issue');
 
-  // ── Queues ──
-  const queues: CarriedPlan['queues'] = [];
-  const keptQueueIds = new Map<string, string>(); // legacy id -> queueKey
-  let oldGiven = 0;
-  for (const q of data.queues) {
-    if (q.status !== 'REQUESTED' && q.status !== 'GIVEN') {
-      warnings.push(`A queue has an unknown status "${q.status}". Not copied.`);
-      continue;
-    }
-    if (q.status === 'GIVEN' && now.getTime() - q.updatedAt.getTime() > GIVEN_KEEP_MS) {
-      oldGiven += 1;
-      continue;
-    }
-    keptQueueIds.set(q._id, q.queueKey);
-    queues.push({
-      legacyId: q._id,
-      queueKey: q.queueKey,
-      clientName: q.clientName,
-      orderNumber: q.orderId,
-      message: q.message,
-      status: q.status,
-      profile: q.profileId,
-      serviceLine: q.serviceId,
-      requestedBy: q.requestedById,
-      assignedTo: q.assignedToId,
-      createdAt: q.createdAt,
-      updatedAt: q.updatedAt,
-    });
-  }
-  if (oldGiven > 0) warnings.push(`${oldGiven} GIVEN queue(s) older than 48 hours were skipped.`);
-  const queueLinks = byTime(data.queueLinks)
-    .filter((l) => keptQueueIds.has(l.queueId))
-    .map((l) => ({ queueKey: keptQueueIds.get(l.queueId)!, title: l.title, url: l.url, createdAt: l.createdAt }));
-
   // ── Complaints ──
   const complaints: CarriedPlan['complaints'] = [];
   for (const c of data.complaints) {
@@ -273,8 +237,6 @@ export const buildCarriedPlan = (data: CarriedLegacyData, now: Date = new Date()
     updateActivities,
     issues: byTime(issues),
     issueActivities,
-    queues: byTime(queues),
-    queueLinks,
     complaints: byTime(complaints),
     complaintManagerUsers,
     audits,

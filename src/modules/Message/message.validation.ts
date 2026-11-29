@@ -20,12 +20,34 @@ const attachment = z.object({
   size: z.number().int().positive().max(MAX_FILE_BYTES, 'Files can be 25 MB at most'),
 });
 
+// "fwd-" marks a forwarded copy, so only the forward route may create one.
+export const FORWARD_PREFIX = 'fwd-';
+export const MAX_FORWARD_TARGETS = 5;
+
+export const MAX_HIDE = 100;
+
+/** "Delete for me" on one or several selected messages. */
+export const hideBodySchema = z.object({
+  messageIds: z.array(bigintId).min(1).max(MAX_HIDE),
+});
+
+export const forwardBodySchema = z.object({
+  clientId: z.string().regex(/^[A-Za-z0-9_-]{8,24}$/, 'Invalid clientId'),
+  conversationIds: z.array(z.string().uuid()).min(1).max(MAX_FORWARD_TARGETS),
+});
+export type ForwardInput = z.infer<typeof forwardBodySchema>;
+
 export const sendMessageBodySchema = z
   .object({
-    clientId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, 'Invalid clientId'),
+    clientId: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{8,64}$/, 'Invalid clientId')
+      .refine((v) => !v.startsWith(FORWARD_PREFIX), 'Invalid clientId'),
     body: text.optional(),
     replyToId: bigintId.optional(),
     mentionIds: mentionIds.default([]),
+    // "@all": the server turns this into every other active member.
+    mentionAll: z.boolean().default(false),
     attachments: z.array(attachment).max(MAX_ATTACHMENTS).default([]),
   })
   .refine((v) => v.body !== undefined || v.attachments.length > 0, { message: 'Write a message or attach a file' });
@@ -36,6 +58,17 @@ export const REACTIONS = ['thumbs_up', 'heart', 'laugh', 'surprised', 'sad', 'ch
 export const reactionBodySchema = z.object({ emoji: z.enum(REACTIONS) });
 export const reactionQuerySchema = z.object({ emoji: z.enum(REACTIONS) });
 export const messageIdSchema = bigintId;
+
+export const starredQuerySchema = z.object({
+  before: bigintId.optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(30),
+});
+
+export const sharedQuerySchema = z.object({
+  kind: z.enum(['media', 'files', 'links']),
+  before: bigintId.optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(30),
+});
 
 export const listMessagesQuerySchema = z
   .object({

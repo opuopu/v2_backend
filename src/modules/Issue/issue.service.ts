@@ -9,12 +9,13 @@ import {
   hasTool,
   isWriter,
 } from '../../authz/rules';
-import type { Actor, IssueRef, OrgTree, ProjectRef } from '../../authz/types';
+import type { Actor, IssueRef, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { safeUserSelect, toSafeUser } from '../../lib/safeUser';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
+import { refOf } from '../Project/project.service';
 import { postIssueLine, postStatusLine } from './issue.chat';
 import type { ChangeStatusInput, CreateIssueInput, UpdateIssueInput } from './issue.validation';
 
@@ -37,6 +38,7 @@ const projectSelect = {
   teamId: true,
   serviceLineId: true,
   salesPersonId: true,
+  profile: { select: { salesTeamId: true } },
   serviceLine: { select: { name: true } },
   assignees: { select: { userId: true } },
 } satisfies Prisma.ProjectSelect;
@@ -68,16 +70,15 @@ export const issueSelect = {
   createdAt: true,
   updatedAt: true,
   createdBy: { select: safeUserSelect },
-  project: { select: { teamId: true, salesPersonId: true, assignees: { select: { userId: true } } } },
+  statusChangedBy: { select: safeUserSelect },
+  project: {
+    select: { teamId: true, salesPersonId: true, profile: { select: { salesTeamId: true } }, assignees: { select: { userId: true } } },
+  },
 } satisfies Prisma.IssueEntrySelect;
 
 type IssueRow = Prisma.IssueEntryGetPayload<{ select: typeof issueSelect }>;
 
-const projectRef = (p: { teamId: string; salesPersonId: string | null; assignees: { userId: string }[] }): ProjectRef => ({
-  teamId: p.teamId,
-  salesPersonId: p.salesPersonId,
-  assigneeIds: p.assignees.map((a) => a.userId),
-});
+const projectRef = refOf;
 
 export const issueRef = (row: IssueRow): IssueRef => ({
   teamId: row.teamId,
@@ -85,9 +86,10 @@ export const issueRef = (row: IssueRow): IssueRef => ({
   project: row.project ? projectRef(row.project) : null,
 });
 
+/** The row for the screen. `statusChangedBy` is the person who made the last status change (ADR 0024). */
 export const view = (row: IssueRow) => {
-  const { createdBy, project: _project, ...rest } = row;
-  return { ...rest, createdBy: toSafeUser(createdBy) };
+  const { createdBy, statusChangedBy, project: _project, ...rest } = row;
+  return { ...rest, createdBy: toSafeUser(createdBy), statusChangedBy: statusChangedBy ? toSafeUser(statusChangedBy) : null };
 };
 
 // ───────────────────────── Autofill ─────────────────────────
@@ -141,6 +143,31 @@ export const recipientsFor = async (
   });
   const all = [...leaders.map((l) => l.userId), ...assigneeIds, ...extra];
   return [...new Set(all)].filter((id) => id !== actorId);
+};
+
+/** Drops the recipients who may not see the issue (ADR 0024), so a notification never names a hidden issue. */
+const whoCanSee = async (tree: OrgTree, issue: IssueRef, createdById: string, ids: string[]): Promise<string[]> => {
+  if (ids.length === 0) return ids;
+  const users = await prisma.user.findMany({
+    where: { id: { in: ids } },
+    select: {
+      id: true,
+      systemRole: true,
+      accountStatus: true,
+      deletedAt: true,
+      memberships: { select: { unitId: true, position: true } },
+    },
+  });
+  return users
+    .filter((u) =>
+      canSeeIssue(
+        { ...u, deleted: u.deletedAt !== null, toolPermissions: [], isComplaintManager: false },
+        tree,
+        issue,
+        createdById,
+      ),
+    )
+    .map((u) => u.id);
 };
 
 // ───────────────────────── Reads ─────────────────────────
@@ -197,7 +224,12 @@ export const createIssue = async (actor: Actor, tree: OrgTree, input: CreateIssu
     riskLevel: input.riskLevel ?? 'LOW',
     createdById: actor.id,
   };
-  const recipients = await recipientsFor(data, project?.assignees.map((a) => a.userId) ?? [], [], actor.id);
+  const recipients = await whoCanSee(
+    tree,
+    { teamId: data.teamId, serviceLineId: data.serviceLineId, project: project ? projectRef(project) : null },
+    actor.id,
+    await recipientsFor(data, project?.assignees.map((a) => a.userId) ?? [], [], actor.id),
+  );
 
   const { row, publish } = await prisma.$transaction(async (tx) => {
     const created = await tx.issueEntry.create({ data, select: issueSelect });
@@ -224,7 +256,7 @@ export const createIssue = async (actor: Actor, tree: OrgTree, input: CreateIssu
 const canEdit = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
   isWriter(actor) &&
   ((row.createdById === actor.id && hasTool(actor, 'ISSUE_CREATE')) ||
-    (canResolveIssue(actor, tree, issueRef(row)) && hasTool(actor, 'ISSUE_UPDATE')));
+    (canResolveIssue(actor, tree, issueRef(row), row.createdById) && hasTool(actor, 'ISSUE_UPDATE')));
 
 /**
  * The row as the caller sees it, with two flags so the screen can hide what the server would refuse:
@@ -233,7 +265,7 @@ const canEdit = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
 export const present = (actor: Actor, tree: OrgTree, row: IssueRow) => ({
   ...view(row),
   canEdit: canEdit(actor, tree, row),
-  canChangeStatus: canChangeIssueStatus(actor, tree, issueRef(row), 'note'),
+  canChangeStatus: canChangeIssueStatus(actor, tree, issueRef(row), 'note', row.createdById),
 });
 
 const current = async (tx: Tx, actor: Actor, tree: OrgTree, id: string) =>
@@ -287,14 +319,19 @@ export const updateIssue = async (actor: Actor, tree: OrgTree, id: string, input
 
 export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, input: ChangeStatusInput): Promise<WriteResult> => {
   const row = await loadIssue(actor, tree, id);
-  if (!canChangeIssueStatus(actor, tree, issueRef(row), input.note)) throw new AppError(403, FORBIDDEN);
+  if (!canChangeIssueStatus(actor, tree, issueRef(row), input.note, row.createdById)) throw new AppError(403, FORBIDDEN);
   if (input.status === row.status) throw new AppError(400, 'The status is already ' + row.status);
 
-  const recipients = await recipientsFor(
-    row,
-    row.project?.assignees.map((a) => a.userId) ?? [],
-    row.project?.salesPersonId ? [row.project.salesPersonId] : [],
-    actor.id,
+  const recipients = await whoCanSee(
+    tree,
+    issueRef(row),
+    row.createdById,
+    await recipientsFor(
+      row,
+      row.project?.assignees.map((a) => a.userId) ?? [],
+      row.project?.salesPersonId ? [row.project.salesPersonId] : [],
+      actor.id,
+    ),
   );
 
   const result = await prisma.$transaction(async (tx) => {

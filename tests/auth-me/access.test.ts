@@ -35,11 +35,11 @@ describe('GET /auth/me/access', () => {
     expect((await request(app).get('/api/v1/auth/me/access')).status).toBe(401);
   });
 
-  it('gives a member the chat item, and no Projects item without an Operation team', async () => {
+  it('gives a member the chat item, and no Projects or Team item without leading a unit', async () => {
     setRole('USER');
     const res = await request(app).get('/api/v1/auth/me/access').set('Authorization', auth);
     expect(res.status).toBe(200);
-    expect(res.body.data.menu).toEqual(['my-work', 'issues', 'chat', 'team', 'more']);
+    expect(res.body.data.menu).toEqual(['my-work', 'issues', 'chat', 'more']);
   });
 
   it('gives Super Admin the Projects item (ADR 0021)', async () => {
@@ -67,9 +67,7 @@ describe('GET /auth/me/access', () => {
     const c = res.body.data.capabilities;
     expect(c.isComplaintManager).toBe(false);
     expect(c.canReadAuditLog).toBe(true);
-    expect(c.canOpenQueue).toBe(true);
-    expect(c.canRequestQueue).toBe(false);
-    expect(c.canJoinStation).toBe(false);
+    expect(c.canJoinStation).toBeUndefined();
     expect(c.canRegisterSheet).toBe(false);
     expect(c.canSyncNow).toBe(false);
     expect(c.canMapTeamNames).toBe(false);
@@ -87,7 +85,5 @@ describe('GET /auth/me/access', () => {
     const res = await request(app).get('/api/v1/auth/me/access').set('Authorization', auth);
     const c = res.body.data.capabilities;
     expect(c.canReadAuditLog).toBe(false);
-    expect(c.canOpenQueue).toBe(false);
-    expect(c.canGiveQueueLinks).toBe(false);
   });
 });

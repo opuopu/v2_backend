@@ -7,11 +7,14 @@ import {
   canEditDepartmentOrServiceLine,
   canEditDesignations,
   canEditTeam,
+  canSeeTeamPage,
   headsAbove,
   isLive,
   isSuperAdmin,
   isWriter,
   manages,
+  teamScope,
+  type TeamScope,
 } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
@@ -200,8 +203,18 @@ export type TreeMe = {
 
 const HEAD_SCOPE_TYPES = ['DEPARTMENT', 'SERVICE_LINE'];
 
-/** Every open unit with its current members, and what the caller may do. Safe fields only. */
-export const getOrgTreeView = async (actor: Actor, tree: OrgTree): Promise<{ me: TreeMe; units: TreeUnit[] }> => {
+export type OrgTreeViewResult = {
+  me: TreeMe;
+  units: TreeUnit[];
+  superAdmins: { id: string; name: string; employeeId: string }[];
+};
+
+/**
+ * Every open unit with its current members, and what the caller may do. Safe fields only.
+ * With a scope, only the units in scope are kept; a kept unit whose parent is dropped gets parentId null,
+ * and superAdmins is filled only when the scope covers everything. Per-unit flags are unchanged.
+ */
+export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamScope): Promise<OrgTreeViewResult> => {
   if (!isLive(actor)) throw new AppError(403, FORBIDDEN);
 
   const rows = await prisma.orgUnit.findMany({
@@ -255,5 +268,23 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree): Promise<{ me:
     canEditDesignations: canEditDesignations(actor),
     canCreateDepartment: canCreateDepartmentOrServiceLine(actor),
   };
-  return { me, units };
+  if (scope && !scope.all) {
+    const kept = units.filter((u) => scope.unitIds.has(u.id));
+    const keptIds = new Set(kept.map((u) => u.id));
+    const scoped = kept.map((u) => (u.parentId && !keptIds.has(u.parentId) ? { ...u, parentId: null } : u));
+    return { me, units: scoped, superAdmins: [] };
+  }
+  const admins = await prisma.user.findMany({
+    where: { systemRole: 'SUPER_ADMIN', deletedAt: null },
+    select: { id: true, fullName: true, employeeId: true },
+    orderBy: { fullName: 'asc' },
+  });
+  const superAdmins = admins.map((a) => ({ id: a.id, name: a.fullName, employeeId: a.employeeId }));
+  return { me, units, superAdmins };
+};
+
+/** The Team page (client decision 2026-11-28): the tree cut down to what the caller may see. */
+export const getTeamView = async (actor: Actor, tree: OrgTree): Promise<OrgTreeViewResult> => {
+  if (!canSeeTeamPage(actor, tree)) throw new AppError(403, FORBIDDEN);
+  return getOrgTreeView(actor, tree, teamScope(actor, tree));
 };

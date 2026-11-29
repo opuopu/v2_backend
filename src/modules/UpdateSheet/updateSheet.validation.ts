@@ -78,5 +78,65 @@ export const listEntriesQuerySchema = paginationQuery.extend({
   serviceLineId: z.string().uuid().or(z.literal('All')).optional(),
 });
 
+// ───────────── Two-way updates (ADR 0026) ─────────────
+
+/** Operation answers: the update text for the client, under the same rules as a new entry. */
+export const answerBodySchema = z.object({
+  message: entryFields.message,
+  attachments: entryFields.attachments,
+});
+
+export const sentBodySchema = z.object({ reference: z.string().trim().max(500).optional() });
+
+export const needsChangeBodySchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(1, 'Say what needs to change')
+    .max(300)
+    .refine((v) => !/[\r\n]/.test(v), 'Keep the reason to one line'),
+});
+
+export const inboxQuerySchema = z.object({
+  tab: z.enum(['open', 'others', 'done']).default('open'),
+  kind: z.enum(['all', 'update', 'issue']).default('all'),
+  cursor: z.string().max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(30),
+});
+
+/** T-139: the My Work reply box. Into the group as a reply to the card, or an UpdateActivity comment. */
+export const replyBodySchema = z.object({
+  body: z.string().trim().min(1, 'Write a message first').max(4000),
+  clientId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, 'Invalid clientId').refine((v) => !v.startsWith('fwd-'), 'Invalid clientId'),
+});
+
+export type ReplyBody = z.infer<typeof replyBodySchema>;
+export type AnswerBody = z.infer<typeof answerBodySchema>;
+export type InboxQuery = z.infer<typeof inboxQuerySchema>;
 export type EntryBody = z.infer<typeof entryBodySchema>;
 export type ListEntriesQuery = z.infer<typeof listEntriesQuerySchema>;
+
+// ADR 0031: client meetings on an update thread. The time is an ISO instant; the screen picks it in Asia/Dhaka.
+const meetingNote = z
+  .string()
+  .trim()
+  .max(300)
+  .refine((v) => !/[\r\n]/.test(v), 'The note is one line')
+  .optional();
+
+export const meetingCreateSchema = z.object({
+  scheduledAt: z.string().datetime({ offset: true }),
+  note: meetingNote,
+});
+
+export const meetingChangeSchema = z.union([
+  z.object({ scheduledAt: z.string().datetime({ offset: true }), note: meetingNote }),
+  z.object({ cancel: z.literal(true) }),
+]);
+
+export const meetingListQuerySchema = z.object({
+  updateId: z.string().uuid().optional(),
+});
+
+export type MeetingCreateBody = z.infer<typeof meetingCreateSchema>;
+export type MeetingChangeBody = z.infer<typeof meetingChangeSchema>;

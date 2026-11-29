@@ -1,4 +1,4 @@
-import { departmentKindOf, isLive, isWriter } from './rules';
+import { canSeeTeamPage, departmentKindOf, isLive, isWriter } from './rules';
 import type { Actor, OrgTree } from './types';
 
 export type MenuItem = 'my-work' | 'projects' | 'issues' | 'chat' | 'team' | 'more';
@@ -22,6 +22,10 @@ export const menuFor = (actor: Actor, tree?: OrgTree): MenuItem[] => {
   if (actor.systemRole === 'SUPER_ADMIN' || (tree && isOperationLead(actor, tree))) items.push('projects');
   items.push('issues');
   if (isWriter(actor)) items.push('chat');
-  items.push('team', 'more');
+  // The Team page (client decision 2026-11-28): Super Admin, Viewer and anyone leading a unit. Without a tree, only the first two.
+  const seesTeam =
+    actor.systemRole === 'SUPER_ADMIN' || actor.systemRole === 'VIEWER' || (tree ? canSeeTeamPage(actor, tree) : false);
+  if (seesTeam) items.push('team');
+  items.push('more');
   return items;
 };

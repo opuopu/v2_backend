@@ -105,3 +105,12 @@ describe('download-url', () => {
     expect((await request(app).get('/api/v1/files/download-url').query({ key: 'x' })).status).toBe(401);
   });
 });
+
+describe('avatar uploads', () => {
+  it('accepts only images of 2 MB or less', async () => {
+    state.users = { [A]: user(A) };
+    const base = { purpose: 'AVATAR', fileName: 'me.png' };
+    expect((await upload(A, { ...base, contentType: 'image/png', size: 3 * 1024 * 1024 })).status).toBe(400);
+    expect((await upload(A, { ...base, contentType: 'application/pdf', size: 1000 })).status).toBe(400);
+  });
+});

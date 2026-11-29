@@ -280,13 +280,14 @@ describe('pins', () => {
     expect((await pin(owner, ids[10])).status).toBe(200);
   });
 
-  it('drops the pin when the message is deleted, refuses pinning in a one-to-one chat', async () => {
+  it('drops the pin when the message is deleted, refuses pinning in an old one-to-one chat', async () => {
     const m = await msg(owner, 'to be pinned and deleted');
     await pin(owner, m.id);
     await del(owner, m.id);
     expect(await prisma.messagePin.count({ where: { messageId: BigInt(m.id) } })).toBe(0);
     expect((await pin(owner, m.id)).status).toBe(409);
-    const d = await msg(owner, 'direct text', {}, directId);
-    expect((await pin(owner, d.id)).status).toBe(403);
+    // ADR 0030: the old one-to-one chat is gone, so its message answers 404 (was 403).
+    const d = await prisma.message.create({ data: { conversationId: directId, senderId: owner.id, clientId: `d-${tag}`, body: 'direct text' }, select: { id: true } });
+    expect((await pin(owner, d.id.toString())).status).toBe(404);
   });
 });

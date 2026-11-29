@@ -7,7 +7,9 @@ import { idSchema } from '../Conversation/conversation.validation';
 import * as Service from './message.service';
 import { search as runSearch } from './search.service';
 import { searchQuerySchema } from './search.validation';
-import { listMessagesQuerySchema, markReadBodySchema, sendMessageBodySchema } from './message.validation';
+import { listMessagesQuerySchema, markReadBodySchema, sendMessageBodySchema, sharedQuerySchema, starredQuerySchema } from './message.validation';
+import { listShared } from './shared.service';
+import { listStarred, starredIds } from './star.service';
 
 const actorOf = (req: Request) => {
   if (!req.actor) throw new AppError(401, 'You are not logged in');
@@ -43,6 +45,22 @@ const read = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Marked as read', data });
 });
 
+const markUnread = catchAsync(async (req, res) => {
+  const data = await Service.markUnread(actorOf(req), conversationId(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Marked as unread', data });
+});
+
+const starred = catchAsync(async (req, res) => {
+  const { before, limit } = starredQuerySchema.parse(req.query);
+  const data = await listStarred(actorOf(req), before, limit);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Starred messages retrieved', data });
+});
+
+const stars = catchAsync(async (req, res) => {
+  const data = await starredIds(actorOf(req), conversationId(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Stars retrieved', data });
+});
+
 const unread = catchAsync(async (req, res) => {
   const data = await Service.unreadTotal(actorOf(req));
   sendResponse(res, { statusCode: 200, success: true, message: 'Unread retrieved', data });
@@ -63,4 +81,10 @@ const search = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Search results', data });
 });
 
-export const MessageController = { send, list, read, unread, typing, presence, search };
+const shared = catchAsync(async (req, res) => {
+  const { kind, before, limit } = sharedQuerySchema.parse(req.query);
+  const data = await listShared(actorOf(req), conversationId(req), kind, before, limit);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Shared items retrieved', data });
+});
+
+export const MessageController = { send, list, read, unread, typing, presence, search, shared, markUnread, starred, stars };

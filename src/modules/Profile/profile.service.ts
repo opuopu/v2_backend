@@ -1,5 +1,6 @@
+import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
-import { canEditProfiles } from '../../authz/rules';
+import { canEditProfiles, salesProfileLimit } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -24,10 +25,18 @@ const nameTaken = async (name: string, exceptId?: string): Promise<boolean> => {
   return found !== null;
 };
 
-/** Any active user can list. Inactive profiles are only returned to a Super Admin who asks. */
+/**
+ * Any active user can list. Inactive profiles are only returned to a Super Admin who asks. A Sales person
+ * sees only their own sales team's profiles (ADR 0025).
+ */
 export const listProfiles = async (actor: Actor, tree: OrgTree, includeInactive: boolean): Promise<ProfileView[]> => {
   const all = includeInactive && canEditProfiles(actor, tree);
-  return prisma.profile.findMany({ where: all ? {} : { isActive: true }, select, orderBy: { name: 'asc' } });
+  const limit = salesProfileLimit(actor, tree);
+  const where: Prisma.ProfileWhereInput = {
+    ...(all ? {} : { isActive: true }),
+    ...(limit === null ? {} : { salesTeamId: { in: limit } }),
+  };
+  return prisma.profile.findMany({ where, select, orderBy: { name: 'asc' } });
 };
 
 export const createProfile = async (actor: Actor, tree: OrgTree, input: CreateProfileInput): Promise<ProfileView> => {

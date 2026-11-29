@@ -5,13 +5,15 @@ import AppError from '../../errors/AppError';
 import { createRateLimiter, MemoryRateLimitStore } from '../../lib/rateLimiter';
 import { broadcast, onlineUsers } from '../../lib/realtime';
 import { prisma } from '../../lib/prisma';
-import { activeMemberIds, requireMember } from '../Conversation/conversation.access';
+import { activeMemberIds, OPEN_CHAT, requireMember } from '../Conversation/conversation.access';
+import { lastSeenOf } from '../Chat/lastSeen';
+import { queueChatPush } from '../Push/push.deliver';
 import { publishChat } from './chatPublish';
 import { AROUND_SIDE, CHANGES_LIMIT, MESSAGES_PER_MINUTE } from './message.constant';
 import type { ListMessagesQuery, SendMessageInput } from './message.validation';
 import { checkAttachments } from './attachment';
-import { limitPresence } from './rateLimits';
-import { checkReplyTarget, notifyMentions, resolveMentions } from './mention';
+import { limitActions, limitPresence } from './rateLimits';
+import { checkReplyTarget, notifyMentions, resolveMentionAll, resolveMentions } from './mention';
 import { messageSelect, toMessageView } from './message.view';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -30,7 +32,8 @@ const existingFor = (senderId: string, clientId: string) =>
  * message and publishes nothing, so a double click or a replayed request never makes a copy.
  */
 export const sendMessage = async (actor: Actor, conversationId: string, input: SendMessageInput) => {
-  const { ref, conversation } = await requireMember(actor, conversationId);
+  const loaded = await requireMember(actor, conversationId);
+  const { ref, conversation } = loaded;
   if (!canSendMessage(actor, ref)) throw new AppError(403, FORBIDDEN);
 
   const already = await existingFor(actor.id, input.clientId);
@@ -44,7 +47,8 @@ export const sendMessage = async (actor: Actor, conversationId: string, input: S
 
   const replyToId = input.replyToId === undefined ? null : BigInt(input.replyToId);
   if (replyToId !== null) await checkReplyTarget(conversationId, replyToId);
-  const mentionIds = await resolveMentions(conversationId, actor.id, input.mentionIds);
+  const named = await resolveMentions(conversationId, actor.id, input.mentionIds);
+  const mentionIds = input.mentionAll ? [...new Set([...named, ...(await resolveMentionAll(actor, loaded))])] : named;
   const attachments = await checkAttachments(actor, input.attachments);
 
   let row;
@@ -91,9 +95,8 @@ export const sendMessage = async (actor: Actor, conversationId: string, input: S
       if (conversation.isArchived) {
         await tx.conversation.updateMany({ where: { id: conversationId, isArchived: true }, data: { isArchived: false } });
       }
-      // A hidden chat comes back for everyone else. Unread goes up by one for each other member who has not
-      // already read past this message (a message saved a moment late can have an id below someone's read position).
-      await tx.conversationMember.updateMany({ where: { conversationId, leftAt: null, userId: { not: actor.id }, hiddenAt: { not: null } }, data: { hiddenAt: null } });
+      // Unread goes up by one for each other member who has not already read past this message
+      // (a message saved a moment late can have an id below someone's read position).
       await tx.conversationMember.updateMany({
         where: { conversationId, leftAt: null, userId: { not: actor.id }, OR: [{ lastReadMessageId: null }, { lastReadMessageId: { lt: created.id } }] },
         data: { unreadCount: { increment: 1 } },
@@ -119,6 +122,7 @@ export const sendMessage = async (actor: Actor, conversationId: string, input: S
   const message = toMessageView(row);
   await publishMentions();
   await publishChat(await activeMemberIds(conversationId), { type: 'message', action: 'new', conversationId, message });
+  await queueChatPush(row.id); // the worker decides who is pushed (ADR 0029); never fails the send
   return { message, created: true };
 };
 
@@ -127,7 +131,8 @@ const keyset = (id: string) => BigInt(id);
 /** Oldest first inside the page, so a client can append or prepend without sorting. */
 export const listMessages = async (actor: Actor, conversationId: string, query: ListMessagesQuery) => {
   await requireMember(actor, conversationId);
-  const base = { conversationId };
+  // Messages the reader deleted for themselves (MessageHidden) are left out for them only.
+  const base = { conversationId, hiddenBy: { none: { userId: actor.id } } };
   const take = query.limit;
 
   if (query.after !== undefined) {
@@ -228,6 +233,24 @@ export const markRead = async (actor: Actor, conversationId: string, messageId?:
   return { conversationId, lastReadMessageId: lastRead === null ? null : lastRead.toString(), unreadCount };
 };
 
+/**
+ * "Mark as unread": the chat shows as unread again in the caller's own list (a count of at least 1).
+ * The read position and what others see are not changed. Opening the chat clears it as usual.
+ */
+export const markUnread = async (actor: Actor, conversationId: string) => {
+  await limitActions(actor.id);
+  await requireMember(actor, conversationId);
+  await prisma.conversationMember.updateMany({
+    where: { conversationId, userId: actor.id, leftAt: null, unreadCount: 0 },
+    data: { unreadCount: 1 },
+  });
+  const me = await prisma.conversationMember.findUniqueOrThrow({
+    where: { conversationId_userId: { conversationId, userId: actor.id } },
+    select: { unreadCount: true },
+  });
+  return { conversationId, unreadCount: me.unreadCount };
+};
+
 /** The badge: unread messages in conversations that are not muted. Mentions are handled by notifications. */
 export const unreadTotal = async (actor: Actor) => {
   const now = new Date();
@@ -236,6 +259,7 @@ export const unreadTotal = async (actor: Actor) => {
       userId: actor.id,
       leftAt: null,
       unreadCount: { gt: 0 },
+      conversation: OPEN_CHAT,
       OR: [{ mutedUntil: null }, { mutedUntil: { lte: now } }],
     },
     select: { conversationId: true, unreadCount: true },
@@ -257,9 +281,14 @@ export const typing = async (actor: Actor, conversationId: string) => {
   return { sent: others.length };
 };
 
-/** Which members of the conversation are online now, from Centrifugo presence. */
+/**
+ * Which members of the conversation are online now, from Centrifugo presence, and when the
+ * others were last seen (T-144: only for members, and only when both show their last seen).
+ */
 export const presence = async (actor: Actor, conversationId: string) => {
   await limitPresence(actor.id);
   await requireMember(actor, conversationId);
-  return { online: await onlineUsers(await activeMemberIds(conversationId)) };
+  const members = await activeMemberIds(conversationId);
+  const online = await onlineUsers(members);
+  return { online, lastSeen: await lastSeenOf(actor.id, members, online) };
 };

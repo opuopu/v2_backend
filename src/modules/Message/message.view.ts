@@ -50,6 +50,7 @@ export const toMessageView = (m: MessageRow) => ({
     : null,
   mentionIds: m.deletedAt ? [] : m.mentionIds,
   clientId: m.clientId,
+  forwarded: m.clientId.startsWith('fwd-'),
   editedAt: m.editedAt,
   deleted: m.deletedAt !== null,
   deletedAt: m.deletedAt,

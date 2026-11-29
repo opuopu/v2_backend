@@ -8,13 +8,15 @@ import { messageSelect, toMessageView } from './message.view';
  * A line the system writes into a conversation (a new issue on a project, for example). It is a
  * SYSTEM message: nobody can edit or delete it. The same clientId never makes a second line.
  * `senderId` is the person the line is about; they need not be a member.
+ * `type: 'TEXT'` posts it as an ordinary message from `senderId` instead (ADR 0031: an update in the group).
  */
 export const postSystemMessage = async (input: {
   conversationId: string;
   senderId: string;
   clientId: string;
   body: string;
-}): Promise<{ posted: boolean }> => {
+  type?: 'SYSTEM' | 'TEXT';
+}): Promise<{ posted: boolean; id?: bigint }> => {
   let row;
   try {
     row = await prisma.$transaction(async (tx) => {
@@ -22,7 +24,7 @@ export const postSystemMessage = async (input: {
         data: {
           conversationId: input.conversationId,
           senderId: input.senderId,
-          type: 'SYSTEM',
+          type: input.type ?? 'SYSTEM',
           body: input.body,
           clientId: input.clientId,
         },
@@ -54,5 +56,5 @@ export const postSystemMessage = async (input: {
     conversationId: input.conversationId,
     message: toMessageView(row),
   });
-  return { posted: true };
+  return { posted: true, id: row.id };
 };

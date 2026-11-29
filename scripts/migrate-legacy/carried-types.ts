@@ -1,4 +1,4 @@
-// Part 2 of the migration: Update Sheet, Issue Sheet, Queue, Complaint and Audit Log.
+// Part 2 of the migration: Update Sheet, Issue Sheet, Complaint and Audit Log.
 // Records keep old ids as legacy references; the writer resolves them against rows part 1 created.
 
 export type LegacyUpdateEntry = {
@@ -55,22 +55,6 @@ export type LegacyIssue = {
   updatedAt: Date;
 };
 
-export type LegacyQueue = {
-  _id: string;
-  queueKey: string;
-  profileId: string;
-  clientName: string;
-  orderId: string | null;
-  message: string;
-  status: string;
-  serviceId: string | null;
-  requestedById: string;
-  assignedToId: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-};
-export type LegacyQueueLink = { _id: string; queueId: string; title: string; url: string; createdAt: Date };
-
 export type LegacyComplaint = {
   _id: string;
   uniqueId: string;
@@ -103,8 +87,6 @@ export type CarriedLegacyData = {
   updateActivities: LegacyActivity[];
   issues: LegacyIssue[];
   issueActivities: LegacyActivity[];
-  queues: LegacyQueue[];
-  queueLinks: LegacyQueueLink[];
   complaints: LegacyComplaint[];
   complaintManagers: LegacyComplaintManager[];
   audits: LegacyAudit[];
@@ -164,22 +146,6 @@ export type PlannedIssue = {
   updatedAt: Date;
 };
 
-export type PlannedQueue = {
-  legacyId: string;
-  queueKey: string;
-  clientName: string;
-  orderNumber: string | null;
-  message: string;
-  status: 'REQUESTED' | 'GIVEN';
-  profile: string;
-  serviceLine: string | null;
-  requestedBy: string;
-  assignedTo: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-};
-export type PlannedQueueLink = { queueKey: string; title: string; url: string; createdAt: Date };
-
 export type PlannedComplaint = {
   legacyId: string;
   uniqueId: string;
@@ -212,8 +178,6 @@ export type CarriedPlan = {
   updateActivities: PlannedActivity[];
   issues: PlannedIssue[];
   issueActivities: PlannedActivity[];
-  queues: PlannedQueue[];
-  queueLinks: PlannedQueueLink[];
   complaints: PlannedComplaint[];
   complaintManagerUsers: string[];
   audits: PlannedAudit[];

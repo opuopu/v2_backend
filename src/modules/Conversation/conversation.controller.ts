@@ -6,9 +6,7 @@ import { NOT_FOUND } from './conversation.access';
 import * as Service from './conversation.service';
 import {
   addMembersBodySchema,
-  createDirectBodySchema,
   createGroupBodySchema,
-  hideBodySchema,
   idSchema,
   listConversationsQuerySchema,
   memberRoleBodySchema,
@@ -33,10 +31,10 @@ const createGroup = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 201, success: true, message: 'Group created', data });
 });
 
-const createDirect = catchAsync(async (req, res) => {
-  const { userId } = createDirectBodySchema.parse(req.body);
-  const data = await Service.findOrCreateDirect(actorOf(req), userId);
-  sendResponse(res, { statusCode: 200, success: true, message: 'Chat ready', data });
+// One-to-one chats were removed (ADR 0030). The old route answers 403 so an old client gets a clear refusal.
+const createDirect = catchAsync(async (req) => {
+  actorOf(req);
+  Service.refuseDirect();
 });
 
 const list = catchAsync(async (req, res) => {
@@ -72,6 +70,11 @@ const promote = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Member promoted', data });
 });
 
+const demote = catchAsync(async (req, res) => {
+  const data = await Service.demoteMember(actorOf(req), idOf(req.params.id), idOf(req.params.userId));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Admin dismissed', data });
+});
+
 const leave = catchAsync(async (req, res) => {
   const data = await Service.leave(actorOf(req), idOf(req.params.id));
   sendResponse(res, { statusCode: 200, success: true, message: 'You left the group', data });
@@ -89,10 +92,14 @@ const transferOwner = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Ownership transferred', data });
 });
 
-const hide = catchAsync(async (req, res) => {
-  const { hidden } = hideBodySchema.parse(req.body);
-  const data = await Service.setHidden(actorOf(req), idOf(req.params.id), hidden);
-  sendResponse(res, { statusCode: 200, success: true, message: hidden ? 'Chat hidden' : 'Chat shown', data });
+const pin = catchAsync(async (req, res) => {
+  const data = await Service.setPinned(actorOf(req), idOf(req.params.id), true);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Chat pinned', data });
+});
+
+const unpin = catchAsync(async (req, res) => {
+  const data = await Service.setPinned(actorOf(req), idOf(req.params.id), false);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Chat unpinned', data });
 });
 
 const mute = catchAsync(async (req, res) => {
@@ -116,9 +123,11 @@ export const ConversationController = {
   addMembers,
   removeMember,
   promote,
+  demote,
   leave,
   transferOwner,
   addable,
-  hide,
+  pin,
+  unpin,
   mute,
 };

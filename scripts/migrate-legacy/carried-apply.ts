@@ -15,8 +15,6 @@ export interface CarriedDb {
   updateActivity: Delegate;
   issueEntry: Delegate;
   issueActivity: Delegate;
-  queue: Delegate;
-  queueLink: Delegate;
   complaint: Delegate;
   complaintManager: Delegate;
   auditLog: Delegate;
@@ -29,8 +27,6 @@ export type CarriedCounts = Record<
   | 'updateActivities'
   | 'issues'
   | 'issueActivities'
-  | 'queues'
-  | 'queueLinks'
   | 'complaints'
   | 'complaintManagers'
   | 'auditLogs',
@@ -49,7 +45,7 @@ const chunks = <T>(rows: T[]): T[][] => {
 };
 
 /**
- * Writes the part-2 plan. Parents are looked up first (by old id, queue key, complaint number), so
+ * Writes the part-2 plan. Parents are looked up first (by old id, complaint number), so
  * a second run finds them and creates nothing. Children (activities, links) are only written for
  * a parent this run created. With `apply` false nothing is written.
  */
@@ -60,8 +56,6 @@ export const applyCarriedPlan = async (db: CarriedDb, plan: CarriedPlan, apply: 
     updateActivities: empty(plan.updateActivities.length),
     issues: empty(plan.issues.length),
     issueActivities: empty(plan.issueActivities.length),
-    queues: empty(plan.queues.length),
-    queueLinks: empty(plan.queueLinks.length),
     complaints: empty(plan.complaints.length),
     complaintManagers: empty(plan.complaintManagerUsers.length),
     auditLogs: empty(plan.audits.length),
@@ -78,7 +72,7 @@ export const applyCarriedPlan = async (db: CarriedDb, plan: CarriedPlan, apply: 
     for (const p of await tx.profile.findMany({ ...withLegacy, select: { id: true, legacyId: true, name: true } })) {
       profiles.set(p.legacyId, { id: p.id, name: p.name });
     }
-    const anyWork = plan.updateEntries.length + plan.issues.length + plan.queues.length + plan.complaints.length > 0;
+    const anyWork = plan.updateEntries.length + plan.issues.length + plan.complaints.length > 0;
     if (anyWork && users.size === 0) throw new Error('No migrated users found. Run "npm run migrate:people -- --apply" first.');
 
     let missingOptional = 0;
@@ -226,60 +220,6 @@ export const applyCarriedPlan = async (db: CarriedDb, plan: CarriedPlan, apply: 
       newIssues.set(i.legacyId, row.id);
     }
     await writeActivities(plan.issueActivities, counts.issueActivities, newIssues, new Set(knownIssues.keys()), tx.issueActivity, 'issueId', 'note', 'Issue');
-
-    // ── Queues and their links ──
-    const knownQueues = new Set<string>();
-    for (const r of await tx.queue.findMany({ select: { queueKey: true } })) knownQueues.add(r.queueKey);
-    const preQueues = new Set(knownQueues);
-    const newQueues = new Map<string, string>(); // queueKey -> id
-    for (const q of plan.queues) {
-      if (knownQueues.has(q.queueKey)) {
-        counts.queues.existing += 1;
-        continue;
-      }
-      const profile = profiles.get(q.profile);
-      const requestedBy = users.get(q.requestedBy);
-      if (!profile || !requestedBy) {
-        skip(counts.queues, 'queue with a profile or requester that was not migrated');
-        continue;
-      }
-      counts.queues.created += 1;
-      knownQueues.add(q.queueKey);
-      if (!apply) {
-        newQueues.set(q.queueKey, `${DRY}q:${q.queueKey}`);
-        continue;
-      }
-      const row = await tx.queue.create({
-        data: {
-          queueKey: q.queueKey,
-          clientName: q.clientName,
-          orderNumber: q.orderNumber,
-          message: q.message,
-          status: q.status,
-          profileId: profile.id,
-          serviceLineId: opt(units, q.serviceLine),
-          requestedById: requestedBy,
-          assignedToId: opt(users, q.assignedTo),
-          createdAt: q.createdAt,
-          updatedAt: q.updatedAt,
-        },
-        select: { id: true },
-      });
-      newQueues.set(q.queueKey, row.id);
-    }
-    const linkRows: Row[] = [];
-    for (const l of plan.queueLinks) {
-      const queueId = newQueues.get(l.queueKey);
-      if (!queueId) {
-        // Its queue already existed (links were written then) or was skipped.
-        if (preQueues.has(l.queueKey)) counts.queueLinks.existing += 1;
-        else counts.queueLinks.skipped += 1;
-        continue;
-      }
-      counts.queueLinks.created += 1;
-      linkRows.push({ queueId, title: l.title, url: l.url, createdAt: l.createdAt });
-    }
-    if (apply) for (const part of chunks(linkRows)) await tx.queueLink.createMany({ data: part });
 
     // ── Complaints and managers ──
     const knownComplaints = new Set<string>();
