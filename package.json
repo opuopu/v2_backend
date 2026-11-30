@@ -23,6 +23,7 @@
     "prettier": "prettier --ignore-path .gitignore --write \"./src/**/*.+(js|ts|json)\"",
     "prettier:fix": "npx prettier --write src",
     "test": "vitest run",
+    "test:parallel": "vitest run --file-parallelism",
     "seed:load": "tsx scripts/loadtest/seed.ts",
     "seed:load:remove": "tsx scripts/loadtest/remove.ts",
     "loadtest": "tsx scripts/loadtest/run.ts"

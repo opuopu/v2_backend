@@ -1,19 +1,21 @@
 import AppError from '../../errors/AppError';
-import { createRateLimiter, MemoryRateLimitStore, type RateLimiter } from '../../lib/rateLimiter';
+import type { RateLimiter } from '../../lib/rateLimiter';
+import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
 
 // Per person, per minute. Every call fans out to Centrifugo, to PostgreSQL searches or to up to
 // 15 other people, so a runaway script is stopped here and not by the database.
-// The counters live in this process, which is right for one API instance. With several
-// instances each would count on its own; move the store to PostgreSQL or Redis before scaling out.
+// ADR 0054: the counters are shared by every API process (rate_limit_counters), so a limit is not multiplied
+// by the process count. The chat send, typing and @all limits use the same store.
 
-const make = (max: number): RateLimiter => createRateLimiter(new MemoryRateLimitStore(), { max, windowMs: 60_000 });
+export const chatRateLimitStore = newSharedRateLimitStore();
+const make = (name: string, max: number): RateLimiter => createSharedRateLimiter(chatRateLimitStore, `chat-${name}`, { max, windowMs: 60_000 });
 
 export const LIMITS = { actions: 120, search: 60, presence: 30, preview: 30 } as const;
 
-const actionLimiter = make(LIMITS.actions);
-const searchLimiter = make(LIMITS.search);
-const presenceLimiter = make(LIMITS.presence);
-const previewLimiter = make(LIMITS.preview);
+const actionLimiter = make('actions', LIMITS.actions);
+const searchLimiter = make('search', LIMITS.search);
+const presenceLimiter = make('presence', LIMITS.presence);
+const previewLimiter = make('preview', LIMITS.preview);
 
 const enforce = async (limiter: RateLimiter, key: string, message: string): Promise<void> => {
   const result = await limiter.consume(key);

@@ -36,7 +36,7 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob }));
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
-import { webhookRateLimitStore } from '../../src/modules/Sync/sync.service';
+import { resetWebhookLimit } from '../../src/modules/Sync/sync.service';
 
 const p = (n: number) => `20000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const HEAD = p(1);
@@ -62,9 +62,9 @@ const hook = (secret?: string) => {
 
 const NOW = Date.now();
 
-beforeEach(() => {
+beforeEach(async () => {
   invalidateOrgTree();
-  webhookRateLimitStore.clear();
+  await resetWebhookLimit();
   enqueueJob.mockClear();
   enqueueJob.mockResolvedValue(true);
   db.source = {
