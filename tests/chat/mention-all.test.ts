@@ -20,7 +20,7 @@ vi.mock('../../src/lib/realtime', () => {
     disconnect: async () => undefined,
   };
 });
-vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async (n: string, d: unknown) => (await import('../helpers/fanoutInline')).enqueueInline(n, d) }));
 
 import app from '../../src/app';
 import { prisma } from '../../src/lib/prisma';

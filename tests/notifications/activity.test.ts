@@ -17,7 +17,15 @@ vi.mock('../../src/lib/realtime', () => {
   };
   return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
 });
-vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
+// ADR 0051: the fan-out job runs inline here, so a post's live event and push are still visible to the tests.
+vi.mock('../../src/lib/jobQueue', () => ({
+  enqueueJob: async () => true,
+  enqueueWithData: async (name: string, data: unknown) => {
+    if (name !== 'realtimeFanout') return;
+    const { runFanout } = await import('../../src/modules/Notification/notification.fanout');
+    await runFanout(data as Parameters<typeof runFanout>[0]);
+  },
+}));
 vi.mock('../../src/modules/Conversation/projectGroup', () => ({ syncProjectGroupSafely: async () => undefined }));
 vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
   ...(await orig<typeof import('../../src/modules/Push/push.deliver')>()),
@@ -211,7 +219,7 @@ describe('mute per project (T-208)', () => {
     expect((await api(rakib).get('/notifications/mutes')).body.data).toEqual({ projectIds: [] });
   });
 
-  it('muted: the row and the live event still arrive (marked muted), Activity shows it, but no push', async () => {
+  it('muted: the row and the live event still arrive (one shared event, the client applies mute), Activity shows it, but no push', async () => {
     await api(rakib).put(`/notifications/mutes/${harbor}`);
     try {
       const res = await api(nadia).post(`/work/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Muted test' });
@@ -219,9 +227,11 @@ describe('mute per project (T-208)', () => {
       const itemId = res.body.data.itemId;
       const rows = await prisma.notification.findMany({ where: { type: 'WORK_ITEM_NEW', payload: { path: ['itemId'], equals: itemId } }, select: { recipientId: true } });
       expect(rows.map((r) => r.recipientId).sort()).toEqual([rakib.id, imran.id].sort());
-      const live = (who: U) => pushed.live.find((l) => l.ids.includes(who.id) && l.event.type === 'notification')?.event.notification as { muted?: boolean };
-      expect(live(rakib).muted).toBe(true);
-      expect(live(imran).muted).toBeUndefined();
+      // ADR 0051: one broadcast to both; per-person mute is not in the shared payload.
+      const live = pushed.live.filter((l) => l.event.type === 'notification' && l.event.itemId === itemId);
+      expect(live).toHaveLength(1);
+      expect([...live[0].ids].sort()).toEqual([rakib.id, imran.id].sort());
+      expect(live[0].event).not.toHaveProperty('muted');
       expect(pushed.calls).toHaveLength(1);
       expect(pushed.calls[0].userIds).toContain(imran.id);
       expect(pushed.calls[0].userIds).not.toContain(rakib.id);

@@ -8,7 +8,7 @@ let boss: Promise<PgBoss> | null = null;
 
 const sender = (): Promise<PgBoss> => {
   boss ??= (async () => {
-    const instance = new PgBoss({ connectionString: config.database_url, schedule: false, supervise: false });
+    const instance = new PgBoss({ connectionString: config.database_url, schedule: false, supervise: false, max: config.pgboss_pool_max });
     instance.on('error', (err) => console.error('Job queue error', err));
     await instance.start();
     return instance;

@@ -63,7 +63,16 @@ const { db, fake, broadcastMock } = vi.hoisted(() => {
 });
 vi.mock('../../src/lib/prisma', () => ({ prisma: fake }));
 vi.mock('../../src/authz/orgTree', () => ({ getOrgTree: async () => ({}) }));
-vi.mock('../../src/lib/realtime', () => ({ broadcast: broadcastMock, disconnect: vi.fn(), personalChannel: (id: string) => `personal:${id}` }));
+vi.mock('../../src/lib/realtime', () => ({ broadcast: broadcastMock, broadcastStrict: broadcastMock, disconnect: vi.fn(), personalChannel: (id: string) => `personal:${id}` }));
+// ADR 0051: the fan-out job runs inline, so publish() reaches the broadcast mock.
+vi.mock('../../src/lib/jobQueue', () => ({
+  enqueueJob: vi.fn(),
+  enqueueWithData: async (name: string, data: unknown) => {
+    if (name !== 'realtimeFanout') return;
+    const { runFanout } = await import('../../src/modules/Notification/notification.fanout');
+    await runFanout(data as Parameters<typeof runFanout>[0]);
+  },
+}));
 
 import app from '../../src/app';
 import { notifyAlertHook } from '../../src/jobs/notifyAlertHook';
@@ -111,8 +120,9 @@ describe('notify', () => {
     expect(db.notes).toHaveLength(2);
     expect(broadcastMock).not.toHaveBeenCalled();
     await publish();
-    expect(broadcastMock).toHaveBeenCalledTimes(2);
-    expect(broadcastMock.mock.calls.map((c: any) => c[0][0]).sort()).toEqual([A, B]);
+    // ADR 0051: one broadcast for the event, to both recipients.
+    expect(broadcastMock).toHaveBeenCalledTimes(1);
+    expect([...(broadcastMock.mock.calls[0] as any)[0]].sort()).toEqual([A, B]);
   });
 });
 

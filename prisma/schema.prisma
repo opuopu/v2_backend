@@ -1105,9 +1105,16 @@ model Notification {
   recipient   User      @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
   type        String // event name; the list is fixed in the realtime spec
   payload     Json
+  // ADR 0051: every recipient's row of one event shares this id; null on rows made before it.
+  eventId     String?   @db.Uuid
+  // ADR 0051: copied out of the payload so read-marking and mute look-ups use an index.
+  projectId   String?   @db.Uuid
+  itemId      String?   @db.Uuid
   readAt      DateTime? @db.Timestamptz(3)
   createdAt   DateTime  @default(now()) @db.Timestamptz(3)
 
+  @@unique([recipientId, eventId])
+  @@index([recipientId, projectId, readAt])
   @@index([recipientId, readAt])
   // ADR 0047: Activity and the bell page on (createdAt, id) per person; the retention job deletes by createdAt.
   @@index([recipientId, createdAt(sort: Desc), id(sort: Desc)])

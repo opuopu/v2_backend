@@ -3,7 +3,7 @@ import { ancestorsOf } from '../../authz/rules';
 import { getOrgTree } from '../../authz/orgTree';
 import { findHeaders } from '../../lib/google/headers';
 import { prisma } from '../../lib/prisma';
-import { broadcast } from '../../lib/realtime';
+import { queueFanout } from '../Notification/notification.fanout';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notifyNow } from '../Notification/notification.service';
 import { syncProjectGroupSafely } from '../Conversation/projectGroup';
@@ -419,7 +419,7 @@ export const syncSource = async (source: Source, deps: SyncDeps, opts: RunOption
     const unitIds = [...changedTeams];
     const members = await prisma.membership.findMany({ where: { unitId: { in: unitIds } }, select: { userId: true, unitId: true } });
     for (const teamId of changedTeams) {
-      await broadcast(members.filter((m) => m.unitId === teamId).map((m) => m.userId), { type: 'projects_changed', teamId });
+      await queueFanout({ userIds: members.filter((m) => m.unitId === teamId).map((m) => m.userId), event: { type: 'projects_changed', teamId } });
     }
   }
   // New projects get their group, and a project that just got its team gets the team's people.

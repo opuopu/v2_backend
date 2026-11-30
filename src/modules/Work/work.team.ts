@@ -6,7 +6,7 @@ import { readSheetTab } from '../../lib/google/readTab';
 import { PgRateLimitStore } from '../../lib/pgRateLimitStore';
 import { prisma } from '../../lib/prisma';
 import { createRateLimiter, FallbackRateLimitStore, MemoryRateLimitStore } from '../../lib/rateLimiter';
-import { broadcast } from '../../lib/realtime';
+import { queueFanout } from '../Notification/notification.fanout';
 import { syncProjectGroupSafely } from '../Conversation/projectGroup';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { runKamSync, type SyncDeps, type SyncTrigger } from '../Sync/kam.sync';
@@ -113,7 +113,7 @@ export const changeTeam = async (actor: Actor, tree: OrgTree, projectId: string,
   await syncProjectGroupSafely(projectId);
   const teams = [teamId, ...(fromTeamId ? [fromTeamId] : [])];
   const members = await prisma.membership.findMany({ where: { unitId: { in: teams } }, select: { userId: true, unitId: true } });
-  for (const t of teams) await broadcast(members.filter((m) => m.unitId === t).map((m) => m.userId), { type: 'projects_changed', teamId: t });
+  for (const t of teams) await queueFanout({ userIds: members.filter((m) => m.unitId === t).map((m) => m.userId), event: { type: 'projects_changed', teamId: t } });
   // An Operation manager who placed a no-team project in a team outside their scope no longer sees it.
   const project = await getProject(actor, tree, projectId, { peek: true }).catch((err) => {
     if (err instanceof AppError && err.statusCode === 404) return null;

@@ -4,8 +4,8 @@ import { PrismaClient } from "../../generated/prisma/client";
 
 const connectionString = `${process.env.DATABASE_URL}`
 
-// Connections the API may hold open. 20 serves a reconnect of 300 people in a few seconds; keep it below
-// the database's max_connections minus the worker's and Centrifugo's share.
+// Connections this process may hold open. ADR 0051 (T-236): production sets DB_POOL_MAX=15 for the API and 10
+// for the worker; with pg-boss's 5 each the total is 35 of max_connections 100 (runbook, "Connection budget").
 const max = Number(process.env.DB_POOL_MAX) > 0 ? Number(process.env.DB_POOL_MAX) : 20
 
 const adapter = new PrismaPg({ connectionString, max })
