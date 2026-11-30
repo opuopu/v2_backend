@@ -1,10 +1,9 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import type { OrgTree } from '../../authz/types';
 import { prisma } from '../../lib/prisma';
-import { broadcast } from '../../lib/realtime';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
+import { queueFanout } from '../Notification/notification.fanout';
 import { notify } from '../Notification/notification.service';
-import { pushNotice } from '../Push/push.deliver';
 import { sidePeopleIds, type Side } from './work.access';
 
 // ADR 0037: one place that decides who hears about a My Work event and what the small payload says.
@@ -112,8 +111,12 @@ export const noticeUrl = (projectId: string, itemId?: string, extra?: Record<str
 };
 
 /**
- * Who hears about it: the people of each side in `to`, minus the actor and, when the sender's side is not
- * itself a target, minus everyone on the sending side. sidePeopleIds already keeps only active, not deleted users.
+ * Who hears about it (ADR 0056, replaces ADR 0051 point 7): the people of each side in `to`, minus the actor, minus
+ * Super Admins (no work notifications), and, when the acting side is not itself a target, minus everyone on the
+ * acting side of this project: its team's members, the Leads and Deputies above it and its department Managers. A
+ * leader above both teams, or anyone sitting on both teams, is on the acting side and hears nothing. No team on the
+ * target side means nobody there. Events addressed to both sides (issues, meetings) still reach both, minus the actor.
+ * sidePeopleIds already keeps only active, not deleted users.
  */
 export const noticeRecipients = async (
   db: Tx,
@@ -127,18 +130,19 @@ export const noticeRecipients = async (
   const ids = new Set<string>();
   for (const s of to) for (const id of await sidePeopleIds(db, tree, sideTeamId(p, s), opts)) ids.add(id);
   if (actorId) ids.delete(actorId);
-  if (fromSide && !to.includes(fromSide)) {
+  if (fromSide && !to.includes(fromSide) && ids.size) {
     for (const id of await sidePeopleIds(db, tree, sideTeamId(p, fromSide))) ids.delete(id);
   }
-  return [...ids];
+  return withoutSuperAdmins(db, [...ids]);
 };
 
-/** ADR 0043: pushNotice keeps only people with Web Push on (notifyPush) and skips anyone with a portal tab open. */
-export type WorkPush = { title: string; body: string; tag: string; url: string; projectName?: string; type?: string };
-
-export const pushToBrowsers = async (userIds: string[], notice: WorkPush) => {
-  if (userIds.length === 0) return;
-  await pushNotice(userIds, notice);
+/** ADR 0056: Super Admin gets no work notifications, even with a team membership. */
+export const withoutSuperAdmins = async (db: Tx, ids: string[]): Promise<string[]> => {
+  if (ids.length === 0) return ids;
+  const admins = await db.user.findMany({ where: { id: { in: ids }, systemRole: 'SUPER_ADMIN' }, select: { id: true } });
+  if (admins.length === 0) return ids;
+  const drop = new Set(admins.map((a) => a.id));
+  return ids.filter((id) => !drop.has(id));
 };
 
 export type WorkNoticeInput = {
@@ -193,24 +197,23 @@ export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: Wor
     ...(n.extra ?? {}),
   };
   // ADR 0043: people who muted the project keep the row and the event, but get no push.
-  const muted = await mutedAmong(tx, p.id, ids);
-  const sent = await notify(tx, ids, n.type, payload as Prisma.InputJsonValue, { muted });
-  return {
-    recipients: ids,
-    publish: async () => {
-      await sent.publish();
-      if (n.popup) {
-        await pushToBrowsers(ids.filter((id) => !muted.has(id)), {
+  const muted = n.popup ? await mutedAmong(tx, p.id, ids) : new Set<string>();
+  const push = n.popup
+    ? {
+        userIds: ids.filter((id) => !muted.has(id)),
+        notice: {
           title: noticeTitle(n.type, p.name, n.kind),
           body: preview && actorName ? `${actorName}: ${preview}` : text,
           tag: `work-${p.id}`,
           url: noticeUrl(p.id, n.itemId, n.extra),
           projectName: p.name,
           type: n.type,
-        });
+        },
       }
-    },
-  };
+    : undefined;
+  // ADR 0051: publish() queues one fan-out job (one broadcast, then the pushes in the worker).
+  const sent = await notify(tx, ids, n.type, payload as Prisma.InputJsonValue, push ? { push } : {});
+  return { recipients: ids, publish: sent.publish };
 };
 
 /** ADR 0046: more than this many new projects for one Operation team in one sync run send one summary instead. */
@@ -221,19 +224,15 @@ export const BULK_NOTICE_OVER = 5;
  * leaders above and the Manager, active only). Opens My Work; web push like any popup notice.
  */
 export const teamSummaryNotice = async (tx: Tx, tree: OrgTree, team: { id: string; name: string }, count: number, at: Date = new Date()) => {
-  const ids = await sidePeopleIds(tx, tree, team.id);
+  const ids = await withoutSuperAdmins(tx, await sidePeopleIds(tx, tree, team.id));
   if (ids.length === 0) return { recipients: ids, publish: async () => undefined };
   const type = NOTIFICATION_TYPE.PROJECT_BULK_ASSIGNED;
   const text = `${count} new projects assigned · ${team.name}`;
   const payload = { projectId: null, teamId: team.id, teamName: team.name, count, time: at.toISOString(), popup: true, text, actorName: '', fromSide: null, byId: null };
-  const sent = await notify(tx, ids, type, payload as Prisma.InputJsonValue);
-  return {
-    recipients: ids,
-    publish: async () => {
-      await sent.publish();
-      await pushToBrowsers(ids, { title: text, body: 'Open My Work to see them', tag: `team-${team.id}`, url: '/my-work', type });
-    },
-  };
+  const sent = await notify(tx, ids, type, payload as Prisma.InputJsonValue, {
+    push: { userIds: ids, notice: { title: text, body: 'Open My Work to see them', tag: `team-${team.id}`, url: '/my-work', type } },
+  });
+  return { recipients: ids, publish: sent.publish };
 };
 
 export const noticeProjectSelect = {
@@ -254,14 +253,17 @@ export const projectNotice = async (tx: Tx, tree: OrgTree, projectId: string, n:
 };
 
 /**
- * ADR 0038: tells both sides' people (and the actor's other tabs) that the project's Open state changed, so their
- * Open tab and badge reload. No bell row and no notification. Never throws.
+ * ADR 0038, 0056: tells the people of `sides` (default both) and the actor's other tabs that the project changed, so
+ * their Open tab and badges reload: Close and reopen go to both sides (the Open count is the same set for both), a
+ * plain post to the actor's own side (the other side already gets the notice). No bell row and no notification.
+ * Never throws.
  */
-export const announceWorkChange = async (tree: OrgTree, p: NoticeProject, actorId: string) => {
+export const announceWorkChange = async (tree: OrgTree, p: NoticeProject, actorId: string, sides: Side[] = ['OPERATION', 'SALES']) => {
   try {
-    const ids = await noticeRecipients(prisma, tree, p, ['OPERATION', 'SALES'], null, null);
-    // byId lets the person's own screens skip it in the "new updates" bar (ADR 0039).
-    await broadcast([...ids, actorId], { type: 'work_changed', projectId: p.id, byId: actorId });
+    const ids = new Set<string>([actorId]);
+    for (const s of sides) for (const id of await sidePeopleIds(prisma, tree, sideTeamId(p, s))) ids.add(id);
+    // byId lets the person's own screens skip it in the "new updates" bar (ADR 0039). ADR 0051: one queued fan-out job.
+    await queueFanout({ userIds: [...ids], event: { type: 'work_changed', projectId: p.id, byId: actorId } });
   } catch (err) {
     console.warn('Open-tab broadcast failed', (err as Error).message);
   }

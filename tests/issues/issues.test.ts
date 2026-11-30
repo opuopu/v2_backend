@@ -61,6 +61,8 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
       findMany: async ({ where }: Row) =>
         db.users
           .filter((x) => (where.id.in as string[]).includes(x.id))
+          // ADR 0056: the Super Admin filter in withoutSuperAdmins.
+          .filter((x) => !where.systemRole || (x as Row).systemRole === where.systemRole)
           .map((x) => ({ ...x, memberships: db.members[x.id] ?? [] })),
     },
     conversation: {

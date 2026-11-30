@@ -148,17 +148,17 @@ describe('manager scope and /work/me', () => {
     expect((await get(omar, `/projects/${pr3}`)).status).toBe(404);
   });
 
-  it('returns isManager, the teams below the managed line and their waiting counts', async () => {
+  it('returns isManager, the teams below the managed line and their open project counts (ADR 0056)', async () => {
     const me = (await get(omar, '/me')).body.data;
     expect(me.isManager).toBe(true);
     expect(me.profiles).toEqual([]);
     expect(me.teams).toEqual([
-      { id: o1, name: `Ops team one ${tag}`, side: 'OPERATION', waiting: 2 },
+      { id: o1, name: `Ops team one ${tag}`, side: 'OPERATION', waiting: 1 },
       { id: o2, name: `Ops team two ${tag}`, side: 'OPERATION', waiting: 1 },
     ]);
   });
 
-  it('a Sales manager gets Sales teams (waiting from Operation) and the profiles of those teams', async () => {
+  it('a Sales manager gets Sales teams (open projects) and the profiles of those teams', async () => {
     const me = (await get(sam, '/me')).body.data;
     expect(me.isManager).toBe(true);
     expect(me.teams).toEqual([
@@ -246,7 +246,8 @@ describe('teamIds and profileIds', () => {
     const before = (await get(omar, '/counts')).body.data;
     const withFilter = (await get(omar, `/counts?teamIds=${o1}&profileIds=${p1}`)).body.data;
     expect(withFilter).toEqual(before);
-    expect(before).toMatchObject({ myWork: 3, meetings: 2, issues: 2 });
+    // ADR 0056: open projects of the managed teams (pr1, pr2), not New items.
+    expect(before).toMatchObject({ myWork: 2, meetings: 2, issues: 2 });
   });
 });
 

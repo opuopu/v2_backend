@@ -14,7 +14,7 @@ vi.mock('../../src/lib/realtime', () => {
   const push = async () => undefined;
   return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
 });
-vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async (n: string, d: unknown) => (await import('../helpers/fanoutInline')).enqueueInline(n, d) }));
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
@@ -144,19 +144,27 @@ describe('1. client asks for a change', () => {
   it('Nadia posts a client message that waits as New on the Operation side', async () => {
     const key = `WORK_ATTACHMENT/${nadia.id}/${randomUUID()}-spam.png`;
     const before = await myWorkCount(rakib);
+    const salesBefore = await myWorkCount(nadia);
     const res = await post(nadia, `/projects/${harbor}/items`, {
       kind: 'CLIENT_MESSAGE', body: 'Client says receipts land in spam', attachments: [{ key, name: 'spam.png', contentType: 'image/png', size: 1000 }],
     });
     expect(res.status).toBe(200);
     expect(res.body.message).toBe('Sent to Operation');
     item = res.body.data.itemId;
+    // ADR 0054: the reply holds only what the post wrote, not the rebuilt project.
+    expect(res.body.data).not.toHaveProperty('project');
+    expect(typeof res.body.data.reopened).toBe('boolean');
+    expect(res.body.data.items).toHaveLength(1);
+    expect(res.body.data.items[0]).toMatchObject({ id: item, status: 'NEW', mine: true, canCancel: true });
+    expect(res.body.data.events).toContainEqual(expect.objectContaining({ itemId: item, type: 'POSTED' }));
     const mine = await itemOf(nadia, item);
     expect(mine).toMatchObject({ status: 'NEW', mine: true, openedByReceiver: false, canSetStatus: false, canCancel: true });
     expect(mine.attachments).toHaveLength(1);
     for (const u of [rakib, sumaiya, imran, mona]) expect(await queueIds(u)).toContain(item);
     for (const u of [nadia, tanvir, outsider]) expect(await queueIds(u)).not.toContain(item);
+    // ADR 0056: the first message opens the project, so the Open count rises for both sides alike.
     expect(await myWorkCount(rakib)).toBe(before + 1);
-    expect(await myWorkCount(nadia)).toBe(0);
+    expect(await myWorkCount(nadia)).toBe(salesBefore + 1);
   });
 
   it('marks it opened when someone on the Operation side opens the project', async () => {
@@ -164,7 +172,7 @@ describe('1. client asks for a change', () => {
     expect((await itemOf(nadia, item)).openedByReceiver).toBe(true);
   });
 
-  it('Sumaiya acknowledges and owns it; the badge drops but it stays in the queue', async () => {
+  it('Sumaiya acknowledges and owns it; the badge stays (ADR 0056: labels do not count) and it stays in the queue', async () => {
     const before = await myWorkCount(rakib);
     const res = await post(sumaiya, `/items/${item}/status`, { status: 'ACKNOWLEDGED' });
     expect(res.status).toBe(200);
@@ -173,7 +181,7 @@ describe('1. client asks for a change', () => {
     expect(it1).toMatchObject({ status: 'ACKNOWLEDGED', owner: { id: sumaiya.id } });
     const log = res.body.data.events.filter((e: { itemId: string; type: string }) => e.itemId === item && e.type === 'STATUS_CHANGED');
     expect(log.at(-1)).toMatchObject({ actor: { fullName: 'Sumaiya', side: 'OPERATION' }, meta: { to: 'ACKNOWLEDGED' } });
-    expect(await myWorkCount(rakib)).toBe(before - 1);
+    expect(await myWorkCount(rakib)).toBe(before);
     expect(await queueIds(rakib)).toContain(item);
   });
 
@@ -245,7 +253,10 @@ describe('3. Sales chases an update', () => {
     const id = req.body.data.itemId;
     expect(await queueIds(rakib)).toContain(id);
     await post(rakib, `/items/${id}/status`, { status: 'ACKNOWLEDGED' });
-    await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'Here is the news' });
+    const news = await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'Here is the news' });
+    // ADR 0054: the reply carries the closed request and its status event, so the poster's screen shows it at once.
+    expect(news.body.data.items).toContainEqual(expect.objectContaining({ id, status: 'DONE' }));
+    expect(news.body.data.events).toContainEqual(expect.objectContaining({ itemId: id, type: 'STATUS_CHANGED' }));
     const closed = await itemOf(nadia, id);
     expect(closed).toMatchObject({ status: 'DONE', owner: { id: rakib.id } });
     expect(await queueIds(rakib)).not.toContain(id);
