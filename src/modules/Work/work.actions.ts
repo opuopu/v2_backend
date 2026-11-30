@@ -8,7 +8,7 @@ import { postSystemMessage } from '../Message/systemMessage';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { actingSide, canTakeOver, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
 import { KIND_SIDE, MIN_TEXT, QUICK_PHRASES, REAL_KINDS, REQUEST_KINDS, UNDO_WINDOW_MS } from './work.constant';
-import { getProject, loadProject, NOT_FOUND, sidesOf, type ProjectRow } from './work.service';
+import { eventSelect, eventView, getProject, itemFor, itemSelect, loadProject, NOT_FOUND, sidesOf, type ProjectRow } from './work.service';
 import { announceWorkChange, sideTeamId, workNotice } from './work.notify';
 import type { PostBody, StatusBody } from './work.validation';
 
@@ -117,6 +117,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   const now = new Date();
   let itemId = '';
   let reopened = false;
+  const closedIds: string[] = [];
   const publish = await prisma.$transaction(async (tx) => {
     reopened = await reopenIfClosed(tx, projectId, actor.id, side, now);
     const item = await tx.workItem.create({
@@ -148,6 +149,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
           data: { status: 'DONE', ownerId: actor.id, statusChangedAt: now },
         });
         if (count === 1) {
+          closedIds.push(r.id);
           await logEvent(tx, {
             projectId,
             itemId: r.id,
@@ -163,9 +165,21 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     return n.publish;
   });
   await publish();
-  if (reopened) await announceWorkChange(tree, p, actor.id);
+  // ADR 0056: a reopen changes the Open count for both sides; otherwise only the actor's own side needs the list update.
+  await announceWorkChange(tree, p, actor.id, reopened ? undefined : [side]);
   if (body.kind === 'WORK_UPDATE') await postToGroup(projectId, actor.id, itemId, text);
-  return { itemId, project: await getProject(actor, tree, projectId, { peek: true }) };
+  // ADR 0054: answer with what this post wrote (the item, the requests it closed, their events), not the project.
+  const [rows, written] = await Promise.all([
+    prisma.workItem.findMany({ where: { id: { in: [itemId, ...closedIds] } }, select: itemSelect }),
+    // POSTED, one STATUS_CHANGED per closed request and maybe REOPENED: the newest events, so the backward index scan stops early.
+    prisma.workEvent.findMany({
+      where: { projectId, actorId: actor.id, createdAt: now },
+      orderBy: { id: 'desc' },
+      take: closedIds.length + 2,
+      select: eventSelect,
+    }),
+  ]);
+  return { itemId, reopened, items: rows.map(itemFor(actor, scope, p, side)), events: written.reverse().map(eventView) };
 };
 
 /** One fixed phrase to the other team. No status and no badge; an in-app notification only (ADR 0037). */
@@ -187,7 +201,8 @@ export const quick = async (actor: Actor, tree: OrgTree, projectId: string, phra
     return { itemId: item.id, publish: n.publish, reopened };
   });
   await publish();
-  if (reopened) await announceWorkChange(tree, p, actor.id);
+  // ADR 0056: a reopen changes the Open count for both sides; otherwise only the actor's own side needs the list update.
+  await announceWorkChange(tree, p, actor.id, reopened ? undefined : [side]);
   return { itemId, project: await getProject(actor, tree, projectId, { peek: true }) };
 };
 

@@ -4,7 +4,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
-import { broadcast } from '../../lib/realtime';
+import { queueFanout } from '../Notification/notification.fanout';
 import { syncProjectGroupSafely } from '../Conversation/projectGroup';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
@@ -138,7 +138,7 @@ export const create = async (actor: Actor, tree: OrgTree, body: MaintenanceBody)
   await post(actor, tree, projectId, { kind: 'CLIENT_MESSAGE', body: text, readyToShare: false, attachments: body.attachments }, { noticeType: NOTIFICATION_TYPE.MAINTENANCE_PROJECT_CREATED });
   await syncProjectGroupSafely(projectId);
   const members = await prisma.membership.findMany({ where: { unitId: team.id }, select: { userId: true } });
-  await broadcast(members.map((m) => m.userId), { type: 'projects_changed', teamId: team.id });
+  await queueFanout({ userIds: members.map((m) => m.userId), event: { type: 'projects_changed', teamId: team.id } });
   return { projectId };
 };
 

@@ -17,7 +17,7 @@ vi.mock('../../src/lib/realtime', () => {
   };
   return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
 });
-vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async (n: string, d: unknown) => (await import('../helpers/fanoutInline')).enqueueInline(n, d) }));
 vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
   ...(await orig<typeof import('../../src/modules/Push/push.deliver')>()),
   pushNotice: async (userIds: string[], notice: { body: string; url: string }) => {
