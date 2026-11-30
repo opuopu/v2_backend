@@ -13,3 +13,19 @@ export const listUsersQuerySchema = z.object({
 });
 
 export type ListUsersQuery = z.infer<typeof listUsersQuerySchema>;
+
+export const addTeamMemberBodySchema = z.object({
+  fullName: z.string().trim().min(1).max(200),
+  email: z.string().trim().toLowerCase().email().max(254),
+  employeeId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    // Login reads a value with @ as an email; deleted-<id> is kept for purged accounts.
+    .refine((v) => !v.includes('@'), 'Employee ID cannot contain @')
+    .refine((v) => !v.toLowerCase().startsWith('deleted-'), 'This employee ID is reserved'),
+  designationId: z.string().uuid().nullish(),
+});
+
+export type AddTeamMemberInput = z.infer<typeof addTeamMemberBodySchema>;

@@ -2,10 +2,18 @@ import { z } from 'zod';
 
 // Parsed in the controller, not through validateRequest, so a malformed body gets the same
 // response as wrong credentials.
-export const loginBodySchema = z.object({
-  employeeId: z.string().trim().min(1).max(64),
-  password: z.string().min(1).max(256),
-});
+// ADR 0036: the login field takes an employee ID or an email. `identifier` and `email` are accepted
+// as other names for the same field.
+const loginId = z.string().trim().min(1).max(254);
+export const loginBodySchema = z
+  .object({
+    identifier: loginId.optional(),
+    employeeId: loginId.optional(),
+    email: loginId.optional(),
+    password: z.string().min(1).max(256),
+  })
+  .transform((b) => ({ employeeId: b.identifier ?? b.employeeId ?? b.email ?? '', password: b.password }))
+  .refine((b) => b.employeeId.length > 0);
 
 export type LoginInput = z.infer<typeof loginBodySchema>;
 
@@ -29,7 +37,9 @@ export const emailChangeRequestBodySchema = z.object({
   currentPassword: z.string().min(1).max(256),
 });
 export const emailChangeConfirmBodySchema = z.object({ token });
+export const firstPasswordBodySchema = z.object({ newPassword });
 
 export type ResetConfirmInput = z.infer<typeof resetConfirmBodySchema>;
+export type FirstPasswordInput = z.infer<typeof firstPasswordBodySchema>;
 export type ChangePasswordInput = z.infer<typeof changePasswordBodySchema>;
 export type EmailChangeRequestInput = z.infer<typeof emailChangeRequestBodySchema>;

@@ -45,6 +45,7 @@ const makeProject = async (suffix: string, forTeam = teamId) => {
   const p = await prisma.project.create({
     data: {
       orderNumber: `C73-${tag}-${suffix}`,
+      name: `Project C73-${tag}-${suffix}`,
       sourceId,
       rowHash: 'hash',
       salesPersonId: sales.id,

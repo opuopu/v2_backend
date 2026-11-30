@@ -29,9 +29,19 @@ export const subscribeSchema = z
   })
   .strict();
 
+export const subscriptionIdSchema = z.string().uuid();
+
 export const unsubscribeSchema = z.object({ endpoint: z.string().min(1).max(1000) }).strict();
 
 export const notificationSettingsSchema = z
-  .object({ pushAllGroupMessages: z.boolean().optional(), pushShowPreview: z.boolean().optional() })
+  .object({
+    pushAllGroupMessages: z.boolean().optional(),
+    pushShowPreview: z.boolean().optional(),
+    notifySound: z.boolean().optional(),
+    notifyBrowser: z.boolean().optional(),
+    // ADR 0043: Web Push for every event, and landing on Activity after login.
+    notifyPush: z.boolean().optional(),
+    openActivityOnLogin: z.boolean().optional(),
+  })
   .strict()
-  .refine((v) => v.pushAllGroupMessages !== undefined || v.pushShowPreview !== undefined, 'Nothing to change');
+  .refine((v) => Object.values(v).some((x) => x !== undefined), 'Nothing to change');

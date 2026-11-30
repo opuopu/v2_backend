@@ -3,7 +3,12 @@ import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import * as ProfileService from './profile.service';
+import { listManagedProfiles, profileLog } from './profile.manage';
+import { moveTeamProfiles } from '../TeamProfile/teamProfile.service';
 import {
+  assignBodySchema,
+  logQuerySchema,
+  manageQuerySchema,
   createProfileBodySchema,
   listProfilesQuerySchema,
   profileIdSchema,
@@ -43,4 +48,31 @@ const update = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Profile updated', data });
 });
 
-export const ProfileController = { list, create, update };
+const remove = catchAsync(async (req, res) => {
+  const actor = actorOf(req);
+  const parsed = profileIdSchema.safeParse(req.params.id);
+  if (!parsed.success) throw new AppError(404, 'Profile not found');
+  const data = await ProfileService.deleteProfile(actor, treeOf(req), parsed.data);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profile deleted', data });
+});
+
+const manage = catchAsync(async (req, res) => {
+  const q = manageQuerySchema.parse(req.query);
+  const { data, nextCursor } = await listManagedProfiles(actorOf(req), treeOf(req), q);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profiles retrieved', data, meta: { limit: q.limit, nextCursor } });
+});
+
+const log = catchAsync(async (req, res) => {
+  const q = logQuerySchema.parse(req.query);
+  const { data, nextCursor } = await profileLog(actorOf(req), treeOf(req), q);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profile log', data, meta: { limit: q.limit, nextCursor } });
+});
+
+/** ADR 0048: bulk assign or move; the move rule is checked on both teams per profile. */
+const assign = catchAsync(async (req, res) => {
+  const body = assignBodySchema.parse(req.body);
+  const data = await moveTeamProfiles(actorOf(req), treeOf(req), body.teamId, body.profileIds);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profiles assigned', data });
+});
+
+export const ProfileController = { list, create, update, remove, manage, log, assign };

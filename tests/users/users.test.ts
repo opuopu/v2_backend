@@ -228,8 +228,11 @@ describe('block', () => {
     expect(row(MEMBER).accountStatus).toBe('ACTIVE');
   });
 
+  // ADR 0036: a team Lead blocks own plain members; Super Admin blocks anyone but themselves.
   it.each([
-    ['P-085 Ops Head blocks the SL Manager below', OPS_HEAD, SLM],
+    ['P-088 Super Admin blocks another Super Admin (ADR 0036)', SA, SA2],
+    ['P-099 Team Leader blocks a team member (ADR 0036)', TL, MEMBER],
+    ['P-101 Sales Team Lead blocks a team member (ADR 0036)', STL, SMEMBER],
     ['P-086 Sales Lead blocks the Sales Team Lead', SALES_LEAD, STL],
     ['P-087 SL Manager blocks a Team Leader in the line', SLM, TL],
     ['P-092 Sales Lead blocks a sales member', SALES_LEAD, SMEMBER],
@@ -246,13 +249,11 @@ describe('block', () => {
     ['P-078 SL Manager blocks self', SLM, SLM],
     ['P-083 SL Manager blocks the Ops Head (higher)', SLM, OPS_HEAD],
     ['P-084 SL Manager blocks the Manager of another line', SLM, SLM_B],
-    ['P-088 Super Admin blocks another Super Admin (U-09 undecided)', SA, SA2],
+    ['P-085 Ops Head blocks the SL Manager below (ADR 0036: only Super Admin acts on a Manager)', OPS_HEAD, SLM],
     ['P-095 SL Manager blocks a user in own and another line', SLM, SPLIT_A_B],
     ['P-096 Sales Lead blocks a user in sales and ops', SALES_LEAD, SPLIT_SALES_OPS],
     ['P-098 SL Manager blocks a user only in another line', SLM, B_MEMBER],
-    ['P-099 Team Leader blocks a team member', TL, MEMBER],
     ['P-100 Co-leader blocks a team member', CO, MEMBER],
-    ['P-101 Sales Team Lead blocks a team member', STL, SMEMBER],
     ['P-102 member blocks anyone', MEMBER, B_MEMBER],
     ['P-103 Viewer blocks anyone', VIEWER, MEMBER],
     ['P-104 SL Manager blocks a user with no memberships (U-10 undecided)', SLM, NOBODY],
@@ -319,18 +320,17 @@ describe('delete', () => {
     expect(after.status).toBe(401);
   });
 
-  it.each([
-    ['P-093 Ops Head', OPS_HEAD, MEMBER],
-    ['P-094 SL Manager', SLM, MEMBER],
-    ['P-092 Sales Lead', SALES_LEAD, SMEMBER],
-  ])('%s deletes someone in scope', async (_n, actor, target) => {
-    expect((await del(actor, target)).status).toBe(200);
-    expect(row(target).deletedAt).not.toBeNull();
+  it('P-088 Super Admin soft deletes another Super Admin (ADR 0036)', async () => {
+    expect((await del(SA, SA2)).status).toBe(200);
+    expect(row(SA2).deletedAt).not.toBeNull();
   });
 
   it.each([
     ['P-077 Super Admin deletes self', SA, SA],
-    ['P-088 Super Admin deletes another Super Admin', SA, SA2],
+    // ADR 0036: soft delete is Super Admin only.
+    ['P-093 Ops Head deletes someone in scope', OPS_HEAD, MEMBER],
+    ['P-094 SL Manager deletes someone in scope', SLM, MEMBER],
+    ['P-092 Sales Lead deletes someone in scope', SALES_LEAD, SMEMBER],
     ['P-097 Ops Head deletes a user in ops and sales', OPS_HEAD, SPLIT_SALES_OPS],
     ['P-098 SL Manager deletes a user of another line', SLM, B_MEMBER],
     ['SL Manager deletes the Ops Head (higher)', SLM, OPS_HEAD],

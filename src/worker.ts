@@ -8,7 +8,8 @@ import { startJobs, type JobQueue } from './jobs/runner';
 import './modules/Sync/kam.job';
 import './modules/Project/project.job';
 import './modules/Auth/auth.job';
-import './modules/UpdateSheet/updateMeeting.job';
+import './modules/Work/work.job';
+import './modules/Notification/notification.job';
 import { startChatPublishWorker } from './modules/Message/message.job';
 import { startChatPushWorker } from './modules/Push/push.job';
 
@@ -23,8 +24,11 @@ async function main() {
     work: (name, handler) => boss.work(name, async () => handler()),
   };
   await startJobs(queue, getJobs(), notifyAlertHook);
-  await startChatPublishWorker(boss);
-  await startChatPushWorker(boss);
+  // ADR 0052: no chat queues while chat is hidden.
+  if (config.chat_enabled) {
+    await startChatPublishWorker(boss);
+    await startChatPushWorker(boss);
+  }
   console.log(`Worker started with ${getJobs().length} job(s)`);
 
   const stop = async () => {

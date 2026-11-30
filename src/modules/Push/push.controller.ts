@@ -5,7 +5,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { limitActions } from '../Message/rateLimits';
 import * as Service from './push.service';
-import { subscribeSchema, unsubscribeSchema } from './push.validation';
+import { subscribeSchema, subscriptionIdSchema, unsubscribeSchema } from './push.validation';
 
 const actorOf = (req: Request) => {
   if (!req.actor) throw new AppError(401, 'You are not logged in');
@@ -34,4 +34,18 @@ const unsubscribe = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Browser removed from notifications', data });
 });
 
-export const PushController = { publicKey, subscribe, unsubscribe };
+const devices = catchAsync(async (req, res) => {
+  const actor = actorOf(req);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Devices retrieved', data: await Service.listDevices(actor.id) });
+});
+
+const removeDevice = catchAsync(async (req, res) => {
+  const actor = actorOf(req);
+  await limitActions(actor.id);
+  const parsed = subscriptionIdSchema.safeParse(req.params.id);
+  if (!parsed.success) throw new AppError(404, 'Device not found');
+  const data = await Service.removeDevice(actor.id, parsed.data);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Device removed from notifications', data });
+});
+
+export const PushController = { publicKey, subscribe, unsubscribe, devices, removeDevice };

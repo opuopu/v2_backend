@@ -8,6 +8,8 @@ import {
   canReadAuditLog,
   canRegisterSheetTab,
   canSeeSalesTeam,
+  canManageUnassignedProfiles,
+  canSeeNoTeamProjects,
   canSyncNow,
 } from '../../authz/rules';
 import * as AuthService from './auth.service';
@@ -16,6 +18,7 @@ import {
   changePasswordBodySchema,
   emailChangeConfirmBodySchema,
   emailChangeRequestBodySchema,
+  firstPasswordBodySchema,
   loginBodySchema,
   resetConfirmBodySchema,
   resetRequestBodySchema,
@@ -41,7 +44,7 @@ const login = catchAsync(async (req, res) => {
     statusCode: 200,
     success: true,
     message: 'Logged in',
-    data: { accessToken: result.accessToken, user: result.user },
+    data: { accessToken: result.accessToken, user: result.user, mustChangePassword: result.mustChangePassword },
   });
 });
 
@@ -68,6 +71,9 @@ const access = catchAsync(async (req, res) => {
             canSyncNow: canSyncNow(req.actor, tree),
             canMapTeamNames: [...tree.values()].some((n) => n.type === 'TEAM' && canMapTeamAlias(req.actor!, tree, n.id)),
             canOpenStations: [...tree.values()].some((n) => canSeeSalesTeam(req.actor!, tree, n.id)),
+            // ADR 0048: the Profiles page (with Unassigned) and the "No team" project filter.
+            canManageProfiles: canManageUnassignedProfiles(req.actor, tree),
+            canSeeNoTeamProjects: canSeeNoTeamProjects(req.actor, tree),
           }
         : {}),
     },
@@ -116,6 +122,18 @@ const changePassword = catchAsync(async (req, res) => {
   });
 });
 
+const firstPassword = catchAsync(async (req, res) => {
+  const input = firstPasswordBodySchema.parse(req.body);
+  const result = await AuthService.setFirstPassword(bearer(req), input);
+  res.cookie(REFRESH_COOKIE, result.refreshToken, refreshCookieOptions(result.refreshToken));
+  sendResponse(res, {
+    statusCode: 200,
+    success: true,
+    message: 'Password set',
+    data: { accessToken: result.accessToken },
+  });
+});
+
 const requestEmailChange = catchAsync(async (req, res) => {
   const input = emailChangeRequestBodySchema.parse(req.body);
   const data = await AuthService.requestEmailChange(bearer(req), input);
@@ -143,6 +161,7 @@ export const AuthController = {
   requestPasswordReset,
   confirmPasswordReset,
   changePassword,
+  firstPassword,
   requestEmailChange,
   confirmEmailChange,
 };

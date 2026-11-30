@@ -1,3 +1,4 @@
+import { randomInt } from 'crypto';
 import { CookieOptions } from 'express';
 import jwt, { SignOptions } from 'jsonwebtoken';
 import config from '../../config';
@@ -86,3 +87,29 @@ export const emailChangeEmail = (to: string, fullName: string, token: string): M
     `${config.app_url}/confirm-email#token=${token}\n\n` +
     'The link works once and expires in 24 hours. Your email stays the same until you open it.',
 });
+
+// ─────────────── Temporary passwords (ADR 0036) ───────────────
+
+export const TEMP_PASSWORD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const TEMP_PASSWORD_LENGTH = 14;
+
+// Look-alike characters (0 O 1 l I) are left out, so the password can be read out or copied by hand.
+const LOWER = 'abcdefghijkmnpqrstuvwxyz';
+const UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const DIGITS = '23456789';
+const SYMBOLS = '!@#$%&*?-_=+';
+const ALL = LOWER + UPPER + DIGITS + SYMBOLS;
+
+const pick = (chars: string) => chars[randomInt(chars.length)];
+
+/** A crypto-random password with lower and upper case letters, a digit and a symbol. */
+export const generateTempPassword = (length = TEMP_PASSWORD_LENGTH): string => {
+  const chars = [pick(LOWER), pick(UPPER), pick(DIGITS), pick(SYMBOLS)];
+  while (chars.length < length) chars.push(pick(ALL));
+  // Fisher-Yates, so the required characters are not always first.
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+};

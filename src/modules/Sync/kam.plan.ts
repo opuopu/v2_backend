@@ -1,14 +1,32 @@
 import type { HeaderResult } from '../../lib/google/headers';
-import { parseRow, type Lookups, type ParsedProject, type SyncReason } from './kam.row';
+import { parseRow, type Lookups, type ParsedRow, type SyncReason } from './kam.row';
+import type { ProjectStatusValue } from './kam.values';
 
-/** What the database already holds for an order number in this tab. */
+/** What the database holds for a project key: the oldest project with that key. */
 export type ExistingProject = {
   id: string;
-  rowHash: string;
-  teamId: string;
-  sourceId: string;
-  sheetRow: number | null;
-  notInSheetAt: Date | null;
+  /** ADR 0040: a project made in the portal keeps its status; the sheet only fills blanks. */
+  origin?: 'KAM' | 'PORTAL';
+  projectKey: string;
+  name: string;
+  status: ProjectStatusValue;
+  clientUserId: string;
+  profileName: string;
+  orderNumber: string | null;
+  salesPersonId: string | null;
+  salesEmployeeId: string | null;
+  salesTeamText: string | null;
+  orderDate: Date | null;
+  profileId: string | null;
+  orderLink: string | null;
+  instructionUrl: string | null;
+  category: string | null;
+  deliveredBy: string | null;
+  teamId: string | null;
+  serviceLineId: string | null;
+  valueCents: bigint | null;
+  totalValueCents: bigint | null;
+  deadlineAt: Date | null;
 };
 
 export type PlannedIssue = {
@@ -21,72 +39,157 @@ export type PlannedIssue = {
   employeeId: string;
 };
 
+/** The fields a sheet row can fill. Only blank portal fields take them. */
+export type FillFields = Partial<
+  Pick<
+    ParsedRow,
+    | 'orderNumber'
+    | 'salesPersonId'
+    | 'salesEmployeeId'
+    | 'salesTeamText'
+    | 'orderDate'
+    | 'profileId'
+    | 'orderLink'
+    | 'instructionUrl'
+    | 'category'
+    | 'deliveredBy'
+    | 'valueCents'
+    | 'deadlineAt'
+  >
+>;
+
+export type PlannedCreate = {
+  row: ParsedRow;
+  sheetRow: number;
+  /** Status of the key's row with the latest Incoming Date; WIP when no row has a readable one. */
+  status: ProjectStatusValue;
+};
+
+export type PlannedUpdate = {
+  existing: ExistingProject;
+  sheetRow: number;
+  /** Set only when the key's latest row says something different. */
+  status: ProjectStatusValue | null;
+  fill: FillFields;
+  totalValueCents: bigint | null;
+  team: { teamId: string; serviceLineId: string; deliveredBy: string | null } | null;
+};
+
 export type Plan = {
-  /** New or changed projects to write. */
-  writes: { project: ParsedProject; sheetRow: number; existingId: string | null }[];
-  /** Existing rows whose synced fields did not change: no field write, only a fresh sync time. */
-  unchangedOrderNumbers: string[];
+  creates: PlannedCreate[];
+  updates: PlannedUpdate[];
   issues: PlannedIssue[];
-  /** Every order number found in the tab, valid or not. Projects not in this set are Not in sheet. */
-  seenOrderNumbers: Set<string>;
-  teamChanges: { projectId: string; orderNumber: string; fromTeamId: string; toTeamId: string }[];
+  rowsRead: number;
+};
+
+const FILL_KEYS = [
+  'orderNumber',
+  'salesPersonId',
+  'salesEmployeeId',
+  'salesTeamText',
+  'orderDate',
+  'profileId',
+  'orderLink',
+  'instructionUrl',
+  'category',
+  'deliveredBy',
+  'valueCents',
+  'deadlineAt',
+] as const;
+
+type KeyRow = { row: ParsedRow; sheetRow: number };
+
+/** The first row in sheet order that has a value wins. */
+const firstValue = <T>(rows: KeyRow[], pick: (r: ParsedRow) => T | null): T | null => {
+  for (const { row } of rows) {
+    const v = pick(row);
+    if (v !== null && v !== undefined) return v;
+  }
+  return null;
+};
+
+/** Latest Incoming Date among rows with a readable status; a later sheet row wins a tie. */
+const latestStatus = (rows: KeyRow[]): ProjectStatusValue | null => {
+  let best: { at: number; status: ProjectStatusValue } | null = null;
+  for (const { row } of rows) {
+    if (!row.status) continue;
+    const at = row.orderDate ? row.orderDate.getTime() : Number.NEGATIVE_INFINITY;
+    if (!best || at >= best.at) best = { at, status: row.status };
+  }
+  return best?.status ?? null;
 };
 
 /**
- * Decides what one run must do. No database and no clock: rows in, decisions out.
+ * Decides what one run must do. No database and no clock: rows in, decisions out (ADR 0035).
  * Row 1 of the sheet is the header, so the first data row is sheet row 2.
+ * With `statusFollows` false (an older tab) the status of an existing project is left alone.
  */
 export const planSync = (
   rows: readonly string[][],
   headers: Extract<HeaderResult, { ok: true }>,
   lookups: Lookups,
   existing: ReadonlyMap<string, ExistingProject>,
-  sourceId: string,
+  opts: { statusFollows: boolean } = { statusFollows: true },
 ): Plan => {
-  const plan: Plan = { writes: [], unchangedOrderNumbers: [], issues: [], seenOrderNumbers: new Set(), teamChanges: [] };
-  const firstRowOf = new Set<string>();
+  const plan: Plan = { creates: [], updates: [], issues: [], rowsRead: 0 };
+  const byKey = new Map<string, KeyRow[]>();
 
   rows.slice(1).forEach((raw, i) => {
     const sheetRow = i + 2;
     const result = parseRow(raw, headers.columns, lookups);
-    const employeeId = (raw[headers.columns.required.employeeId] ?? '').trim();
     if (result.kind === 'blank') return;
-
-    const orderNumber = result.kind === 'project' ? result.project.orderNumber : result.orderNumber;
-    if (orderNumber) {
-      plan.seenOrderNumbers.add(orderNumber);
-      if (firstRowOf.has(orderNumber)) {
-        plan.issues.push({ sheetRow, orderNumber, reason: 'DUPLICATE_ORDER_NUMBER', detail: orderNumber, rawRow: raw, employeeId });
-        return;
-      }
-      firstRowOf.add(orderNumber);
-    }
-
+    plan.rowsRead++;
+    const employeeId = (raw[headers.columns.optional.employeeId ?? -1] ?? '').trim();
     if (result.kind === 'issue') {
       plan.issues.push({ sheetRow, orderNumber: result.orderNumber, reason: result.reason, detail: result.detail, rawRow: raw, employeeId });
       return;
     }
-
-    const { project } = result;
     for (const w of result.warnings) {
-      plan.issues.push({ sheetRow, orderNumber: project.orderNumber, reason: w.reason, detail: w.detail, rawRow: raw, employeeId });
+      plan.issues.push({ sheetRow, orderNumber: result.row.orderNumber, reason: w.reason, detail: w.detail, rawRow: raw, employeeId });
     }
-    const found = existing.get(project.orderNumber);
-    const same =
-      found &&
-      found.rowHash === project.rowHash &&
-      found.sourceId === sourceId &&
-      found.sheetRow === sheetRow &&
-      found.notInSheetAt === null;
-    if (same) {
-      plan.unchangedOrderNumbers.push(project.orderNumber);
-      return;
-    }
-    if (found && found.teamId !== project.teamId) {
-      plan.teamChanges.push({ projectId: found.id, orderNumber: project.orderNumber, fromTeamId: found.teamId, toTeamId: project.teamId });
-    }
-    plan.writes.push({ project, sheetRow, existingId: found?.id ?? null });
+    const list = byKey.get(result.row.projectKey) ?? [];
+    list.push({ row: result.row, sheetRow });
+    byKey.set(result.row.projectKey, list);
   });
 
+  for (const [key, keyRows] of byKey) {
+    const latest = latestStatus(keyRows);
+    const teamRow = keyRows.find((k) => k.row.team);
+    const found = existing.get(key);
+
+    if (!found) {
+      // The first row in the sheet creates the project; other rows of the key add what it lacks.
+      const base = keyRows[0].row;
+      const merged: ParsedRow = { ...base };
+      for (const k of FILL_KEYS) (merged as Record<string, unknown>)[k] = firstValue(keyRows, (r) => r[k] as never);
+      merged.totalValueCents = firstValue(keyRows, (r) => r.totalValueCents);
+      merged.team = teamRow?.row.team ?? null;
+      if (teamRow) merged.deliveredBy = teamRow.row.deliveredBy;
+      plan.creates.push({ row: merged, sheetRow: keyRows[0].sheetRow, status: latest ?? 'WIP' });
+      continue;
+    }
+
+    const fill: FillFields = {};
+    for (const k of FILL_KEYS) {
+      if (k === 'deliveredBy') continue;
+      if (found[k] !== null && found[k] !== undefined) continue;
+      const v = firstValue(keyRows, (r) => r[k] as never);
+      if (v !== null) (fill as Record<string, unknown>)[k] = v;
+    }
+    const total = found.totalValueCents === null ? firstValue(keyRows, (r) => r.totalValueCents) : null;
+    const team =
+      found.teamId === null && teamRow?.row.team
+        ? { teamId: teamRow.row.team.teamId, serviceLineId: teamRow.row.team.serviceLineId, deliveredBy: teamRow.row.deliveredBy }
+        : null;
+    // A team is never moved, but the raw Delivered By text fills in when blank and the team is known.
+    if (found.deliveredBy === null && !team) {
+      const text = firstValue(keyRows, (r) => r.deliveredBy);
+      if (text !== null) fill.deliveredBy = text;
+    }
+    const status = opts.statusFollows && found.origin !== 'PORTAL' && latest && latest !== found.status ? latest : null;
+    if (status || total !== null || team || Object.keys(fill).length > 0) {
+      plan.updates.push({ existing: found, sheetRow: keyRows[0].sheetRow, status, fill, totalValueCents: total, team });
+    }
+  }
   return plan;
 };

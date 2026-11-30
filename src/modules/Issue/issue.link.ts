@@ -29,24 +29,25 @@ export const linkIssues = async (): Promise<number> => {
       assignees: { select: { userId: true } },
     },
   });
-  const byOrder = new Map(projects.map((p) => [p.orderNumber, p]));
+  const byOrder = new Map(projects.filter((p) => p.orderNumber !== null && p.serviceLine !== null).map((p) => [p.orderNumber, p]));
 
   let linked = 0;
   for (const issue of waiting) {
     const project = byOrder.get(issue.orderNumber);
-    if (!project) continue;
-    const recipients = await recipientsFor(project, project.assignees.map((a) => a.userId), [], '');
+    if (!project || !project.serviceLineId) continue;
+    const serviceLineId = project.serviceLineId;
+    const recipients = await recipientsFor({ serviceLineId, teamId: project.teamId }, project.assignees.map((a) => a.userId), [], '');
     const publish = await prisma.$transaction(async (tx) => {
       // The projectId filter makes a second runner a no-op for this row.
       const done = await tx.issueEntry.updateMany({
         where: { id: issue.id, projectId: null },
         data: {
           projectId: project.id,
-          sbu: project.serviceLine.name,
+          sbu: project.serviceLine?.name ?? null,
           valueCents: project.valueCents,
           deadlineAt: project.deadlineAt,
           teamId: project.teamId,
-          serviceLineId: project.serviceLineId,
+          serviceLineId,
           version: { increment: 1 },
         },
       });

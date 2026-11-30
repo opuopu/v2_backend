@@ -1,4 +1,5 @@
 import type { PgBoss } from 'pg-boss';
+import config from '../../config';
 import { registerJob } from '../../jobs/registry';
 import { prisma } from '../../lib/prisma';
 import { broadcastStrict } from '../../lib/realtime';
@@ -53,24 +54,27 @@ export const chatCleanup = async (
   return { editsErased, archived, filesRemoved };
 };
 
-registerJob({
-  name: 'chatCleanup',
-  cron: CHAT_CLEANUP_CRON,
-  singleton: true,
-  handler: async () => {
-    await chatCleanup();
-  },
-});
+// ADR 0052: chat jobs exist only while chat is on.
+if (config.chat_enabled) {
+  registerJob({
+    name: 'chatCleanup',
+    cron: CHAT_CLEANUP_CRON,
+    singleton: true,
+    handler: async () => {
+      await chatCleanup();
+    },
+  });
 
-// Daily at 04:00 (Asia/Dhaka): project groups follow leaders who changed and people who were blocked.
-registerJob({
-  name: 'projectGroupReconcile',
-  cron: '0 4 * * *',
-  singleton: true,
-  handler: async () => {
-    await reconcileProjectGroups();
-  },
-});
+  // Daily at 04:00 (Asia/Dhaka): project groups follow leaders who changed and people who were blocked.
+  registerJob({
+    name: 'projectGroupReconcile',
+    cron: '0 4 * * *',
+    singleton: true,
+    handler: async () => {
+      await reconcileProjectGroups();
+    },
+  });
+}
 
 /** The retry queue for failed publishes. After the last retry a job lands in the dead-letter queue. */
 export const startChatPublishWorker = async (boss: PgBoss): Promise<void> => {

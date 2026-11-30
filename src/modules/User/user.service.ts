@@ -1,8 +1,14 @@
+import bcrypt from 'bcryptjs';
 import type { Prisma } from '../../../generated/prisma/client';
+import config from '../../config';
 import AppError from '../../errors/AppError';
+import { invalidateOrgTree } from '../../authz/orgTree';
 import {
+  canAddMember,
   canBlock,
   canDeleteUser,
+  canPurgeUser,
+  canResetPassword,
   canRestoreUser,
   canUnblock,
   isAtOrBelow,
@@ -12,10 +18,12 @@ import {
 import type { Actor, OrgTree, Person, Position } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
+import { disconnect } from '../../lib/realtime';
+import { generateTempPassword, TEMP_PASSWORD_TTL_MS } from '../Auth/auth.utils';
 import { safeUserSelect, toSafeUser, type SafeUser } from '../../lib/safeUser';
 import { buildMeta, getPagination } from '../../utils/pagination';
 import { disconnectUser } from './user.hooks';
-import type { ListUsersQuery } from './user.validation';
+import type { AddTeamMemberInput, ListUsersQuery } from './user.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
 
@@ -24,6 +32,7 @@ const targetSelect = {
   systemRole: true,
   accountStatus: true,
   deletedAt: true,
+  purgedAt: true,
   memberships: { select: { unitId: true, position: true } },
 } as const;
 
@@ -32,6 +41,7 @@ type TargetRow = {
   systemRole: Person['systemRole'];
   accountStatus: Person['accountStatus'];
   deletedAt: Date | null;
+  purgedAt: Date | null;
   memberships: { unitId: string; position: Position }[];
 };
 
@@ -42,6 +52,10 @@ const toPerson = (u: TargetRow): Person => ({
   deleted: u.deletedAt !== null,
   memberships: u.memberships.map((m) => ({ unitId: m.unitId, position: m.position })),
 });
+
+/** The team the person belongs to, recorded in the log so a team's activity can be listed. */
+const teamIdOf = (tree: OrgTree, memberships: { unitId: string }[]): string | null =>
+  memberships.find((m) => tree.get(m.unitId)?.type === 'TEAM')?.unitId ?? null;
 
 /** Units the caller may look into: everything below any unit they lead or deputise. null means everyone. */
 const listScope = (actor: Actor, tree: OrgTree): string[] | null => {
@@ -129,6 +143,7 @@ const apply = async (
       entityId: id,
       action: kind,
       actorId: actor.id,
+      meta: { teamId: teamIdOf(tree, row.memberships) },
       changes:
         kind === 'DELETE'
           ? { before: { deleted: false }, after: { deleted: true } }
@@ -151,6 +166,7 @@ export const deleteUser = (actor: Actor, tree: OrgTree, id: string) =>
 export const restoreUser = async (actor: Actor, id: string): Promise<void> => {
   if (!isSuperAdmin(actor)) throw new AppError(403, FORBIDDEN);
   const row = await load(id);
+  if (row.purgedAt) throw new AppError(409, 'A permanently deleted account cannot be restored');
   if (row.deletedAt === null) throw new AppError(409, 'The account is not deleted');
   if (!canRestoreUser(actor, row.deletedAt)) {
     throw new AppError(409, 'Accounts can only be restored within 90 days of deletion');
@@ -170,4 +186,187 @@ export const restoreUser = async (actor: Actor, id: string): Promise<void> => {
       changes: { before: { deleted: true }, after: { deleted: false } },
     });
   });
+};
+
+// ─────────────── Members (ADR 0036) ───────────────
+
+export const PURGED_NAME = 'Deleted user';
+
+const tempPassword = async () => {
+  const password = generateTempPassword();
+  return {
+    password,
+    passwordHash: await bcrypt.hash(password, config.bcrypt_salt_rounds),
+    expiresAt: new Date(Date.now() + TEMP_PASSWORD_TTL_MS),
+  };
+};
+
+/** 409 "Already used by <name>" when the email or employee ID belongs to someone else. */
+const assertUnused = async (email: string, employeeId: string): Promise<void> => {
+  const existing = await prisma.user.findFirst({
+    where: { OR: [{ email }, { employeeId: { equals: employeeId, mode: 'insensitive' } }] },
+    select: { fullName: true },
+  });
+  if (existing) throw new AppError(409, `Already used by ${existing.fullName}`);
+};
+
+export type AddTeamMemberResult = { user: SafeUser; temporaryPassword: string; tempPasswordExpiresAt: Date };
+
+/**
+ * Adds a new person to a team with a temporary password, shown once. Allowed for the team's Lead, a
+ * Manager above the team and Super Admin. Only the hash is stored.
+ */
+export const addTeamMember = async (
+  actor: Actor,
+  tree: OrgTree,
+  teamId: string,
+  input: AddTeamMemberInput,
+): Promise<AddTeamMemberResult> => {
+  const team = tree.get(teamId);
+  if (!team || team.type !== 'TEAM') throw new AppError(404, 'Team not found');
+  // Scope first, so a caller outside the team learns nothing about people or designations.
+  if (!canAddMember(actor, tree, { unitId: teamId, target: null, position: 'MEMBER', designationValid: true })) {
+    throw new AppError(403, FORBIDDEN);
+  }
+  if (input.designationId) {
+    const designation = await prisma.designation.findFirst({
+      where: { id: input.designationId, isActive: true },
+      select: { id: true },
+    });
+    if (!designation) throw new AppError(400, 'Choose an active designation');
+  }
+  await assertUnused(input.email, input.employeeId);
+
+  const temp = await tempPassword();
+  const now = new Date();
+  const created = await prisma.$transaction(async (tx) => {
+    const user = await tx.user.create({
+      data: {
+        employeeId: input.employeeId,
+        fullName: input.fullName,
+        email: input.email,
+        designationId: input.designationId ?? null,
+        accountStatus: 'ACTIVE',
+        emailVerifiedAt: now,
+        passwordHash: temp.passwordHash,
+        mustChangePassword: true,
+        tempPasswordExpiresAt: temp.expiresAt,
+      },
+      select: { id: true },
+    });
+    const membership = await tx.membership.create({
+      data: { userId: user.id, unitId: teamId, position: 'MEMBER', addedById: actor.id },
+      select: { id: true },
+    });
+    await writeAudit(tx, {
+      entity: 'USER',
+      entityId: user.id,
+      action: 'CREATE',
+      actorId: actor.id,
+      meta: { via: 'ADD_MEMBER', unitId: teamId, designationId: input.designationId ?? null },
+    });
+    await writeAudit(tx, {
+      entity: 'MEMBERSHIP',
+      entityId: membership.id,
+      action: 'CREATE',
+      actorId: actor.id,
+      meta: { userId: user.id, unitId: teamId, teamId, position: 'MEMBER', via: 'ADD_MEMBER' },
+    });
+    return tx.user.findUniqueOrThrow({ where: { id: user.id }, select: safeUserSelect });
+  });
+  invalidateOrgTree();
+  return { user: toSafeUser(created), temporaryPassword: temp.password, tempPasswordExpiresAt: temp.expiresAt };
+};
+
+/**
+ * A new temporary password, shown once. Sets the must-change flag again and raises sessionVersion,
+ * which logs out every session.
+ */
+export const resetPassword = async (
+  actor: Actor,
+  tree: OrgTree,
+  id: string,
+): Promise<{ temporaryPassword: string; tempPasswordExpiresAt: Date }> => {
+  const row = await load(id);
+  if (!canResetPassword(actor, tree, toPerson(row))) throw new AppError(403, FORBIDDEN);
+  if (row.deletedAt !== null) throw new AppError(404, 'User not found');
+  if (row.accountStatus !== 'ACTIVE') throw new AppError(409, 'The account is not active');
+
+  const temp = await tempPassword();
+  await prisma.$transaction(async (tx) => {
+    const res = await tx.user.updateMany({
+      where: { id, deletedAt: null, accountStatus: 'ACTIVE' },
+      data: {
+        passwordHash: temp.passwordHash,
+        mustChangePassword: true,
+        tempPasswordExpiresAt: temp.expiresAt,
+        sessionVersion: { increment: 1 },
+      },
+    });
+    if (res.count !== 1) throw new AppError(409, 'The account changed, try again');
+    // Open reset links stop working.
+    await tx.authToken.updateMany({
+      where: { userId: id, kind: 'PASSWORD_RESET', usedAt: null },
+      data: { usedAt: new Date() },
+    });
+    await writeAudit(tx, {
+      entity: 'USER',
+      entityId: id,
+      action: 'RESET_PASSWORD',
+      actorId: actor.id,
+      meta: { tempPasswordExpiresAt: temp.expiresAt.toISOString(), teamId: teamIdOf(tree, row.memberships) },
+    });
+  });
+  await disconnect(id).catch(() => undefined);
+  return { temporaryPassword: temp.password, tempPasswordExpiresAt: temp.expiresAt };
+};
+
+/**
+ * Permanent delete: anonymises the person and keeps every row that points at them (posts, status
+ * changes, issues, meetings, chat messages), which then show "Deleted user". It cannot be undone.
+ */
+export const purgeUser = async (actor: Actor, tree: OrgTree, id: string): Promise<void> => {
+  const row = await load(id);
+  if (!canPurgeUser(actor, tree, toPerson(row))) throw new AppError(403, FORBIDDEN);
+  if (row.purgedAt) throw new AppError(409, 'The account is already permanently deleted');
+  // A soft deleted account is out of sight for everyone but Super Admin.
+  if (row.deletedAt !== null && !isSuperAdmin(actor)) throw new AppError(404, 'User not found');
+
+  const now = new Date();
+  await prisma.$transaction(async (tx) => {
+    const res = await tx.user.updateMany({
+      where: { id, purgedAt: null },
+      data: {
+        fullName: PURGED_NAME,
+        email: `deleted-${id}@deleted.invalid`,
+        employeeId: `deleted-${id}`,
+        passwordHash: null,
+        avatarKey: null,
+        emailVerifiedAt: null,
+        mustChangePassword: false,
+        tempPasswordExpiresAt: null,
+        accountStatus: 'BLOCKED',
+        purgedAt: now,
+        deletedAt: row.deletedAt ?? now,
+        sessionVersion: { increment: 1 },
+      },
+    });
+    if (res.count !== 1) throw new AppError(409, 'The account changed, try again');
+    await tx.membership.deleteMany({ where: { userId: id } });
+    await tx.authToken.deleteMany({ where: { userId: id } });
+    await tx.userToolPermission.deleteMany({ where: { userId: id } });
+    await tx.pushSubscription.deleteMany({ where: { userId: id } });
+    await writeAudit(tx, {
+      entity: 'USER',
+      entityId: id,
+      action: 'PURGE',
+      actorId: actor.id,
+      meta: {
+        memberships: row.memberships.map((m) => ({ unitId: m.unitId, position: m.position })),
+        teamId: teamIdOf(tree, row.memberships),
+      },
+    });
+  });
+  invalidateOrgTree();
+  await disconnect(id).catch(() => undefined);
 };

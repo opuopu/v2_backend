@@ -1,8 +1,10 @@
 import { Router } from 'express';
 import { AnnouncementRoutes } from '../modules/Announcement/announcement.route';
 import { AuditLogRoutes } from '../modules/AuditLog/auditLog.route';
+import { TeamActivityRoutes } from '../modules/AuditLog/teamActivity.route';
 import { AuthRoutes } from '../modules/Auth/auth.route';
-import { ChatRoutes } from '../modules/Chat/chat.route';
+import config from '../config';
+import { ChatRoutes, ChatTokenRoutes } from '../modules/Chat/chat.route';
 import { ConversationRoutes } from '../modules/Conversation/conversation.route';
 import { MessageRoutes } from '../modules/Message/message.route';
 import { MessageActionRoutes } from '../modules/Message/messageAction.route';
@@ -16,6 +18,7 @@ import { ProjectRoutes } from '../modules/Project/project.route';
 import { PushRoutes } from '../modules/Push/push.route';
 import { ProfileRoutes } from '../modules/Profile/profile.route';
 import { ProfileStationRoutes } from '../modules/ProfileStation/profileStation.route';
+import { TeamProfileRoutes } from '../modules/TeamProfile/teamProfile.route';
 import { IssueRoutes } from '../modules/Issue/issue.route';
 import { MembershipRoutes } from '../modules/Membership/membership.route';
 import { OrgUnitRoutes } from '../modules/OrgUnit/orgUnit.route';
@@ -26,8 +29,8 @@ import { SyncIssueRoutes } from '../modules/SyncIssue/syncIssue.route';
 import { TeamAliasRoutes } from '../modules/TeamAlias/teamAlias.route';
 import { ToolPermissionRoutes } from '../modules/ToolPermission/toolPermission.route';
 import { UpdateSheetRoutes } from '../modules/UpdateSheet/updateSheet.route';
-import { UpdateThreadRoutes } from '../modules/UpdateSheet/updateThread.route';
-import { UserRoutes } from '../modules/User/user.route';
+import { TeamMemberRoutes, UserRoutes } from '../modules/User/user.route';
+import { WorkRoutes } from '../modules/Work/work.route';
 
 type TModuleRoutes = {
   path: string;
@@ -44,18 +47,26 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/org-units', route: OrgUnitRoutes },
   { path: '/memberships', route: MembershipRoutes },
   { path: '/users', route: UserRoutes },
+  { path: '/teams', route: TeamMemberRoutes },
   { path: '/tool-permissions', route: ToolPermissionRoutes },
   { path: '/audit-logs', route: AuditLogRoutes },
-  { path: '/chat', route: ChatRoutes },
-  { path: '/conversations', route: ConversationRoutes },
-  { path: '/conversations', route: MessageRoutes },
-  { path: '/messages', route: MessageActionRoutes },
+  { path: '/audit', route: TeamActivityRoutes },
+  // ADR 0052: with chat off, only GET /chat/token is mounted; every other chat route is a 404.
+  ...(config.chat_enabled
+    ? [
+        { path: '/chat', route: ChatRoutes },
+        { path: '/conversations', route: ConversationRoutes },
+        { path: '/conversations', route: MessageRoutes },
+        { path: '/messages', route: MessageActionRoutes },
+      ]
+    : [{ path: '/chat', route: ChatTokenRoutes }]),
   { path: '/complaints', route: ComplaintRoutes },
   { path: '/update-sheet', route: UpdateSheetRoutes },
-  { path: '/updates', route: UpdateThreadRoutes },
+  { path: '/work', route: WorkRoutes },
   { path: '/announcements', route: AnnouncementRoutes },
   { path: '/profiles', route: ProfileRoutes },
   { path: '/profile-stations', route: ProfileStationRoutes },
+  { path: '/teams', route: TeamProfileRoutes },
   { path: '/files', route: FileRoutes },
   { path: '/notifications', route: NotificationRoutes },
   { path: '/data-tools', route: DataToolRoutes },

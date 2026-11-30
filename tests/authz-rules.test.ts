@@ -202,14 +202,14 @@ describe('Service line Managers', () => {
 describe('Sub-teams', () => {
   it('P-029 Super Admin creates and closes teams', () =>
     expect(
-      R.canCreateTeam(sa, tree, 'FSD') && R.canEditTeam(sa, tree, 'T1') && !R.canCreateTeam(sa, tree, 'SALES'),
+      R.canCreateTeam(sa, tree, 'FSD') && R.canEditTeam(sa, tree, 'T1') && R.canCreateTeam(sa, tree, 'SALES'), // ADR 0036
     ).toBe(true));
-  it('P-030 (ADR 0018) nobody adds a team straight under the Sales department', () =>
+  it('P-030 a Sales Lead adds no team straight under the Sales department', () =>
     expect(R.canCreateTeam(salesLead, tree, 'SALES')).toBe(false));
   it('P-031 Sales Lead renames or closes a sales team', () =>
     expect(R.canEditTeam(salesLead, tree, 'ST1')).toBe(true));
-  it('P-032 Ops Head creates a sub-team in a service line', () =>
-    expect(R.canCreateTeam(opsHead, tree, 'FSD')).toBe(true));
+  it('P-032 a department Head no longer creates teams (ADR 0036: departments have no Head)', () =>
+    expect(R.canCreateTeam(opsHead, tree, 'FSD')).toBe(false));
   it('P-033 SL Manager creates, renames and closes sub-teams in own line', () =>
     expect(R.canCreateTeam(fsdMgr, tree, 'FSD') && R.canEditTeam(fsdMgr, tree, 'T1')).toBe(true));
   it('P-034 SL Manager may not create a sub-team in another line', () =>
@@ -392,17 +392,15 @@ describe('Acting on yourself, equals and higher positions', () => {
     ).toBe(false));
   it('P-083 SL Manager may not block the Ops Head', () => expect(R.canBlock(fsdMgr, tree, opsHead)).toBe(false));
   it('P-084 SL Manager may not block another Manager', () => expect(R.canBlock(fsdMgr, tree, smmMgr)).toBe(false));
-  it('P-085 Ops Head blocks an SL Manager below', () => expect(R.canBlock(opsHead, tree, fsdMgr)).toBe(true));
+  // ADR 0036: only Super Admin acts on a Manager.
+  it('P-085 Ops Head may not block an SL Manager below (ADR 0036)', () => expect(R.canBlock(opsHead, tree, fsdMgr)).toBe(false));
   it('P-086 Sales Lead blocks a Sales Team Lead', () => expect(R.canBlock(salesLead, tree, stl1)).toBe(true));
   it('P-087 SL Manager blocks a Team Leader in own line', () => expect(R.canBlock(fsdMgr, tree, tl1)).toBe(true));
-  describe('undecided — denied', () => {
-    // U-09: undecided, denied until decided
-    it('P-088 Super Admin acts on another Super Admin', () =>
-      expect(
-        R.canBlock(sa, tree, sa2) ||
-          R.canDeleteUser(sa, tree, sa2) ||
-          R.canChangePosition(sa, tree, { ...sa2, memberships: [m('T1')] }, m('T1'), 'HEAD'),
-      ).toBe(false));
+  // ADR 0036: Super Admin blocks and deletes anyone but themselves; positions stay U-09.
+  it('P-088 Super Admin blocks and deletes another Super Admin, but not themselves', () => {
+    expect(R.canBlock(sa, tree, sa2) && R.canDeleteUser(sa, tree, sa2)).toBe(true);
+    expect(R.canBlock(sa, tree, sa) || R.canDeleteUser(sa, tree, sa)).toBe(false);
+    expect(R.canChangePosition(sa, tree, { ...sa2, memberships: [m('T1')] }, m('T1'), 'HEAD')).toBe(false);
   });
 });
 
@@ -411,17 +409,17 @@ describe('Block, unblock and delete', () => {
   it('P-090 Super Admin unblocks a blocked user', () => expect(R.canUnblock(sa, tree, blockedUser)).toBe(true));
   it('P-091 Super Admin soft-deletes any other user', () => expect(R.canDeleteUser(sa, tree, dev1)).toBe(true));
   it('P-092 Sales Lead blocks, unblocks, deletes a user wholly in Sales', () =>
-    expect(R.canBlock(salesLead, tree, sm1) && R.canUnblock(salesLead, tree, sm1) && R.canDeleteUser(salesLead, tree, sm1)).toBe(
-      true,
-    ));
+    expect(
+      R.canBlock(salesLead, tree, sm1) && R.canUnblock(salesLead, tree, sm1) && R.canPurgeUser(salesLead, tree, sm1) && !R.canDeleteUser(salesLead, tree, sm1),
+    ).toBe(true));
   it('P-093 Ops Head does so for a user wholly under Operation', () =>
-    expect(R.canBlock(opsHead, tree, dev1) && R.canUnblock(opsHead, tree, dev1) && R.canDeleteUser(opsHead, tree, dev1)).toBe(
-      true,
-    ));
+    expect(
+      R.canBlock(opsHead, tree, dev1) && R.canUnblock(opsHead, tree, dev1) && R.canPurgeUser(opsHead, tree, dev1) && !R.canDeleteUser(opsHead, tree, dev1),
+    ).toBe(true));
   it('P-094 SL Manager does so for a user wholly in own line', () =>
-    expect(R.canBlock(fsdMgr, tree, dev1) && R.canUnblock(fsdMgr, tree, dev1) && R.canDeleteUser(fsdMgr, tree, dev1)).toBe(
-      true,
-    ));
+    expect(
+      R.canBlock(fsdMgr, tree, dev1) && R.canUnblock(fsdMgr, tree, dev1) && R.canPurgeUser(fsdMgr, tree, dev1) && !R.canDeleteUser(fsdMgr, tree, dev1),
+    ).toBe(true));
   it('P-095 SL Manager may not block a user also in another line', () =>
     expect(R.canBlock(fsdMgr, tree, t1AndT3)).toBe(false));
   it('P-096 Sales Lead may not block a user also in Operation', () =>
@@ -430,12 +428,17 @@ describe('Block, unblock and delete', () => {
     expect(R.canDeleteUser(opsHead, tree, salesAndOps)).toBe(false));
   it('P-098 SL Manager may not block or delete a user only in another line', () =>
     expect(R.canBlock(fsdMgr, tree, dev3) || R.canDeleteUser(fsdMgr, tree, dev3)).toBe(false));
-  it('P-099 Team Leader may not block, unblock or delete', () =>
-    expect(R.canBlock(tl1, tree, dev1) || R.canUnblock(tl1, tree, dev1) || R.canDeleteUser(tl1, tree, dev1)).toBe(false));
+  // ADR 0036: a team Lead blocks the plain members of their own team; soft delete is Super Admin only.
+  it('P-099 Team Leader blocks own members but may not delete or act on other teams', () => {
+    expect(R.canBlock(tl1, tree, dev1) && R.canUnblock(tl1, tree, dev1) && R.canPurgeUser(tl1, tree, dev1)).toBe(true);
+    expect(R.canDeleteUser(tl1, tree, dev1) || R.canBlock(tl1, tree, dev2) || R.canBlock(tl1, tree, co1)).toBe(false);
+  });
   it('P-100 Co-leader may not block, unblock or delete', () =>
     expect(R.canBlock(co1, tree, dev1) || R.canUnblock(co1, tree, dev1) || R.canDeleteUser(co1, tree, dev1)).toBe(false));
-  it('P-101 Sales Team Lead may not block, unblock or delete', () =>
-    expect(R.canBlock(stl1, tree, sm1) || R.canUnblock(stl1, tree, sm1) || R.canDeleteUser(stl1, tree, sm1)).toBe(false));
+  it('P-101 Sales Team Lead blocks own members but may not delete or act on another team', () => {
+    expect(R.canBlock(stl1, tree, sm1) && R.canUnblock(stl1, tree, sm1)).toBe(true);
+    expect(R.canDeleteUser(stl1, tree, sm1) || R.canBlock(stl1, tree, sm2)).toBe(false);
+  });
   it('P-102 members may not block, unblock or delete', () =>
     expect(R.canBlock(sm1, tree, sm2) || R.canDeleteUser(dev1, tree, dev2)).toBe(false));
   it('P-103 Viewer may not block, unblock or delete', () =>

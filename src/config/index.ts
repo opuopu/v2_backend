@@ -37,6 +37,10 @@ const envSchema = z.object({
   VAPID_PUBLIC_KEY: z.string().optional(),
   VAPID_PRIVATE_KEY: z.string().optional(),
   VAPID_SUBJECT: z.string().optional(),
+  // ADR 0049: test accounts skip the temporary-password step in production only when this is "true".
+  ALLOW_TEST_ACCOUNTS: z.string().optional(),
+  // ADR 0052: chat is hidden unless this is "true". GET /chat/token works either way (live updates need it).
+  CHAT_ENABLED: z.string().optional(),
 });
 
 export const loadConfig = (env: NodeJS.ProcessEnv) => {
@@ -90,6 +94,8 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     centrifugo_api_url: e.CENTRIFUGO_API_URL.replace(/\/+$/, ''),
     google_service_account_json: e.GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || null,
     sync_webhook_secret: e.SYNC_WEBHOOK_SECRET?.trim() || null,
+    allow_test_accounts: e.ALLOW_TEST_ACCOUNTS?.trim() === 'true',
+    chat_enabled: e.CHAT_ENABLED?.trim() === 'true',
     vapid: vapidPublic && vapidPrivate && vapidSubject ? { publicKey: vapidPublic, privateKey: vapidPrivate, subject: vapidSubject } : null,
   };
 };

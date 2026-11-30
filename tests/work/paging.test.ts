@@ -1,0 +1,248 @@
+import { randomUUID } from 'crypto';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+// T-193 / ADR 0041: cursor pages on the My Work lists, Issues and Meetings; tab counts; `since`.
+
+vi.mock('../../src/lib/prisma', async () => {
+  const { createTestPrisma } = await import('../helpers/db');
+  return { prisma: createTestPrisma() };
+});
+vi.mock('../../src/lib/realtime', () => {
+  const push = async () => undefined;
+  return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
+});
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
+
+import app from '../../src/app';
+import { encodeCursor } from '../../src/lib/cursor';
+import { invalidateOrgTree } from '../../src/authz/orgTree';
+import { prisma } from '../../src/lib/prisma';
+
+const tag = randomUUID().slice(0, 8);
+const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
+type U = { id: string };
+const mk = (name: string): Promise<U> =>
+  prisma.user.create({
+    data: { employeeId: `WP-${tag}-${name}`, fullName: name, email: `wp-${tag}-${name.toLowerCase()}@example.test`, accountStatus: 'ACTIVE' },
+    select: { id: true },
+  });
+const get = (as: U, path: string) => request(app).get(`/api/v1/work${path}`).set(auth(as.id));
+
+let rakib: U, nadia: U;
+const made: { units: string[]; sources: string[] } = { units: [], sources: [] };
+let opsLine = '';
+let crafters = '';
+let profileB = '';
+const itemProjects: string[] = [];
+const wipIds: string[] = [];
+
+const dept = async (kind: 'SALES' | 'OPERATION') => {
+  const found = await prisma.orgUnit.findFirst({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } });
+  if (found) return found.id;
+  const created = await prisma.orgUnit.create({ data: { name: `${kind} ${tag}`, type: 'DEPARTMENT', departmentKind: kind }, select: { id: true } });
+  made.units.push(created.id);
+  return created.id;
+};
+const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: string) => {
+  const id = (await prisma.orgUnit.create({ data: { name: `${name} ${tag}`, type, parentId }, select: { id: true } })).id;
+  made.units.push(id);
+  return id;
+};
+
+/** Walk every page; returns the ids in order and the number of requests. */
+const walk = async (as: U, path: string, pick: (body: { data: unknown }) => { id: string }[] = (b) => b.data as { id: string }[]) => {
+  const ids: string[] = [];
+  let cursor: string | null = null;
+  let pages = 0;
+  do {
+    const sep = path.includes('?') ? '&' : '?';
+    const res = await get(as, `${path}${cursor ? `${sep}cursor=${encodeURIComponent(cursor)}` : ''}`);
+    expect(res.status).toBe(200);
+    ids.push(...pick(res.body).map((r) => r.id));
+    cursor = res.body.meta.nextCursor;
+    pages++;
+    if (pages > 20) throw new Error('too many pages');
+  } while (cursor);
+  return { ids, pages };
+};
+
+beforeAll(async () => {
+  [rakib, nadia] = await Promise.all([mk('Rakib'), mk('Nadia')]);
+  opsLine = await unit('Ops line', 'SERVICE_LINE', await dept('OPERATION'));
+  crafters = await unit('Crafters', 'TEAM', opsLine);
+  const salesLine = await unit('Sales line', 'SERVICE_LINE', await dept('SALES'));
+  const teamA = await unit('Sales A', 'TEAM', salesLine);
+  await prisma.membership.createMany({ data: [{ userId: rakib.id, unitId: crafters }, { userId: nadia.id, unitId: teamA }] });
+  invalidateOrgTree();
+  const profileA = (await prisma.profile.create({ data: { name: `wp_${tag}_a`, salesTeamId: teamA }, select: { id: true } })).id;
+  profileB = (await prisma.profile.create({ data: { name: `wp_${tag}_b`, salesTeamId: teamA }, select: { id: true } })).id;
+  const sourceId = (
+    await prisma.sheetSource.create({
+      data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `wp ${tag}`, createdById: rakib.id },
+      select: { id: true },
+    })
+  ).id;
+  made.sources.push(sourceId);
+
+  // 75 WIP projects: 40 with activity (pairs share a time, to test the id tie-break), 35 without. 50 are open.
+  // The first 10 use profile B. Three more open projects carry the 75 waiting items.
+  const base = Date.UTC(2026, 10, 1);
+  const rows = Array.from({ length: 78 }, (_, i) => ({
+    orderNumber: `WP-${tag}-${String(i).padStart(3, '0')}`,
+    sourceId,
+    rowHash: 'h',
+    profileName: i < 10 ? `wp_${tag}_b` : `wp_${tag}_a`,
+    profileId: i < 10 ? profileB : profileA,
+    clientUserId: `Client ${tag} ${i}`,
+    name: `P ${tag} ${i}`,
+    deliveredBy: 'x',
+    teamId: crafters,
+    serviceLineId: opsLine,
+    status: 'WIP' as const,
+    orderDate: new Date('2026-11-01'),
+    lastSyncedAt: new Date(),
+    workActivityAt: i < 40 || i >= 75 ? new Date(base + Math.floor(i / 2) * 60_000) : null,
+    workOpen: i < 50 || i >= 75,
+  }));
+  await prisma.project.createMany({ data: rows });
+  const all = await prisma.project.findMany({ where: { orderNumber: { startsWith: `WP-${tag}-` } }, orderBy: { orderNumber: 'asc' }, select: { id: true } });
+  wipIds.push(...all.map((p) => p.id));
+  itemProjects.push(...wipIds.slice(75));
+
+  // 75 waiting items on Crafters: 40 New, 35 Acknowledged, with repeated times.
+  await prisma.workItem.createMany({
+    data: Array.from({ length: 75 }, (_, i) => ({
+      projectId: itemProjects[i % 3],
+      kind: 'CLIENT_MESSAGE' as const,
+      fromSide: 'SALES' as const,
+      body: `m${i}`,
+      status: i < 40 ? ('NEW' as const) : ('ACKNOWLEDGED' as const),
+      createdById: nadia.id,
+      createdAt: new Date(base + Math.floor(i / 3) * 1000),
+    })),
+  });
+
+  // 45 issues (25 open, 20 resolved) and 25 upcoming meetings.
+  await prisma.issueEntry.createMany({
+    data: Array.from({ length: 45 }, (_, i) => ({
+      orderNumber: `WP-${tag}-i${i}`,
+      projectId: wipIds[i],
+      clientName: 'c',
+      summary: `issue ${i}`,
+      status: i < 25 ? ('OPEN' as const) : ('RESOLVED' as const),
+      serviceLineId: opsLine,
+      createdById: nadia.id,
+      createdAt: new Date(base + Math.floor(i / 2) * 1000),
+    })),
+  });
+  await prisma.updateMeeting.createMany({
+    data: Array.from({ length: 25 }, (_, i) => ({ projectId: wipIds[i], scheduledAt: new Date(Date.now() + 86_400_000 + Math.floor(i / 2) * 60_000), createdById: nadia.id })),
+  });
+});
+
+afterAll(async () => {
+  await prisma.updateMeeting.deleteMany({ where: { projectId: { in: wipIds } } });
+  await prisma.issueEntry.deleteMany({ where: { orderNumber: { startsWith: `WP-${tag}-` } } });
+  await prisma.workItem.deleteMany({ where: { projectId: { in: wipIds } } });
+  await prisma.project.deleteMany({ where: { orderNumber: { startsWith: `WP-${tag}-` } } });
+  await prisma.profile.deleteMany({ where: { name: { startsWith: `wp_${tag}_` } } });
+  await prisma.sheetSource.deleteMany({ where: { id: { in: made.sources } } });
+  const userIds = [rakib.id, nadia.id];
+  await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
+  for (const id of [...made.units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
+  await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+  invalidateOrgTree();
+  await prisma.$disconnect();
+});
+
+describe('cursor pages', () => {
+  it('WIP: 78 projects in pages of 30, latest activity first, no-activity group last, no duplicates or gaps', async () => {
+    const first = await get(rakib, '/projects?tab=WIP');
+    expect(first.body.data).toHaveLength(30);
+    expect(first.body.meta).toMatchObject({ limit: 30 });
+    const { ids, pages } = await walk(rakib, '/projects?tab=WIP');
+    expect(pages).toBe(3);
+    expect(ids).toHaveLength(78);
+    expect(new Set(ids).size).toBe(78);
+    expect(new Set(ids)).toEqual(new Set(wipIds));
+    // The 35 without activity come last.
+    const noActivity = new Set(wipIds.slice(40, 75));
+    expect(ids.slice(-35).every((id) => noActivity.has(id))).toBe(true);
+  });
+
+  it("a filter (Sales profile, ADR 0034) applies across pages", async () => {
+    const { ids } = await walk(nadia, `/projects?tab=WIP&profileIds=${profileB}&limit=4`);
+    expect(ids).toHaveLength(10);
+    expect(new Set(ids)).toEqual(new Set(wipIds.slice(0, 10)));
+  });
+
+  it('queue: 75 waiting items fold into 3 project rows with their counts', async () => {
+    const { ids } = await walk(rakib, '/queue');
+    expect(ids.sort()).toEqual([...itemProjects].sort());
+    const rows = (await get(rakib, '/queue')).body.data as { waitingCount: number; newCount: number; oldestWaiting: { createdAt: string } }[];
+    expect(rows.reduce((n, r) => n + r.waitingCount, 0)).toBe(75);
+    expect(rows.reduce((n, r) => n + r.newCount, 0)).toBe(40);
+    const times = rows.map((r) => Date.parse(r.oldestWaiting.createdAt));
+    expect([...times].sort((a, b) => a - b)).toEqual(times);
+  });
+
+  it('open projects: the 50 open ones with nothing waiting, paged', async () => {
+    const { ids, pages } = await walk(rakib, '/open-projects');
+    expect(pages).toBe(2);
+    expect(new Set(ids)).toEqual(new Set(wipIds.slice(0, 50)));
+    expect(ids).toHaveLength(50);
+  });
+
+  it('issues: open oldest first then resolved newest first, pages of 20', async () => {
+    const pick = (b: { data: unknown }) => (b.data as { items: { id: string }[] }).items;
+    const first = await get(rakib, '/issues?filter=all');
+    expect(first.body.data.items).toHaveLength(20);
+    expect(first.body.data.counts).toEqual({ open: 25, resolved: 20 });
+    const { ids, pages } = await walk(rakib, '/issues?filter=all', pick);
+    expect(pages).toBe(3);
+    expect(new Set(ids).size).toBe(45);
+    const rows = await prisma.issueEntry.findMany({ where: { id: { in: ids } }, select: { id: true, status: true, createdAt: true } });
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const ordered = ids.map((id) => byId.get(id)!);
+    expect(ordered.slice(0, 25).every((r) => r.status === 'OPEN')).toBe(true);
+    const resolvedTimes = ordered.slice(25).map((r) => r.createdAt.getTime());
+    expect([...resolvedTimes].sort((a, b) => b - a)).toEqual(resolvedTimes);
+    expect((await walk(rakib, '/issues?filter=open', pick)).ids).toHaveLength(25);
+  });
+
+  it('meetings: 25 upcoming in pages of 20', async () => {
+    const pick = (b: { data: unknown }) => (b.data as { items: { id: string }[] }).items;
+    const { ids, pages } = await walk(rakib, '/meetings?when=upcoming', pick);
+    expect(pages).toBe(2);
+    expect(new Set(ids).size).toBe(25);
+  });
+
+  it('a bad cursor answers 400; a limit over the max answers 400', async () => {
+    expect((await get(rakib, '/projects?tab=WIP&cursor=not-a-cursor')).status).toBe(400);
+    expect((await get(rakib, `/queue?cursor=${encodeCursor({ p: 0, t: 'x' as never, id: 'a' })}`)).status).toBe(400);
+    expect((await get(rakib, '/projects?tab=WIP&limit=31')).status).toBe(400);
+  });
+
+  it('since: only rows changed after the time, with the changed ids', async () => {
+    const t = new Date();
+    await new Promise((r) => setTimeout(r, 5));
+    await prisma.project.updateMany({ where: { id: { in: [wipIds[60], wipIds[61]] } }, data: { workActivityAt: new Date() } });
+    const res = await get(rakib, `/projects?tab=WIP&since=${t.toISOString()}`);
+    expect(res.status).toBe(200);
+    expect(new Set(res.body.data.map((p: { id: string }) => p.id))).toEqual(new Set([wipIds[60], wipIds[61]]));
+    expect(res.body.meta.nextCursor).toBeNull();
+    expect(res.body.meta.changedIds).toEqual(expect.arrayContaining([wipIds[60], wipIds[61]]));
+    const q = await get(rakib, `/queue?since=${t.toISOString()}`);
+    expect(q.body.data).toHaveLength(0);
+  });
+
+  it('tab counts are full totals and follow the filters', async () => {
+    const res = await get(rakib, '/tab-counts');
+    // 2 of the no-activity projects got activity in the test above; counts do not depend on that.
+    expect(res.body.data).toEqual({ open: 3 + 50, waiting: 3, wip: 78, maintenance: 0, delivered: 0 });
+    const narrowed = await get(nadia, `/tab-counts?profileIds=${profileB}`);
+    expect(narrowed.body.data).toMatchObject({ wip: 10, waiting: 0, open: 10 });
+  });
+});

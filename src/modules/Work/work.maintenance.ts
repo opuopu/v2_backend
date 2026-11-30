@@ -1,0 +1,145 @@
+import { z } from 'zod';
+import { departmentKindOf } from '../../authz/rules';
+import type { Actor, OrgTree } from '../../authz/types';
+import AppError from '../../errors/AppError';
+import { prisma } from '../../lib/prisma';
+import { stripTags } from '../../lib/sanitize';
+import { broadcast } from '../../lib/realtime';
+import { syncProjectGroupSafely } from '../Conversation/projectGroup';
+import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
+import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
+import { projectKeyOf, projectName } from '../Sync/project.name';
+import { checkFiles, logEvent, post } from './work.actions';
+import { projectWhere, workScope } from './work.access';
+import { MIN_TEXT, tabOf } from './work.constant';
+import { postBodySchema } from './work.validation';
+
+// ADR 0040: Sales creates maintenance projects by hand. Identity is the KAM rule (Client User ID + Profile,
+// trimmed, case-insensitive), checked again under the KAM sync's advisory lock so nobody creates it twice.
+
+const SALES_ONLY = 'Only Sales can add a maintenance project';
+
+export const maintenanceBodySchema = z
+  .object({
+    clientUserId: z.string().trim().min(1, 'Enter the Client User ID').max(200),
+    profileId: z.string().uuid('Pick a profile'),
+    teamId: z.string().uuid('Pick an Operation team'),
+    body: postBodySchema.shape.body,
+    attachments: postBodySchema.shape.attachments,
+    /** Whole dollars; empty means not known yet. */
+    totalValue: z.number().nonnegative().max(100_000_000).nullable().optional(),
+  })
+  .strict();
+export type MaintenanceBody = z.infer<typeof maintenanceBodySchema>;
+
+export const lookupQuerySchema = z.object({
+  clientUserId: z.string().trim().max(200).optional().default(''),
+  profileId: z.string().uuid().optional(),
+});
+
+const requireSales = (actor: Actor, tree: OrgTree) => {
+  const scope = workScope(actor, tree);
+  if (scope.salesTeams.size === 0) throw new AppError(403, SALES_ONLY);
+  return scope;
+};
+
+/** The caller's profiles (their Sales teams; a Manager's are every team under them) and the Operation teams. */
+export const options = async (actor: Actor, tree: OrgTree) => {
+  const scope = requireSales(actor, tree);
+  const opsTeamIds = [...tree.values()].filter((u) => u.type === 'TEAM' && u.isActive && departmentKindOf(tree, u.id) === 'OPERATION').map((u) => u.id);
+  const [profiles, teams] = await Promise.all([
+    prisma.profile.findMany({ where: { isActive: true, salesTeamId: { in: [...scope.salesTeams] } }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
+    prisma.orgUnit.findMany({ where: { id: { in: opsTeamIds } }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
+  ]);
+  return { profiles, teams };
+};
+
+const loadProfile = async (scope: ReturnType<typeof workScope>, profileId: string) => {
+  const profile = await prisma.profile.findUnique({ where: { id: profileId }, select: { id: true, name: true, salesTeamId: true, isActive: true } });
+  if (!profile || !profile.isActive || !profile.salesTeamId || !scope.salesTeams.has(profile.salesTeamId)) throw new AppError(403, 'Pick one of your own profiles');
+  return profile;
+};
+
+const existingByKey = async (key: string) => {
+  const p = await prisma.project.findFirst({ where: { projectKey: key }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, status: true } });
+  return p ? { id: p.id, name: p.name, tab: tabOf(p.status) } : null;
+};
+
+/** Matching projects the caller can see (any status), and the exact Client User ID + Profile match if any. */
+export const lookup = async (actor: Actor, tree: OrgTree, q: z.infer<typeof lookupQuerySchema>) => {
+  const scope = requireSales(actor, tree);
+  const text = q.clientUserId;
+  const matches = text
+    ? await prisma.project.findMany({
+        where: { AND: [projectWhere(scope), { clientUserId: { contains: text, mode: 'insensitive' } }] },
+        orderBy: [{ workActivityAt: { sort: 'desc', nulls: 'last' } }],
+        take: 8,
+        select: { id: true, name: true, status: true },
+      })
+    : [];
+  let existing = null;
+  if (text && q.profileId) {
+    const profile = await loadProfile(scope, q.profileId);
+    existing = await existingByKey(projectKeyOf(text, profile.name));
+  }
+  return { matches: matches.map((p) => ({ id: p.id, name: p.name, tab: tabOf(p.status) })), existing };
+};
+
+/** Creates the Maintenance project, then posts the first message as a client message from the creator. */
+export const create = async (actor: Actor, tree: OrgTree, body: MaintenanceBody) => {
+  const scope = requireSales(actor, tree);
+  const profile = await loadProfile(scope, body.profileId);
+  const team = tree.get(body.teamId);
+  if (!team || team.type !== 'TEAM' || !team.isActive || departmentKindOf(tree, team.id) !== 'OPERATION') throw new AppError(400, 'Pick an Operation team');
+  const parent = team.parentId ? tree.get(team.parentId) : undefined;
+  const serviceLineId = parent?.type === 'SERVICE_LINE' ? parent.id : null;
+  const teamName = (await prisma.orgUnit.findUniqueOrThrow({ where: { id: team.id }, select: { name: true } })).name;
+
+  // The first message must be valid before anything is created.
+  const text = stripTags(body.body).trim();
+  if (text.length < MIN_TEXT && body.attachments.length === 0) throw new AppError(400, 'Write the first message (at least 3 characters) or attach a file');
+  checkFiles(actor, body.attachments);
+
+  const clientUserId = body.clientUserId.trim();
+  const key = projectKeyOf(clientUserId, profile.name);
+  const cents = body.totalValue === null || body.totalValue === undefined ? null : BigInt(Math.round(body.totalValue * 100));
+  const now = new Date();
+
+  const projectId = await prisma.$transaction(async (tx) => {
+    // Same lock as the KAM sync: a sync run and another person wait their turn.
+    await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
+    const clash = await tx.project.findFirst({ where: { projectKey: key }, select: { id: true } });
+    if (clash) throw new AppError(409, 'This project already exists');
+    const p = await tx.project.create({
+      data: {
+        projectKey: key,
+        name: projectName(clientUserId, profile.name, cents),
+        totalValueCents: cents,
+        sourceId: null,
+        origin: 'PORTAL',
+        createdById: actor.id,
+        rowHash: '',
+        profileName: profile.name,
+        profileId: profile.id,
+        clientUserId,
+        deliveredBy: teamName,
+        teamId: team.id,
+        serviceLineId,
+        status: 'MAINTENANCE',
+        lastSyncedAt: now,
+        workActivityAt: now,
+      },
+      select: { id: true },
+    });
+    await logEvent(tx, { projectId: p.id, type: 'PROJECT_CREATED', actorId: actor.id, side: 'SALES' }, now);
+    return p.id;
+  });
+
+  await post(actor, tree, projectId, { kind: 'CLIENT_MESSAGE', body: text, readyToShare: false, attachments: body.attachments }, { noticeType: NOTIFICATION_TYPE.MAINTENANCE_PROJECT_CREATED });
+  await syncProjectGroupSafely(projectId);
+  const members = await prisma.membership.findMany({ where: { unitId: team.id }, select: { userId: true } });
+  await broadcast(members.map((m) => m.userId), { type: 'projects_changed', teamId: team.id });
+  return { projectId };
+};
+
+export { SALES_ONLY };

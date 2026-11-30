@@ -19,6 +19,7 @@ export const PUBLIC_ROUTES = [
   'POST /api/v1/invites/accept',
   // Session routes: token checked in the service so a Viewer can manage their own account.
   'POST /api/v1/auth/password/change',
+  'POST /api/v1/auth/password/first',
   'POST /api/v1/auth/email-change/request',
   'POST /api/v1/auth/email-change/confirm',
   // Carries a shared secret instead of a login.

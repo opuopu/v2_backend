@@ -1,7 +1,7 @@
 // Pure readers for the text cells of the KAM sheet. Each returns null when the cell cannot be read.
 // Assumptions are listed in docs/04-architecture/kam-sync-spec.md (questions K-2 and K-3).
 
-export const PROJECT_STATUSES = ['NRA', 'WIP', 'DELIVERED', 'REVISION', 'ISSUES', 'CANCELLED'] as const;
+export const PROJECT_STATUSES = ['NRA', 'WIP', 'DELIVERED', 'REVISION', 'ISSUES', 'CANCELLED', 'MAINTENANCE'] as const;
 export type ProjectStatusValue = (typeof PROJECT_STATUSES)[number];
 
 export const readStatus = (text: string): ProjectStatusValue | null => {

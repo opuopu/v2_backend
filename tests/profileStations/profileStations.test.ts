@@ -197,7 +197,7 @@ const createGame = async () => {
 };
 
 describe('profile stations', () => {
-  it('lets a Lead create a station, pick a leader, add three profiles and move one to another team', async () => {
+  it('lets a Lead create a station, pick a leader and add three profiles, but not move one to another team (ADR 0048)', async () => {
     const station = await createGame();
     for (const n of [1, 2, 3]) {
       const res = await api.place(L1, prof(n), { salesTeamId: T1, stationId: station });
@@ -212,7 +212,8 @@ describe('profile stations', () => {
     expect(game.profiles).toHaveLength(3);
     expect(board.body.data.unassigned.map((p: any) => p.id)).toEqual([prof(4)]);
 
-    const moved = await api.place(L1, prof(1), { salesTeamId: T2, stationId: null });
+    expect((await api.place(L1, prof(1), { salesTeamId: T2, stationId: null })).status).toBe(403);
+    const moved = await api.place(SA, prof(1), { salesTeamId: T2, stationId: null });
     expect(moved.status).toBe(200);
     expect(db.profiles[0]).toMatchObject({ salesTeamId: T2, stationId: null });
     expect((await api.board(L1, T1)).body.data.stations[0].profiles).toHaveLength(2);
@@ -220,31 +221,30 @@ describe('profile stations', () => {
 
   it('logs a team move with who and when', async () => {
     db.profiles[0].salesTeamId = T1;
-    await api.place(L1, prof(1), { salesTeamId: T2, stationId: null });
+    await api.place(SA, prof(1), { salesTeamId: T2, stationId: null });
     const row = db.audits.at(-1)!;
     expect(row).toMatchObject({
       entity: 'PROFILE',
       entityId: prof(1),
       action: 'UPDATE',
-      actorId: L1,
+      actorId: SA,
       changes: { before: { salesTeamId: T1, stationId: null }, after: { salesTeamId: T2, stationId: null } },
       meta: { kind: 'TEAM_MOVE' },
     });
     expect(row.createdAt).toBeInstanceOf(Date);
   });
 
-  it('lets only the holding Lead, the Sales Head or a Super Admin move a profile', async () => {
+  it('lets only a Super Admin or a Sales Manager move a profile between teams (ADR 0048)', async () => {
     const station = await createGame();
     db.profiles[0].salesTeamId = T1;
     // M1 is the station leader: the label gives no power.
-    for (const as of [L2, M1, M1B, M2, OP, VIEWER]) {
+    for (const as of [L1, L2, HEAD, M1, M1B, M2, OP, VIEWER]) {
       expect((await api.place(as, prof(1), { salesTeamId: T2, stationId: null })).status).toBe(403);
     }
     expect((await api.place(M1, prof(1), { salesTeamId: T1, stationId: station })).status).toBe(403);
     expect(db.audits).toHaveLength(0);
-    expect((await api.place(HEAD, prof(1), { salesTeamId: T2, stationId: null })).status).toBe(200);
-    expect((await api.place(SA, prof(1), { salesTeamId: T1, stationId: null })).status).toBe(200);
-    expect(db.audits.map((a) => a.actorId)).toEqual([HEAD, SA]);
+    expect((await api.place(SA, prof(1), { salesTeamId: T2, stationId: null })).status).toBe(200);
+    expect(db.audits.map((a) => a.actorId)).toEqual([SA]);
   });
 
   it('lets a Lead claim an unassigned profile only for their own team', async () => {

@@ -1,12 +1,17 @@
+import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import { invalidateOrgTree } from '../../authz/orgTree';
 import {
   canAppointHead,
+  canBlock,
+  canChangeLead,
   canCreateDepartmentOrServiceLine,
   canCreateTeam,
   canEditDepartmentOrServiceLine,
   canEditDesignations,
   canEditTeam,
+  canEditTeamProfiles,
+  canMoveTeamProfiles,
   canSeeTeamPage,
   headsAbove,
   isLive,
@@ -14,12 +19,14 @@ import {
   isWriter,
   manages,
   teamScope,
+  unitParentProblem,
   type TeamScope,
 } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
-import type { CreateUnitInput, RenameUnitInput } from './orgUnit.validation';
+import { mustChangePasswordNow } from '../../lib/testAccounts';
+import type { ChangeLeadInput, CreateTeamInput, CreateUnitInput, RenameUnitInput } from './orgUnit.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
 const NAME_TAKEN = 'A unit with this name already exists here';
@@ -52,16 +59,13 @@ const nameTaken = async (parentId: string | null, name: string, exceptId?: strin
   return found !== null;
 };
 
-/** The parent shape the tree allows (ADR 0018): a sub-department (service line) under any department; a team under a sub-department. */
+/**
+ * The parent shape the tree allows (ADR 0036): a sub-department only under Operation; a team under an Operation
+ * sub-department or directly under Sales or BDT.
+ */
 const checkParent = (tree: OrgTree, input: CreateUnitInput): void => {
-  if (input.type === 'DEPARTMENT') return;
-  const parent = tree.get(input.parentId);
-  if (!parent || !parent.isActive) throw new AppError(400, 'The parent unit does not exist or is closed');
-  if (input.type === 'SERVICE_LINE') {
-    if (parent.type !== 'DEPARTMENT') throw new AppError(400, "A sub-department's parent must be a department");
-    return;
-  }
-  if (parent.type !== 'SERVICE_LINE') throw new AppError(400, "A team's parent must be a sub-department");
+  const problem = unitParentProblem(tree, input.type, input.type === 'DEPARTMENT' ? null : input.parentId);
+  if (problem) throw new AppError(400, problem);
 };
 
 export const createUnit = async (actor: Actor, tree: OrgTree, input: CreateUnitInput): Promise<UnitView> => {
@@ -96,6 +100,113 @@ export const createUnit = async (actor: Actor, tree: OrgTree, input: CreateUnitI
   });
   invalidateOrgTree();
   return unit;
+};
+
+// ───────────────────────── One-step team and Lead (ADR 0036) ─────────────────────────
+
+export const ONE_UNIT = 'This person already belongs to a unit';
+const LEAD_NOT_FOUND = 'The chosen Lead is not an active user';
+
+export type TeamWithLead = UnitView & { lead: { membershipId: string; userId: string } };
+
+/** An active, not deleted user, or 404. */
+const loadLead = async (db: Prisma.TransactionClient, userId: string): Promise<{ id: string }> => {
+  const user = await db.user.findFirst({
+    where: { id: userId, accountStatus: 'ACTIVE', deletedAt: null },
+    select: { id: true },
+  });
+  if (!user) throw new AppError(404, LEAD_NOT_FOUND);
+  return user;
+};
+
+/** Creates the team and its Lead (HEAD membership) in one transaction. The one-unit-per-person rule holds. */
+export const createTeam = async (actor: Actor, tree: OrgTree, input: CreateTeamInput): Promise<TeamWithLead> => {
+  const problem = unitParentProblem(tree, 'TEAM', input.parentId);
+  if (problem) throw new AppError(400, problem);
+  if (!canCreateTeam(actor, tree, input.parentId)) throw new AppError(403, FORBIDDEN);
+  if (await nameTaken(input.parentId, input.name)) throw new AppError(409, NAME_TAKEN);
+
+  const result = await prisma.$transaction(async (tx) => {
+    await loadLead(tx, input.leadUserId);
+    if ((await tx.membership.count({ where: { userId: input.leadUserId } })) > 0) throw new AppError(409, ONE_UNIT);
+    const team = await tx.orgUnit.create({
+      data: { name: input.name, type: 'TEAM', parentId: input.parentId, departmentKind: null },
+      select: unitSelect,
+    });
+    const lead = await tx.membership.create({
+      data: { userId: input.leadUserId, unitId: team.id, position: 'HEAD', addedById: actor.id },
+      select: { id: true, userId: true },
+    });
+    await writeAudit(tx, {
+      entity: 'ORG_UNIT',
+      entityId: team.id,
+      action: 'CREATE',
+      actorId: actor.id,
+      changes: { before: null, after: { ...team, leadUserId: lead.userId } },
+    });
+    await writeAudit(tx, {
+      entity: 'MEMBERSHIP',
+      entityId: lead.id,
+      action: 'CREATE',
+      actorId: actor.id,
+      changes: { before: null, after: { unitId: team.id, position: 'HEAD' } },
+      meta: { userId: lead.userId, reason: 'TEAM_CREATED', teamId: team.id },
+    });
+    return { ...team, lead: { membershipId: lead.id, userId: lead.userId } };
+  });
+  invalidateOrgTree();
+  return result;
+};
+
+/**
+ * Makes `userId` the team's Lead. The old Lead stays in the team as a member. The new Lead is either a member of
+ * this team already or someone with no unit at all (one unit per person).
+ */
+export const changeLead = async (
+  actor: Actor,
+  tree: OrgTree,
+  teamId: string,
+  input: ChangeLeadInput,
+): Promise<TeamWithLead> => {
+  const team = tree.get(teamId);
+  if (!team || team.type !== 'TEAM') throw new AppError(404, 'Team not found');
+  if (!team.isActive) throw new AppError(400, 'This team is closed');
+  if (!canChangeLead(actor, tree, teamId)) throw new AppError(403, FORBIDDEN);
+
+  const result = await prisma.$transaction(async (tx) => {
+    await loadLead(tx, input.userId);
+    const own = await tx.membership.findMany({
+      where: { userId: input.userId },
+      select: { id: true, unitId: true, position: true },
+    });
+    const here = own.find((m) => m.unitId === teamId);
+    if (own.length > 0 && !here) throw new AppError(409, ONE_UNIT);
+    if (here?.position === 'HEAD') throw new AppError(400, 'This person is already the Lead');
+
+    const current = await tx.membership.findFirst({
+      where: { unitId: teamId, position: 'HEAD' },
+      select: { id: true, userId: true },
+    });
+    if (current) await tx.membership.update({ where: { id: current.id }, data: { position: 'MEMBER' } });
+    const lead = here
+      ? await tx.membership.update({ where: { id: here.id }, data: { position: 'HEAD' }, select: { id: true, userId: true } })
+      : await tx.membership.create({
+          data: { userId: input.userId, unitId: teamId, position: 'HEAD', addedById: actor.id },
+          select: { id: true, userId: true },
+        });
+    await writeAudit(tx, {
+      entity: 'ORG_UNIT',
+      entityId: teamId,
+      action: 'LEAD_CHANGE',
+      actorId: actor.id,
+      changes: { before: { leadUserId: current?.userId ?? null }, after: { leadUserId: lead.userId } },
+      meta: { membershipId: lead.id, previousMembershipId: current?.id ?? null, teamId },
+    });
+    const unit = await tx.orgUnit.findUniqueOrThrow({ where: { id: teamId }, select: unitSelect });
+    return { ...unit, lead: { membershipId: lead.id, userId: lead.userId } };
+  });
+  invalidateOrgTree();
+  return result;
 };
 
 /** Departments and service lines by Super Admin; teams by whoever manages the unit above. */
@@ -166,9 +277,16 @@ export type TreeMember = {
   membershipId: string;
   userId: string;
   name: string;
-  employeeId: string;
+  employeeId: string | null;
   designation: string | null;
-  position: 'HEAD' | 'DEPUTY' | 'MEMBER';
+  position: 'HEAD' | 'DEPUTY' | 'MEMBER' | 'MANAGER';
+  status: 'ACTIVE' | 'BLOCKED' | 'MUST_CHANGE_PASSWORD';
+  mustChangePassword: boolean;
+  lastLoginAt: Date | null;
+  /** Block, unblock, reset password and permanent delete are allowed for the caller (ADR 0036 member rule). */
+  canManage: boolean;
+  /** Only filled for Super Admin and for people allowed to manage this member. */
+  email: string | null;
 };
 
 export type TreeUnit = UnitView & {
@@ -181,8 +299,14 @@ export type TreeUnit = UnitView & {
   canEdit: boolean;
   /** Appoint or change the Leader or Manager of this unit. */
   canAppointHead: boolean;
+  /** Change this team's Lead with the one-step route (ADR 0036). */
+  canChangeLead: boolean;
   /** Remove people from, or move people out of, this unit. */
   canRemoveMembers: boolean;
+  /** Teams in a Sales department: move profiles into this team (Super Admin or Sales Manager). */
+  canMoveProfiles: boolean;
+  /** Teams in a Sales department: add and remove this team's profiles. */
+  canEditProfiles: boolean;
   members: TreeMember[];
 };
 
@@ -226,38 +350,78 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
         select: {
           id: true,
           position: true,
-          user: { select: { id: true, employeeId: true, fullName: true, designation: { select: { name: true } } } },
+          user: {
+            select: {
+              id: true,
+              employeeId: true,
+              email: true,
+              fullName: true,
+              systemRole: true,
+              accountStatus: true,
+              mustChangePassword: true,
+              isTest: true,
+              lastLoginAt: true,
+              designation: { select: { name: true } },
+              memberships: { select: { unitId: true, position: true } },
+            },
+          },
         },
       },
     },
     orderBy: { name: 'asc' },
   });
 
-  const rank = { HEAD: 0, DEPUTY: 1, MEMBER: 2 } as const;
+  const rank = { MANAGER: 0, HEAD: 0, DEPUTY: 1, MEMBER: 2 } as const;
   const units: TreeUnit[] = rows.map(({ memberships, ...unit }) => ({
     ...unit,
     canManage: manages(actor, tree, unit.id),
-    canAddTeam: unit.type === 'SERVICE_LINE' && canCreateTeam(actor, tree, unit.id),
-    canAddSubDepartment: unit.type === 'DEPARTMENT' && canCreateDepartmentOrServiceLine(actor),
+    canAddTeam: unit.type !== 'TEAM' && canCreateTeam(actor, tree, unit.id),
+    canAddSubDepartment:
+      unit.type === 'DEPARTMENT' && unit.departmentKind === 'OPERATION' && canCreateDepartmentOrServiceLine(actor),
     canEdit: canEdit(actor, tree, unit),
     canAppointHead: canAppointHead(actor, tree, unit.id),
+    canChangeLead: canChangeLead(actor, tree, unit.id),
     canRemoveMembers: headsAbove(actor, tree, unit.id),
+    canMoveProfiles: unit.type === 'TEAM' && canMoveTeamProfiles(actor, tree, unit.id),
+    canEditProfiles: unit.type === 'TEAM' && canEditTeamProfiles(actor, tree, unit.id),
     members: memberships
-      .map((m) => ({
-        membershipId: m.id,
-        userId: m.user.id,
-        name: m.user.fullName,
-        employeeId: m.user.employeeId,
-        designation: m.user.designation?.name ?? null,
-        position: m.position,
-      }))
+      .map((m) => {
+        const u = m.user;
+        const canManageMember = canBlock(actor, tree, {
+          id: u.id,
+          systemRole: u.systemRole,
+          accountStatus: u.accountStatus,
+          deleted: false,
+          memberships: u.memberships,
+        });
+        const seeIdentity = canManageMember || isSuperAdmin(actor);
+        return {
+          membershipId: m.id,
+          userId: u.id,
+          name: u.fullName,
+          employeeId: seeIdentity ? u.employeeId : null,
+          email: seeIdentity ? u.email : null,
+          designation: u.designation?.name ?? null,
+          position: m.position,
+          status: (u.accountStatus === 'BLOCKED'
+            ? 'BLOCKED'
+            : mustChangePasswordNow(u)
+              ? 'MUST_CHANGE_PASSWORD'
+              : 'ACTIVE') as TreeMember['status'],
+          mustChangePassword: mustChangePasswordNow(u),
+          lastLoginAt: u.lastLoginAt,
+          canManage: canManageMember,
+        };
+      })
       .sort((a, b) => rank[a.position] - rank[b.position] || a.name.localeCompare(b.name)),
   }));
 
   const superAdmin = isSuperAdmin(actor);
   const leadsScope =
     superAdmin ||
-    actor.memberships.some((m) => m.position === 'HEAD' && HEAD_SCOPE_TYPES.includes(tree.get(m.unitId)?.type ?? ''));
+    actor.memberships.some(
+      (m) => (m.position === 'HEAD' || m.position === 'MANAGER') && HEAD_SCOPE_TYPES.includes(tree.get(m.unitId)?.type ?? ''),
+    );
   const me: TreeMe = {
     systemRole: actor.systemRole,
     canInvite: units.some((u) => u.canManage),

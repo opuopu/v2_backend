@@ -52,7 +52,7 @@ export const planChatPush = async (messageId: bigint, now: Date = new Date()): P
       conversationId: m.conversationId,
       leftAt: null,
       userId: { not: m.senderId },
-      user: { accountStatus: 'ACTIVE', deletedAt: null, pushSubscriptions: { some: {} } },
+      user: { accountStatus: 'ACTIVE', deletedAt: null, notifyPush: true, pushSubscriptions: { some: {} } },
     },
     select: { userId: true, mutedUntil: true, user: { select: { pushAllGroupMessages: true, pushShowPreview: true } } },
   });
@@ -109,13 +109,14 @@ export const deliverChatPush = async (messageId: bigint, now: Date = new Date())
  */
 export const pushNotice = async (
   userIds: string[],
-  notice: { title: string; body: string; tag: string; url: string },
+  notice: { title: string; body: string; tag: string; url: string; projectName?: string; type?: string },
   now: Date = new Date(),
 ): Promise<void> => {
   if (!pushEnabled() || userIds.length === 0) return;
   try {
     const people = await prisma.user.findMany({
-      where: { id: { in: [...new Set(userIds)] }, accountStatus: 'ACTIVE', deletedAt: null, pushSubscriptions: { some: {} } },
+      // ADR 0043: only people with Web Push on.
+      where: { id: { in: [...new Set(userIds)] }, accountStatus: 'ACTIVE', deletedAt: null, notifyPush: true, pushSubscriptions: { some: {} } },
       select: { id: true, pushShowPreview: true, pushSubscriptions: { select: { id: true, endpoint: true, p256dh: true, auth: true } } },
     });
     if (people.length === 0) return;

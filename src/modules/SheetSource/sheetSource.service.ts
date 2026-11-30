@@ -119,5 +119,5 @@ export const syncOlderSheetSource = async (
   const out = await runOlderSync(id, deps);
   if (out.status === 'failed') throw new AppError(502, out.message);
   if (out.status === 'no-source') throw new AppError(404, 'Sheet not found');
-  return { written: out.written, unchanged: out.unchanged, issues: out.issues };
+  return { written: out.created + out.filled, unchanged: 0, issues: out.errors };
 };

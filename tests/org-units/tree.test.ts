@@ -36,7 +36,18 @@ const { db, fake } = vi.hoisted(() => {
                 return {
                   id: m.id,
                   position: m.position,
-                  user: { id: user.id, employeeId: user.employeeId, fullName: user.fullName, designation: { name: 'Agent' } },
+                  user: {
+                    id: user.id,
+                    employeeId: user.employeeId,
+                    email: user.email,
+                    fullName: user.fullName,
+                    systemRole: user.systemRole,
+                    accountStatus: user.accountStatus,
+                    mustChangePassword: false,
+                    lastLoginAt: null,
+                    designation: { name: 'Agent' },
+                    memberships: db.memberships.filter((x) => x.userId === user.id).map((x) => ({ unitId: x.unitId, position: x.position })),
+                  },
                 };
               }),
           })),
@@ -94,7 +105,9 @@ describe('GET /org-units/tree', () => {
     expect(res.body.data.units.map((u: any) => u.name)).toEqual(['Sales', 'Team A']);
     const team = res.body.data.units.find((u: any) => u.id === TEAM);
     expect(team.members.map((m: any) => m.position)).toEqual(['HEAD', 'MEMBER']);
-    expect(JSON.stringify(res.body)).not.toMatch(/passwordHash|secret@example|email/i);
+    expect(JSON.stringify(res.body)).not.toMatch(/passwordHash|secret@example/i);
+    // A plain member sees no email or employee ID of others (ADR 0036): the fields are present but null.
+    expect(team.members.every((m: any) => m.email === null && m.employeeId === null)).toBe(true);
   });
 
   it('gives a plain member no management flags', async () => {
@@ -169,7 +182,8 @@ describe('GET /org-units/team (T-130)', () => {
     expect(units.find((u: any) => u.id === SL).parentId).toBeNull();
     expect(units.find((u: any) => u.id === TB).parentId).toBe(SL);
     expect(res.body.data.superAdmins).toEqual([]);
-    expect(units.find((u: any) => u.id === SL)).toMatchObject({ canManage: true, canAddTeam: true, canEdit: false });
+    // ADR 0036: no new team goes under a Sales sub-department.
+    expect(units.find((u: any) => u.id === SL)).toMatchObject({ canManage: true, canAddTeam: false, canEdit: false });
     expect(units.find((u: any) => u.id === TB)).toMatchObject({ canManage: true, canEdit: true, canRemoveMembers: true });
   });
 

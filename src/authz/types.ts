@@ -5,7 +5,7 @@ export type SystemRole = 'SUPER_ADMIN' | 'VIEWER' | 'USER';
 export type AccountStatus = 'INVITED' | 'ACTIVE' | 'BLOCKED';
 export type UnitType = 'DEPARTMENT' | 'SERVICE_LINE' | 'TEAM';
 export type DepartmentKind = 'SALES' | 'OPERATION' | 'BDT';
-export type Position = 'HEAD' | 'DEPUTY' | 'MEMBER';
+export type Position = 'HEAD' | 'DEPUTY' | 'MEMBER' | 'MANAGER';
 export type ChatRole = 'OWNER' | 'ADMIN' | 'MEMBER';
 export type ConversationType = 'GROUP' | 'DIRECT' | 'PROJECT';
 export type ToolPermission =
@@ -50,6 +50,8 @@ export type ProjectRef = {
   salesPersonId: string | null;
   /** Current assignees only; ended assignments are not listed. */
   assigneeIds: string[];
+  /** ADR 0048: set by the Project module when the project has no profile or its profile has no sales team. */
+  noSalesTeam?: boolean;
 };
 
 export type IssueRef = {

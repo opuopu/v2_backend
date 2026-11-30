@@ -212,17 +212,17 @@ describe('departments and service lines', () => {
 describe('sub-teams', () => {
   it('P-029: Super Admin creates and closes a sub-team anywhere', async () => {
     expect((await create(SA, team(LINE_B))).status).toBe(201);
-    expect((await create(SA, team(SALES))).status).toBe(400); // ADR 0018: teams go under sub-departments
+    expect((await create(SA, team(SALES))).status).toBe(201); // ADR 0036: Sales teams sit directly under Sales
     expect((await close(SA, emptyTeam(LINE_A))).status).toBe(200);
   });
 
-  it('P-030 and P-031 (ADR 0018): Sales Lead adds no team straight under Sales, but renames an existing one', async () => {
-    expect((await create(SALES_LEAD, team(SALES))).status).toBe(400);
+  it('P-030 and P-031 (ADR 0036): a Sales department Head (not a Manager) adds no team, but renames an existing one', async () => {
+    expect((await create(SALES_LEAD, team(SALES))).status).toBe(403);
     expect((await rename(SALES_LEAD, SALES_TEAM)).status).toBe(200);
   });
 
-  it('P-032: Ops Head creates a sub-team inside a service line', async () => {
-    expect((await create(OPS_HEAD, team(LINE_B))).status).toBe(201);
+  it('P-032 (ADR 0036): only the sub-department Manager creates teams in it, not the Operation department Head', async () => {
+    expect((await create(OPS_HEAD, team(LINE_B))).status).toBe(403);
   });
 
   it('P-033: SL Manager creates, renames and closes a sub-team in own service line', async () => {
@@ -278,8 +278,9 @@ describe('tree shape', () => {
     expect(db.units).toHaveLength(7);
   });
 
-  it('puts a sub-department under any department, never under another sub-department', async () => {
-    expect((await create(SA, { type: 'SERVICE_LINE', name: 'X', parentId: SALES })).status).toBe(201);
+  it('puts a sub-department only under Operation (ADR 0036), never under another sub-department', async () => {
+    expect((await create(SA, { type: 'SERVICE_LINE', name: 'X', parentId: SALES })).status).toBe(400);
+    expect((await create(SA, { type: 'SERVICE_LINE', name: 'X', parentId: OPS })).status).toBe(201);
     expect((await create(SA, { type: 'SERVICE_LINE', name: 'Y', parentId: LINE_A })).status).toBe(400);
   });
 

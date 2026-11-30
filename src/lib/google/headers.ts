@@ -1,16 +1,18 @@
 // Finds the KAM sheet columns by header name, so moved, added or removed columns do not break the sync.
 
+// ADR 0035: only the two columns that make the project key are required.
 export const REQUIRED_HEADERS = {
-  orderNumber: 'Order Number',
-  employeeId: 'E. ID',
-  deliveredBy: 'Delivered By',
-  status: 'Order status',
-  orderDate: 'Incoming Date',
   profileName: 'Profile Name',
   clientUserId: 'Client User ID',
 } as const;
 
 export const OPTIONAL_HEADERS = {
+  orderNumber: 'Order Number',
+  employeeId: 'E. ID',
+  deliveredBy: 'Delivered By',
+  status: 'Order status',
+  orderDate: 'Incoming Date',
+  totalValue: 'Total Project Value',
   employeeName: 'Employee Name',
   orderLink: 'Order Link',
   instructionUrl: 'Instruction Sheet',
@@ -61,7 +63,7 @@ export const findHeaders = (headerRow: readonly unknown[]): HeaderResult => {
   const missing: string[] = [];
   const required = {} as Record<RequiredColumn, number>;
   for (const [key, header] of Object.entries(REQUIRED_HEADERS) as [RequiredColumn, string][]) {
-    const at = key === 'employeeId' ? employeeIdAt() : index.get(normalise(header));
+    const at = index.get(normalise(header));
     if (at === undefined) missing.push(header);
     else required[key] = at;
   }
@@ -69,7 +71,7 @@ export const findHeaders = (headerRow: readonly unknown[]): HeaderResult => {
 
   const optional: Partial<Record<OptionalColumn, number>> = {};
   for (const [key, header] of Object.entries(OPTIONAL_HEADERS) as [OptionalColumn, string][]) {
-    const at = index.get(normalise(header));
+    const at = key === 'employeeId' ? employeeIdAt() : index.get(normalise(header));
     if (at !== undefined) optional[key] = at;
   }
   return { ok: true, columns: { required, optional } };

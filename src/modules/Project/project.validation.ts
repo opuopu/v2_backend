@@ -4,7 +4,7 @@ import { paginationQuery } from '../../utils/pagination';
 export const projectIdSchema = z.string().uuid();
 export const assigneeParamsSchema = z.object({ id: z.string().uuid(), userId: z.string().uuid() });
 
-const status = z.enum(['NRA', 'WIP', 'DELIVERED', 'REVISION', 'ISSUES', 'CANCELLED']);
+const status = z.enum(['NRA', 'WIP', 'DELIVERED', 'REVISION', 'ISSUES', 'CANCELLED', 'MAINTENANCE']);
 const flag = z
   .enum(['true', 'false'])
   .default('false')
@@ -16,6 +16,8 @@ const filters = {
   teamId: z.string().uuid().optional(),
   mine: flag,
   includeGone: flag,
+  // ADR 0048: "No team" projects.
+  salesTeam: z.enum(['none']).optional(),
 };
 
 export const listProjectsQuery = paginationQuery.extend({ ...filters, status: status.optional() });

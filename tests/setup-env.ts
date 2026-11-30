@@ -13,3 +13,5 @@ process.env.S3_BUCKET = 'portal-test';
 process.env.S3_ACCESS_KEY_ID = 'test_access_key';
 process.env.S3_SECRET_ACCESS_KEY = 'test_secret_key';
 process.env.SYNC_WEBHOOK_SECRET = 'test_sync_secret';
+// ADR 0052: chat tests run with chat on; tests/chat/chat-off.test.ts covers it off.
+process.env.CHAT_ENABLED = 'true';

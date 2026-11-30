@@ -4,7 +4,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { db, fake } = vi.hoisted(() => {
   type Row = Record<string, any>;
-  const db = { users: [] as Row[], profiles: [] as Row[], audits: [] as Row[] };
+  const db = { users: [] as Row[], profiles: [] as Row[], audits: [] as Row[], names: [] as Row[] };
+  // ADR 0048: the database trigger records every name; the fake does the same on create and update.
+  const key = (n: string) => n.trim().replace(/\s+/g, ' ').toLowerCase();
+  const record = (r: Row) => {
+    if (!db.names.some((x) => x.key === key(r.name))) db.names.push({ profileId: r.id, key: key(r.name) });
+  };
   let seq = 0;
   const id = () => `90000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
   const matches = (row: Row, where: Row): boolean =>
@@ -39,14 +44,21 @@ const { db, fake } = vi.hoisted(() => {
       create: async ({ data }: Row) => {
         const row = { id: id(), isActive: true, ...data };
         db.profiles.push(row);
+        record(row);
         return pick(row);
       },
       update: async ({ where, data }: Row) => {
         const r = db.profiles.find((d) => d.id === where.id)!;
         Object.assign(r, data);
+        if (data.name) record(r);
         return pick(r);
       },
     },
+    profileName: {
+      findUnique: async ({ where }: Row) => db.names.find((x) => x.key === where.key) ?? null,
+    },
+    project: { findMany: async () => [] },
+    $executeRaw: async () => 0,
     auditLog: {
       create: async ({ data }: Row) => {
         db.audits.push({ id: id(), ...data });
@@ -90,6 +102,7 @@ beforeEach(() => {
   db.audits = [];
   db.users = [person(SA, 'SUPER_ADMIN'), person(USER, 'USER'), person(VIEWER, 'VIEWER')];
   db.profiles = [prof(1, 'app_oreo_fiverr'), prof(2, 'app_zed_upwork'), prof(3, 'old_profile', false)];
+  db.names = db.profiles.map((r) => ({ profileId: r.id, key: r.name.toLowerCase() }));
 });
 
 describe('profiles', () => {

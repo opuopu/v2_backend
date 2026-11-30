@@ -21,6 +21,8 @@ export const FILE_PURPOSES = {
   COMPLAINT_DOC: [...IMAGES, ...DOCUMENTS],
   UPDATE_SHEET_ATTACHMENT: [...IMAGES, ...DOCUMENTS],
   ISSUE_SCREENSHOT: [...IMAGES],
+  // ADR 0033: My Work items take images and PDFs only.
+  WORK_ATTACHMENT: [...IMAGES, 'application/pdf'],
 } as const satisfies Record<string, readonly string[]>;
 
 export type FilePurpose = keyof typeof FILE_PURPOSES;

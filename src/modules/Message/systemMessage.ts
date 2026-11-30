@@ -1,4 +1,5 @@
 import { Prisma } from '../../../generated/prisma/client';
+import config from '../../config';
 import { prisma } from '../../lib/prisma';
 import { activeMemberIds } from '../Conversation/conversation.access';
 import { publishChat } from './chatPublish';
@@ -17,6 +18,8 @@ export const postSystemMessage = async (input: {
   body: string;
   type?: 'SYSTEM' | 'TEXT';
 }): Promise<{ posted: boolean; id?: bigint }> => {
+  // ADR 0052: no group lines while chat is hidden.
+  if (!config.chat_enabled) return { posted: false };
   let row;
   try {
     row = await prisma.$transaction(async (tx) => {

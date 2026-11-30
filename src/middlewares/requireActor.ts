@@ -4,6 +4,7 @@ import config from '../config';
 import AppError from '../errors/AppError';
 import { prisma } from '../lib/prisma';
 import { getOrgTree } from '../authz/orgTree';
+import { mustChangePasswordNow } from '../lib/testAccounts';
 import type { Actor, OrgTree } from '../authz/types';
 
 /** What every access token carries. Login (T-007) issues tokens in this shape. */
@@ -11,6 +12,16 @@ export type AccessTokenPayload = { userId: string; sessionVersion: number };
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const NO_SESSION = 'You are not logged in';
+
+/** ADR 0036: the error code sent while a temporary password has not been replaced yet. */
+export const MUST_CHANGE_PASSWORD = 'MUST_CHANGE_PASSWORD';
+export const mustChangePasswordError = () =>
+  new AppError(403, 'Set a new password before you continue', '', MUST_CHANGE_PASSWORD);
+
+export type RequireActorOptions = {
+  /** Lets a person who must still replace a temporary password through (only GET /auth/me). */
+  allowMustChangePassword?: boolean;
+};
 
 const readToken = (req: Request): string | null => {
   const header = req.headers.authorization;
@@ -38,7 +49,7 @@ const verifyToken = (token: string): AccessTokenPayload | null => {
  */
 export const REQUIRE_ACTOR_MARK = Symbol.for('requireActor');
 
-export const requireActor = (): RequestHandler => {
+export const requireActor = (options: RequireActorOptions = {}): RequestHandler => {
   const handler: RequestHandler = async (req: Request, _res: Response, next: NextFunction) => {
     try {
       const token = readToken(req);
@@ -53,6 +64,8 @@ export const requireActor = (): RequestHandler => {
           accountStatus: true,
           deletedAt: true,
           sessionVersion: true,
+          mustChangePassword: true,
+          isTest: true,
           memberships: { select: { unitId: true, position: true } },
           toolPermissions: { select: { permission: true } },
           complaintManager: { select: { id: true } },
@@ -67,6 +80,7 @@ export const requireActor = (): RequestHandler => {
       ) {
         throw new AppError(401, NO_SESSION);
       }
+      if (mustChangePasswordNow(user) && !options.allowMustChangePassword) throw mustChangePasswordError();
 
       const actor: Actor = {
         id: user.id,
