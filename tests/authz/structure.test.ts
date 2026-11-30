@@ -23,24 +23,33 @@ const salesMgr = actor('salesMgr', [mem('SS', 'HEAD')]);
 const bdtMgr = actor('bdtMgr', [mem('BS', 'HEAD')]);
 const bdtDev = person('bdtDev', [mem('BT', 'MEMBER')]);
 const salesDev = person('salesDev', [mem('ST3', 'MEMBER')]);
+// ADR 0036: Sales and BDT have department Managers and no sub-departments.
+const salesDeptMgr = actor('salesDeptMgr', [mem('S', 'MANAGER')]);
+const bdtDeptMgr = actor('bdtDeptMgr', [mem('B', 'MANAGER')]);
 
 describe('who sets up the structure', () => {
   it('only Super Admin creates departments and sub-departments', () => {
     expect(r.canCreateDepartmentOrServiceLine(sa)).toBe(true);
     for (const a of [salesLead, opsHead, fsdMgr, salesMgr, bdtMgr, tl1, viewer]) expect(r.canCreateDepartmentOrServiceLine(a)).toBe(false);
   });
-  it('a Manager adds teams under their own sub-department, in any department', () => {
+  it('an Operation sub-department Manager adds teams in it; a Sales or BDT Manager adds teams straight under the department', () => {
     expect(r.canCreateTeam(fsdMgr, tree, 'FSD')).toBe(true);
-    expect(r.canCreateTeam(salesMgr, tree, 'SS')).toBe(true);
-    expect(r.canCreateTeam(bdtMgr, tree, 'BS')).toBe(true);
-    expect(r.canCreateTeam(sa, tree, 'BS')).toBe(true);
+    expect(r.canCreateTeam(salesDeptMgr, tree, 'S')).toBe(true);
+    expect(r.canCreateTeam(bdtDeptMgr, tree, 'B')).toBe(true);
+    expect(r.canCreateTeam(sa, tree, 'S')).toBe(true);
+    expect(r.canCreateTeam(sa, tree, 'B')).toBe(true);
   });
-  it('a Manager cannot add a team under another sub-department, and nobody adds a team straight under a department', () => {
+  it('refuses another sub-department, another department, Sales or BDT sub-departments and a team straight under Operation', () => {
     expect(r.canCreateTeam(fsdMgr, tree, 'SMM')).toBe(false);
-    expect(r.canCreateTeam(salesMgr, tree, 'BS')).toBe(false);
-    expect(r.canCreateTeam(sa, tree, 'S')).toBe(false);
+    expect(r.canCreateTeam(salesDeptMgr, tree, 'B')).toBe(false);
+    expect(r.canCreateTeam(salesDeptMgr, tree, 'FSD')).toBe(false);
+    expect(r.canCreateTeam(salesMgr, tree, 'SS')).toBe(false);
+    expect(r.canCreateTeam(bdtMgr, tree, 'BS')).toBe(false);
+    expect(r.canCreateTeam(sa, tree, 'SS')).toBe(false);
+    expect(r.canCreateTeam(sa, tree, 'O')).toBe(false);
     expect(r.canCreateTeam(salesLead, tree, 'S')).toBe(false);
     expect(r.canCreateTeam(opsHead, tree, 'O')).toBe(false);
+    expect(r.canCreateTeam(opsHead, tree, 'FSD')).toBe(false);
   });
   it('the Manager appoints the Leader of their teams, Sales included; a Leader appoints nobody', () => {
     expect(r.canAppointHead(salesMgr, tree, 'ST3')).toBe(true);
@@ -48,6 +57,11 @@ describe('who sets up the structure', () => {
     expect(r.canAppointHead(fsdMgr, tree, 'T1')).toBe(true);
     expect(r.canAppointHead(fsdMgr, tree, 'T3')).toBe(false);
     expect(r.canAppointHead(tl1, tree, 'T1')).toBe(false);
+    expect(r.canAppointHead(salesDeptMgr, tree, 'ST3')).toBe(true);
+    expect(r.canAppointHead(salesDeptMgr, tree, 'ST1')).toBe(true);
+    expect(r.canAppointHead(bdtDeptMgr, tree, 'BT')).toBe(true);
+    expect(r.canAppointHead(salesDeptMgr, tree, 'BT')).toBe(false);
+    expect(r.canAppointHead(salesDeptMgr, tree, 'S')).toBe(false);
   });
   it('Super Admin appoints a Manager; a Manager does not appoint their own successor', () => {
     expect(r.canAppointHead(sa, tree, 'BS')).toBe(true);

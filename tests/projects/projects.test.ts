@@ -282,7 +282,7 @@ describe('listing', () => {
     db.projects[1].assignees.push({ userId: TL_A2 });
     expect(ids(await list(TL_A2, '?mine=true'))).toEqual([P2]);
     const counts = (await request(app).get('/api/v1/projects/counts').set('Authorization', auth(DEV_A1))).body.data;
-    expect(counts).toEqual({ NRA: 0, WIP: 1, DELIVERED: 0, REVISION: 0, ISSUES: 0, CANCELLED: 0 });
+    expect(counts).toEqual({ NRA: 0, WIP: 1, DELIVERED: 0, REVISION: 0, ISSUES: 0, CANCELLED: 0, MAINTENANCE: 0 });
   });
 
   it('hides projects the sheet dropped unless asked', async () => {

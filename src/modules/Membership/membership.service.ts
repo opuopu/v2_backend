@@ -8,6 +8,7 @@ import {
   canRemoveMember,
   isSuperAdmin,
   isWriter,
+  positionProblem,
 } from '../../authz/rules';
 import type { Actor, OrgTree, Person, Position } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
@@ -85,6 +86,9 @@ const demoteCurrentHead = async (
 };
 
 export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInput): Promise<MembershipView> => {
+  // ADR 0036: MANAGER only on Sales or BDT, no Head or Deputy on a department.
+  const problem = tree.has(input.unitId) ? positionProblem(tree, input.unitId, input.position) : null;
+  if (problem) throw new AppError(400, problem);
   // Scope first, so a caller outside the unit learns nothing about people or designations.
   if (
     !canAddMember(actor, tree, {
@@ -130,7 +134,7 @@ export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInp
       action: 'CREATE',
       actorId: actor.id,
       changes: { before: null, after: { unitId: row.unitId, position: row.position } },
-      meta: { userId: row.userId, designationId: input.designationId },
+      meta: { userId: row.userId, designationId: input.designationId, teamId: row.unitId },
     });
     return row;
   });
@@ -145,6 +149,8 @@ export const changePosition = async (
   position: Position,
 ): Promise<MembershipView> => {
   const { membership, target } = await load(id);
+  const problem = positionProblem(tree, membership.unitId, position);
+  if (problem && position !== membership.position) throw new AppError(400, problem);
   if (!canChangePosition(actor, tree, target, membership, position)) throw new AppError(403, FORBIDDEN);
 
   const updated = await prisma.$transaction(async (tx) => {

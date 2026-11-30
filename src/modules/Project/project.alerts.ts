@@ -39,7 +39,7 @@ export const sendDeadlineAlerts = async (now: Date = new Date()): Promise<number
 
   const [leaders, sent] = await Promise.all([
     prisma.membership.findMany({
-      where: { unitId: { in: [...new Set(projects.map((p) => p.teamId))] }, position: { in: ['HEAD', 'DEPUTY'] } },
+      where: { unitId: { in: [...new Set(projects.map((p) => p.teamId).filter((t): t is string => t !== null))] }, position: { in: ['HEAD', 'DEPUTY'] } },
       select: { userId: true, unitId: true },
     }),
     prisma.notification.findMany({

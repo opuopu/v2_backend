@@ -43,3 +43,6 @@ temp/
 # Migration output holds names and emails of ADMIN users
 migration-admin-review.json
 migration-edgestore-urls.json
+
+# Load test results and the push sink certificate (T-228)
+loadtest-results

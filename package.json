@@ -14,11 +14,18 @@
     "db:seed": "tsx prisma/seed.ts",
     "migrate:people": "tsx scripts/migrate-legacy/index.ts",
     "migrate:data": "tsx scripts/migrate-legacy/carried.ts",
+    "flatten:sales-bdt": "tsx scripts/flatten-sales-bdt.ts",
+    "relink:profiles": "tsx scripts/relink-profiles.ts",
+    "seed:test": "tsx scripts/test-data/seed.ts",
+    "seed:test:remove": "tsx scripts/test-data/remove.ts",
     "lint": "eslint src --ignore-path .eslintignore --ext .ts",
     "lint:fix": "npx eslint src --fix",
     "prettier": "prettier --ignore-path .gitignore --write \"./src/**/*.+(js|ts|json)\"",
     "prettier:fix": "npx prettier --write src",
-    "test": "vitest run"
+    "test": "vitest run",
+    "seed:load": "tsx scripts/loadtest/seed.ts",
+    "seed:load:remove": "tsx scripts/loadtest/remove.ts",
+    "loadtest": "tsx scripts/loadtest/run.ts"
   },
   "keywords": [
     "express",
@@ -61,6 +68,7 @@
     "@types/web-push": "3.6.4",
     "@typescript-eslint/eslint-plugin": "^6.11.0",
     "@typescript-eslint/parser": "^6.11.0",
+    "centrifuge": "5.7.4",
     "eslint": "^8.53.0",
     "eslint-config-prettier": "^9.0.0",
     "lint-staged": "^15.1.0",

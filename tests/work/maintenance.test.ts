@@ -1,0 +1,233 @@
+import { randomUUID } from 'crypto';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// T-190 / ADR 0040: Sales creates maintenance projects by hand; identity is the KAM rule.
+
+const pushed = vi.hoisted(() => ({ calls: [] as { userIds: string[]; body: string; url: string }[], live: [] as { ids: string[]; event: { type?: string; projectId?: string } }[] }));
+
+vi.mock('../../src/lib/prisma', async () => {
+  const { createTestPrisma } = await import('../helpers/db');
+  return { prisma: createTestPrisma() };
+});
+vi.mock('../../src/lib/realtime', () => {
+  const push = async (ids: string[], event: { type?: string; projectId?: string }) => {
+    pushed.live.push({ ids, event });
+  };
+  return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
+});
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
+vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
+  ...(await orig<typeof import('../../src/modules/Push/push.deliver')>()),
+  pushNotice: async (userIds: string[], notice: { body: string; url: string }) => {
+    pushed.calls.push({ userIds, body: notice.body, url: notice.url });
+  },
+}));
+
+import app from '../../src/app';
+import { invalidateOrgTree } from '../../src/authz/orgTree';
+import { syncSource } from '../../src/modules/Sync/kam.sync';
+import { prisma } from '../../src/lib/prisma';
+
+const tag = randomUUID().slice(0, 8);
+const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
+type U = { id: string };
+const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
+  prisma.user.create({
+    data: { employeeId: `WM-${tag}-${name}`, fullName: name, email: `wm-${tag}-${name.toLowerCase()}@example.test`, accountStatus: 'ACTIVE', ...over },
+    select: { id: true },
+  });
+const post = (as: U, path: string, body: object = {}) => request(app).post(`/api/v1/work${path}`).set(auth(as.id)).send(body);
+const rows = (type: string, itemId: string) =>
+  prisma.notification.findMany({ where: { type, payload: { path: ['itemId'], equals: itemId } }, select: { recipientId: true, payload: true } });
+
+let rakib: U, sumaiya: U, imran: U, mona: U, nadia: U, tanvir: U, lina: U, outsider: U, blocked: U, gone: U, salesBlocked: U;
+const made: { units: string[]; sources: string[] } = { units: [], sources: [] };
+let harbor = '';
+
+const dept = async (kind: 'SALES' | 'OPERATION') => {
+  const found = await prisma.orgUnit.findFirst({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } });
+  if (found) return found.id;
+  const created = await prisma.orgUnit.create({ data: { name: `${kind} ${tag}`, type: 'DEPARTMENT', departmentKind: kind }, select: { id: true } });
+  made.units.push(created.id);
+  return created.id;
+};
+const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: string) => {
+  const id = (await prisma.orgUnit.create({ data: { name: `${name} ${tag}`, type, parentId }, select: { id: true } })).id;
+  made.units.push(id);
+  return id;
+};
+
+const opsPeople = () => [rakib, sumaiya, imran, mona].map((u) => u.id);
+const salesPeople = () => [nadia, tanvir, lina].map((u) => u.id);
+
+beforeAll(async () => {
+  [rakib, sumaiya, imran, mona, nadia, tanvir, lina, outsider] = await Promise.all(
+    ['Rakib', 'Sumaiya', 'Imran', 'Mona', 'Nadia', 'Tanvir', 'Lina', 'Outsider'].map((n) => mk(n)),
+  );
+  blocked = await mk('Blocked', { accountStatus: 'BLOCKED' });
+  gone = await mk('Gone', { deletedAt: new Date() });
+  salesBlocked = await mk('SalesBlocked', { accountStatus: 'BLOCKED' });
+  const opsLine = await unit('Ops line', 'SERVICE_LINE', await dept('OPERATION'));
+  const crafters = await unit('Code Crafters', 'TEAM', opsLine);
+  const otherOps = await unit('Other ops', 'TEAM', opsLine);
+  const salesLine = await unit('Sales line', 'SERVICE_LINE', await dept('SALES'));
+  const teamA = await unit('Sales Team A', 'TEAM', salesLine);
+  await prisma.membership.createMany({
+    data: [
+      { userId: rakib.id, unitId: crafters },
+      { userId: sumaiya.id, unitId: crafters },
+      { userId: blocked.id, unitId: crafters },
+      { userId: gone.id, unitId: crafters },
+      { userId: imran.id, unitId: crafters, position: 'HEAD' },
+      { userId: mona.id, unitId: opsLine, position: 'HEAD' },
+      { userId: nadia.id, unitId: teamA },
+      { userId: tanvir.id, unitId: teamA },
+      { userId: salesBlocked.id, unitId: teamA },
+      { userId: lina.id, unitId: teamA, position: 'HEAD' },
+      { userId: outsider.id, unitId: otherOps },
+    ],
+  });
+  await prisma.user.update({ where: { id: lina.id }, data: { notifyBrowser: false } });
+  invalidateOrgTree();
+  const profile = (await prisma.profile.create({ data: { name: `wm_${tag}_a`, salesTeamId: teamA }, select: { id: true } })).id;
+  const sourceId = (
+    await prisma.sheetSource.create({
+      data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `wm ${tag}`, createdById: mona.id },
+      select: { id: true },
+    })
+  ).id;
+  made.sources.push(sourceId);
+  harbor = (
+    await prisma.project.create({
+      data: {
+        orderNumber: `WM-${tag}-harbor`, sourceId, rowHash: 'h', profileName: `wm_${tag}_a`, profileId: profile, clientUserId: `Harbor ${tag}`,
+        name: `Harbor ${tag}`, deliveredBy: 'x', teamId: crafters, serviceLineId: opsLine, status: 'WIP', orderDate: new Date('2026-11-01'), lastSyncedAt: new Date(),
+      },
+      select: { id: true },
+    })
+  ).id;
+});
+
+afterAll(async () => {
+  const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `WM-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
+  await prisma.workEvent.deleteMany({ where: { projectId: harbor } });
+  await prisma.workItem.deleteMany({ where: { projectId: harbor } });
+  await prisma.workProjectRead.deleteMany({ where: { userId: { in: userIds } } });
+  const made2 = await prisma.project.findMany({ where: { clientUserId: { startsWith: `New ${tag}` } }, select: { id: true } });
+  const ids2 = made2.map((p) => p.id);
+  await prisma.conversation.deleteMany({ where: { projectId: { in: ids2 } } }).catch(() => undefined);
+  await prisma.workEvent.deleteMany({ where: { projectId: { in: ids2 } } });
+  await prisma.workItem.deleteMany({ where: { projectId: { in: ids2 } } });
+  await prisma.syncRun.deleteMany({ where: { sourceId: { in: made.sources } } }).catch(() => undefined);
+  await prisma.syncIssue.deleteMany({ where: { sourceId: { in: made.sources } } }).catch(() => undefined);
+  await prisma.project.deleteMany({ where: { id: { in: ids2 } } });
+  await prisma.project.deleteMany({ where: { orderNumber: { startsWith: `WM-${tag}-` } } });
+  await prisma.profile.deleteMany({ where: { name: { startsWith: `wm_${tag}_` } } });
+  await prisma.sheetSource.deleteMany({ where: { id: { in: made.sources } } });
+  await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
+  for (const id of [...made.units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
+  await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+  invalidateOrgTree();
+  await prisma.$disconnect();
+});
+
+const get = (as: U, path: string) => request(app).get(`/api/v1/work${path}`).set(auth(as.id));
+let profileId = '';
+let teamId = '';
+const newClient = (n: number) => `New ${tag} ${n}`;
+const create = (as: U, n: number, over: Record<string, unknown> = {}) =>
+  post(as, '/maintenance', { clientUserId: newClient(n), profileId, teamId, body: 'Client wants a new banner', ...over });
+
+beforeAll(async () => {
+  const opts = (await get(nadia, '/maintenance/options')).body.data;
+  profileId = opts.profiles.find((p: { name: string }) => p.name === `wm_${tag}_a`).id;
+  teamId = opts.teams.find((t: { name: string }) => t.name === `Code Crafters ${tag}`).id;
+  // KAM projects always carry their identity key; the shared fixture leaves it empty.
+  await prisma.project.update({ where: { id: harbor }, data: { projectKey: `harbor ${tag}|wm_${tag}_a` } });
+});
+
+describe('who may add', () => {
+  it('Sales gets its own profiles and the Operation teams; Operation and read-only users are refused', async () => {
+    const opts = (await get(nadia, '/maintenance/options')).body.data;
+    expect(opts.teams.some((t: { name: string }) => t.name === `Sales Team A ${tag}`)).toBe(false);
+    expect((await get(rakib, '/maintenance/options')).status).toBe(403);
+    expect((await create(rakib, 1)).status).toBe(403);
+    const viewer = await mk('Viewer', { systemRole: 'VIEWER' });
+    expect((await create(viewer, 1)).status).toBe(403);
+  });
+
+  it('refuses a profile from another Sales team, a non-Operation team and an empty first message', async () => {
+    const other = await prisma.profile.create({ data: { name: `wm_${tag}_other` }, select: { id: true } });
+    expect((await create(nadia, 1, { profileId: other.id })).status).toBe(403);
+    await prisma.profile.delete({ where: { id: other.id } });
+    const salesTeam = (await prisma.membership.findFirstOrThrow({ where: { userId: nadia.id }, select: { unitId: true } })).unitId;
+    expect((await create(nadia, 1, { teamId: salesTeam })).status).toBe(400);
+    expect((await create(nadia, 1, { body: '' })).status).toBe(400);
+    expect(await prisma.project.count({ where: { clientUserId: newClient(1) } })).toBe(0);
+  });
+});
+
+describe('lookup', () => {
+  it('suggests visible projects by Client User ID and reports the exact match', async () => {
+    const res = (await get(nadia, `/maintenance/lookup?clientUserId=${encodeURIComponent(`harbor ${tag}`)}&profileId=${profileId}`)).body.data;
+    expect(res.matches.map((m: { id: string }) => m.id)).toContain(harbor);
+    expect(res.matches[0]).toMatchObject({ tab: 'WIP' });
+    expect(res.existing).toMatchObject({ id: harbor });
+    const none = (await get(nadia, `/maintenance/lookup?clientUserId=${encodeURIComponent(newClient(99))}&profileId=${profileId}`)).body.data;
+    expect(none).toEqual({ matches: [], existing: null });
+  });
+});
+
+describe('create', () => {
+  let projectId = '';
+
+  it('makes a Maintenance project for the chosen team with the first message in its Open tab and one notification', async () => {
+    const res = await create(nadia, 2, { totalValue: 1500 });
+    expect(res.status).toBe(200);
+    projectId = res.body.data.projectId;
+    const p = await prisma.project.findUniqueOrThrow({ where: { id: projectId } });
+    expect(p).toMatchObject({ status: 'MAINTENANCE', origin: 'PORTAL', sourceId: null, createdById: nadia.id, name: `${newClient(2)} | wm_${tag}_a | $1,500`, workOpen: true });
+    expect(p.teamId).toBe(teamId);
+    const queue = (await get(rakib, '/queue')).body.data;
+    expect(queue.some((i: { project: { id: string }; latestWaiting: { kind: string } }) => i.project.id === projectId && i.latestWaiting.kind === 'CLIENT_MESSAGE')).toBe(true);
+    const events = await prisma.workEvent.findMany({ where: { projectId }, orderBy: { id: 'asc' }, select: { type: true, actorId: true, meta: true } });
+    expect(events[0]).toMatchObject({ type: 'PROJECT_CREATED', actorId: nadia.id, meta: { side: 'SALES' } });
+    expect(events.filter((e) => e.type === 'REOPENED')).toHaveLength(0);
+    const notes = await prisma.notification.findMany({ where: { payload: { path: ['projectId'], equals: projectId } }, select: { type: true, recipientId: true, payload: true } });
+    expect(new Set(notes.map((n) => n.type))).toEqual(new Set(['MAINTENANCE_PROJECT_CREATED']));
+    for (const u of [rakib, sumaiya, imran, mona]) expect(notes.map((n) => n.recipientId)).toContain(u.id);
+    for (const u of [nadia, tanvir, lina, blocked, outsider]) expect(notes.map((n) => n.recipientId)).not.toContain(u.id);
+    expect((notes[0].payload as { text: string }).text).toBe(`New maintenance project · ${newClient(2)} | wm_${tag}_a | $1,500 · from Nadia`);
+    expect((await get(rakib, '/projects?tab=MAINTENANCE')).body.data.some((r: { id: string }) => r.id === projectId)).toBe(true);
+  });
+
+  it('an empty value reads "$ —"', async () => {
+    const res = await create(tanvir, 3);
+    const p = await prisma.project.findUniqueOrThrow({ where: { id: res.body.data.projectId }, select: { name: true } });
+    expect(p.name).toBe(`${newClient(3)} | wm_${tag}_a | $ —`);
+  });
+
+  it('the same Client User ID + Profile (any case, extra spaces) is refused; two at once make one', async () => {
+    expect((await create(lina, 2, { clientUserId: `  ${newClient(2).toUpperCase()}  ` })).status).toBe(409);
+    const [a, b] = await Promise.all([create(nadia, 4), create(tanvir, 4)]);
+    expect([a.status, b.status].sort()).toEqual([200, 409]);
+    expect(await prisma.project.count({ where: { clientUserId: newClient(4) } })).toBe(1);
+  });
+
+  it('a later KAM row with the same identity makes no duplicate', async () => {
+    const HEADER = ['Order Number', 'E. ID', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID', 'Total Project Value', 'Category'];
+    const sheet = [HEADER, ['', '', '', 'Maintenance', '2026-11-10', `WM_${tag}_A`, newClient(2), '', 'Banner']];
+    const source = await prisma.sheetSource.findUniqueOrThrow({ where: { id: made.sources[0] } });
+    await syncSource(source, { readTab: async () => sheet }, { trigger: 'MANUAL', userId: mona.id }, true);
+    const rows = await prisma.project.findMany({ where: { projectKey: `${newClient(2).toLowerCase()}|wm_${tag}_a` }, select: { id: true, status: true, category: true } });
+    expect(rows.map((r) => r.id)).toEqual([projectId]);
+    // The sheet fills empty fields only; a portal-made project keeps its status.
+    expect(rows[0]).toMatchObject({ status: 'MAINTENANCE', category: 'Banner' });
+    sheet[1][3] = 'Delivered';
+    await syncSource(source, { readTab: async () => sheet }, { trigger: 'MANUAL', userId: mona.id }, true);
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { status: true } })).status).toBe('MAINTENANCE');
+  });
+});

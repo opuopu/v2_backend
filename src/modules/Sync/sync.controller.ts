@@ -2,6 +2,7 @@ import { Request } from 'express';
 import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
+import { syncRunsQuerySchema } from '../Work/work.validation';
 import * as Service from './sync.service';
 
 const context = (req: Request) => {
@@ -31,4 +32,11 @@ const status = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Sync status retrieved', data });
 });
 
-export const SyncController = { run, webhook, status };
+const runs = catchAsync(async (req, res) => {
+  const { actor } = context(req);
+  const { page, limit } = syncRunsQuerySchema.parse(req.query);
+  const { rows, meta } = await Service.listRuns(actor, page, limit);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Sync runs retrieved', data: rows, meta });
+});
+
+export const SyncController = { run, webhook, status, runs };

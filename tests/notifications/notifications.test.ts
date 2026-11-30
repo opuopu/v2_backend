@@ -8,7 +8,7 @@ const { db, fake, broadcastMock } = vi.hoisted(() => {
   const fake: Row = {
     user: {
       findUnique: async ({ where }: Row) => db.users.find((u) => u.id === where.id) ?? null,
-      findMany: async () => db.users.filter((u) => u.systemRole === 'SUPER_ADMIN'),
+      findMany: async ({ where }: Row) => db.users.filter((u) => u.systemRole === 'SUPER_ADMIN' && (!where?.id?.in || where.id.in.includes(u.id))),
     },
     notification: {
       createManyAndReturn: async ({ data }: Row) =>
@@ -17,11 +17,22 @@ const { db, fake, broadcastMock } = vi.hoisted(() => {
           db.notes.push(row);
           return row;
         }),
-      findMany: async ({ where, take }: Row) =>
-        db.notes
-          .filter((n) => n.recipientId === where.recipientId && (!where.id || n.id < where.id.lt))
-          .sort((a, b) => (a.id < b.id ? 1 : -1))
-          .slice(0, take),
+      // ADR 0047: newest first by (createdAt, id); the cursor clause sits in AND[0].
+      findMany: async ({ where, take }: Row) => {
+        const after = (where.AND?.[0] ?? {}) as Row;
+        const passes = (n: Row) => {
+          if (after.id) return n.id < after.id.lt;
+          if (after.OR) {
+            const t = after.OR[0].createdAt.lt.getTime();
+            return n.createdAt.getTime() < t || (n.createdAt.getTime() === t && n.id < after.OR[1].id.lt);
+          }
+          return true;
+        };
+        return db.notes
+          .filter((n) => n.recipientId === where.recipientId && passes(n))
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (a.id < b.id ? 1 : -1))
+          .slice(0, take);
+      },
       count: async ({ where }: Row) =>
         db.notes.filter((n) => n.recipientId === where.recipientId && n.readAt === null).length,
       updateMany: async ({ where, data }: Row) => {
@@ -72,7 +83,7 @@ const user = (id: string, systemRole = 'USER') => ({
   toolPermissions: [],
   complaintManager: null,
 });
-const T = NOTIFICATION_TYPE.JOB_FAILED;
+const T = NOTIFICATION_TYPE.CHAT_MENTION;
 
 beforeEach(() => {
   db.users = [user(A), user(B, 'SUPER_ADMIN')];
@@ -114,16 +125,20 @@ describe('notification routes', () => {
   const get = (id: string, q = '') =>
     request(app).get(`/api/v1/notifications${q}`).set('Authorization', `Bearer ${token(id)}`);
 
-  it('lists only my rows, newest first, with cursor paging and unread count', async () => {
+  it('lists only my rows, newest first, with an opaque (createdAt, id) cursor; the count has its own route', async () => {
     await seed();
     const first = await get(A, '?limit=1');
     expect(first.status).toBe(200);
     expect(first.body.data.map((r: any) => r.id)).toEqual(['2']);
-    expect(first.body.meta.nextCursor).toBe('2');
-    expect(first.body.meta.unreadCount).toBe(2);
-    const second = await get(A, '?limit=1&cursor=2');
+    expect(typeof first.body.meta.nextCursor).toBe('string');
+    expect(first.body.meta.unreadCount).toBeUndefined();
+    const second = await get(A, `?limit=1&cursor=${first.body.meta.nextCursor}`);
     expect(second.body.data.map((r: any) => r.id)).toEqual(['1']);
     expect(second.body.meta.nextCursor).toBeNull();
+    // An older client's bare id cursor still works; a broken cursor is 400.
+    expect((await get(A, '?limit=1&cursor=2')).body.data.map((r: any) => r.id)).toEqual(['1']);
+    expect((await get(A, '?cursor=not-a-cursor')).status).toBe(400);
+    expect((await get(A, '/unread-count')).body.data).toEqual({ count: 2 });
   });
 
   it('another user cannot read or mark my notification', async () => {
@@ -137,11 +152,11 @@ describe('notification routes', () => {
     await seed();
     const one = await request(app).post('/api/v1/notifications/1/read').set('Authorization', `Bearer ${token(A)}`);
     expect(one.status).toBe(200);
-    expect((await get(A)).body.meta.unreadCount).toBe(1);
+    expect((await get(A, '/unread-count')).body.data.count).toBe(1);
     const all = await request(app).post('/api/v1/notifications/read-all').set('Authorization', `Bearer ${token(A)}`);
     expect(all.body.data.count).toBe(1);
-    expect((await get(A)).body.meta.unreadCount).toBe(0);
-    expect((await get(B)).body.meta.unreadCount).toBe(1);
+    expect((await get(A, '/unread-count')).body.data.count).toBe(0);
+    expect((await get(B, '/unread-count')).body.data.count).toBe(1);
   });
 
   it('refuses a request with no session', async () => {
@@ -150,12 +165,22 @@ describe('notification routes', () => {
 });
 
 describe('job failure alert', () => {
-  it('notifies the Super Admins and pushes the event', async () => {
+  it('notifies the Super Admins only, with no live toast (ADR 0047, T-218: it waits on the System log)', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     await notifyAlertHook.jobFailedRepeatedly('cleanup', 3, new Error('x'));
     expect(db.notes).toHaveLength(1);
     expect(db.notes[0].recipientId).toBe(B);
     expect(db.notes[0].payload).toEqual({ jobName: 'cleanup', failures: 3 });
-    expect(broadcastMock).toHaveBeenCalledTimes(1);
+    expect(broadcastMock).not.toHaveBeenCalled();
+  });
+
+  it('a system notice never reaches a normal user, even when named', async () => {
+    const { publish } = await fake.$transaction((tx: Record<string, unknown>) => notify(tx as never, [A, B], NOTIFICATION_TYPE.SYNC_ERROR, { message: 'sheet' }));
+    await publish();
+    expect(db.notes.map((n) => n.recipientId)).toEqual([B]);
+    expect(broadcastMock).not.toHaveBeenCalled();
+    const asAdmin = (q: string) => request(app).get(`/api/v1/notifications${q}`).set('Authorization', `Bearer ${token(B)}`);
+    expect((await asAdmin('/system')).body.data.map((r: { type: string }) => r.type)).toEqual(['SYNC_ERROR']);
+    expect((await request(app).get('/api/v1/notifications/system').set('Authorization', `Bearer ${token(A)}`)).status).toBe(403);
   });
 });

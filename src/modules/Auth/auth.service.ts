@@ -6,13 +6,15 @@ import { prisma } from '../../lib/prisma';
 import { PgRateLimitStore } from '../../lib/pgRateLimitStore';
 import { createRateLimiter, FallbackRateLimitStore, MemoryRateLimitStore } from '../../lib/rateLimiter';
 import { safeUserSelect, SafeUser, toSafeUser } from '../../lib/safeUser';
-import type { AccessTokenPayload } from '../../middlewares/requireActor';
+import { mustChangePasswordError, type AccessTokenPayload } from '../../middlewares/requireActor';
 import { writeAudit } from '../../lib/audit';
 import { getMailer } from '../../lib/mailer';
+import { mustChangePasswordNow } from '../../lib/testAccounts';
 import { generateToken, hashToken } from '../Invite/invite.utils';
 import type {
   ChangePasswordInput,
   EmailChangeRequestInput,
+  FirstPasswordInput,
   LoginInput,
   ResetConfirmInput,
 } from './auth.validation';
@@ -55,6 +57,9 @@ const credentialSelect = {
   accountStatus: true,
   deletedAt: true,
   sessionVersion: true,
+  mustChangePassword: true,
+  tempPasswordExpiresAt: true,
+  isTest: true,
 } as const;
 
 // Compared against when there is no stored hash, so a missing account costs the same time.
@@ -62,12 +67,15 @@ let dummyHash: Promise<string> | null = null;
 const getDummyHash = () =>
   (dummyHash ??= bcrypt.hash(crypto.randomBytes(16).toString('hex'), config.bcrypt_salt_rounds));
 
+/** ADR 0036: the login field holds an email (it has an @) or an employee ID. */
+const loginWhere = (login: string) => (login.includes('@') ? { email: login.toLowerCase() } : { employeeId: login });
+
 /**
  * The single credential check: bcrypt password, verified email, ACTIVE status, not deleted.
- * Returns null on any failure without saying which.
+ * Returns null on any failure without saying which. `login` is an employee ID or an email.
  */
-export const verifyCredentials = async (employeeId: string, password: string) => {
-  const user = await prisma.user.findUnique({ where: { employeeId }, select: credentialSelect });
+export const verifyCredentials = async (login: string, password: string) => {
+  const user = await prisma.user.findUnique({ where: loginWhere(login), select: credentialSelect });
   const passwordOk = await bcrypt.compare(password, user?.passwordHash ?? (await getDummyHash()));
   if (
     !user ||
@@ -82,7 +90,9 @@ export const verifyCredentials = async (employeeId: string, password: string) =>
   return user;
 };
 
-export type LoginResult = { accessToken: string; refreshToken: string; user: SafeUser };
+export const TEMP_PASSWORD_EXPIRED = 'Your temporary password has expired. Ask your Team Lead for a new one.';
+
+export type LoginResult = { accessToken: string; refreshToken: string; user: SafeUser; mustChangePassword: boolean };
 
 export const login = async (input: LoginInput | null, ip: string): Promise<LoginResult> => {
   // Known and unknown employee IDs take exactly the same path, so the limits reveal nothing.
@@ -96,6 +106,15 @@ export const login = async (input: LoginInput | null, ip: string): Promise<Login
 
   const user = input ? await verifyCredentials(input.employeeId, input.password) : null;
   if (!user || !input) throw new AppError(401, INVALID_LOGIN);
+  // ADR 0049: a test account (isTest) skips the temporary-password step, outside production.
+  const mustChange = mustChangePasswordNow(user);
+  // Only someone who knows the temporary password learns that it has expired.
+  if (
+    mustChange &&
+    (!user.tempPasswordExpiresAt || user.tempPasswordExpiresAt.getTime() <= Date.now())
+  ) {
+    throw new AppError(401, TEMP_PASSWORD_EXPIRED);
+  }
 
   // Success clears this employee + IP and takes back its own count on the ID, but does not wipe
   // the ID's earlier failures from other IPs.
@@ -104,11 +123,14 @@ export const login = async (input: LoginInput | null, ip: string): Promise<Login
     loginIdLimiter.refund(idKey(input.employeeId)),
   ]);
 
+  await prisma.user.updateMany({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
+
   const payload: AccessTokenPayload = { userId: user.id, sessionVersion: user.sessionVersion };
   return {
     accessToken: signAccessToken(payload),
     refreshToken: signRefreshToken(payload),
     user: toSafeUser(user),
+    mustChangePassword: mustChange,
   };
 };
 
@@ -166,7 +188,7 @@ const tokenUseLimiter = createRateLimiter(accountRateLimitStore, TOKEN_USE_LIMIT
 const passwordCheckLimiter = createRateLimiter(accountRateLimitStore, PASSWORD_CHECK_LIMIT);
 
 /** Loads the caller from the access token. Viewers may change their own password and email. */
-const sessionUser = async (accessToken: string | null) => {
+const sessionUser = async (accessToken: string | null, allowMustChange = false) => {
   const payload = accessToken ? verifyAccessToken(accessToken) : null;
   if (!payload) throw new AppError(401, NO_SESSION);
   const user = await prisma.user.findUnique({
@@ -181,6 +203,8 @@ const sessionUser = async (accessToken: string | null) => {
   ) {
     throw new AppError(401, NO_SESSION);
   }
+  // ADR 0036: until the temporary password is replaced, only POST /auth/password/first works.
+  if (mustChangePasswordNow(user) && !allowMustChange) throw mustChangePasswordError();
   return user;
 };
 
@@ -336,6 +360,46 @@ export const changePassword = async (
 };
 
 /**
+ * ADR 0036: the first password after a temporary one. Only for someone who must change it. Uses the
+ * same strength rules, clears the flag, raises sessionVersion and returns fresh tokens.
+ */
+export const setFirstPassword = async (
+  accessToken: string | null,
+  input: FirstPasswordInput,
+): Promise<{ accessToken: string; refreshToken: string }> => {
+  const user = await sessionUser(accessToken, true);
+  if (!user.mustChangePassword) throw new AppError(409, 'Your password is already set');
+  if (user.passwordHash && (await bcrypt.compare(input.newPassword, user.passwordHash))) {
+    throw new AppError(400, 'Choose a password different from the temporary one');
+  }
+
+  const passwordHash = await bcrypt.hash(input.newPassword, config.bcrypt_salt_rounds);
+  const sessionVersion = await prisma.$transaction(async (tx) => {
+    const updated = await tx.user.updateMany({
+      where: { id: user.id, sessionVersion: user.sessionVersion, mustChangePassword: true },
+      data: {
+        passwordHash,
+        mustChangePassword: false,
+        tempPasswordExpiresAt: null,
+        sessionVersion: { increment: 1 },
+      },
+    });
+    if (updated.count !== 1) throw new AppError(401, NO_SESSION);
+    await writeAudit(tx, {
+      entity: 'USER',
+      entityId: user.id,
+      action: 'UPDATE',
+      actorId: user.id,
+      meta: { field: 'password', via: 'FIRST_PASSWORD' },
+    });
+    return user.sessionVersion + 1;
+  });
+
+  const payload: AccessTokenPayload = { userId: user.id, sessionVersion };
+  return { accessToken: signAccessToken(payload), refreshToken: signRefreshToken(payload) };
+};
+
+/**
  * Sends a 24-hour confirmation link to the new address. The stored email does not change until
  * the link is opened. If the email cannot be sent, nothing is saved.
  */
@@ -440,9 +504,15 @@ export const confirmEmailChange = async (token: string): Promise<void> => {
   });
 };
 
-/** The logged-in person, in the safe shape. The frontend asks for it after a page reload. */
-export const getCurrentUser = async (userId: string): Promise<SafeUser> => {
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: safeUserSelect });
+/**
+ * The logged-in person, in the safe shape, plus whether a temporary password must be replaced first
+ * (ADR 0036). The frontend asks for it after a page reload.
+ */
+export const getCurrentUser = async (userId: string): Promise<SafeUser & { mustChangePassword: boolean }> => {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { ...safeUserSelect, mustChangePassword: true, isTest: true },
+  });
   if (!user) throw new AppError(401, NO_SESSION);
-  return toSafeUser(user);
+  return { ...toSafeUser(user), mustChangePassword: mustChangePasswordNow(user) };
 };

@@ -1,0 +1,204 @@
+import type { Prisma } from '../../../generated/prisma/client';
+import { ancestorsOf, departmentKindOf, isAtOrBelow, isLive, isWriter } from '../../authz/rules';
+import type { Actor, OrgTree } from '../../authz/types';
+
+// ADR 0033: who sees a project on My Work and for which side they act. A project reaches one Operation team
+// (Project.teamId) and one Sales team (the profile's salesTeamId). A person acts for a side when they are in
+// that team, or a Head, Deputy or Manager of a unit above it (leader of the team = its Head; manager = the Head of
+// the sub-department, or a MANAGER of the Sales or BDT department, ADR 0036). Super Admin and Viewer see every project read-only unless they are in one of the teams.
+
+export type Side = 'OPERATION' | 'SALES';
+export const otherSide = (s: Side): Side => (s === 'OPERATION' ? 'SALES' : 'OPERATION');
+export const SIDE_LABEL: Record<Side, string> = { OPERATION: 'Operation', SALES: 'Sales' };
+
+export type WorkScope = {
+  /** Sees every project (Super Admin, Viewer). */
+  all: boolean;
+  opsTeams: Set<string>;
+  salesTeams: Set<string>;
+  /** Teams the person leads or manages (Head or Deputy on the team or a unit above it): may take over. */
+  leads: Set<string>;
+  /** Head or Deputy of an Operation service line or department (ADR 0035: sees projects with no team, read-only). */
+  opsManager: boolean;
+};
+
+export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
+  const scope: WorkScope = {
+    all: isLive(actor) && (actor.systemRole === 'SUPER_ADMIN' || actor.systemRole === 'VIEWER'),
+    opsTeams: new Set(),
+    salesTeams: new Set(),
+    leads: new Set(),
+    opsManager: false,
+  };
+  if (!isLive(actor)) return scope;
+  for (const m of actor.memberships) {
+    const u = tree.get(m.unitId);
+    if (!u) continue;
+    const kind = departmentKindOf(tree, u.id);
+    if (kind !== 'OPERATION' && kind !== 'SALES') continue;
+    const target = kind === 'OPERATION' ? scope.opsTeams : scope.salesTeams;
+    const lead = m.position !== 'MEMBER';
+    if (lead && kind === 'OPERATION' && (u.type === 'SERVICE_LINE' || u.type === 'DEPARTMENT')) scope.opsManager = true;
+    for (const n of tree.values()) {
+      if (n.type !== 'TEAM') continue;
+      const inside = n.id === u.id || (lead && isAtOrBelow(tree, n.id, u.id));
+      if (!inside) continue;
+      target.add(n.id);
+      if (lead) scope.leads.add(n.id);
+    }
+  }
+  return scope;
+};
+
+export type ProjectSides = { teamId: string | null; salesTeamId: string | null };
+
+/** The side the person acts for on this project, or null (read-only or not in scope). */
+export const sideOn = (scope: WorkScope, p: ProjectSides): Side | null => {
+  const ops = !!p.teamId && scope.opsTeams.has(p.teamId);
+  const sales = !!p.salesTeamId && scope.salesTeams.has(p.salesTeamId);
+  if (ops && !sales) return 'OPERATION';
+  if (sales && !ops) return 'SALES';
+  return null;
+};
+
+/** `noTeam`: also let an Operation manager see projects with no team (ADR 0035, read-only). */
+export const canSeeWorkProject = (scope: WorkScope, p: ProjectSides, opts: { noTeam?: boolean } = {}): boolean =>
+  scope.all ||
+  (!!p.teamId && scope.opsTeams.has(p.teamId)) ||
+  (!!p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) ||
+  (!!opts.noTeam && scope.opsManager && !p.teamId);
+
+/** The person can act (post, tap a status) for a side on this project. Viewers never act. */
+export const actingSide = (actor: Actor, scope: WorkScope, p: ProjectSides): Side | null =>
+  isWriter(actor) ? sideOn(scope, p) : null;
+
+/** Leader or manager of the team that receives the item. */
+export const canTakeOver = (scope: WorkScope, receivingTeamId: string | null): boolean =>
+  !!receivingTeamId && scope.leads.has(receivingTeamId);
+
+/** Leader or manager of either team on the project (ADR 0033: changes an issue's status). */
+export const leadsProject = (scope: WorkScope, p: ProjectSides): boolean =>
+  (!!p.teamId && scope.leads.has(p.teamId)) || (!!p.salesTeamId && scope.leads.has(p.salesTeamId));
+
+/**
+ * ADR 0046 (narrows ADR 0033): who may change an issue's status or reschedule/cancel a meeting on a project.
+ * Viewers never; anyone who acts for the project's Sales team (its members, its Lead, and the leaders and
+ * Managers above it); the Lead (Head or Deputy) of the project's Operation team and the Operation Manager above
+ * it. Operation team members are not allowed.
+ */
+export const changesProjectItems = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean =>
+  isWriter(actor) && ((!!p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) || (!!p.teamId && scope.leads.has(p.teamId)));
+
+/**
+ * ADR 0035: who may move the project to another Operation team. Viewers never; Super Admin always; a leader or
+ * manager of the current Operation team; any Sales user of the project's Sales team; an Operation manager while
+ * the project has no team.
+ */
+export const canChangeTeam = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => {
+  if (!isWriter(actor)) return false;
+  if (actor.systemRole === 'SUPER_ADMIN') return true;
+  if (p.teamId && scope.leads.has(p.teamId)) return true;
+  if (p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) return true;
+  return !p.teamId && scope.opsManager;
+};
+
+/**
+ * Projects the person sees, as a Prisma filter. A project with no team reaches Operation people only when
+ * `noTeam` is asked for, and then only Operation managers (ADR 0035).
+ */
+export const projectWhere = (scope: WorkScope, opts: { noTeam?: boolean } = {}): Prisma.ProjectWhereInput =>
+  scope.all
+    ? {}
+    : {
+        OR: [
+          { teamId: { in: [...scope.opsTeams] } },
+          { profile: { salesTeamId: { in: [...scope.salesTeams] } } },
+          ...(opts.noTeam && scope.opsManager ? [{ teamId: null }] : []),
+        ],
+      };
+
+/** ADR 0034: Head or Deputy of a service line or department in Sales or Operation; ADR 0036: a Sales department Manager. */
+export const isManager = (actor: Actor, tree: OrgTree): boolean => ledUnits(actor, tree).length > 0;
+
+const ledUnits = (actor: Actor, tree: OrgTree) => {
+  if (!isLive(actor)) return [];
+  return actor.memberships
+    .filter((m) => m.position !== 'MEMBER')
+    .map((m) => tree.get(m.unitId))
+    .filter((u): u is NonNullable<typeof u> => {
+      if (!u || (u.type !== 'SERVICE_LINE' && u.type !== 'DEPARTMENT')) return false;
+      const kind = departmentKindOf(tree, u.id);
+      return kind === 'OPERATION' || kind === 'SALES';
+    });
+};
+
+/** Teams below the units the person leads as manager. */
+export const managedTeamIds = (actor: Actor, tree: OrgTree): string[] => {
+  const units = ledUnits(actor, tree);
+  if (units.length === 0) return [];
+  return [...tree.values()].filter((n) => n.type === 'TEAM' && units.some((u) => isAtOrBelow(tree, n.id, u.id))).map((n) => n.id);
+};
+
+/**
+ * ADR 0034 filters. Team IDs are cut to the caller's scope, profile IDs to profiles of the caller's Sales teams.
+ * An empty result after cutting counts as no filter. A project matches a team by its Operation team or its
+ * profile's Sales team, and a profile by Project.profileId.
+ */
+export const workFilterWhere = async (
+  db: Pick<Prisma.TransactionClient, 'profile'>,
+  scope: WorkScope,
+  f: { teamIds?: string[]; profileIds?: string[] },
+): Promise<Prisma.ProjectWhereInput> => {
+  const and: Prisma.ProjectWhereInput[] = [];
+  const teams = (f.teamIds ?? []).filter((id) => scope.all || scope.opsTeams.has(id) || scope.salesTeams.has(id));
+  if (teams.length) and.push({ OR: [{ teamId: { in: teams } }, { profile: { salesTeamId: { in: teams } } }] });
+  if (f.profileIds?.length) {
+    const rows = await db.profile.findMany({
+      where: { id: { in: f.profileIds }, ...(scope.all ? {} : { salesTeamId: { in: [...scope.salesTeams] } }) },
+      select: { id: true },
+    });
+    if (rows.length) and.push({ profileId: { in: rows.map((r) => r.id) } });
+  }
+  return and.length ? { AND: and } : {};
+};
+
+/** Items waiting on the person's side(s): sent by the other side to a team they act for. */
+export const waitingOnMeWhere = (scope: WorkScope): Prisma.WorkItemWhereInput => {
+  const base: Prisma.WorkItemWhereInput = { status: { in: ['NEW', 'ACKNOWLEDGED'] }, cancelledAt: null };
+  if (scope.opsTeams.size === 0 && scope.salesTeams.size === 0) return scope.all ? base : { id: { in: [] } };
+  return {
+    ...base,
+    OR: [
+      { fromSide: 'SALES', project: { teamId: { in: [...scope.opsTeams] } } },
+      { fromSide: 'OPERATION', project: { profile: { salesTeamId: { in: [...scope.salesTeams] } } } },
+    ],
+  };
+};
+
+/**
+ * Active people of a side on a project: the team's members, the Heads and Deputies of the units between it and
+ * the department, and (ADR 0036) the Managers of a Sales or BDT department above it.
+ */
+export const sidePeopleIds = async (
+  db: Prisma.TransactionClient,
+  tree: OrgTree,
+  teamId: string | null,
+  opts: { leadersOnly?: boolean } = {},
+): Promise<string[]> => {
+  if (!teamId || !tree.has(teamId)) return [];
+  const chain = ancestorsOf(tree, teamId).filter((u) => u.id !== teamId);
+  const above = chain.filter((u) => u.type !== 'DEPARTMENT').map((u) => u.id);
+  const departments = chain.filter((u) => u.type === 'DEPARTMENT').map((u) => u.id);
+  const rows = await db.membership.findMany({
+    where: {
+      OR: [
+        { unitId: teamId, ...(opts.leadersOnly ? { position: { in: ['HEAD' as const, 'DEPUTY' as const] } } : {}) },
+        ...(above.length ? [{ unitId: { in: above }, position: { in: ['HEAD' as const, 'DEPUTY' as const] } }] : []),
+        ...(departments.length ? [{ unitId: { in: departments }, position: 'MANAGER' as const }] : []),
+      ],
+      user: { accountStatus: 'ACTIVE', deletedAt: null },
+    },
+    select: { userId: true },
+  });
+  return [...new Set(rows.map((r) => r.userId))];
+};

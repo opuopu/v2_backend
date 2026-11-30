@@ -41,7 +41,8 @@ vi.mock('../../src/lib/webPush', () => ({
 
 import app from '../../src/app';
 import { prisma } from '../../src/lib/prisma';
-import { cleanupPushSubscriptions, deliverChatPush } from '../../src/modules/Push/push.deliver';
+import { cleanupPushSubscriptions, deliverChatPush, pushNotice } from '../../src/modules/Push/push.deliver';
+import { browserLabel, endpointKey } from '../../src/modules/Push/push.service';
 
 // T-148: push notifications when the portal is closed (ADR 0029; ADR 0030: groups only, no direct-message rule).
 const tag = randomUUID().slice(0, 8);
@@ -202,10 +203,58 @@ describe('push routes', () => {
   });
 
   it('changes the two settings, with groups off and preview on by default', async () => {
-    expect((await request(app).get('/api/v1/users/me/settings').set(auth(reader.id))).body.data).toEqual({ showLastSeen: true, pushAllGroupMessages: false, pushShowPreview: true });
+    const defaults = { showLastSeen: true, pushAllGroupMessages: false, pushShowPreview: true, notifySound: true, notifyBrowser: true, notifyPush: true, openActivityOnLogin: false };
+    expect((await request(app).get('/api/v1/users/me/settings').set(auth(reader.id))).body.data).toEqual(defaults);
     const res = await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({ pushAllGroupMessages: true, pushShowPreview: false });
-    expect(res.body.data).toEqual({ showLastSeen: true, pushAllGroupMessages: true, pushShowPreview: false });
+    expect(res.body.data).toEqual({ ...defaults, pushAllGroupMessages: true, pushShowPreview: false });
+    // ADR 0043: the Web Push switch and open Activity on login, for the caller only.
+    const more = await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({ notifyPush: false, openActivityOnLogin: true });
+    expect(more.body.data).toMatchObject({ notifyPush: false, openActivityOnLogin: true });
+    expect((await request(app).get('/api/v1/users/me/settings').set(auth(other.id))).body.data).toEqual(defaults);
     expect((await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({})).status).toBe(400);
     expect((await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({ showLastSeen: false })).status).toBe(400);
+  });
+});
+
+describe('ADR 0043: push switch and devices (T-209)', () => {
+  it('nobody with Web Push off is pushed, for chat or for notices', async () => {
+    await prisma.user.update({ where: { id: reader.id }, data: { pushAllGroupMessages: true, notifyPush: false } });
+    await prisma.user.update({ where: { id: other.id }, data: { pushAllGroupMessages: true } });
+    await deliverChatPush(await message('hello all'));
+    expect(pushedTo()).toEqual([endpointOf(other)]);
+    pushes.sent.length = 0;
+    await pushNotice([reader.id, other.id, sender.id], { title: 'New client message · Harbor', body: 'Nadia: hi', tag: 'work-p', url: '/my-work?project=p' });
+    expect(pushedTo().sort()).toEqual([endpointOf(other), endpointOf(sender)].sort());
+    expect(pushes.sent[0].payload).toMatchObject({ title: 'New client message · Harbor', tag: 'work-p' });
+  });
+
+  it('blocked and deleted people get no notice push; anyone with a portal tab open is skipped', async () => {
+    const blocked = await mk('blocked', { accountStatus: 'BLOCKED' });
+    const gone = await mk('gone', { deletedAt: new Date() });
+    await Promise.all([subscribe(blocked), subscribe(gone)]);
+    pushes.online = [other.id];
+    await pushNotice([blocked.id, gone.id, other.id, reader.id], { title: 't', body: 'b', tag: 'x', url: '/activity' });
+    expect(pushedTo()).toEqual([endpointOf(reader)]);
+  });
+
+  it('lists only my devices, with a label and a key but never the endpoint', async () => {
+    await prisma.pushSubscription.update({ where: { endpoint: endpointOf(reader) }, data: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36' } });
+    const res = await request(app).get('/api/v1/push/subscriptions').set(auth(reader.id));
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(1);
+    expect(res.body.data[0]).toMatchObject({ browser: 'Chrome on Windows', key: endpointKey(endpointOf(reader)) });
+    expect(JSON.stringify(res.body.data)).not.toContain('fcm.googleapis.com');
+    expect(browserLabel('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')).toBe('Safari on iOS');
+    expect(browserLabel('Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0')).toBe('Edge on Windows');
+  });
+
+  it('removes only my own device; another person id is 404 and stays', async () => {
+    const mine = (await request(app).get('/api/v1/push/subscriptions').set(auth(reader.id))).body.data[0].id;
+    const theirs = (await request(app).get('/api/v1/push/subscriptions').set(auth(other.id))).body.data[0].id;
+    expect((await request(app).delete(`/api/v1/push/subscriptions/${theirs}`).set(auth(reader.id))).status).toBe(404);
+    expect(await prisma.pushSubscription.count({ where: { id: theirs } })).toBe(1);
+    expect((await request(app).delete('/api/v1/push/subscriptions/not-a-uuid').set(auth(reader.id))).status).toBe(404);
+    expect((await request(app).delete(`/api/v1/push/subscriptions/${mine}`).set(auth(reader.id))).body.data).toEqual({ removed: true });
+    expect(await prisma.pushSubscription.count({ where: { id: mine } })).toBe(0);
   });
 });

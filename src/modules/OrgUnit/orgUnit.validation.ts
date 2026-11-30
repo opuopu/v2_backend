@@ -12,5 +12,11 @@ export const createUnitBodySchema = z.discriminatedUnion('type', [
 
 export const renameUnitBodySchema = z.object({ name });
 
+export const createTeamBodySchema = z.object({ name, parentId: z.string().uuid(), leadUserId: z.string().uuid() });
+
+export const changeLeadBodySchema = z.object({ userId: z.string().uuid() });
+
 export type CreateUnitInput = z.infer<typeof createUnitBodySchema>;
 export type RenameUnitInput = z.infer<typeof renameUnitBodySchema>;
+export type CreateTeamInput = z.infer<typeof createTeamBodySchema>;
+export type ChangeLeadInput = z.infer<typeof changeLeadBodySchema>;

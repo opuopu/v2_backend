@@ -16,3 +16,32 @@ export const listProfilesQuerySchema = z.object({
 
 export type CreateProfileInput = z.infer<typeof createProfileBodySchema>;
 export type UpdateProfileInput = z.infer<typeof updateProfileBodySchema>;
+
+const on = z.enum(['1', 'true']).optional().transform((v) => v !== undefined);
+const limit = (max: number, dflt: number) => z.coerce.number().int().min(1).max(max).default(dflt);
+
+/** ADR 0048: the Profiles page list. */
+export const manageQuerySchema = z.object({
+  teamId: z.string().uuid().optional(),
+  unassigned: on,
+  noProjects: on,
+  q: z.string().trim().min(1).max(120).optional(),
+  cursor: z.string().max(400).optional(),
+  limit: limit(100, 50),
+});
+
+/** ADR 0048: the profile log (My Team and the Profiles page). */
+export const logQuerySchema = z.object({
+  teamId: z.string().uuid().optional(),
+  cursor: z.string().max(400).optional(),
+  limit: limit(100, 20),
+});
+
+/** ADR 0048: bulk assign or move to a team. */
+export const assignBodySchema = z.object({
+  teamId: z.string().uuid(),
+  profileIds: z.array(z.string().uuid()).min(1).max(500),
+});
+
+export type ManageQuery = z.infer<typeof manageQuerySchema>;
+export type LogQuery = z.infer<typeof logQuerySchema>;

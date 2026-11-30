@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 const id = z.string().uuid();
-const position = z.enum(['HEAD', 'DEPUTY', 'MEMBER']);
+const position = z.enum(['HEAD', 'DEPUTY', 'MEMBER', 'MANAGER']);
 
 export const membershipIdSchema = id;
 

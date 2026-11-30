@@ -43,6 +43,8 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
   });
   const fake: Row = {
     $transaction: async (fn: (tx: Row) => unknown) => fn(fake),
+    // ADR 0043: nobody has muted the project here.
+    projectMute: { findMany: async () => [] },
     user: {
       findUnique: async ({ where }: Row) => {
         const u = db.users.find((x) => x.id === where.id);
@@ -79,10 +81,13 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
     },
     project: {
       findUnique: async ({ where }: Row) => {
-        const p = db.projects.find((x) => x.orderNumber === where.orderNumber);
-        return p ? { ...p, serviceLine: { name: `Line ${p.serviceLineId}` } } : null;
+        const p = db.projects.find((x) => (where.id ? x.id === where.id : x.orderNumber === where.orderNumber));
+        return p ? { ...p, name: p.orderNumber, team: null, serviceLine: { name: `Line ${p.serviceLineId}` } } : null;
       },
+      // ADR 0033: a status change bumps the project's My Work activity time.
+      update: async () => ({}),
     },
+    workEvent: { create: async ({ data }: Row) => data },
     membership: {
       findMany: async ({ where }: Row) => {
         const out: Row[] = [];
@@ -90,7 +95,7 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
           for (const m of list) {
             const hit = (where.OR as Row[]).some(
               (c) =>
-                c.unitId === m.unitId &&
+                (typeof c.unitId === 'string' ? c.unitId === m.unitId : (c.unitId.in as string[]).includes(m.unitId)) &&
                 (c.position === undefined || (typeof c.position === 'string' ? c.position === m.position : c.position.in.includes(m.position))),
             );
             if (hit) out.push({ userId });
@@ -178,6 +183,8 @@ const OUTSIDER = u(11);
 const SALES_MATE = u(12); // another member of the sales team that holds the project's profile
 const SALES_OTHER = u(13); // a member of a different sales team
 const BDT_HEAD = u(14); // Head of another department
+const SALES_MGR = u(15); // ADR 0046: a Manager of the Sales department above the project's Sales team
+const OPS_MGR = u(16); // ADR 0046: a Manager of the Operation department above the project's Operation team
 
 const T = (n: string) => `32000000-0000-4000-8000-0000000000${n}`;
 const SALES_DEPT = T('01');
@@ -226,7 +233,7 @@ beforeEach(() => {
     },
   ];
   db.users = [
-    SALES_LEAD, SALES_PERSON, MGR_A, TL_A1, CO_A1, DEV_ASSIGNED, DEV_OTHER, DEV_B1, OUTSIDER, SALES_MATE, SALES_OTHER, BDT_HEAD,
+    SALES_LEAD, SALES_PERSON, MGR_A, TL_A1, CO_A1, DEV_ASSIGNED, DEV_OTHER, DEV_B1, OUTSIDER, SALES_MATE, SALES_OTHER, BDT_HEAD, SALES_MGR, OPS_MGR,
   ].map((id) => person(id)).concat([person(VIEWER, 'VIEWER'), person(ADMIN, 'SUPER_ADMIN')]);
   db.members = {
     [SALES_LEAD]: [{ unitId: SALES_DEPT, position: 'HEAD' }],
@@ -240,6 +247,8 @@ beforeEach(() => {
     [SALES_MATE]: [{ unitId: SALES_TEAM, position: 'MEMBER' }],
     [SALES_OTHER]: [{ unitId: SALES_TEAM_2, position: 'MEMBER' }],
     [BDT_HEAD]: [{ unitId: BDT_DEPT, position: 'HEAD' }],
+    [SALES_MGR]: [{ unitId: SALES_DEPT, position: 'MANAGER' }],
+    [OPS_MGR]: [{ unitId: T('02'), position: 'MANAGER' }],
   };
   // Raising and editing cells still need the grants (U-15); a status change no longer does (ADR 0024).
   const both = ['ISSUE_CREATE', 'ISSUE_UPDATE'];
@@ -346,17 +355,33 @@ describe('changing status (ISS-05, ISS-06)', () => {
     ['Team Leader', TL_A1],
     ['Co-leader', CO_A1],
     ['service line Manager', MGR_A],
-    ['assigned developer', DEV_ASSIGNED],
-    ['team member who is not assigned', DEV_OTHER],
-    ['sales person of the project', SALES_PERSON],
-    ['member of the sales team that holds the profile, with no grant', SALES_MATE],
     ['Sales Lead', SALES_LEAD],
     ['Super Admin', ADMIN],
+    // ADR 0046: the whole assigned Sales team, and the Operation Manager above the team.
+    ['sales person of the project (the raiser, moving it to WIP)', SALES_PERSON],
+    ['member of the sales team that holds the profile', SALES_MATE],
+    ['Sales department Manager', SALES_MGR],
+    ['Operation department Manager', OPS_MGR],
   ])('%s can change the status', async (_n, who) => {
     const { id } = await raised();
     const res = await change(who, id, { version: 0, status: 'WIP', note: 'Looking into it' });
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({ status: 'WIP', version: 1 });
+  });
+
+  // ADR 0046 (narrows ADR 0033 and ADR 0024): Operation team members and Viewers never change the status.
+  it.each([
+    ['assigned developer', DEV_ASSIGNED],
+    ['team member who is not assigned', DEV_OTHER],
+    ['Viewer', VIEWER],
+  ])('%s sees it but cannot change the status (ADR 0046)', async (_n, who) => {
+    const { id } = await raised();
+    expect((await change(who, id, { version: 0, status: 'WIP', note: 'Looking into it' })).status).toBe(403);
+  });
+
+  it('the raiser may cancel it while it is Open (ADR 0033)', async () => {
+    const { id } = await raised();
+    expect((await change(SALES_PERSON, id, { version: 0, status: 'CANCELLED', note: 'Raised by mistake' })).status).toBe(200);
   });
 
   it.each([
@@ -385,18 +410,18 @@ describe('changing status (ISS-05, ISS-06)', () => {
 
   it('names the resolver in the history, on the issue and in the group line', async () => {
     const { id } = await raised();
-    await change(DEV_OTHER, id, { version: 0, status: 'RESOLVED', note: 'Sent the fixed logo' });
+    await change(TL_A1, id, { version: 0, status: 'RESOLVED', note: 'Sent the fixed logo' });
     const last = (await api(MGR_A).get(`/${id}/activities`)).body.data.at(-1);
     expect(last).toMatchObject({ type: 'STATUS_CHANGE', note: 'Sent the fixed logo', meta: { from: 'OPEN', to: 'RESOLVED' } });
-    expect(last.actor).toMatchObject({ id: DEV_OTHER });
+    expect(last.actor).toMatchObject({ id: TL_A1 });
     expect(last.actor.name ?? last.actor.fullName).toBeTruthy();
     expect(last.createdAt).toBeTruthy();
     const detail = (await api(MGR_A).get(`/${id}`)).body.data;
-    expect(detail.statusChangedBy).toMatchObject({ id: DEV_OTHER });
+    expect(detail.statusChangedBy).toMatchObject({ id: TL_A1 });
     expect(detail.statusChangedAt).toBeTruthy();
     const line = lines.find((l) => l.clientId === `issue-${id}-v1`)!;
-    expect(line).toMatchObject({ conversationId: `group-${PROJECT}`, senderId: DEV_OTHER });
-    expect(line.body).toBe(`User ${DEV_OTHER.slice(-3)} changed the issue on ORD-1 from Open to Resolved: Sent the fixed logo`);
+    expect(line).toMatchObject({ conversationId: `group-${PROJECT}`, senderId: TL_A1 });
+    expect(line.body).toBe(`User ${TL_A1.slice(-3)} changed the issue on ORD-1 from Open to Resolved: Sent the fixed logo`);
   });
 
   it('needs a note', async () => {
@@ -422,12 +447,13 @@ describe('changing status (ISS-05, ISS-06)', () => {
     expect(db.issues[0].statusChangedById).toBe(TL_A1);
   });
 
-  it('notifies the team and the sales person of the project, not the actor', async () => {
+  // ADR 0043: an issue on a project tells everyone active on both sides of it, not the actor.
+  it('notifies everyone on both sides of the project, not the actor', async () => {
     const { id } = await raised();
     db.sent = [];
     await change(TL_A1, id, { version: 0, status: 'WIP', note: 'On it' });
     expect(db.sent[0].type).toBe('ISSUE_STATUS_CHANGED');
-    expect(db.sent[0].to).toEqual([MGR_A, CO_A1, DEV_ASSIGNED, DEV_OTHER, SALES_PERSON].sort());
+    expect([...db.sent[0].to].sort()).toEqual([SALES_PERSON, MGR_A, CO_A1, DEV_ASSIGNED, DEV_OTHER, SALES_MATE, SALES_MGR, OPS_MGR].sort());
   });
 
   it('does not notify an assignee or sales person who cannot see the issue', async () => {
@@ -439,7 +465,7 @@ describe('changing status (ISS-05, ISS-06)', () => {
     await change(TL_A1, id, { version: 0, status: 'WIP', note: 'On it' });
     expect(db.sent[0].to).not.toContain(DEV_B1);
     expect(db.sent[0].to).not.toContain(SALES_OTHER);
-    expect(db.sent[0].to).toContain(DEV_ASSIGNED);
+    expect(db.sent[0].to).toContain(MGR_A);
   });
 
   it('refuses a stale version with 409 and the newer row, and changes nothing', async () => {
@@ -543,11 +569,12 @@ describe('what the row says the person may do', () => {
     };
     expect(await flags(SALES_PERSON)).toEqual({ canEdit: true, canChangeStatus: true });
     expect(await flags(TL_A1)).toEqual({ canEdit: true, canChangeStatus: true });
-    expect(await flags(DEV_OTHER)).toEqual({ canEdit: true, canChangeStatus: true }); // a team member (ADR 0019)
+    expect(await flags(DEV_OTHER)).toEqual({ canEdit: true, canChangeStatus: false }); // a team member: edits cells (ADR 0019), no status (ADR 0046)
+    expect(await flags(OPS_MGR)).toMatchObject({ canChangeStatus: true });
     expect(await flags(VIEWER)).toEqual({ canEdit: false, canChangeStatus: false });
-    // ADR 0024: without ISSUE_UPDATE the cells lock, the status stays open to anyone who sees it.
+    // ADR 0024: without ISSUE_UPDATE the cells lock; ADR 0033: the status stays with leaders and managers.
     db.grants[TL_A1] = ['ISSUE_CREATE'];
     expect(await flags(TL_A1)).toEqual({ canEdit: false, canChangeStatus: true });
-    expect(await flags(SALES_MATE)).toEqual({ canEdit: false, canChangeStatus: true });
+    expect(await flags(SALES_MATE)).toEqual({ canEdit: false, canChangeStatus: true }); // ADR 0046: the whole Sales team
   });
 });

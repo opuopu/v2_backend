@@ -1,4 +1,5 @@
 import { Prisma } from '../../../generated/prisma/client';
+import config from '../../config';
 import { prisma } from '../../lib/prisma';
 import { broadcast } from '../../lib/realtime';
 import { MAX_GROUP_MEMBERS } from './conversation.validation';
@@ -16,7 +17,7 @@ const desiredMembers = async (projectId: string) => {
     where: { id: projectId },
     select: {
       id: true,
-      orderNumber: true,
+      name: true,
       salesPersonId: true,
       teamId: true,
       assignees: { select: { userId: true }, orderBy: { createdAt: 'asc' } },
@@ -24,11 +25,13 @@ const desiredMembers = async (projectId: string) => {
   });
   if (!project) return null;
   // The whole team belongs to its projects' groups (ADR 0019): Leader first, then everyone else, so the cap keeps leaders.
-  const team = await prisma.membership.findMany({
-    where: { unitId: project.teamId },
-    select: { userId: true, position: true },
-    orderBy: { position: 'asc' },
-  });
+  const team = project.teamId
+    ? await prisma.membership.findMany({
+        where: { unitId: project.teamId },
+        select: { userId: true, position: true },
+        orderBy: { position: 'asc' },
+      })
+    : [];
   const ordered = [
     ...(project.salesPersonId ? [project.salesPersonId] : []),
     ...team.map((l) => l.userId),
@@ -51,6 +54,8 @@ const desiredMembers = async (projectId: string) => {
  * call again and again. Returns null when the project does not exist.
  */
 export const syncProjectGroup = async (projectId: string): Promise<ProjectGroupResult | null> => {
+  // ADR 0052: no project groups while chat is hidden; the daily reconcile catches up when it is back.
+  if (!config.chat_enabled) return null;
   const wanted = await desiredMembers(projectId);
   if (!wanted) return null;
   const { project, memberIds, creatorId } = wanted;
@@ -61,7 +66,7 @@ export const syncProjectGroup = async (projectId: string): Promise<ProjectGroupR
       conversation = await prisma.conversation.create({
         data: {
           type: 'PROJECT',
-          name: `Project ${project.orderNumber}`,
+          name: project.name,
           projectId,
           createdById: creatorId,
         },

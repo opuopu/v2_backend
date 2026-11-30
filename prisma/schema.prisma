@@ -54,6 +54,7 @@ enum Position {
   HEAD
   DEPUTY
   MEMBER
+  MANAGER // ADR 0036: only on the Sales or BDT department, more than one allowed
 }
 
 enum AuthTokenKind {
@@ -71,11 +72,19 @@ enum ToolPermission {
   ANNOUNCEMENT_CREATE
 }
 
+/// ADR 0040: where a project came from.
+enum ProjectOrigin {
+  KAM
+  PORTAL
+}
+
 enum ProjectStatus {
   NRA
   WIP
   DELIVERED
   REVISION
+  // ADR 0033: the KAM sheet's Maintenance status
+  MAINTENANCE
   ISSUES
   CANCELLED
 }
@@ -221,35 +230,55 @@ enum AuditAction {
   BLOCK
   UNBLOCK
   RESOLVE
+  PURGE
+  RESET_PASSWORD
+  LEAD_CHANGE
+  PROFILE_ADD
+  PROFILE_REMOVE
+  PROFILE_MOVE
+  PROFILE_RENAME
+  PROFILE_DELETE
 }
 
 // ─────────────────── Organization and access ───────────────────
 
 model User {
-  id                   String        @id @default(uuid()) @db.Uuid
-  legacyId             String?       @unique
+  id                    String        @id @default(uuid()) @db.Uuid
+  legacyId              String?       @unique
   // Employee data: ID, name, designation. Team and department (Sales or Operation) come from memberships.
-  employeeId           String        @unique // matches the sheet's E. ID
-  fullName             String
-  designationId        String?       @db.Uuid
-  designation          Designation?  @relation("UserDesignation", fields: [designationId], references: [id], onDelete: Restrict)
+  employeeId            String        @unique // matches the sheet's E. ID
+  fullName              String
+  designationId         String?       @db.Uuid
+  designation           Designation?  @relation("UserDesignation", fields: [designationId], references: [id], onDelete: Restrict)
   // Login only
-  email                String        @unique // stored lower-case
-  passwordHash         String? // null until an invite is accepted
-  emailVerifiedAt      DateTime?     @db.Timestamptz(3)
-  systemRole           SystemRole    @default(USER)
-  accountStatus        AccountStatus @default(INVITED)
-  sessionVersion       Int           @default(0) // raised on block or password change
-  avatarKey            String? // S3 key, purpose AVATAR (ADR 0028)
-  lastSeenAt           DateTime?     @db.Timestamptz(3) // written when the last realtime connection closes (ADR 0028)
-  showLastSeen         Boolean       @default(true)
-  pushAllGroupMessages Boolean       @default(false) // ADR 0029: push every group message, not only mentions
-  pushShowPreview      Boolean       @default(true) // ADR 0029: false sends "New message" with no text
-  deletedAt            DateTime?     @db.Timestamptz(3)
-  createdAt            DateTime      @default(now()) @db.Timestamptz(3)
-  updatedAt            DateTime      @updatedAt @db.Timestamptz(3)
+  email                 String        @unique // stored lower-case
+  passwordHash          String? // null until an invite is accepted
+  emailVerifiedAt       DateTime?     @db.Timestamptz(3)
+  systemRole            SystemRole    @default(USER)
+  accountStatus         AccountStatus @default(INVITED)
+  sessionVersion        Int           @default(0) // raised on block or password change
+  avatarKey             String? // S3 key, purpose AVATAR (ADR 0028)
+  lastSeenAt            DateTime?     @db.Timestamptz(3) // written when the last realtime connection closes (ADR 0028)
+  showLastSeen          Boolean       @default(true)
+  pushAllGroupMessages  Boolean       @default(false) // ADR 0029: push every group message, not only mentions
+  pushShowPreview       Boolean       @default(true) // ADR 0029: false sends "New message" with no text
+  notifySound           Boolean       @default(true) // ADR 0037: soft sound on a live notification
+  notifyBrowser         Boolean       @default(true) // ADR 0037, 0043: in-tab browser notifications
+  notifyPush            Boolean       @default(true) // ADR 0043: Web Push to saved browsers, for every event
+  openActivityOnLogin   Boolean       @default(false) // ADR 0043: login lands on Activity
+  meetingsSeenAt        DateTime?     @db.Timestamptz(3) // ADR 0043: last time the Meetings page was opened
+  issuesSeenAt          DateTime?     @db.Timestamptz(3) // ADR 0043: last time the Issues page was opened
+  mustChangePassword    Boolean       @default(false) // ADR 0036: set by add member and reset password
+  tempPasswordExpiresAt DateTime?     @db.Timestamptz(3)
+  lastLoginAt           DateTime?     @db.Timestamptz(3)
+  purgedAt              DateTime?     @db.Timestamptz(3) // ADR 0036: permanent delete (anonymised)
+  isTest                Boolean       @default(false) // ADR 0049: test data, removed by npm run seed:test:remove
+  deletedAt             DateTime?     @db.Timestamptz(3)
+  createdAt             DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime      @updatedAt @db.Timestamptz(3)
 
   memberships            Membership[]         @relation("MemberUser")
+  projectMutes           ProjectMute[]
   designationsCreated    Designation[]        @relation("DesignationCreatedBy")
   membershipsAdded       Membership[]         @relation("MembershipAddedBy")
   authTokens             AuthToken[]          @relation("TokenUser")
@@ -261,6 +290,7 @@ model User {
   projectAssignments  ProjectAssignee[] @relation("Assignee")
   assignmentsMade     ProjectAssignee[] @relation("AssignedBy")
   sheetSourcesCreated SheetSource[]     @relation("SourceCreatedBy")
+  syncRuns            SyncRun[]         @relation("SyncRunUser")
   teamAliasesCreated  TeamAlias[]       @relation("AliasCreatedBy")
   savedViews          SavedView[]
 
@@ -290,10 +320,16 @@ model User {
   complaintManager       ComplaintManager?
   auditLogs              AuditLog[]
   notifications          Notification[]         @relation("NotificationRecipient")
+  createdProjects        Project[]              @relation("ProjectCreatedBy")
   updateRequestsMade     UpdateRequest[]        @relation("UpdateRequestRequester")
   updateRequestsReplied  UpdateRequest[]        @relation("UpdateRequestRepliedBy")
   pushSubscriptions      PushSubscription[]
   announcements          Announcement[]
+  workItemsCreated       WorkItem[]             @relation("WorkItemCreatedBy")
+  workItemsOwned         WorkItem[]             @relation("WorkItemOwner")
+  workItemsOpened        WorkItem[]             @relation("WorkItemFirstOpenedBy")
+  workEvents             WorkEvent[]
+  workReads              WorkProjectRead[]
 
   @@index([accountStatus])
   @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_name_trgm")
@@ -301,7 +337,7 @@ model User {
   @@map("users")
 }
 
-// Department → Service Line → Team. Sales teams sit directly under the Sales department.
+// Department → Service Line → Team. Service lines only under Operation; Sales and BDT teams sit directly under the department (ADR 0036).
 model OrgUnit {
   id             String          @id @default(uuid()) @db.Uuid
   legacyId       String?         @unique
@@ -312,6 +348,7 @@ model OrgUnit {
   parent         OrgUnit?        @relation("UnitTree", fields: [parentId], references: [id], onDelete: Restrict)
   children       OrgUnit[]       @relation("UnitTree")
   isActive       Boolean         @default(true)
+  isTest         Boolean         @default(false) // ADR 0049
   createdAt      DateTime        @default(now()) @db.Timestamptz(3)
   updatedAt      DateTime        @updatedAt @db.Timestamptz(3)
 
@@ -408,6 +445,8 @@ model Profile {
   id        String   @id @default(uuid()) @db.Uuid
   legacyId  String?  @unique
   name      String   @unique // e.g. app_oreo_fiverr
+  // ADR 0048: normalised name, set by a database trigger on insert and rename; unique across profiles.
+  nameKey   String   @unique @default("")
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now()) @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @db.Timestamptz(3)
@@ -418,12 +457,29 @@ model Profile {
   stationId   String?         @db.Uuid
   station     ProfileStation? @relation(fields: [stationId], references: [id], onDelete: SetNull)
 
+  isTest        Boolean          @default(false) // ADR 0049: made by the test-data script
+  testLink      TestProfileLink?
   projects      Project[]
   updateEntries UpdateSheetEntry[]
+  names         ProfileName[]
 
   @@index([salesTeamId])
   @@index([stationId])
   @@map("profiles")
+}
+
+// ADR 0048: every name a profile has had (current and old). One unique key space for names and aliases.
+// Rows are written by the profiles trigger (hand-written SQL in the 20261130080000 migration).
+model ProfileName {
+  id        String   @id @default(uuid()) @db.Uuid
+  profileId String   @db.Uuid
+  profile   Profile  @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  name      String
+  key       String   @unique
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([profileId])
+  @@map("profile_names")
 }
 
 // ADR 0025: a permanent group of one sales team's profiles by category. Leader and members are labels only.
@@ -495,19 +551,25 @@ model TeamAlias {
 
 // One synced sheet row. Sheet fields are read-only in the portal; the sync overwrites them.
 model Project {
-  id          String      @id @default(uuid()) @db.Uuid
-  orderNumber String      @unique // match key, trimmed
-  sourceId    String      @db.Uuid // tab it was last seen in
-  source      SheetSource @relation(fields: [sourceId], references: [id], onDelete: Restrict)
-  sheetRow    Int? // row number in that tab, for links back to the sheet
-  rowHash     String // hash of the synced fields; unchanged rows are skipped
+  id              String      @id @default(uuid()) @db.Uuid
+  orderNumber     String?     @unique // from the row that created the project; null allowed (ADR 0035)
+  projectKey      String      @default("") // lower(clientUserId)|lower(profileName); indexed, not unique
+  name            String      @default("") // <client> | <profile> | $<total>; ADR 0035
+  totalValueCents BigInt? // Total Project Value, USD cents
+  sourceId        String?      @db.Uuid // tab it was last seen in; null for a project made in the portal (ADR 0040)
+  source          SheetSource? @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  origin          ProjectOrigin @default(KAM) // ADR 0040
+  createdById     String?      @db.Uuid // ADR 0040: the Sales user who made it by hand
+  createdBy       User?        @relation("ProjectCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  sheetRow        Int? // row number in that tab, for links back to the sheet
+  rowHash         String // hash of the synced fields; unchanged rows are skipped
 
   // From the sheet
   salesPersonId   String?       @db.Uuid // matched by E. ID when that ID is a portal user (ADR 0019)
   salesEmployeeId String? // the E. ID text as the sheet has it
   salesPerson     User?         @relation("ProjectSalesPerson", fields: [salesPersonId], references: [id], onDelete: Restrict)
   salesTeamText   String? // "Sales Department" column, e.g. SAA_Team
-  orderDate       DateTime      @db.Date
+  orderDate       DateTime?     @db.Date
   profileName     String
   profileId       String?       @db.Uuid // linked when the name matches a portal profile
   profile         Profile?      @relation(fields: [profileId], references: [id], onDelete: SetNull)
@@ -515,11 +577,11 @@ model Project {
   orderLink       String?
   instructionUrl  String?
   category        String?
-  deliveredBy     String // raw Delivered By text
-  teamId          String        @db.Uuid // from TeamAlias
-  team            OrgUnit       @relation("ProjectTeam", fields: [teamId], references: [id], onDelete: Restrict)
-  serviceLineId   String        @db.Uuid // the team's service line, stored for fast filters
-  serviceLine     OrgUnit       @relation("ProjectServiceLine", fields: [serviceLineId], references: [id], onDelete: Restrict)
+  deliveredBy     String? // raw Delivered By text
+  teamId          String?       @db.Uuid // from TeamAlias; null until a team is known
+  team            OrgUnit?      @relation("ProjectTeam", fields: [teamId], references: [id], onDelete: Restrict)
+  serviceLineId   String?       @db.Uuid // the team's service line, stored for fast filters
+  serviceLine     OrgUnit?      @relation("ProjectServiceLine", fields: [serviceLineId], references: [id], onDelete: Restrict)
   status          ProjectStatus
   valueCents      BigInt? // Delivered Amount, USD cents
   deadlineAt      DateTime?     @db.Timestamptz(3) // Deli_Last_Time, read as Asia/Dhaka
@@ -537,11 +599,26 @@ model Project {
 
   updateRequests UpdateRequest[]
 
+  // ADR 0033: My Work v2
+  workActivityAt DateTime?         @db.Timestamptz(3) // last item or note, for sorting the list
+  workOpen       Boolean           @default(false) // ADR 0038: in the Open tab; any message opens, Close closes
+  workClosedAt   DateTime?         @db.Timestamptz(3) // ADR 0038: last Close
+  workItems      WorkItem[]
+  workEvents     WorkEvent[]
+  workReads      WorkProjectRead[]
+  meetings       UpdateMeeting[]
+  mutes          ProjectMute[]
+  testLink       TestProjectLink? // ADR 0049
+
   @@index([sourceId, status])
   @@index([teamId, status])
   @@index([serviceLineId, status])
   @@index([salesPersonId])
+  @@index([projectKey])
   @@index([deadlineAt])
+  // ADR 0041: cursor pages of the Open tab and the KAM tabs (latest activity first, then id).
+  @@index([workOpen, workActivityAt(sort: Desc), id])
+  @@index([status, workActivityAt(sort: Desc), id])
   @@index([orderNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "projects_order_trgm")
   @@index([clientUserId(ops: raw("gin_trgm_ops"))], type: Gin, map: "projects_client_trgm")
   @@map("projects")
@@ -561,6 +638,31 @@ model ProjectAssignee {
   @@unique([projectId, userId])
   @@index([userId])
   @@map("project_assignees")
+}
+
+enum SyncTrigger {
+  SCHEDULE
+  MANUAL
+  PROJECT
+}
+
+/// One run of the KAM sync, ok or failed (ADR 0035).
+model SyncRun {
+  id         String      @id @default(uuid()) @db.Uuid
+  startedAt  DateTime    @db.Timestamptz(3)
+  finishedAt DateTime?   @db.Timestamptz(3)
+  trigger    SyncTrigger @default(SCHEDULE)
+  userId     String?     @db.Uuid
+  user       User?       @relation("SyncRunUser", fields: [userId], references: [id], onDelete: SetNull)
+  ok         Boolean     @default(false)
+  rowsRead   Int         @default(0)
+  created    Int         @default(0)
+  filled     Int         @default(0)
+  errors     Int         @default(0)
+  message    String?
+
+  @@index([startedAt])
+  @@map("sync_runs")
 }
 
 // Rows the sync could not import, with the reason. Cleared when a later sync imports the row.
@@ -585,11 +687,11 @@ model SyncIssue {
 
 // One row in the Issues grid. Autofilled columns are copied from the project when the Order ID is typed.
 model IssueEntry {
-  id                String      @id @default(uuid()) @db.Uuid
-  legacyId          String?     @unique
+  id                String       @id @default(uuid()) @db.Uuid
+  legacyId          String?      @unique
   orderNumber       String
-  projectId         String?     @db.Uuid // null when the Order ID is not in the sheet
-  project           Project?    @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  projectId         String?      @db.Uuid // null when the Order ID is not in the sheet
+  project           Project?     @relation(fields: [projectId], references: [id], onDelete: SetNull)
   sbu               String? // autofill
   profileName       String? // autofill
   clientName        String // autofill or typed
@@ -598,30 +700,32 @@ model IssueEntry {
   instructionUrl    String? // autofill
   documentUrl       String?
   valueCents        BigInt? // autofill
-  deadlineAt        DateTime?   @db.Timestamptz(3) // autofill
+  deadlineAt        DateTime?    @db.Timestamptz(3) // autofill
   summary           String
   pmAction          String?
-  status            IssueStatus @default(OPEN)
-  riskLevel         RiskLevel   @default(LOW)
-  serviceLineId     String      @db.Uuid // from the project, or picked when there is none
-  serviceLine       OrgUnit     @relation("IssueServiceLine", fields: [serviceLineId], references: [id], onDelete: Restrict)
-  teamId            String?     @db.Uuid
-  team              OrgUnit?    @relation("IssueTeam", fields: [teamId], references: [id], onDelete: Restrict)
-  createdById       String      @db.Uuid
-  createdBy         User        @relation("IssueCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
-  statusChangedAt   DateTime?   @db.Timestamptz(3)
-  statusChangedById String?     @db.Uuid
-  statusChangedBy   User?       @relation("IssueStatusChangedBy", fields: [statusChangedById], references: [id], onDelete: Restrict)
-  version           Int         @default(0)
-  createdAt         DateTime    @default(now()) @db.Timestamptz(3)
-  updatedAt         DateTime    @updatedAt @db.Timestamptz(3)
+  reason            IssueReason? // ADR 0033; null on older issues
+  status            IssueStatus  @default(OPEN)
+  riskLevel         RiskLevel    @default(LOW)
+  serviceLineId     String       @db.Uuid // from the project, or picked when there is none
+  serviceLine       OrgUnit      @relation("IssueServiceLine", fields: [serviceLineId], references: [id], onDelete: Restrict)
+  teamId            String?      @db.Uuid
+  team              OrgUnit?     @relation("IssueTeam", fields: [teamId], references: [id], onDelete: Restrict)
+  createdById       String       @db.Uuid
+  createdBy         User         @relation("IssueCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  statusChangedAt   DateTime?    @db.Timestamptz(3)
+  statusChangedById String?      @db.Uuid
+  statusChangedBy   User?        @relation("IssueStatusChangedBy", fields: [statusChangedById], references: [id], onDelete: Restrict)
+  version           Int          @default(0)
+  createdAt         DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime     @updatedAt @db.Timestamptz(3)
 
   activities IssueActivity[]
 
-  @@index([status, createdAt])
+  @@index([status, createdAt, id])
   @@index([serviceLineId, status])
   @@index([teamId, status])
   @@index([projectId])
+  @@index([projectId, createdAt, id])
   @@index([orderNumber])
   @@index([clientName(ops: raw("gin_trgm_ops"))], type: Gin, map: "issues_client_trgm")
   @@map("issue_entries")
@@ -859,20 +963,23 @@ model AiQuestion {
 
 // ADR 0031: a client meeting scheduled on an update thread. Visibility comes from the thread.
 model UpdateMeeting {
-  id             String           @id @default(uuid()) @db.Uuid
-  updateId       String           @db.Uuid
-  update         UpdateSheetEntry @relation(fields: [updateId], references: [id], onDelete: Cascade)
-  scheduledAt    DateTime         @db.Timestamptz(3)
+  id             String            @id @default(uuid()) @db.Uuid
+  updateId       String?           @db.Uuid // ADR 0031 thread meetings; null for project meetings
+  update         UpdateSheetEntry? @relation(fields: [updateId], references: [id], onDelete: Cascade)
+  projectId      String?           @db.Uuid // ADR 0033: a meeting scheduled from the project
+  project        Project?          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  scheduledAt    DateTime          @db.Timestamptz(3)
   note           String?
-  createdById    String           @db.Uuid
-  createdBy      User             @relation("UpdateMeetingCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
-  cancelledAt    DateTime?        @db.Timestamptz(3)
-  reminderSentAt DateTime?        @db.Timestamptz(3)
-  createdAt      DateTime         @default(now()) @db.Timestamptz(3)
-  updatedAt      DateTime         @updatedAt @db.Timestamptz(3)
+  createdById    String            @db.Uuid
+  createdBy      User              @relation("UpdateMeetingCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  cancelledAt    DateTime?         @db.Timestamptz(3)
+  reminderSentAt DateTime?         @db.Timestamptz(3)
+  createdAt      DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime          @updatedAt @db.Timestamptz(3)
 
-  @@index([scheduledAt])
+  @@index([scheduledAt, id])
   @@index([updateId])
+  @@index([projectId, scheduledAt])
   @@map("update_meetings")
 }
 
@@ -1002,7 +1109,9 @@ model Notification {
   createdAt   DateTime  @default(now()) @db.Timestamptz(3)
 
   @@index([recipientId, readAt])
-  @@index([recipientId, id(sort: Desc)])
+  // ADR 0047: Activity and the bell page on (createdAt, id) per person; the retention job deletes by createdAt.
+  @@index([recipientId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([createdAt])
   @@map("notifications")
 }
 
@@ -1042,6 +1151,19 @@ model PushSubscription {
   @@map("push_subscriptions")
 }
 
+/// ADR 0043: a person muted a project's notifications (no toast, sound, pop-up or push; Activity and counts stay).
+model ProjectMute {
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId String   @db.Uuid
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([userId, projectId])
+  @@index([projectId])
+  @@map("project_mutes")
+}
+
 // ───────────────────────── Announcements (added 2026-11-26, ADR 0010) ─────────────────────────
 
 /// Posted by users holding ANNOUNCEMENT_CREATE; readable by every active user.
@@ -1069,4 +1191,157 @@ model RateLimitCounter {
 
   @@index([resetAt])
   @@map("rate_limit_counters")
+}
+
+// ───────────────────────── My Work v2 (ADR 0033) ─────────────────────────
+
+enum IssueReason {
+  LONG_NO_UPDATE
+  CLIENT_MAY_CANCEL
+  CLIENT_UNHAPPY
+  DEADLINE_AT_RISK
+  CUSTOM
+}
+
+enum WorkItemKind {
+  WORK_UPDATE
+  CLIENT_MESSAGE
+  CLIENT_WANTS_UPDATE
+  ASK_FEEDBACK
+  QUICK_UPDATE
+}
+
+enum WorkItemStatus {
+  NEW
+  ACKNOWLEDGED
+  DONE
+}
+
+enum WorkEventType {
+  POSTED
+  STATUS_CHANGED // meta { from, to, prevOwnerId, auto?, copied?, undo? }
+  TOOK_OVER // meta { fromUserId }
+  CANCELLED
+  KAM_STATUS // meta { from, to }
+  ISSUE_RAISED // meta { issueId, reason, remarks }
+  ISSUE_STATUS // meta { issueId, from, to, note }
+  MEETING_SCHEDULED // meta { meetingId, scheduledAt, note }
+  MEETING_CHANGED
+  MEETING_CANCELLED
+  AMOUNT_ADDED // meta { amount }
+  TEAM_ASSIGNED // meta { teamId, teamName }
+  TEAM_CHANGED // meta { fromTeamId, toTeamId }
+  CLOSED // ADR 0038: meta { side }
+  PROJECT_CREATED // ADR 0040: meta { side }
+  REOPENED // ADR 0038: meta { side, byName }
+}
+
+/// One thing one side sent the other on a project. Quick updates have no status.
+model WorkItem {
+  id              String          @id @default(uuid()) @db.Uuid
+  projectId       String          @db.Uuid
+  project         Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  kind            WorkItemKind
+  fromSide        UpdateSide
+  body            String          @default("") // plain text
+  readyToShare    Boolean         @default(false)
+  status          WorkItemStatus? // null for QUICK_UPDATE
+  ownerId         String?         @db.Uuid
+  owner           User?           @relation("WorkItemOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  statusChangedAt DateTime?       @db.Timestamptz(3)
+  firstOpenedAt   DateTime?       @db.Timestamptz(3) // first look by the receiving side
+  firstOpenedById String?         @db.Uuid
+  firstOpenedBy   User?           @relation("WorkItemFirstOpenedBy", fields: [firstOpenedById], references: [id], onDelete: Restrict)
+  cancelledAt     DateTime?       @db.Timestamptz(3)
+  waitingAlertAt  DateTime?       @db.Timestamptz(3) // ADR 0037: the one "still New" alert was sent
+  createdById     String          @db.Uuid
+  createdBy       User            @relation("WorkItemCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt       DateTime        @default(now()) @db.Timestamptz(3)
+
+  attachments WorkItemAttachment[]
+  events      WorkEvent[]
+
+  @@index([projectId, createdAt, id])
+  @@index([status, fromSide, createdAt, id])
+  @@map("work_items")
+}
+
+model WorkItemAttachment {
+  id          String   @id @default(uuid()) @db.Uuid
+  itemId      String   @db.Uuid
+  item        WorkItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  key         String   @unique // S3 key, purpose WORK_ATTACHMENT
+  name        String
+  contentType String
+  size        Int
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([itemId])
+  @@map("work_item_attachments")
+}
+
+/// One line of a project's history: an item's changes, and the KAM, issue and meeting notes.
+model WorkEvent {
+  id        BigInt        @id @default(autoincrement())
+  projectId String        @db.Uuid
+  project   Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  itemId    String?       @db.Uuid
+  item      WorkItem?     @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  type      WorkEventType
+  actorId   String?       @db.Uuid // null for the KAM sync
+  actor     User?         @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  meta      Json?
+  createdAt DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@index([projectId, id])
+  @@index([itemId, id])
+  @@map("work_events")
+}
+
+/// When a person last opened a project on My Work (the unread dot).
+model WorkProjectRead {
+  userId     String   @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId  String   @db.Uuid
+  project    Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  lastReadAt DateTime @db.Timestamptz(3)
+
+  @@id([userId, projectId])
+  @@map("work_project_reads")
+}
+
+/// ADR 0037: admin-changed settings, one JSON value per key (for example work.waitingHours).
+model AppSetting {
+  key         String   @id
+  value       Json
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+  updatedById String?  @db.Uuid
+
+  @@map("app_settings")
+}
+
+// ───────────────────────── Test data (ADR 0049) ─────────────────────────
+
+/// A profile the test-data script put in the test sales team, with what remove restores.
+model TestProfileLink {
+  profileId           String   @id @db.Uuid
+  profile             Profile  @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  originalSalesTeamId String?  @db.Uuid
+  createdByTest       Boolean  @default(false) // the profile row itself is test data
+  createdAt           DateTime @default(now()) @db.Timestamptz(3)
+
+  @@map("test_profile_links")
+}
+
+/// A project the test-data script moved to the test Operation team, with its original values.
+model TestProjectLink {
+  projectId             String   @id @db.Uuid
+  project               Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  originalTeamId        String?  @db.Uuid
+  originalServiceLineId String?  @db.Uuid
+  originalDeliveredBy   String?
+  originalProfileId     String?  @db.Uuid
+  createdAt             DateTime @default(now()) @db.Timestamptz(3)
+
+  @@map("test_project_links")
 }

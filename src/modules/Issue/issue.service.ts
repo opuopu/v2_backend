@@ -10,11 +10,13 @@ import {
   isWriter,
 } from '../../authz/rules';
 import type { Actor, IssueRef, OrgTree } from '../../authz/types';
+import { changesProjectItems, workScope } from '../Work/work.access';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { safeUserSelect, toSafeUser } from '../../lib/safeUser';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
+import { projectNotice } from '../Work/work.notify';
 import { refOf } from '../Project/project.service';
 import { postIssueLine, postStatusLine } from './issue.chat';
 import type { ChangeStatusInput, CreateIssueInput, UpdateIssueInput } from './issue.validation';
@@ -102,7 +104,7 @@ const findProject = async (actor: Actor, tree: OrgTree, orderNumber: string): Pr
 
 const fromProject = (p: ProjectRow) => ({
   projectId: p.id,
-  sbu: p.serviceLine.name,
+  sbu: p.serviceLine?.name ?? null,
   profileName: p.profileName,
   clientName: p.clientUserId,
   category: p.category,
@@ -262,11 +264,40 @@ const canEdit = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
  * The row as the caller sees it, with two flags so the screen can hide what the server would refuse:
  * whether they may edit the cells, and whether they may change the status (given a note).
  */
-export const present = (actor: Actor, tree: OrgTree, row: IssueRow) => ({
-  ...view(row),
-  canEdit: canEdit(actor, tree, row),
-  canChangeStatus: canChangeIssueStatus(actor, tree, issueRef(row), 'note', row.createdById),
-});
+/**
+ * ADR 0046 (narrows ADR 0033 and ADR 0024): a note, and anyone acting for the project's Sales team, the Lead
+ * of its Operation team or the Operation Manager above it, or a Super Admin, or the person who raised it
+ * cancelling while it is Open. Operation team members may not. An issue with no project keeps the old rule.
+ */
+export const mayChangeStatus = (
+  actor: Actor,
+  tree: OrgTree,
+  row: Pick<IssueRow, 'createdById' | 'status' | 'teamId' | 'serviceLineId' | 'project'>,
+  note: string | null | undefined,
+  to?: string,
+): boolean => {
+  if (!note || !note.trim()) return false;
+  const ref: IssueRef = { teamId: row.teamId, serviceLineId: row.serviceLineId, project: row.project ? projectRef(row.project) : null };
+  if (!canResolveIssue(actor, tree, ref, row.createdById)) return false;
+  if (actor.systemRole === 'SUPER_ADMIN') return true;
+  if (row.createdById === actor.id && row.status === 'OPEN' && (to === undefined || to === 'CANCELLED')) return true;
+  if (!row.project) return canChangeIssueStatus(actor, tree, ref, note, row.createdById);
+  return changesProjectItems(actor, workScope(actor, tree), { teamId: row.project.teamId, salesTeamId: row.project.profile?.salesTeamId ?? null });
+};
+
+const ISSUE_STATUSES = ['OPEN', 'WIP', 'RESOLVED', 'CANCELLED', 'DISPUTE'] as const;
+
+/** The statuses this person may move the issue to (the raiser of an Open issue may only cancel it). */
+export const statusChoices = (
+  actor: Actor,
+  tree: OrgTree,
+  row: Pick<IssueRow, 'createdById' | 'status' | 'teamId' | 'serviceLineId' | 'project'>,
+): string[] => ISSUE_STATUSES.filter((s) => s !== row.status && mayChangeStatus(actor, tree, row, 'note', s));
+
+export const present = (actor: Actor, tree: OrgTree, row: IssueRow) => {
+  const choices = statusChoices(actor, tree, row);
+  return { ...view(row), canEdit: canEdit(actor, tree, row), canChangeStatus: choices.length > 0, statusChoices: choices };
+};
 
 const current = async (tx: Tx, actor: Actor, tree: OrgTree, id: string) =>
   present(actor, tree, (await tx.issueEntry.findUnique({ where: { id }, select: issueSelect }))!);
@@ -319,7 +350,7 @@ export const updateIssue = async (actor: Actor, tree: OrgTree, id: string, input
 
 export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, input: ChangeStatusInput): Promise<WriteResult> => {
   const row = await loadIssue(actor, tree, id);
-  if (!canChangeIssueStatus(actor, tree, issueRef(row), input.note, row.createdById)) throw new AppError(403, FORBIDDEN);
+  if (!mayChangeStatus(actor, tree, row, input.note, input.status)) throw new AppError(403, FORBIDDEN);
   if (input.status === row.status) throw new AppError(400, 'The status is already ' + row.status);
 
   const recipients = await whoCanSee(
@@ -354,6 +385,14 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
         actorId: actor.id,
       },
     });
+    // ADR 0033: a note in the project's My Work history.
+    if (row.projectId) {
+      const now = new Date();
+      await tx.workEvent.create({
+        data: { projectId: row.projectId, type: 'ISSUE_STATUS', actorId: actor.id, meta: { issueId: id, from: row.status, to: input.status, note: input.note }, createdAt: now },
+      });
+      await tx.project.update({ where: { id: row.projectId }, data: { workActivityAt: now } });
+    }
     await writeAudit(tx, {
       entity: 'ISSUE',
       entityId: id,
@@ -362,12 +401,11 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
       changes: { status: { from: row.status, to: input.status } },
     });
     const type: NotificationType = NOTIFICATION_TYPE.ISSUE_STATUS_CHANGED;
-    const sent = await notify(tx, recipients, type, {
-      issueId: id,
-      orderNumber: row.orderNumber,
-      from: row.status,
-      to: input.status,
-    });
+    const extra = { issueId: id, orderNumber: row.orderNumber, from: row.status, to: input.status };
+    // ADR 0043: an issue on a project tells everyone active on both sides of it, the actor excepted.
+    const sent = row.projectId
+      ? await projectNotice(tx, tree, row.projectId, { type, to: ['OPERATION', 'SALES'], fromSide: null, actorId: actor.id, popup: true, status: input.status, extra })
+      : await notify(tx, recipients, type, extra);
     return { ok: true as const, issue: await current(tx, actor, tree, id), publish: sent.publish };
   });
   if (result.ok) {

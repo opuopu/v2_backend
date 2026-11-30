@@ -17,6 +17,14 @@ router.patch('/me/notification-settings', requireActor(), UserSettingsController
 router.post('/:id/block', requireActor(), UserController.block);
 router.post('/:id/unblock', requireActor(), UserController.unblock);
 router.post('/:id/restore', requireActor(), UserController.restore);
+router.post('/:id/reset-password', requireActor(), UserController.resetPassword);
+router.post('/:id/purge', requireActor(), UserController.purge);
 router.delete('/:id', requireActor(), UserController.remove);
 
 export const UserRoutes = router;
+
+// ADR 0036: POST /teams/:id/members adds a new person to a team with a temporary password.
+const teamRouter = Router();
+teamRouter.post('/:id/members', requireActor(), UserController.addTeamMember);
+
+export const TeamMemberRoutes = teamRouter;

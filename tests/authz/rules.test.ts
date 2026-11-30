@@ -128,15 +128,15 @@ describe('appointing Heads (P-015 to P-028, P-040 to P-049, P-054)', () => {
 describe('sub-teams (P-029 to P-039)', () => {
   it('P-029 Super Admin creates and closes teams', () => {
     expect(r.canCreateTeam(sa, tree, 'FSD')).toBe(true);
-    expect(r.canCreateTeam(sa, tree, 'S')).toBe(false); // ADR 0018: teams go under sub-departments only
+    expect(r.canCreateTeam(sa, tree, 'S')).toBe(true); // ADR 0036: Sales teams sit straight under the department
     expect(r.canEditTeam(sa, tree, 'T1')).toBe(true);
   });
   it('P-030, P-031 Sales Lead renames and closes sales teams, but adds none straight under the department', () => {
     expect(r.canCreateTeam(salesLead, tree, 'S')).toBe(false);
     expect(r.canEditTeam(salesLead, tree, 'ST1')).toBe(true);
   });
-  it('P-032 Ops Head creates a sub-team inside a service line', () => {
-    expect(r.canCreateTeam(opsHead, tree, 'FSD')).toBe(true);
+  it('P-032 a department Head no longer creates teams (ADR 0036: departments have no Head)', () => {
+    expect(r.canCreateTeam(opsHead, tree, 'FSD')).toBe(false);
   });
   it('P-033 SL Manager creates, renames and closes in own service line', () => {
     expect(r.canCreateTeam(fsdMgr, tree, 'FSD')).toBe(true);
@@ -261,8 +261,8 @@ describe('self, equals and higher positions (P-077 to P-087)', () => {
     expect(r.canBlock(fsdMgr, tree, opsHead)).toBe(false);
     expect(r.canBlock(fsdMgr, tree, smmMgr)).toBe(false);
   });
-  it('P-085, P-086, P-087 a Head blocks a lower position below', () => {
-    expect(r.canBlock(opsHead, tree, fsdMgr)).toBe(true);
+  it('P-085, P-086, P-087 a Manager blocks the Leads below, never another Manager (ADR 0036)', () => {
+    expect(r.canBlock(opsHead, tree, fsdMgr)).toBe(false);
     expect(r.canBlock(salesLead, tree, stl1)).toBe(true);
     expect(r.canBlock(fsdMgr, tree, tl1)).toBe(true);
   });
@@ -279,6 +279,8 @@ describe('block, unblock, delete and restore (P-089 to P-106)', () => {
   const both: Person = person('mixedOps', [mem('T1', 'MEMBER'), mem('T3', 'MEMBER')]);
   const salesAndOps: Person = person('mixed', [mem('ST1', 'MEMBER'), mem('T1', 'MEMBER')]);
   const all = [r.canBlock, r.canUnblock, r.canDeleteUser];
+  // ADR 0036: soft delete is Super Admin only; block, unblock and purge follow the member rule.
+  const memberRule = [r.canBlock, r.canUnblock, r.canPurgeUser];
 
   it('P-089, P-090, P-091 Super Admin blocks, unblocks and deletes any other user', () => {
     for (const fn of all) {
@@ -287,8 +289,9 @@ describe('block, unblock, delete and restore (P-089 to P-106)', () => {
       expect(fn(sa, tree, person('v', [], { systemRole: 'VIEWER' }))).toBe(true);
     }
   });
-  it('P-092, P-093, P-094 a Head acts on a user wholly inside their scope', () => {
-    for (const fn of all) {
+  it('P-092, P-093, P-094 a Manager acts on a user wholly inside their scope; only Super Admin soft deletes', () => {
+    expect(r.canDeleteUser(opsHead, tree, dev3) || r.canDeleteUser(fsdMgr, tree, dev1)).toBe(false);
+    for (const fn of memberRule) {
       expect(fn(salesLead, tree, salesMember)).toBe(true);
       expect(fn(opsHead, tree, dev3)).toBe(true);
       expect(fn(opsHead, tree, both)).toBe(true);
@@ -302,11 +305,14 @@ describe('block, unblock, delete and restore (P-089 to P-106)', () => {
     expect(r.canBlock(fsdMgr, tree, dev3)).toBe(false);
     expect(r.canDeleteUser(fsdMgr, tree, dev3)).toBe(false);
   });
-  it('P-099 to P-103 team Heads, Co-leaders, members and Viewers never block', () => {
+  it('P-099 to P-103 a team Lead acts only on own plain members; Co-leaders, members and Viewers never', () => {
+    for (const fn of memberRule) {
+      expect(fn(tl1, tree, dev1)).toBe(true);
+      expect(fn(stl1, tree, salesMember)).toBe(true);
+      expect(fn(tl1, tree, co1)).toBe(false);
+    }
     for (const fn of all) {
-      expect(fn(tl1, tree, dev1)).toBe(false);
       expect(fn(co1, tree, dev1)).toBe(false);
-      expect(fn(stl1, tree, salesMember)).toBe(false);
       expect(fn(salesMember, tree, dev1)).toBe(false);
       expect(fn(dev1, tree, dev2)).toBe(false);
       expect(fn(viewer, tree, dev1)).toBe(false);

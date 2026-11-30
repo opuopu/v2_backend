@@ -3,7 +3,13 @@ import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import * as OrgUnitService from './orgUnit.service';
-import { createUnitBodySchema, renameUnitBodySchema, unitIdSchema } from './orgUnit.validation';
+import {
+  changeLeadBodySchema,
+  createTeamBodySchema,
+  createUnitBodySchema,
+  renameUnitBodySchema,
+  unitIdSchema,
+} from './orgUnit.validation';
 
 const caller = (req: Request) => {
   if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
@@ -49,4 +55,19 @@ const close = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Unit closed', data });
 });
 
-export const OrgUnitController = { tree: orgTreeView, team: teamView, create, rename, close };
+const createTeam = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  const input = createTeamBodySchema.parse(req.body);
+  const data = await OrgUnitService.createTeam(actor, tree, input);
+  sendResponse(res, { statusCode: 201, success: true, message: 'Team created', data });
+});
+
+const changeLead = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  const id = unitId(req);
+  const input = changeLeadBodySchema.parse(req.body);
+  const data = await OrgUnitService.changeLead(actor, tree, id, input);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Lead changed', data });
+});
+
+export const OrgUnitController = { tree: orgTreeView, team: teamView, create, createTeam, rename, changeLead, close };

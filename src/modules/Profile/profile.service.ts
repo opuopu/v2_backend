@@ -1,28 +1,27 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
-import { canEditProfiles, salesProfileLimit } from '../../authz/rules';
+import { canChangeProfile, canEditProfiles, salesProfileLimit } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
+import { isNameTaken, isUniqueViolation, NAME_TAKEN, refreshProjectNames, relinkProjects } from '../../lib/profileNames';
 import type { CreateProfileInput, UpdateProfileInput } from './profile.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
-const NAME_TAKEN = 'A profile with this name already exists';
 
 const select = { id: true, name: true, isActive: true } as const;
 
 export type ProfileView = { id: string; name: string; isActive: boolean };
+export type RenameResult = ProfileView & { linkedProjects: number };
 
 const requireEditor = (actor: Actor, tree: OrgTree): void => {
   if (!canEditProfiles(actor, tree)) throw new AppError(403, FORBIDDEN);
 };
 
-const nameTaken = async (name: string, exceptId?: string): Promise<boolean> => {
-  const found = await prisma.profile.findFirst({
-    where: { name: { equals: name, mode: 'insensitive' }, ...(exceptId ? { NOT: { id: exceptId } } : {}) },
-    select: { id: true },
-  });
-  return found !== null;
+/** A unique violation from a concurrent add or rename becomes the same 409 as the pre-check. */
+const nameClash = (err: unknown): never => {
+  if (isUniqueViolation(err)) throw new AppError(409, NAME_TAKEN);
+  throw err;
 };
 
 /**
@@ -41,43 +40,108 @@ export const listProfiles = async (actor: Actor, tree: OrgTree, includeInactive:
 
 export const createProfile = async (actor: Actor, tree: OrgTree, input: CreateProfileInput): Promise<ProfileView> => {
   requireEditor(actor, tree);
-  if (await nameTaken(input.name)) throw new AppError(409, NAME_TAKEN);
-  return prisma.$transaction(async (tx) => {
-    const created = await tx.profile.create({ data: { name: input.name }, select });
-    await writeAudit(tx, {
-      entity: 'PROFILE',
-      entityId: created.id,
-      action: 'CREATE',
-      actorId: actor.id,
-      changes: { before: null, after: { ...created } },
-    });
-    return created;
-  });
+  if (await isNameTaken(prisma, input.name)) throw new AppError(409, NAME_TAKEN);
+  return prisma
+    .$transaction(async (tx) => {
+      const created = await tx.profile.create({ data: { name: input.name }, select });
+      const linkedProjects = await relinkProjects(tx, created.id);
+      await writeAudit(tx, {
+        entity: 'PROFILE',
+        entityId: created.id,
+        action: 'CREATE',
+        actorId: actor.id,
+        changes: { before: null, after: { ...created } },
+        meta: { name: created.name, linkedProjects },
+      });
+      return created;
+    })
+    .catch(nameClash);
 };
 
-/** Rename, activate or deactivate. Projects and entries that use a profile keep it. */
-export const updateProfile = async (actor: Actor, tree: OrgTree, id: string, input: UpdateProfileInput): Promise<ProfileView> => {
-  requireEditor(actor, tree);
-  const before = await prisma.profile.findUnique({ where: { id }, select });
+/**
+ * ADR 0048: the old name stays as an alias (the trigger keeps every name in `profile_names`), and the names of
+ * linked projects, their chats and stored notifications follow the new name.
+ */
+const rename = async (actor: Actor, id: string, before: ProfileView & { salesTeamId: string | null }, name: string) => {
+  if (await isNameTaken(prisma, name, id)) throw new AppError(409, NAME_TAKEN);
+  return prisma
+    .$transaction(async (tx) => {
+      const updated = await tx.profile.update({ where: { id }, data: { name }, select });
+      await refreshProjectNames(tx, id);
+      const linkedProjects = await relinkProjects(tx, id);
+      await writeAudit(tx, {
+        entity: 'PROFILE',
+        entityId: id,
+        action: 'PROFILE_RENAME',
+        actorId: actor.id,
+        changes: { before: { name: before.name }, after: { name: updated.name } },
+        meta: { name: updated.name, fromName: before.name, toName: updated.name, teamId: before.salesTeamId },
+      });
+      return { ...updated, linkedProjects };
+    })
+    .catch(nameClash);
+};
+
+/**
+ * Rename (ADR 0048: the profile's team editors) and activate or deactivate (Super Admin or the Sales Head).
+ * Projects and entries that use a profile keep it.
+ */
+export const updateProfile = async (actor: Actor, tree: OrgTree, id: string, input: UpdateProfileInput): Promise<RenameResult> => {
+  const before = await prisma.profile.findUnique({ where: { id }, select: { ...select, salesTeamId: true } });
   if (!before) throw new AppError(404, 'Profile not found');
-  const data: { name?: string; isActive?: boolean } = {};
-  if (input.name !== undefined && input.name !== before.name) data.name = input.name;
-  if (input.isActive !== undefined && input.isActive !== before.isActive) data.isActive = input.isActive;
-  if (Object.keys(data).length === 0) return before;
-  if (data.name !== undefined && (await nameTaken(data.name, id))) throw new AppError(409, NAME_TAKEN);
+  const renaming = input.name !== undefined && input.name !== before.name;
+  const toggling = input.isActive !== undefined && input.isActive !== before.isActive;
+  if (renaming && !canChangeProfile(actor, tree, before.salesTeamId)) throw new AppError(403, FORBIDDEN);
+  if (toggling) requireEditor(actor, tree);
+
+  let current: RenameResult = { id: before.id, name: before.name, isActive: before.isActive, linkedProjects: 0 };
+  if (renaming) current = await rename(actor, id, before, input.name as string);
+  if (toggling) {
+    const updated = await prisma.$transaction(async (tx) => {
+      const row = await tx.profile.update({ where: { id }, data: { isActive: input.isActive }, select });
+      await writeAudit(tx, {
+        entity: 'PROFILE',
+        entityId: id,
+        action: 'UPDATE',
+        actorId: actor.id,
+        changes: { before: { isActive: before.isActive }, after: { isActive: row.isActive } },
+        meta: { name: row.name },
+      });
+      return row;
+    });
+    current = { ...current, ...updated };
+  }
+  return current;
+};
+
+const inUseMessage = (n: number, what: 'projects' | 'updates'): string =>
+  `Can't delete: ${n} ${n === 1 ? what.slice(0, -1) : what} use${n === 1 ? 's' : ''} this profile. Remove it from the team instead.`;
+
+/** ADR 0048: only an unused profile is deleted (with its names). Nothing linked is ever deleted. */
+export const deleteProfile = async (actor: Actor, tree: OrgTree, id: string): Promise<{ id: string; name: string }> => {
+  const p = await prisma.profile.findUnique({ where: { id }, select: { id: true, name: true, salesTeamId: true } });
+  if (!p) throw new AppError(404, 'Profile not found');
+  if (!canChangeProfile(actor, tree, p.salesTeamId)) throw new AppError(403, FORBIDDEN);
 
   return prisma.$transaction(async (tx) => {
-    const updated = await tx.profile.update({ where: { id }, data, select });
+    // Lock the row so a sync linking a project waits, then count inside the same transaction.
+    await tx.$queryRaw`SELECT 1 FROM "profiles" WHERE "id" = ${id}::uuid FOR UPDATE`;
+    const projects = await tx.project.count({ where: { profileId: id } });
+    if (projects > 0) throw new AppError(409, inUseMessage(projects, 'projects'));
+    const updates = await tx.updateSheetEntry.count({ where: { profileId: id } });
+    if (updates > 0) throw new AppError(409, inUseMessage(updates, 'updates'));
+    const aliases = (await tx.profileName.findMany({ where: { profileId: id }, select: { name: true } }))
+      .map((r) => r.name)
+      .filter((n) => n !== p.name);
+    await tx.profile.delete({ where: { id } });
     await writeAudit(tx, {
       entity: 'PROFILE',
       entityId: id,
-      action: 'UPDATE',
+      action: 'PROFILE_DELETE',
       actorId: actor.id,
-      changes: {
-        before: { name: before.name, isActive: before.isActive },
-        after: { name: updated.name, isActive: updated.isActive },
-      },
+      changes: { before: { name: p.name, salesTeamId: p.salesTeamId }, after: null },
+      meta: { name: p.name, teamId: p.salesTeamId, aliases },
     });
-    return updated;
+    return { id: p.id, name: p.name };
   });
 };

@@ -5,12 +5,15 @@ type TResponse<T> = {
   success: boolean;
   message?: string;
   data: T;
-  meta?: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPage: number;
-  };
+  meta?:
+    | {
+        page: number;
+        limit: number;
+        total: number;
+        totalPage: number;
+      }
+    // ADR 0041: cursor pages.
+    | { limit: number; nextCursor: string | null; at?: string; changedIds?: string[] };
 };
 
 const sendResponse = <T>(res: Response, data: TResponse<T>) => {

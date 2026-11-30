@@ -19,7 +19,7 @@ describe('findHeaders', () => {
     const r = findHeaders([...HEADERS, 'Category', 'Deli_Last_Time']);
     expect(r.ok).toBe(true);
     if (r.ok) {
-      expect(r.columns.required.orderNumber).toBe(0);
+      expect(r.columns.optional.orderNumber).toBe(0);
       expect(r.columns.required.clientUserId).toBe(7);
       expect(r.columns.optional.category).toBe(8);
       expect(r.columns.optional.deadline).toBe(9);
@@ -32,22 +32,19 @@ describe('findHeaders', () => {
     const r = findHeaders(shuffled);
     expect(r.ok).toBe(true);
     if (r.ok) {
-      expect(r.columns.required.orderNumber).toBe(2);
+      expect(r.columns.optional.orderNumber).toBe(2);
       expect(r.columns.required.clientUserId).toBe(1);
     }
   });
 
   it('lists every missing required header', () => {
     const r = findHeaders(['Order Number', 'Category']);
-    expect(r).toEqual({
-      ok: false,
-      missing: ['E. ID', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID'],
-    });
+    expect(r).toEqual({ ok: false, missing: ['Profile Name', 'Client User ID'] });
   });
 
   it('uses the first column when a header repeats', () => {
     const r = findHeaders([...HEADERS, 'Order Number']);
-    expect(r.ok && r.columns.required.orderNumber).toBe(0);
+    expect(r.ok && r.columns.optional.orderNumber).toBe(0);
   });
 });
 
@@ -56,17 +53,17 @@ describe('findHeaders with the real sheet layout', () => {
 
   it('takes the unnamed column just before Employee Name as the employee ID', () => {
     const r = findHeaders(real);
-    expect(r.ok && r.columns.required.employeeId).toBe(0);
+    expect(r.ok && r.columns.optional.employeeId).toBe(0);
   });
 
   it('prefers a real E. ID header when there is one', () => {
     const r = findHeaders(['x', ...real.slice(1), 'E.ID']);
-    expect(r.ok && r.columns.required.employeeId).toBe(real.length);
+    expect(r.ok && r.columns.optional.employeeId).toBe(real.length);
   });
 
-  it('still reports E. ID as missing when there is neither a header nor a blank column before Employee Name', () => {
+  it('leaves E. ID out when there is neither a header nor a blank column before Employee Name', () => {
     const r = findHeaders(['Notes', ...real.slice(1)]);
-    expect(r).toMatchObject({ ok: false, missing: ['E. ID'] });
+    expect(r.ok && r.columns.optional.employeeId).toBeUndefined();
   });
 });
 

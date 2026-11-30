@@ -21,7 +21,8 @@ const { db, fake, counters } = vi.hoisted(() => {
     (where.month === undefined || s.month.getTime() === where.month.getTime());
   const fake: Row = {
     $transaction: async (fn: (tx: Row) => unknown) => fn(fake),
-    orgUnit: { findMany: async () => db.tree },
+    $executeRaw: async () => 0,
+    orgUnit: { findMany: async () => db.tree, findUnique: async ({ where }: Row) => db.tree.find((n) => n.id === where.id) ?? null },
     sheetSource: {
       findFirst: async ({ where, orderBy }: Row = {}) => {
         const rows = db.sources.filter((s) => matchSource(s, where));
@@ -39,7 +40,26 @@ const { db, fake, counters } = vi.hoisted(() => {
     },
     user: { findMany: async () => db.users },
     teamAlias: { findMany: async () => db.aliases },
-    profile: { findMany: async () => db.profiles },
+    profile: {
+      findMany: async () => db.profiles,
+      findUnique: async () => null,
+      // ADR 0048: an unknown sheet profile becomes an unassigned profile.
+      create: async ({ data }: any) => {
+        const row = { id: `prof-new-${db.profiles.length + 1}`, isActive: true, salesTeamId: null, ...data };
+        db.profiles.push(row);
+        return { id: row.id, name: row.name };
+      },
+    },
+    profileName: {
+      findMany: async () =>
+        db.profiles.map((p: any) => ({
+          key: p.name.trim().replace(/\s+/g, ' ').toLowerCase(),
+          profileId: p.id,
+          profile: { name: p.name, isActive: p.isActive ?? true },
+        })),
+      findUnique: async () => null,
+    },
+    $executeRawUnsafe: async () => 0,
     membership: { findMany: async () => [] },
     projectAssignee: { findMany: async () => [], deleteMany: async () => undefined },
     auditLog: {
@@ -49,10 +69,16 @@ const { db, fake, counters } = vi.hoisted(() => {
       },
     },
     project: {
-      findMany: async ({ where }: Row) => db.projects.filter((p) => where.orderNumber.in.includes(p.orderNumber)),
+      findMany: async ({ where }: Row) =>
+        db.projects.filter((p) => (where.projectKey ? where.projectKey.in.includes(p.projectKey) : where.orderNumber.in.includes(p.orderNumber))),
+      findFirst: async ({ where }: Row) => db.projects.find((p) => p.orderNumber === where.orderNumber) ?? null,
+      // ADR 0043: the new-project notice looks the project up; notices are not under test here.
+      findUnique: async () => null,
       create: async ({ data }: Row) => {
         counters.projectWrites++;
-        db.projects.push({ id: id(), ...data });
+        const row = { id: id(), notInSheetAt: null, ...data };
+        db.projects.push(row);
+        return { id: row.id };
       },
       update: async ({ where, data }: Row) => {
         counters.projectWrites++;
@@ -60,14 +86,16 @@ const { db, fake, counters } = vi.hoisted(() => {
       },
       updateMany: async ({ where, data }: Row) => {
         const hit = db.projects.filter((p) =>
-          where.orderNumber?.in
-            ? where.orderNumber.in.includes(p.orderNumber)
-            : p.sourceId === where.sourceId && p.notInSheetAt === null && !where.orderNumber.notIn.includes(p.orderNumber),
+          where.projectKey?.in
+            ? where.projectKey.in.includes(p.projectKey) && p.notInSheetAt !== null
+            : p.sourceId === where.sourceId && p.notInSheetAt === null && !where.projectKey.notIn.includes(p.projectKey),
         );
         hit.forEach((p) => Object.assign(p, data));
         return { count: hit.length };
       },
     },
+    workEvent: { create: async ({ data }: Row) => data },
+    syncRun: { create: async ({ data }: Row) => data },
     syncIssue: {
       upsert: async ({ where, create, update }: Row) => {
         const k = where.sourceId_sheetRow_reason;
@@ -101,7 +129,8 @@ import { registerOlderSheetSource, syncOlderSheetSource } from '../../src/module
 import type { Actor, OrgTree } from '../../src/authz/types';
 
 const HEADER = ['Order Number', 'E. ID', 'Employee Name', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID', 'Delivered Amount', 'Deli_Last_Time'];
-const row = (order: string, status = 'WIP') => [order, 'E100', 'Sam', 'FSD Team 4 | Rifat', status, '26/10/2026', 'app_oreo', 'client_1', '$120.00', '30/10/2026 18:00'];
+// ADR 0035: each order here is its own client, so each row is its own project key.
+const row = (order: string, status = 'WIP') => [order, 'E100', 'Sam', 'FSD Team 4 | Rifat', status, '26/10/2026', 'app_oreo', `client_${order}`, '$120.00', '30/10/2026 18:00'];
 
 let tabs: Record<string, string[][]> = {};
 const readTab = async (_sheet: string, tab: string) => tabs[tab] ?? [];
@@ -142,7 +171,7 @@ describe('older sheet tabs', () => {
   it('adds the older orders with the same mapping and leaves the current tab alone', async () => {
     await runKamSync(deps);
     const out = await runOlderSync('src-oct', deps);
-    expect(out).toMatchObject({ status: 'done', written: 2 });
+    expect(out).toMatchObject({ status: 'done', created: 2 });
     expect(db.projects.map((p) => p.orderNumber).sort()).toEqual(['NOV-1', 'OCT-1', 'OCT-2']);
     expect(db.projects.find((p) => p.orderNumber === 'OCT-1')).toMatchObject({ sourceId: 'src-oct', teamId: 'team-4', serviceLineId: 'sl-fsd', profileId: 'prof-1', notInSheetAt: null });
     expect(db.sources.filter((s) => s.isCurrent).map((s) => s.id)).toEqual(['src-nov']);
@@ -154,12 +183,12 @@ describe('older sheet tabs', () => {
     await runOlderSync('src-oct', deps);
     counters.projectWrites = 0;
     const again = await runOlderSync('src-oct', deps);
-    expect(again).toMatchObject({ status: 'done', written: 0, unchanged: 2 });
+    expect(again).toMatchObject({ status: 'done', created: 0, filled: 0 });
     expect(counters.projectWrites).toBe(0);
     expect(db.projects).toHaveLength(2);
   });
 
-  it('never marks orders from another tab as missing, and does not take over an order the current tab owns', async () => {
+  it('never marks keys from another tab as missing, and does not take over or re-status a key the current tab owns', async () => {
     await runKamSync(deps);
     // The older tab lists an order that also sits in the current tab, with another status.
     tabs.Oct = [HEADER, row('OCT-1'), row('NOV-1', 'DELIVERED')];

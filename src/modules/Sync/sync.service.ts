@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import AppError from '../../errors/AppError';
-import { canRegisterSheetTab, canSyncNow } from '../../authz/rules';
+import { canRegisterSheetTab, canSyncNow, isSuperAdmin } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import config from '../../config';
 import { enqueueJob } from '../../lib/jobQueue';
@@ -48,4 +48,31 @@ export const syncStatus = async (actor: Actor, tree: OrgTree, now: Date = new Da
   const base = { registered: true, month: source.month, lastSyncAt: source.lastSyncAt, stale };
   if (!canRegisterSheetTab(actor, tree)) return base;
   return { ...base, tabName: source.tabName, lastError: source.lastError };
+};
+
+/** ADR 0035: the sync log, newest first. Super Admin only. */
+export const listRuns = async (actor: Actor, page: number, limit: number) => {
+  if (!isSuperAdmin(actor)) throw new AppError(403, FORBIDDEN);
+  const [rows, total] = await Promise.all([
+    prisma.syncRun.findMany({
+      orderBy: { startedAt: 'desc' },
+      skip: (page - 1) * limit,
+      take: limit,
+      select: {
+        id: true,
+        startedAt: true,
+        finishedAt: true,
+        trigger: true,
+        ok: true,
+        rowsRead: true,
+        created: true,
+        filled: true,
+        errors: true,
+        message: true,
+        user: { select: { id: true, fullName: true } },
+      },
+    }),
+    prisma.syncRun.count(),
+  ]);
+  return { rows, meta: { page, limit, total, totalPage: Math.ceil(total / limit) } };
 };

@@ -1,6 +1,6 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
-import { canAssign, canSeeProject, salesTeamScope } from '../../authz/rules';
+import { canAssign, canSeeNoTeamProjects, canSeeProject, salesTeamScope } from '../../authz/rules';
 import type { Actor, OrgTree, Person, ProjectRef } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -64,7 +64,7 @@ const view = (r: Row, actorId: string) => ({
 });
 
 type RefSource = {
-  teamId: string;
+  teamId: string | null;
   salesPersonId: string | null;
   profile: { salesTeamId: string | null } | null;
   assignees: { userId: string }[];
@@ -75,6 +75,7 @@ export const refOf = (r: RefSource): ProjectRef => ({
   salesTeamId: r.profile?.salesTeamId ?? null,
   salesPersonId: r.salesPersonId,
   assigneeIds: r.assignees.map((a) => a.userId),
+  noSalesTeam: !r.profile?.salesTeamId,
 });
 
 /**
@@ -98,9 +99,21 @@ export const visibleWhere = (actor: Actor, tree: OrgTree): Prisma.ProjectWhereIn
 };
 
 // Current month only (KAM-24). Rows the sheet dropped are hidden unless asked for.
+/**
+ * ADR 0048: the "No team" filter - projects with no profile or whose profile has no sales team - for Super Admin,
+ * the Sales Head and Sales Managers, so they can be fixed. Anyone else gets nothing.
+ */
+const NOTHING: Prisma.ProjectWhereInput = { id: { in: [] } };
+const scopeWhere = (actor: Actor, tree: OrgTree, f: CountProjectsInput): Prisma.ProjectWhereInput =>
+  f.salesTeam === 'none'
+    ? canSeeNoTeamProjects(actor, tree)
+      ? { OR: [{ profileId: null }, { profile: { salesTeamId: null } }] }
+      : NOTHING
+    : visibleWhere(actor, tree);
+
 const listWhere = (actor: Actor, tree: OrgTree, f: CountProjectsInput): Prisma.ProjectWhereInput => ({
   AND: [
-    visibleWhere(actor, tree),
+    scopeWhere(actor, tree, f),
     { source: { isCurrent: true } },
     f.includeGone ? {} : { notInSheetAt: null },
     f.teamId ? { teamId: f.teamId } : {},
@@ -140,7 +153,7 @@ export const countProjects = async (actor: Actor, tree: OrgTree, input: CountPro
     where: listWhere(actor, tree, input),
     _count: { _all: true },
   });
-  const counts = { NRA: 0, WIP: 0, DELIVERED: 0, REVISION: 0, ISSUES: 0, CANCELLED: 0 };
+  const counts = { NRA: 0, WIP: 0, DELIVERED: 0, REVISION: 0, ISSUES: 0, CANCELLED: 0, MAINTENANCE: 0 };
   for (const g of groups) counts[g.status] = g._count._all;
   return counts;
 };
