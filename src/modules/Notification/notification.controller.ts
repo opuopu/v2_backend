@@ -31,6 +31,14 @@ const read = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Notification marked read', data: null });
 });
 
+/** ADR 0051: a live row is marked read by its eventId; only the caller's own row. */
+const readEvent = catchAsync(async (req, res) => {
+  const parsed = projectIdSchema.safeParse(req.params.eventId);
+  if (!parsed.success) throw new AppError(404, 'Notification not found');
+  await Service.markEventRead(me(req), parsed.data);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Notification marked read', data: null });
+});
+
 const readAll = catchAsync(async (req, res) => {
   const count = await Service.markAllRead(me(req));
   sendResponse(res, { statusCode: 200, success: true, message: 'Notifications marked read', data: { count } });
@@ -84,4 +92,4 @@ const setWaiting = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Setting saved', data: { hours: await setWaitingHours(body.hours, actor.id) } });
 });
 
-export const NotificationController = { list, count, system, read, readAll, readItem, seen, mutes, mute: muteWith(true), unmute: muteWith(false), getWaiting, setWaiting };
+export const NotificationController = { list, count, system, read, readEvent, readAll, readItem, seen, mutes, mute: muteWith(true), unmute: muteWith(false), getWaiting, setWaiting };

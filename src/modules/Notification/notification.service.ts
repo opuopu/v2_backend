@@ -1,24 +1,35 @@
+import { randomUUID } from 'crypto';
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import { decodeCursor, encodeCursor } from '../../lib/cursor';
 import { prisma } from '../../lib/prisma';
-import { broadcast } from '../../lib/realtime';
+import type { NoticePush } from '../Push/push.deliver';
+import { queueFanout } from './notification.fanout';
 import { FILTER_TYPES, isSystemType, SYSTEM_TYPES, type ActivityFilter, type NotificationType } from './notification.constant';
 
 type Json = Prisma.InputJsonValue;
 type Created = { id: bigint; recipientId: string; type: string; payload: unknown; createdAt: Date };
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** ADR 0051: a uuid field of the payload, or null when it is missing or not a uuid. */
+const uuidField = (payload: unknown, key: 'projectId' | 'itemId'): string | null => {
+  const v = payload && typeof payload === 'object' ? (payload as Record<string, unknown>)[key] : null;
+  return typeof v === 'string' && UUID.test(v) ? v : null;
+};
+
 /**
  * Saves one row per recipient inside the caller's transaction and returns `publish`. The caller
  * runs `publish()` only after the transaction has committed, so a rolled-back change sends no
- * event. A failed push is logged by the adapter and never fails the request.
+ * event. ADR 0051: publish() only queues one fan-out job (one broadcast with one shared payload,
+ * then the pushes, in the worker); it never waits on Centrifugo or a push endpoint.
  */
 export const notify = async (
   tx: Prisma.TransactionClient,
   recipients: string[],
   type: NotificationType,
   payload: Json,
-  opts: { muted?: Set<string> } = {},
+  opts: { push?: { userIds: string[]; notice: NoticePush } } = {},
 ): Promise<{ publish: () => Promise<void> }> => {
   let ids = [...new Set(recipients)];
   const system = isSystemType(type);
@@ -28,24 +39,43 @@ export const notify = async (
     ids = admins.map((a) => a.id);
   }
   if (ids.length === 0) return { publish: async () => undefined };
+  // ADR 0051: one eventId for every recipient's row; projectId and itemId copied out for indexed look-ups.
+  const eventId = randomUUID();
+  const projectId = uuidField(payload, 'projectId');
+  const itemId = uuidField(payload, 'itemId');
   const rows: Created[] = await tx.notification.createManyAndReturn({
-    data: ids.map((recipientId) => ({ recipientId, type, payload })),
+    data: ids.map((recipientId) => ({ recipientId, type, payload, eventId, projectId, itemId })),
     select: { id: true, recipientId: true, type: true, payload: true, createdAt: true },
   });
   // System notices make no live toast or badge change; they wait on the System log.
   if (system) return { publish: async () => undefined };
+  const saved = new Set(rows.map((r) => r.recipientId));
+  const event = sharedEvent(eventId, type, payload, { projectId, itemId, createdAt: rows[0]?.createdAt ?? new Date() });
+  // Push only to people who got a row (never a Super-Admin-only filter bypass) and whom the caller allowed.
+  const push = opts.push ? { userIds: opts.push.userIds.filter((id) => saved.has(id)), notice: opts.push.notice } : undefined;
+  return { publish: () => queueFanout({ userIds: [...saved], event, ...(push ? { push } : {}) }) };
+};
+
+/**
+ * ADR 0051: one payload for every recipient. Per-person details (row id, muted) are not in it; the client
+ * knows its own mutes and marks a live row read by eventId.
+ */
+export const sharedEvent = (
+  eventId: string,
+  type: NotificationType,
+  payload: Json,
+  cols: { projectId: string | null; itemId: string | null; createdAt: Date },
+): Record<string, unknown> => {
+  const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Record<string, unknown>) : {};
   return {
-    publish: async () => {
-      await Promise.all(
-        rows.map((r) =>
-          broadcast([r.recipientId], {
-            type: 'notification',
-            // ADR 0043: a muted recipient still gets the event (Activity, counts) but no toast, sound or pop-up.
-            notification: { id: r.id.toString(), type: r.type, payload: r.payload, createdAt: r.createdAt, ...(opts.muted?.has(r.recipientId) ? { muted: true } : {}) },
-          }),
-        ),
-      );
-    },
+    ...p,
+    type: 'notification',
+    eventId,
+    notificationType: type,
+    projectId: cols.projectId,
+    itemId: cols.itemId,
+    actorId: typeof p.byId === 'string' ? p.byId : null,
+    createdAt: cols.createdAt,
   };
 };
 
@@ -55,12 +85,10 @@ export const notifyNow = async (recipients: string[], type: NotificationType, pa
   await publish();
 };
 
-const select = { id: true, type: true, payload: true, readAt: true, createdAt: true } as const;
+const select = { id: true, eventId: true, projectId: true, type: true, payload: true, readAt: true, createdAt: true } as const;
 
-const projectIdOf = (payload: unknown): string | null => {
-  const v = payload && typeof payload === 'object' ? (payload as { projectId?: unknown }).projectId : null;
-  return typeof v === 'string' ? v : null;
-};
+/** The project of a row: the column, or the payload for a row the backfill could not fill. */
+const projectIdOf = (row: { projectId?: string | null; payload: unknown }): string | null => row.projectId ?? uuidField(row.payload, 'projectId');
 
 /** ADR 0047: rows after this cursor in (createdAt desc, id desc). A bare number is the older id cursor. */
 const afterCursor = (cursor: string | undefined): Prisma.NotificationWhereInput => {
@@ -91,11 +119,11 @@ export const listMyNotifications = async (userId: string, query: { cursor?: stri
   const page = rows.slice(0, query.limit);
   const last = page[page.length - 1];
   const nextCursor = rows.length > query.limit && last ? encodeCursor({ p: 0, t: last.createdAt.toISOString(), id: last.id.toString() }) : null;
-  const projectIds = [...new Set(page.map((r) => projectIdOf(r.payload)).filter((x): x is string => x !== null))];
+  const projectIds = [...new Set(page.map((r) => projectIdOf(r)).filter((x): x is string => x !== null))];
   const mutes = projectIds.length ? await prisma.projectMute.findMany({ where: { userId, projectId: { in: projectIds } }, select: { projectId: true } }) : [];
   const muted = new Set(mutes.map((m) => m.projectId));
   const data = page.map((r) => {
-    const projectId = projectIdOf(r.payload);
+    const projectId = projectIdOf(r);
     return { ...r, muted: projectId !== null && muted.has(projectId) };
   });
   return { data, nextCursor };
@@ -163,15 +191,19 @@ export const markAllRead = async (userId: string): Promise<number> => {
   return count;
 };
 
-/** ADR 0037: the caller's unread rows about this project, or only this item when one is given. */
+/** ADR 0037, 0051: the caller's unread rows about this project, or only this item when one is given (indexed columns). */
 export const markItemRead = async (userId: string, projectId: string, itemId?: string): Promise<number> => {
   const { count } = await prisma.notification.updateMany({
-    where: {
-      recipientId: userId,
-      readAt: null,
-      AND: [{ payload: { path: ['projectId'], equals: projectId } }, ...(itemId ? [{ payload: { path: ['itemId'], equals: itemId } }] : [])],
-    },
+    where: { recipientId: userId, readAt: null, projectId, ...(itemId ? { itemId } : {}) },
     data: { readAt: new Date() },
   });
   return count;
+};
+
+/** ADR 0051: the caller's own row of one event. Anyone else's event looks like a missing one. */
+export const markEventRead = async (userId: string, eventId: string): Promise<void> => {
+  const { count } = await prisma.notification.updateMany({ where: { recipientId: userId, eventId, readAt: null }, data: { readAt: new Date() } });
+  if (count > 0) return;
+  const exists = await prisma.notification.findFirst({ where: { recipientId: userId, eventId }, select: { id: true } });
+  if (!exists) throw new AppError(404, 'Notification not found');
 };

@@ -5,7 +5,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import config from '../../config';
 import { enqueueJob } from '../../lib/jobQueue';
 import { prisma } from '../../lib/prisma';
-import { createRateLimiter, MemoryRateLimitStore } from '../../lib/rateLimiter';
+import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
 
 const FORBIDDEN = 'You are not allowed to do this';
 export const KAM_SYNC_JOB = 'kamSync';
@@ -13,8 +13,14 @@ export const KAM_SYNC_JOB = 'kamSync';
 export const STALE_AFTER_MS = 10 * 60 * 1000;
 
 export const WEBHOOK_LIMIT = { max: 6, windowMs: 60 * 1000 };
-export const webhookRateLimitStore = new MemoryRateLimitStore();
-const webhookLimiter = createRateLimiter(webhookRateLimitStore, WEBHOOK_LIMIT);
+// ADR 0054: shared by every API process, so the webhook gets 6 a minute in total, not 6 per process.
+export const webhookRateLimitStore = newSharedRateLimitStore();
+const webhookLimiter = createSharedRateLimiter(webhookRateLimitStore, 'sync-webhook', WEBHOOK_LIMIT);
+/** Tests: clears the shared counter as well as the fallback. */
+export const resetWebhookLimit = async (): Promise<void> => {
+  webhookRateLimitStore.clear();
+  await webhookLimiter.reset('sync-webhook');
+};
 
 const hash = (value: string) => crypto.createHash('sha256').update(value).digest();
 

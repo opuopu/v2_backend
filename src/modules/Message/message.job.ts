@@ -80,7 +80,8 @@ if (config.chat_enabled) {
 export const startChatPublishWorker = async (boss: PgBoss): Promise<void> => {
   await boss.createQueue(CHAT_PUBLISH_DEAD_QUEUE);
   await boss.createQueue(CHAT_PUBLISH_QUEUE, { deadLetter: CHAT_PUBLISH_DEAD_QUEUE });
-  await boss.work<ChatPublishJob>(CHAT_PUBLISH_QUEUE, async (jobs) => {
+  // ADR 0051: one job per fetch (a failed broadcast retries only itself), four side by side, polled every 0.5 s.
+  await boss.work<ChatPublishJob>(CHAT_PUBLISH_QUEUE, { batchSize: 1, localConcurrency: 4, pollingIntervalSeconds: 0.5 }, async (jobs) => {
     for (const job of jobs) await broadcastStrict(job.data.userIds, job.data.event);
   });
 };

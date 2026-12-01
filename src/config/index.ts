@@ -1,6 +1,7 @@
 import dotenv from 'dotenv';
 import path from 'path';
 import { z } from 'zod';
+import { allowedOriginsProblem } from './origins';
 
 const envSchema = z.object({
   NODE_ENV: z.string().default('development'),
@@ -41,6 +42,10 @@ const envSchema = z.object({
   ALLOW_TEST_ACCOUNTS: z.string().optional(),
   // ADR 0052: chat is hidden unless this is "true". GET /chat/token works either way (live updates need it).
   CHAT_ENABLED: z.string().optional(),
+  // ADR 0051 (T-236): connections each pg-boss instance (the API's sender, the worker) keeps open.
+  PGBOSS_POOL_MAX: z.coerce.number().int().min(1).max(50).default(5),
+  // ADR 0053 (T-241): the origins Centrifugo accepts; required (real https origins) in production.
+  CENTRIFUGO_ALLOWED_ORIGINS: z.string().optional(),
 });
 
 export const loadConfig = (env: NodeJS.ProcessEnv) => {
@@ -68,6 +73,9 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
   if (e.NODE_ENV === 'production' && (!resendApiKey || !mailFrom)) {
     throw new Error('Invalid environment configuration: RESEND_API_KEY and MAIL_FROM are required in production');
   }
+  // ADR 0053 (T-241): an empty, placeholder or http origin list would refuse (or wrongly allow) live connections.
+  const originsProblem = e.NODE_ENV === 'production' ? allowedOriginsProblem(e.CENTRIFUGO_ALLOWED_ORIGINS) : null;
+  if (originsProblem) throw new Error(`Invalid environment configuration: ${originsProblem}`);
   return {
     app_url: e.APP_URL.replace(/\/+$/, ''),
     resend_api_key: resendApiKey,
@@ -96,6 +104,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     sync_webhook_secret: e.SYNC_WEBHOOK_SECRET?.trim() || null,
     allow_test_accounts: e.ALLOW_TEST_ACCOUNTS?.trim() === 'true',
     chat_enabled: e.CHAT_ENABLED?.trim() === 'true',
+    pgboss_pool_max: e.PGBOSS_POOL_MAX,
     vapid: vapidPublic && vapidPrivate && vapidSubject ? { publicKey: vapidPublic, privateKey: vapidPrivate, subject: vapidSubject } : null,
   };
 };

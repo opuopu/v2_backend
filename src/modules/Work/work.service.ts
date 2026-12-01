@@ -336,20 +336,19 @@ const listWhere = async (scope: WorkScope, q: TabCountQuery, tab: Tab, unread: P
 });
 
 /**
- * ADR 0041: full totals per tab with the same filters as the lists. `open` = waiting items + open projects with
- * nothing waiting (the rows of the Open tab).
+ * ADR 0041: full totals per tab with the same filters as the lists. ADR 0056: `open` = the open (not Closed)
+ * projects in scope, the same set for both sides; nothing about which side an item waits on.
  */
 export const tabCounts = async (actor: Actor, tree: OrgTree, q: TabCountQuery) => {
   const scope = workScope(actor, tree);
   const unread = await unreadWhere(actor, q);
   const narrow = await workFilterWhere(prisma, scope, q);
   const openWhere: Prisma.ProjectWhereInput = { AND: [{ workOpen: true }, projectWhere(scope), narrow, searchWhere(q.q), unread] };
-  const [waiting, openProjects, wip, maintenance, delivered] = await Promise.all([
-    prisma.project.count({ where: { AND: [openWhere, { workItems: { some: waitingOnMeWhere(scope) } }] } }),
-    prisma.project.count({ where: { AND: [openWhere, { NOT: { workItems: { some: waitingOnMeWhere(scope) } } }] } }),
+  const [open, wip, maintenance, delivered] = await Promise.all([
+    prisma.project.count({ where: openWhere }),
     ...(['WIP', 'MAINTENANCE', 'DELIVERED'] as const).map(async (tab) => prisma.project.count({ where: await listWhere(scope, q, tab, unread) })),
   ]);
-  return { open: waiting + openProjects, waiting, wip, maintenance, delivered };
+  return { open, wip, maintenance, delivered };
 };
 
 const listRows = async (actor: Actor, scope: WorkScope, projects: ProjectRow[]) => {
@@ -508,8 +507,13 @@ const sideFromMeta = (meta: Prisma.JsonValue): Side | null => {
 
 // ───────────────────────── Counts and phrases ─────────────────────────
 
+/** ADR 0056: projects of the person's own teams (Super Admin's "sees everything" does not count). */
+const teamProjectsWhere = (scope: WorkScope): Prisma.ProjectWhereInput => ({
+  OR: [{ teamId: { in: [...scope.opsTeams] } }, { profile: { salesTeamId: { in: [...scope.salesTeams] } } }],
+});
+
 /**
- * Main menu counts: New items waiting on my team, and (ADR 0043) upcoming meetings and issues changed by someone else
+ * Main menu counts: (ADR 0056) open projects of my team(s), the same number for both sides, and (ADR 0043) upcoming meetings and issues changed by someone else
  * since the person last opened Meetings / Issues. Before the first visit they are the old totals.
  */
 export const counts = async (actor: Actor, tree: OrgTree) => {
@@ -520,7 +524,7 @@ export const counts = async (actor: Actor, tree: OrgTree) => {
   const is = seen?.issuesSeenAt ?? null;
   const [myWork, meetings, issues] = await Promise.all([
     scope.opsTeams.size || scope.salesTeams.size
-      ? prisma.workItem.count({ where: { AND: [waitingOnMeWhere(scope), { status: 'NEW' }, { project: { workOpen: true } }] } })
+      ? prisma.project.count({ where: { AND: [{ workOpen: true }, teamProjectsWhere(scope)] } })
       : Promise.resolve(0),
     prisma.updateMeeting.count({
       where: { cancelledAt: null, scheduledAt: { gte: new Date() }, project: visible, ...(ms ? { updatedAt: { gt: ms }, createdById: { not: actor.id } } : {}) },
@@ -554,8 +558,6 @@ export const me = async (actor: Actor, tree: OrgTree) => {
   const manager = isManager(actor, tree);
   const teamIds = scope.all ? null : manager ? managedTeamIds(actor, tree) : [];
 
-  // ADR 0038: filter badges count only open projects, like the menu badge.
-  const waitingBase = { status: { in: ['NEW', 'ACKNOWLEDGED'] as ('NEW' | 'ACKNOWLEDGED')[] }, cancelledAt: null, project: { workOpen: true } };
   const [teamRows, profileRows] = await Promise.all([
     teamIds === null || teamIds.length
       ? prisma.orgUnit.findMany({
@@ -573,22 +575,16 @@ export const me = async (actor: Actor, tree: OrgTree) => {
       : [],
   ]);
 
-  // Waiting counts by group, not one query per team or profile.
-  const [toOps, toSales, toProfiles] = await Promise.all([
-    teamRows.length
-      ? prisma.workItem.findMany({ where: { ...waitingBase, fromSide: 'SALES', project: { teamId: { in: teamRows.map((t) => t.id) } } }, select: { project: { select: { teamId: true } } } })
-      : [],
-    teamRows.length
-      ? prisma.workItem.findMany({
-          where: { ...waitingBase, fromSide: 'OPERATION', project: { profile: { salesTeamId: { in: teamRows.map((t) => t.id) } } } },
-          select: { project: { select: { profile: { select: { salesTeamId: true } } } } },
-        })
+  // ADR 0056 (ADR 0055 point 5): open projects per team and per profile, by group, not one query per team. The
+  // field keeps its old name `waiting` so clients need no change.
+  const teamIdList = teamRows.map((t) => t.id);
+  const [byOps, bySales, byProfile] = await Promise.all([
+    teamIdList.length ? prisma.project.groupBy({ by: ['teamId'], where: { workOpen: true, teamId: { in: teamIdList } }, _count: { _all: true } }) : [],
+    teamIdList.length
+      ? prisma.project.findMany({ where: { workOpen: true, profile: { salesTeamId: { in: teamIdList } } }, select: { profile: { select: { salesTeamId: true } } } })
       : [],
     profileRows.length
-      ? prisma.workItem.findMany({
-          where: { ...waitingBase, fromSide: 'OPERATION', project: { profileId: { in: profileRows.map((p) => p.id) } } },
-          select: { project: { select: { profileId: true } } },
-        })
+      ? prisma.project.groupBy({ by: ['profileId'], where: { workOpen: true, profileId: { in: profileRows.map((p) => p.id) } }, _count: { _all: true } })
       : [],
   ]);
   const tally = (keys: (string | null | undefined)[]) => {
@@ -596,10 +592,9 @@ export const me = async (actor: Actor, tree: OrgTree) => {
     for (const k of keys) if (k) m.set(k, (m.get(k) ?? 0) + 1);
     return m;
   };
-  const opsWaiting = tally(toOps.map((i) => i.project.teamId));
-  const salesWaiting = tally(toSales.map((i) => i.project.profile?.salesTeamId));
-
-  const profileWaiting = tally(toProfiles.map((i) => i.project.profileId));
+  const opsWaiting = new Map(byOps.flatMap((g) => (g.teamId ? [[g.teamId, g._count._all] as const] : [])));
+  const salesWaiting = tally(bySales.map((p) => p.profile?.salesTeamId));
+  const profileWaiting = new Map(byProfile.flatMap((g) => (g.profileId ? [[g.profileId, g._count._all] as const] : [])));
 
   // A team's side comes from its department.
   const salesIds = new Set<string>();

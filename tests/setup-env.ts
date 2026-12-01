@@ -15,3 +15,8 @@ process.env.S3_SECRET_ACCESS_KEY = 'test_secret_key';
 process.env.SYNC_WEBHOOK_SECRET = 'test_sync_secret';
 // ADR 0052: chat tests run with chat on; tests/chat/chat-off.test.ts covers it off.
 process.env.CHAT_ENABLED = 'true';
+// Push stays off unless a test turns it on itself. dotenv never overrides a set variable, so a developer's
+// backend/.env with real VAPID keys (the load-test setup writes them) cannot switch push on for the suite.
+process.env.VAPID_PUBLIC_KEY = '';
+process.env.VAPID_PRIVATE_KEY = '';
+process.env.VAPID_SUBJECT = '';

@@ -25,7 +25,7 @@ const { db, fake, notifyNow, notify, broadcast, counters, linkIssues, groupSync,
   const linkIssues = vi.fn(async () => 0);
   const groupSync = vi.fn(async (_id: string) => undefined);
   const pushNotice = vi.fn(async (_ids: string[], _n: Record<string, unknown>) => undefined);
-  const notify = vi.fn(async (_tx: unknown, _to: string[], _type: string, _payload: unknown) => ({
+  const notify = vi.fn(async (_tx: unknown, _to: string[], _type: string, _payload: unknown, _opts?: unknown) => ({
     publish: async () => undefined,
   }));
   const memberMatch = (m: Row, w: Row) =>
@@ -532,8 +532,10 @@ describe('kam sync', () => {
       const [, to, , payload] = summaries()[0];
       expect([...to].sort()).toEqual(['u-lead', 'u-mgr']);
       expect(payload).toMatchObject({ projectId: null, teamId: 'team-4', count: 6, popup: true, text: '6 new projects assigned · Team Four' });
-      expect(pushNotice).toHaveBeenCalledTimes(1);
-      expect(pushNotice.mock.calls[0][1]).toMatchObject({ title: '6 new projects assigned · Team Four', url: '/my-work', type: 'PROJECT_BULK_ASSIGNED' });
+      // ADR 0051: the push travels with the notice into the fan-out job.
+      const opts = (summaries()[0] as unknown[])[4] as { push: { userIds: string[]; notice: Record<string, unknown> } };
+      expect([...opts.push.userIds].sort()).toEqual(['u-lead', 'u-mgr']);
+      expect(opts.push.notice).toMatchObject({ title: '6 new projects assigned · Team Four', url: '/my-work', type: 'PROJECT_BULK_ASSIGNED' });
     });
 
     it('3 new projects give three notices and no summary', async () => {

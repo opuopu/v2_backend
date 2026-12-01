@@ -241,8 +241,9 @@ describe('cursor pages', () => {
   it('tab counts are full totals and follow the filters', async () => {
     const res = await get(rakib, '/tab-counts');
     // 2 of the no-activity projects got activity in the test above; counts do not depend on that.
-    expect(res.body.data).toEqual({ open: 3 + 50, waiting: 3, wip: 78, maintenance: 0, delivered: 0 });
+    // ADR 0056: open = every open project, no waiting split.
+    expect(res.body.data).toEqual({ open: 3 + 50, wip: 78, maintenance: 0, delivered: 0 });
     const narrowed = await get(nadia, `/tab-counts?profileIds=${profileB}`);
-    expect(narrowed.body.data).toMatchObject({ wip: 10, waiting: 0, open: 10 });
+    expect(narrowed.body.data).toMatchObject({ wip: 10, open: 10 });
   });
 });

@@ -152,11 +152,11 @@ describe('queue by project', () => {
     expect(seen).toEqual(full);
   });
 
-  it('tab counts count projects', async () => {
+  it('tab counts count projects (ADR 0056: open projects, no waiting split)', async () => {
     const rows = (await get(rakib, '/queue')).body.data as Row[];
-    const counts = (await get(rakib, '/tab-counts')).body.data as { open: number; waiting: number };
-    expect(counts.waiting).toBe(rows.length);
-    expect(counts.open).toBeGreaterThanOrEqual(counts.waiting);
+    const counts = (await get(rakib, '/tab-counts')).body.data as { open: number; waiting?: number };
+    expect(counts.waiting).toBeUndefined();
+    expect(counts.open).toBeGreaterThanOrEqual(rows.length);
   });
 
   it('since returns the project row once, even if several of its items changed, with its id in changedIds', async () => {

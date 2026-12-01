@@ -6,7 +6,8 @@ import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { getMailer } from '../../lib/mailer';
 import { prisma } from '../../lib/prisma';
-import { createRateLimiter, MemoryRateLimitStore } from '../../lib/rateLimiter';
+import { PgRateLimitStore } from '../../lib/pgRateLimitStore';
+import { createRateLimiter, FallbackRateLimitStore, MemoryRateLimitStore } from '../../lib/rateLimiter';
 import { safeUserSelect, SafeUser, toSafeUser } from '../../lib/safeUser';
 import type { AcceptInviteInput, CreateInviteInput } from './invite.validation';
 import { generateToken, hashToken, INVITE_TTL_MS, inviteEmail } from './invite.utils';
@@ -17,7 +18,8 @@ export const INVALID_INVITE = 'This invite link is invalid or has expired';
 
 export const INVITE_LIMIT = { max: 20, windowMs: 60 * 60 * 1000 };
 export const ACCEPT_LIMIT = { max: 10, windowMs: 15 * 60 * 1000 };
-export const inviteRateLimitStore = new MemoryRateLimitStore();
+// ADR 0054: shared between API processes (Postgres, with in-process counters if the database fails).
+export const inviteRateLimitStore = new FallbackRateLimitStore(new PgRateLimitStore(prisma), new MemoryRateLimitStore());
 const inviteLimiter = createRateLimiter(inviteRateLimitStore, INVITE_LIMIT);
 const acceptLimiter = createRateLimiter(inviteRateLimitStore, ACCEPT_LIMIT);
 

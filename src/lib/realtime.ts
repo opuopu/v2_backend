@@ -43,14 +43,36 @@ export const disconnect = async (userId: string): Promise<void> => {
   }
 };
 
-/** Which of these users have at least one open connection. A failed lookup reports nobody online. */
+/** Commands per /api/batch call; a 40-person event is one call. */
+export const PRESENCE_BATCH = 500;
+
+type BatchReply = { presence_stats?: { num_clients?: number }; error?: { message?: string } };
+
+/**
+ * ADR 0051: which of these users have at least one open connection, in one Centrifugo `/api/batch` call
+ * (`presence_stats` per personal channel, run in parallel by Centrifugo) instead of one call per user.
+ * A failed lookup, or a failed command, reports that person as not online (so they still get a push).
+ */
 export const onlineUsers = async (userIds: string[]): Promise<string[]> => {
   const unique = [...new Set(userIds)];
+  const online: string[] = [];
   try {
-    const stats = await Promise.all(unique.map((id) => post('/api/presence_stats', { channel: personalChannel(id) })));
-    return unique.filter((_, i) => Number(stats[i].num_clients ?? 0) > 0);
+    for (let i = 0; i < unique.length; i += PRESENCE_BATCH) {
+      const chunk = unique.slice(i, i + PRESENCE_BATCH);
+      const res = await fetch(`${config.centrifugo_api_url}/api/batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': config.centrifugo_api_key },
+        body: JSON.stringify({ commands: chunk.map((id) => ({ presence_stats: { channel: personalChannel(id) } })), parallel: true }),
+      });
+      if (!res.ok) throw new Error(`Centrifugo /api/batch answered ${res.status}`);
+      const replies = (((await res.json().catch(() => ({}))) as { replies?: BatchReply[] }).replies ?? []);
+      chunk.forEach((id, k) => {
+        if (Number(replies[k]?.presence_stats?.num_clients ?? 0) > 0) online.push(id);
+      });
+    }
+    return online;
   } catch (err) {
     console.warn('Realtime presence failed', (err as Error).message);
-    return [];
+    return online;
   }
 };

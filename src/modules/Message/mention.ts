@@ -7,7 +7,8 @@ import { activeMemberIds } from '../Conversation/conversation.access';
 import { chatRoleOf } from '../../authz/rules';
 import type { Actor } from '../../authz/types';
 import type { ConversationRef } from '../../authz/types';
-import { createRateLimiter, MemoryRateLimitStore } from '../../lib/rateLimiter';
+import { createSharedRateLimiter } from '../../lib/sharedRateLimit';
+import { chatRateLimitStore } from './rateLimits';
 
 /** Mentions must name other active members of the same conversation. */
 export const resolveMentions = async (conversationId: string, senderId: string, ids: string[]): Promise<string[]> => {
@@ -21,7 +22,7 @@ export const resolveMentions = async (conversationId: string, senderId: string, 
 /** In a large ordinary group only an Owner or Admin may notify everyone. */
 export const LARGE_GROUP = 5;
 const MENTION_ALL_PER_DAY = 5;
-const mentionAllLimiter = createRateLimiter(new MemoryRateLimitStore(), { max: MENTION_ALL_PER_DAY, windowMs: 24 * 60 * 60 * 1000 });
+const mentionAllLimiter = createSharedRateLimiter(chatRateLimitStore, 'chat-mention-all', { max: MENTION_ALL_PER_DAY, windowMs: 24 * 60 * 60 * 1000 });
 
 /** Checks the rules for "@all" and returns everyone else in the chat. Call it once the message is known to be new. */
 export const resolveMentionAll = async (

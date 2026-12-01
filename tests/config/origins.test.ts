@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest';
+
+// ADR 0053 (T-241): Centrifugo's allowed origins must be real https origins in production.
+
+import { loadConfig } from '../../src/config';
+import { allowedOriginsProblem, parseOrigins } from '../../src/config/origins';
+
+// The test env (tests/setup-env.ts) plus what production needs; the origin list is set per case.
+const base: NodeJS.ProcessEnv = {
+  ...process.env,
+  NODE_ENV: 'production',
+  RESEND_API_KEY: 'r',
+  MAIL_FROM: 'Portal <no-reply@realcompany.io>',
+  CENTRIFUGO_ALLOWED_ORIGINS: undefined,
+};
+
+describe('allowedOriginsProblem', () => {
+  it('rejects an empty list, the placeholder and http origins', () => {
+    expect(allowedOriginsProblem('')).toMatch(/empty/);
+    expect(allowedOriginsProblem(undefined)).toMatch(/empty/);
+    expect(allowedOriginsProblem('https://portal.example.com')).toMatch(/placeholder/);
+    expect(allowedOriginsProblem('https://portal.realcompany.io http://staging.realcompany.io')).toMatch(/https/);
+    expect(allowedOriginsProblem('https://portal.realcompany.io/app')).toMatch(/no path/);
+    expect(allowedOriginsProblem('not a url')).toMatch(/invalid/);
+  });
+
+  it('accepts real https origins, space- or comma-separated', () => {
+    expect(allowedOriginsProblem('https://portal.realcompany.io')).toBeNull();
+    expect(allowedOriginsProblem('https://portal.realcompany.io, https://staging.realcompany.io')).toBeNull();
+    expect(parseOrigins('https://a.io  https://b.io,https://c.io')).toEqual(['https://a.io', 'https://b.io', 'https://c.io']);
+  });
+});
+
+describe('API startup', () => {
+  it('fails loudly in production on a bad list and starts with a real one', () => {
+    expect(() => loadConfig({ ...base })).toThrow(/CENTRIFUGO_ALLOWED_ORIGINS is empty/);
+    expect(() => loadConfig({ ...base, CENTRIFUGO_ALLOWED_ORIGINS: 'https://portal.example.com' })).toThrow(/placeholder/);
+    expect(() => loadConfig({ ...base, CENTRIFUGO_ALLOWED_ORIGINS: 'http://portal.realcompany.io' })).toThrow(/https/);
+    expect(() => loadConfig({ ...base, CENTRIFUGO_ALLOWED_ORIGINS: 'https://portal.realcompany.io' })).not.toThrow();
+  });
+
+  it('does not check outside production', () => {
+    expect(() => loadConfig({ ...base, NODE_ENV: 'development' })).not.toThrow();
+  });
+});

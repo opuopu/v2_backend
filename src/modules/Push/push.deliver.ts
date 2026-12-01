@@ -1,7 +1,7 @@
 import { enqueueWithData } from '../../lib/jobQueue';
 import { prisma } from '../../lib/prisma';
 import { onlineUsers } from '../../lib/realtime';
-import { pushEnabled, sendPush } from '../../lib/webPush';
+import { pushEnabled, sendPush, type PushResult } from '../../lib/webPush';
 
 // Who gets a push for a new chat message, and what it says (ADR 0029, ADR 0030: groups only).
 // Runs in the worker; the request that sent the message only queues a job.
@@ -79,6 +79,79 @@ export const planChatPush = async (messageId: bigint, now: Date = new Date()): P
     });
 };
 
+// ADR 0051: one push sender for notices and chat.
+export const PUSH_CONCURRENCY = 10;
+export const PUSH_TRIES = 3;
+/** Cut-off per try; the library is given the same timeout in lib/webPush. */
+export const PUSH_TIMEOUT_MS = 5_000;
+/** Wait before the 2nd and 3rd try. */
+export const PUSH_BACKOFF_MS = [500, 1500];
+
+type Sub = { id: string; endpoint: string; p256dh: string; auth: string };
+export type PushDelivery = { sub: Sub; payload: object; urgency: 'normal' | 'high' };
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** One try, cut off after PUSH_TIMEOUT_MS even if the library's own timeout does not fire. */
+const tryOnce = async (d: PushDelivery): Promise<PushResult> => {
+  let timer: NodeJS.Timeout | undefined;
+  const cut = new Promise<PushResult>((r) => {
+    timer = setTimeout(() => r('failed'), PUSH_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([sendPush(d.sub, d.payload, { urgency: d.urgency }), cut]);
+  } catch {
+    return 'failed';
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
+ * Sends the pushes 10 at a time. A 5xx or 429 answer is tried again (3 tries in total, with back-off); a 404
+ * or 410 deletes that subscription. One push failing never stops the others. lastUsedAt and the deletes are
+ * one statement each for the whole batch. Never throws.
+ */
+export const deliverPushes = async (
+  items: PushDelivery[],
+  now: Date = new Date(),
+  opts: { backoffMs?: number[] } = {},
+): Promise<{ sent: number; removed: number; failed: number }> => {
+  const backoff = opts.backoffMs ?? PUSH_BACKOFF_MS;
+  const sent: string[] = [];
+  const gone: string[] = [];
+  let failed = 0;
+  let next = 0;
+  const lane = async () => {
+    while (next < items.length) {
+      const d = items[next++];
+      let result: PushResult = 'failed';
+      for (let attempt = 1; attempt <= PUSH_TRIES; attempt++) {
+        result = await tryOnce(d);
+        if (result !== 'retry' || attempt === PUSH_TRIES) break;
+        await sleep(backoff[attempt - 1] ?? backoff[backoff.length - 1] ?? 0);
+      }
+      if (result === 'sent') sent.push(d.sub.id);
+      else if (result === 'gone') gone.push(d.sub.id);
+      else failed += 1;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PUSH_CONCURRENCY, items.length) }, lane));
+  try {
+    if (sent.length) await prisma.pushSubscription.updateMany({ where: { id: { in: sent } }, data: { lastUsedAt: now } });
+  } catch (err) {
+    console.warn('Push lastUsedAt update failed', (err as Error).message);
+  }
+  let removed = 0;
+  try {
+    if (gone.length) removed = (await prisma.pushSubscription.deleteMany({ where: { id: { in: gone } } })).count;
+  } catch (err) {
+    console.warn('Push subscription cleanup failed', (err as Error).message);
+  }
+  if (failed) console.warn(`Push: ${failed} of ${items.length} not delivered`);
+  return { sent: sent.length, removed, failed };
+};
+
 /** Sends the pushes for one message. 404/410 removes that browser; other failures are logged and skipped. */
 export const deliverChatPush = async (messageId: bigint, now: Date = new Date()): Promise<{ sent: number; removed: number }> => {
   const plan = await planChatPush(messageId, now);
@@ -87,19 +160,10 @@ export const deliverChatPush = async (messageId: bigint, now: Date = new Date())
     where: { userId: { in: plan.map((p) => p.userId) } },
     select: { id: true, userId: true, endpoint: true, p256dh: true, auth: true },
   });
-  let sent = 0;
-  let removed = 0;
-  for (const p of plan) {
-    for (const s of subs.filter((x) => x.userId === p.userId)) {
-      const result = await sendPush(s, p.payload, { urgency: p.mention ? 'high' : 'normal' });
-      if (result === 'sent') {
-        sent += 1;
-        await prisma.pushSubscription.updateMany({ where: { id: s.id }, data: { lastUsedAt: now } });
-      } else if (result === 'gone') {
-        removed += (await prisma.pushSubscription.deleteMany({ where: { id: s.id } })).count;
-      }
-    }
-  }
+  const items: PushDelivery[] = plan.flatMap((p) =>
+    subs.filter((x) => x.userId === p.userId).map((s) => ({ sub: s, payload: p.payload, urgency: p.mention ? ('high' as const) : ('normal' as const) })),
+  );
+  const { sent, removed } = await deliverPushes(items, now);
   return { sent, removed };
 };
 
@@ -107,9 +171,11 @@ export const deliverChatPush = async (messageId: bigint, now: Date = new Date())
  * ADR 0031: a push for a non-chat notice (a client meeting). Only people with a saved browser and no open
  * portal tab; with "Show message preview" off the push holds no client details. Never throws.
  */
+export type NoticePush = { title: string; body: string; tag: string; url: string; projectName?: string; type?: string };
+
 export const pushNotice = async (
   userIds: string[],
-  notice: { title: string; body: string; tag: string; url: string; projectName?: string; type?: string },
+  notice: NoticePush,
   now: Date = new Date(),
 ): Promise<void> => {
   if (!pushEnabled() || userIds.length === 0) return;
@@ -120,15 +186,15 @@ export const pushNotice = async (
       select: { id: true, pushShowPreview: true, pushSubscriptions: { select: { id: true, endpoint: true, p256dh: true, auth: true } } },
     });
     if (people.length === 0) return;
+    // ADR 0051: one batched presence call for everyone.
     const online = new Set(await onlineUsers(people.map((p) => p.id)));
-    for (const p of people.filter((x) => !online.has(x.id))) {
-      const payload = p.pushShowPreview ? notice : { ...notice, body: '' };
-      for (const s of p.pushSubscriptions) {
-        const result = await sendPush(s, payload, { urgency: 'high' });
-        if (result === 'sent') await prisma.pushSubscription.updateMany({ where: { id: s.id }, data: { lastUsedAt: now } });
-        else if (result === 'gone') await prisma.pushSubscription.deleteMany({ where: { id: s.id } });
-      }
-    }
+    const items: PushDelivery[] = people
+      .filter((x) => !online.has(x.id))
+      .flatMap((p) => {
+        const payload = p.pushShowPreview ? notice : { ...notice, body: '' };
+        return p.pushSubscriptions.map((s) => ({ sub: s, payload, urgency: 'high' as const }));
+      });
+    await deliverPushes(items, now);
   } catch (err) {
     console.warn('Notice push failed', (err as Error).message);
   }

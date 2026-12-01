@@ -2,7 +2,6 @@ import { Prisma } from '../../../generated/prisma/client';
 import { canSendMessage } from '../../authz/rules';
 import type { Actor } from '../../authz/types';
 import AppError from '../../errors/AppError';
-import { createRateLimiter, MemoryRateLimitStore } from '../../lib/rateLimiter';
 import { broadcast, onlineUsers } from '../../lib/realtime';
 import { prisma } from '../../lib/prisma';
 import { activeMemberIds, OPEN_CHAT, requireMember } from '../Conversation/conversation.access';
@@ -12,14 +11,15 @@ import { publishChat } from './chatPublish';
 import { AROUND_SIDE, CHANGES_LIMIT, MESSAGES_PER_MINUTE } from './message.constant';
 import type { ListMessagesQuery, SendMessageInput } from './message.validation';
 import { checkAttachments } from './attachment';
-import { limitActions, limitPresence } from './rateLimits';
+import { createSharedRateLimiter } from '../../lib/sharedRateLimit';
+import { chatRateLimitStore, limitActions, limitPresence } from './rateLimits';
 import { checkReplyTarget, notifyMentions, resolveMentionAll, resolveMentions } from './mention';
 import { messageSelect, toMessageView } from './message.view';
 
 const FORBIDDEN = 'You are not allowed to do this';
 
-const typingLimiter = createRateLimiter(new MemoryRateLimitStore(), { max: 5, windowMs: 10_000 });
-const sendLimiter = createRateLimiter(new MemoryRateLimitStore(), { max: MESSAGES_PER_MINUTE, windowMs: 60_000 });
+const typingLimiter = createSharedRateLimiter(chatRateLimitStore, 'chat-typing', { max: 5, windowMs: 10_000 });
+const sendLimiter = createSharedRateLimiter(chatRateLimitStore, 'chat-send', { max: MESSAGES_PER_MINUTE, windowMs: 60_000 });
 
 const existingFor = (senderId: string, clientId: string) =>
   prisma.message.findUnique({

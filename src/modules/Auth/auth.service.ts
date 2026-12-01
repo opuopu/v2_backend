@@ -182,7 +182,8 @@ const TOO_MANY_TRIES = 'Too many attempts. Try again later.';
 export const RESET_LIMIT = { max: 5, windowMs: 15 * 60 * 1000 };
 export const TOKEN_USE_LIMIT = { max: 10, windowMs: 15 * 60 * 1000 };
 export const PASSWORD_CHECK_LIMIT = { max: 5, windowMs: 15 * 60 * 1000 };
-export const accountRateLimitStore = new MemoryRateLimitStore();
+// ADR 0054: shared between API processes like the login counters, or each process would allow its own five.
+export const accountRateLimitStore = new FallbackRateLimitStore(new PgRateLimitStore(prisma), new MemoryRateLimitStore());
 const resetLimiter = createRateLimiter(accountRateLimitStore, RESET_LIMIT);
 const tokenUseLimiter = createRateLimiter(accountRateLimitStore, TOKEN_USE_LIMIT);
 const passwordCheckLimiter = createRateLimiter(accountRateLimitStore, PASSWORD_CHECK_LIMIT);

@@ -15,7 +15,8 @@ registerJob({
 /** Sends chat pushes (ADR 0029). A failed push is logged inside; a job error is logged and not retried. */
 export const startChatPushWorker = async (boss: PgBoss): Promise<void> => {
   await boss.createQueue(CHAT_PUSH_QUEUE);
-  await boss.work<ChatPushJob>(CHAT_PUSH_QUEUE, async (jobs) => {
+  // ADR 0051: each job catches its own errors, so a batch is safe; polled every 0.5 s.
+  await boss.work<ChatPushJob>(CHAT_PUSH_QUEUE, { batchSize: 5, localConcurrency: 2, pollingIntervalSeconds: 0.5 }, async (jobs) => {
     for (const job of jobs) {
       try {
         await deliverChatPush(BigInt(job.data.messageId));

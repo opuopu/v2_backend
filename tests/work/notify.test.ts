@@ -15,7 +15,7 @@ vi.mock('../../src/lib/realtime', () => {
   const push = async () => undefined;
   return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
 });
-vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async (n: string, d: unknown) => (await import('../helpers/fanoutInline')).enqueueInline(n, d) }));
 vi.mock('../../src/modules/Conversation/projectGroup', () => ({ syncProjectGroupSafely: async () => undefined }));
 vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
   ...(await orig<typeof import('../../src/modules/Push/push.deliver')>()),
@@ -25,10 +25,11 @@ vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
 }));
 
 import app from '../../src/app';
-import { invalidateOrgTree } from '../../src/authz/orgTree';
+import { getOrgTree, invalidateOrgTree } from '../../src/authz/orgTree';
 import { getWaitingHours, WAITING_HOURS_KEY } from '../../src/lib/appSettings';
 import { prisma } from '../../src/lib/prisma';
 import { sendWaitingAlerts } from '../../src/modules/Work/work.waiting';
+import { noticeProjectSelect, noticeRecipients } from '../../src/modules/Work/work.notify';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -46,6 +47,8 @@ let rakib: U, sumaiya: U, imran: U, mona: U, nadia: U, tanvir: U, lina: U, outsi
 const made: { units: string[]; sources: string[] } = { units: [], sources: [] };
 let harbor = '';
 let crafters = '';
+let opsLineId = '';
+let salesLineId = '';
 let otherOps = '';
 
 const dept = async (kind: 'SALES' | 'OPERATION') => {
@@ -76,6 +79,8 @@ beforeAll(async () => {
   otherOps = await unit('Other ops', 'TEAM', opsLine);
   const salesLine = await unit('Sales line', 'SERVICE_LINE', await dept('SALES'));
   const teamA = await unit('Sales Team A', 'TEAM', salesLine);
+  opsLineId = opsLine;
+  salesLineId = salesLine;
   await prisma.membership.createMany({
     data: [
       { userId: rakib.id, unitId: crafters },
@@ -357,5 +362,122 @@ describe('ADR 0043 recipients (T-206)', () => {
     } finally {
       expect((await request(app).patch(`/api/v1/work/projects/${harbor}/team`).set(auth(mona.id)).send({ teamId: crafters })).status).toBe(200);
     }
+  });
+});
+
+describe('ADR 0056 (replaces T-234): a leader above both sides hears neither side', () => {
+  // Mona already leads the Ops line; here she also leads the Sales line, so she sits above both teams.
+  beforeAll(async () => {
+    await prisma.membership.create({ data: { userId: mona.id, unitId: salesLineId, position: 'HEAD' } });
+    invalidateOrgTree();
+  });
+  afterAll(async () => {
+    await prisma.membership.deleteMany({ where: { userId: mona.id, unitId: salesLineId } });
+    invalidateOrgTree();
+  });
+
+  it('gets no notice when a Sales member posts (she is on the acting side too)', async () => {
+    const res = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'The leader stays quiet' });
+    expect(res.status).toBe(200);
+    const to = (await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId);
+    expect(to).not.toContain(mona.id);
+    expect(to).not.toContain(tanvir.id);
+    expect(to).not.toContain(nadia.id);
+    expect(to.sort()).toEqual([rakib.id, sumaiya.id, imran.id].sort());
+  });
+
+  it('gets no notice from either side on the recipient rule; both-sides events still skip only the actor', async () => {
+    const p = await prisma.project.findUniqueOrThrow({ where: { id: harbor }, select: noticeProjectSelect });
+    const tree = await getOrgTree();
+    expect(await noticeRecipients(prisma, tree, p, ['SALES'], 'OPERATION', null)).not.toContain(mona.id);
+    expect(await noticeRecipients(prisma, tree, p, ['OPERATION'], 'SALES', null)).not.toContain(mona.id);
+    const both = await noticeRecipients(prisma, tree, p, ['OPERATION', 'SALES'], null, mona.id);
+    expect(both).not.toContain(mona.id);
+    expect(both).toEqual(expect.arrayContaining([rakib.id, nadia.id]));
+  });
+});
+
+describe('ADR 0056: notices go to the other side only (user rule 2026-11-30)', () => {
+  // Sami is Deputy of only the Sales line. Dual sits directly on both Sales Team A and the Ops team.
+  // Mona leads the Ops line and, for this block, the Sales line too. Boss is a Super Admin who is also on the Ops team.
+  let sami: U, dual: U, boss: U;
+  let lone = '';
+  beforeAll(async () => {
+    [sami, dual, boss] = await Promise.all([mk('Sami'), mk('Dual'), mk('Boss', { systemRole: 'SUPER_ADMIN' })]);
+    const teamA = (await prisma.membership.findFirstOrThrow({ where: { userId: nadia.id }, select: { unitId: true } })).unitId;
+    await prisma.membership.createMany({
+      data: [
+        { userId: sami.id, unitId: salesLineId, position: 'DEPUTY' },
+        { userId: dual.id, unitId: teamA },
+        { userId: dual.id, unitId: crafters },
+        { userId: boss.id, unitId: crafters },
+        { userId: mona.id, unitId: salesLineId, position: 'HEAD' },
+      ],
+    });
+    invalidateOrgTree();
+    const h = await prisma.project.findUniqueOrThrow({ where: { id: harbor }, select: { sourceId: true, profileId: true } });
+    lone = (
+      await prisma.project.create({
+        data: {
+          orderNumber: `WN-${tag}-lone`, sourceId: h.sourceId, rowHash: 'l', profileName: `wn_${tag}_a`, profileId: h.profileId, clientUserId: `Lone ${tag}`,
+          name: `Lone ${tag}`, deliveredBy: 'x', teamId: null, status: 'WIP', orderDate: new Date('2026-11-01'), lastSyncedAt: new Date(),
+        },
+        select: { id: true },
+      })
+    ).id;
+  });
+  afterAll(async () => {
+    await prisma.workEvent.deleteMany({ where: { projectId: lone } });
+    await prisma.workItem.deleteMany({ where: { projectId: lone } });
+    await prisma.project.deleteMany({ where: { id: lone } });
+    await prisma.membership.deleteMany({ where: { OR: [{ userId: { in: [sami.id, dual.id, boss.id] } }, { userId: mona.id, unitId: salesLineId }] } });
+    invalidateOrgTree();
+  });
+
+  const opsOnly = () => [rakib.id, sumaiya.id, imran.id].sort();
+  const salesOnly = () => [nadia.id, tanvir.id, lina.id, sami.id].sort();
+  // The shared Sales department may hold other Managers, so the Sales side is checked by who is in and who is out.
+  const isSalesSide = (to: string[]) => {
+    expect(to).toEqual(expect.arrayContaining(salesOnly()));
+    for (const u of [rakib, sumaiya, imran, mona, dual, boss]) expect(to).not.toContain(u.id);
+  };
+
+  it('a Sales post reaches only the Ops side: no sender, teammate, own Lead, own Manager, person on both teams or Super Admin', async () => {
+    const res = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Teammates stay quiet' });
+    expect(res.status).toBe(200);
+    const to = (await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId);
+    expect(to.sort()).toEqual(opsOnly());
+    for (const u of [nadia, tanvir, lina, sami, dual, mona, boss]) expect(to).not.toContain(u.id);
+  });
+
+  it('an Ops post reaches only the Sales side', async () => {
+    const res = await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'Ops to Sales' });
+    expect(res.status).toBe(200);
+    isSalesSide((await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId));
+  });
+
+  it('a quick update follows the same rule', async () => {
+    const res = await post(rakib, `/projects/${harbor}/quick`, { phrase: 0 });
+    expect(res.status).toBe(200);
+    isSalesSide((await rows('WORK_QUICK_UPDATE', res.body.data.itemId)).map((r) => r.recipientId));
+  });
+
+  it('a label change by Ops tells only the Sales side', async () => {
+    const itemId = (await post(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Label me please' })).body.data.itemId;
+    expect((await post(sumaiya, `/items/${itemId}/status`, { status: 'ACKNOWLEDGED' })).status).toBe(200);
+    isSalesSide((await rows('WORK_STATUS_CHANGED', itemId)).map((r) => r.recipientId));
+  });
+
+  it('a one-tap request by Sales reaches only the Ops side', async () => {
+    const res = await post(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' });
+    expect(res.status).toBe(200);
+    expect((await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId).sort()).toEqual(opsOnly());
+  });
+
+  it('with no Ops team, a Sales post notifies nobody and does not fail', async () => {
+    const res = await post(nadia, `/projects/${lone}/items`, { kind: 'CLIENT_MESSAGE', body: 'Nobody to tell yet' });
+    expect(res.status).toBe(200);
+    expect(await rows('WORK_ITEM_NEW', res.body.data.itemId)).toHaveLength(0);
+    expect(pushed.calls).toHaveLength(0);
   });
 });
