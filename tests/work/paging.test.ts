@@ -188,11 +188,13 @@ describe('cursor pages', () => {
     expect([...times].sort((a, b) => a - b)).toEqual(times);
   });
 
-  it('open projects: the 50 open ones with nothing waiting, paged', async () => {
+  it('open projects (ADR 0057): all 53 open ones, waiting or not, latest activity first, paged', async () => {
     const { ids, pages } = await walk(rakib, '/open-projects');
     expect(pages).toBe(2);
-    expect(new Set(ids)).toEqual(new Set(wipIds.slice(0, 50)));
-    expect(ids).toHaveLength(50);
+    expect(new Set(ids)).toEqual(new Set([...wipIds.slice(0, 50), ...wipIds.slice(75)]));
+    expect(ids).toHaveLength(53);
+    // The 3 projects with waiting items have the latest activity, so they come first.
+    expect(new Set(ids.slice(0, 3))).toEqual(new Set(wipIds.slice(75)));
   });
 
   it('issues: open oldest first then resolved newest first, pages of 20', async () => {

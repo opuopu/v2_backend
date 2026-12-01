@@ -259,43 +259,24 @@ const projectsSince = async (where: Prisma.ProjectWhereInput, scopeWhere: Prisma
 };
 
 /**
- * ADR 0038: open projects the caller sees with nothing waiting on their side. The Open tab lists them under the
- * waiting items, latest activity first.
+ * ADR 0056: the Open tab is one list of every open project the caller sees, latest activity first, the same order
+ * for both sides. Rows carry the new-activity dot (`unread`) and whether the caller may Close the project.
  */
 export const openProjects = async (actor: Actor, tree: OrgTree, q: QueueQuery) => {
   const scope = workScope(actor, tree);
   const where: Prisma.ProjectWhereInput = {
-    AND: [
-      { workOpen: true },
-      projectWhere(scope),
-      await workFilterWhere(prisma, scope, q),
-      searchWhere(q.q),
-      await unreadWhere(actor, q),
-      { NOT: { workItems: { some: waitingOnMeWhere(scope) } } },
-    ],
+    AND: [{ workOpen: true }, projectWhere(scope), await workFilterWhere(prisma, scope, q), searchWhere(q.q), await unreadWhere(actor, q)],
   };
   const page = q.since ? await projectsSince(where, projectWhere(scope), q.since) : await pageProjects(where, q);
-  return { ...page, rows: await openProjectRows(actor, scope, page.rows) };
-};
-
-const openProjectRows = async (actor: Actor, scope: WorkScope, rows: ProjectRow[]) => {
-  if (rows.length === 0) return [];
-  const lastItems = await prisma.workItem.findMany({
-    where: { projectId: { in: rows.map((p) => p.id) }, cancelledAt: null },
-    orderBy: [{ projectId: 'asc' }, { createdAt: 'desc' }],
-    distinct: ['projectId'],
-    select: { projectId: true, kind: true, body: true, createdAt: true, createdBy: person },
-  });
-  const last = new Map(lastItems.map((i) => [i.projectId, i]));
-  return rows.map((p) => {
-    const l = last.get(p.id);
-    return {
-      ...projectHead(p),
-      lastLine: l ? { text: lineText(l.kind, l.body), byId: l.createdBy.id, byName: l.createdBy.fullName, at: l.createdAt } : null,
-      activityAt: p.workActivityAt,
-      canClose: actingSide(actor, scope, sidesOf(p)) !== null,
-    };
-  });
+  const rows = await listRows(actor, scope, page.rows);
+  const byId = new Map(page.rows.map((p) => [p.id, p]));
+  return {
+    ...page,
+    rows: rows.map((r) => {
+      const p = byId.get(r.id)!;
+      return { ...r, activityAt: p.workActivityAt, canClose: actingSide(actor, scope, sidesOf(p)) !== null };
+    }),
+  };
 };
 
 // ───────────────────────── Project list ─────────────────────────
