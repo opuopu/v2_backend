@@ -1,0 +1,202 @@
+import { findHeaders, type ColumnMap } from '../../lib/google/headers';
+import { PgRateLimitStore } from '../../lib/pgRateLimitStore';
+import { prisma } from '../../lib/prisma';
+import type { RateLimitHit, RateLimitStore } from '../../lib/rateLimiter';
+import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
+import { notifyNow } from '../Notification/notification.service';
+import { SYNC_LOCK_KEY } from './kam.sync';
+import { latestStatus } from './kam.plan';
+import { parseRow, type Lookups, type ParsedRow } from './kam.row';
+
+// ADR 0058 §4: the only automatic KAM work left. It reads four columns of the current tab and moves the status
+// of projects that came from KAM. It never creates a project and never changes any other field.
+
+/** One shared slot for the whole portal (ADR 0058 §4.3): the worker job, "Sync status now" and the webhook. */
+export const STATUS_SYNC_KEY = 'kam-status-sync';
+export const STATUS_SYNC_WINDOW_MS = 5 * 60 * 1000;
+
+/** The rate-limit store the slot lives in. `peek` reads the slot without taking it. */
+export type StatusSlotStore = RateLimitStore & { peek(key: string): Promise<RateLimitHit | null> };
+
+let slotStore: StatusSlotStore = new PgRateLimitStore(prisma);
+/** Tests swap in a store with their own clock. */
+export const useStatusSlotStore = (store: StatusSlotStore): void => {
+  slotStore = store;
+};
+export const statusSlotStore = (): StatusSlotStore => slotStore;
+
+export type SlotResult = { ok: true; until: Date } | { ok: false; syncedAt: Date; nextAt: Date };
+
+/** Takes the slot when it is free. A taken slot reports when it was taken and when it frees. */
+export const takeStatusSlot = async (store: StatusSlotStore = slotStore, key = STATUS_SYNC_KEY): Promise<SlotResult> => {
+  const hit = await store.increment(key, STATUS_SYNC_WINDOW_MS);
+  const nextAt = new Date(hit.resetAt);
+  if (hit.count <= 1) return { ok: true, until: nextAt };
+  return { ok: false, syncedAt: new Date(hit.resetAt - STATUS_SYNC_WINDOW_MS), nextAt };
+};
+
+/** A run that could not read the sheet gives the slot back, so the next check retries. */
+export const freeStatusSlot = (store: StatusSlotStore = slotStore, key = STATUS_SYNC_KEY): Promise<void> => store.reset(key);
+
+/** When the slot frees, or null when it is free now. */
+export const statusSlotFreeAt = async (store: StatusSlotStore = slotStore, key = STATUS_SYNC_KEY): Promise<Date | null> => {
+  const hit = await store.peek(key);
+  return hit && hit.count > 0 ? new Date(hit.resetAt) : null;
+};
+
+export type StatusTrigger = 'SCHEDULE' | 'MANUAL';
+export type StatusDeps = { readTab: (spreadsheetId: string, tabName: string) => Promise<string[][]>; now?: () => Date };
+export type StatusOptions = { trigger?: StatusTrigger; userId?: string | null };
+
+export type StatusOutcome =
+  | { status: 'no-source' }
+  | { status: 'failed'; message: string }
+  | { status: 'done'; changed: number; rowsRead: number; syncedAt: Date };
+
+const NO_LOOKUPS: Lookups = { employees: new Map(), aliases: new Map(), profiles: new Map() };
+
+/** Only the key columns, Order Status and Incoming Date; every other column is ignored. */
+const statusColumns = (columns: ColumnMap): ColumnMap => ({
+  required: columns.required,
+  optional: { status: columns.optional.status, orderDate: columns.optional.orderDate },
+});
+
+const logRun = async (startedAt: Date, finishedAt: Date, opts: StatusOptions, ok: boolean, rowsRead: number, changed: number, message: string | null) => {
+  try {
+    await prisma.syncRun.create({
+      data: {
+        startedAt,
+        finishedAt,
+        trigger: opts.trigger ?? 'SCHEDULE',
+        userId: opts.userId ?? null,
+        ok,
+        rowsRead,
+        created: 0,
+        filled: changed,
+        errors: 0,
+        message,
+      },
+    });
+  } catch (err) {
+    console.error('Writing the sync log failed', (err as Error).message);
+  }
+};
+
+/** Logged for Super Admin; a new error is told to them once, the same error again stays quiet. */
+const fail = async (
+  source: { id: string; lastError: string | null },
+  message: string,
+  startedAt: Date,
+  now: Date,
+  opts: StatusOptions,
+): Promise<StatusOutcome> => {
+  try {
+    if (source.lastError !== message) {
+      await prisma.sheetSource.update({ where: { id: source.id }, data: { lastError: message } });
+      const admins = await prisma.user.findMany({
+        where: { systemRole: 'SUPER_ADMIN', accountStatus: 'ACTIVE', deletedAt: null },
+        select: { id: true },
+      });
+      await notifyNow(
+        admins.map((a) => a.id),
+        NOTIFICATION_TYPE.SYNC_ERROR,
+        { sourceId: source.id, message },
+      );
+    }
+  } catch (err) {
+    console.error('Recording a status sync failure failed', (err as Error).message);
+  }
+  await logRun(startedAt, now, opts, false, 0, 0, message);
+  return { status: 'failed', message };
+};
+
+/** One status run over the current tab. Does not take the slot; see runStatusSyncInSlot. */
+export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}): Promise<StatusOutcome> => {
+  const clock = deps.now ?? (() => new Date());
+  const source = await prisma.sheetSource.findFirst({
+    where: { isCurrent: true },
+    select: { id: true, spreadsheetId: true, tabName: true, lastError: true },
+  });
+  if (!source) return { status: 'no-source' };
+  const startedAt = clock();
+
+  let rows: string[][];
+  try {
+    rows = await deps.readTab(source.spreadsheetId, source.tabName);
+  } catch (err) {
+    return fail(source, (err as Error).message, startedAt, clock(), opts);
+  }
+  const headers = findHeaders(rows[0] ?? []);
+  if (!headers.ok) return fail(source, `Missing required column(s): ${headers.missing.join(', ')}`, startedAt, clock(), opts);
+
+  const columns = statusColumns(headers.columns);
+  const byKey = new Map<string, { row: ParsedRow; sheetRow: number }[]>();
+  let rowsRead = 0;
+  rows.slice(1).forEach((raw, i) => {
+    const result = parseRow(raw, columns, NO_LOOKUPS);
+    if (result.kind === 'blank') return;
+    rowsRead++;
+    if (result.kind !== 'row') return;
+    const list = byKey.get(result.row.projectKey) ?? [];
+    list.push({ row: result.row, sheetRow: i + 2 });
+    byKey.set(result.row.projectKey, list);
+  });
+
+  const now = clock();
+  let changed = 0;
+  try {
+    changed = await prisma.$transaction(
+      async (tx) => {
+        // The same lock as the import and the maintenance create, so a project made meanwhile is seen whole.
+        await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
+        const found = await tx.project.findMany({
+          where: { projectKey: { in: [...byKey.keys()] } },
+          orderBy: { createdAt: 'asc' },
+          select: { id: true, projectKey: true, status: true, origin: true },
+        });
+        // One project per key (ADR 0035): the oldest one is the project.
+        const oldest = new Map<string, (typeof found)[number]>();
+        for (const p of found) if (!oldest.has(p.projectKey)) oldest.set(p.projectKey, p);
+
+        let n = 0;
+        for (const [key, p] of oldest) {
+          // ADR 0040: a project made in the portal keeps its status.
+          if (p.origin !== 'KAM') continue;
+          const latest = latestStatus(byKey.get(key) ?? []);
+          if (!latest || latest === p.status) continue;
+          await tx.workEvent.create({ data: { projectId: p.id, type: 'KAM_STATUS', meta: { from: p.status, to: latest }, createdAt: now } });
+          await tx.project.update({ where: { id: p.id }, data: { status: latest, workActivityAt: now } });
+          n++;
+        }
+        await tx.sheetSource.update({ where: { id: source.id }, data: { lastSyncAt: now, lastError: null } });
+        return n;
+      },
+      { timeout: 60_000, maxWait: 60_000 },
+    );
+  } catch (err) {
+    return fail(source, (err as Error).message, startedAt, clock(), opts);
+  }
+
+  await logRun(startedAt, clock(), opts, true, rowsRead, changed, `Status sync: ${changed} changed`);
+  return { status: 'done', changed, rowsRead, syncedAt: now };
+};
+
+export type SlotOutcome = StatusOutcome | { status: 'busy'; syncedAt: Date; nextAt: Date };
+
+/** Takes the shared slot and runs. A run that wrote nothing (no tab, sheet down) gives the slot back. */
+export const runStatusSyncInSlot = async (deps: StatusDeps, opts: StatusOptions = {}, store: StatusSlotStore = slotStore): Promise<SlotOutcome> => {
+  const slot = await takeStatusSlot(store);
+  if (!slot.ok) return { status: 'busy', syncedAt: slot.syncedAt, nextAt: slot.nextAt };
+  let outcome: StatusOutcome;
+  try {
+    outcome = await runStatusSync(deps, opts);
+  } catch (err) {
+    await freeStatusSlot(store);
+    throw err;
+  }
+  if (outcome.status !== 'done') await freeStatusSlot(store);
+  return outcome;
+};
+
+/** HH:MM in Dhaka time (UTC+6, no daylight saving), 24-hour. */
+export const dhakaClock = (at: Date): string => new Date(at.getTime() + 6 * 60 * 60 * 1000).toISOString().slice(11, 16);

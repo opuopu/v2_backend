@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // T-170 / ADR 0035: change team, manual refresh with its limit, no-team visibility, filters, sync status.
 // Real database; the sync run itself is a stub so no test touches the registered KAM sheet.
@@ -15,18 +15,16 @@ vi.mock('../../src/lib/realtime', () => {
   return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
 });
 vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
-const { groupSync, runKamSync } = vi.hoisted(() => ({
+const { groupSync } = vi.hoisted(() => ({
   groupSync: vi.fn(async (_id: string) => undefined),
-  runKamSync: vi.fn(),
 }));
 vi.mock('../../src/modules/Conversation/projectGroup', () => ({ syncProjectGroupSafely: groupSync }));
-vi.mock('../../src/modules/Sync/kam.sync', () => ({ runKamSync }));
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import type { Actor } from '../../src/authz/types';
 import { prisma } from '../../src/lib/prisma';
-import { manualSyncKey, manualSyncStore, syncStatus } from '../../src/modules/Work/work.team';
+import { syncStatus } from '../../src/modules/Work/work.team';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -133,7 +131,6 @@ afterAll(async () => {
   await prisma.profile.deleteMany({ where: { id: { in: [p1, p2] } } });
   await prisma.sheetSource.deleteMany({ where: { id: { in: made.sources } } });
   await prisma.syncRun.deleteMany({ where: { message: { startsWith: `kp-${tag}` } } });
-  for (const u of userIds) await manualSyncStore.reset(manualSyncKey(u));
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
   for (const id of [...made.units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
@@ -286,58 +283,10 @@ describe('change team', () => {
 });
 
 describe('refresh', () => {
-  const done = { status: 'done', ok: true, created: 2, filled: 1, rowsRead: 9, errors: 0, message: null };
-
-  beforeEach(async () => {
-    runKamSync.mockReset();
-    for (const u of [sara, oscar, olive, viewer]) await manualSyncStore.reset(manualSyncKey(u.id));
-  });
-
-  it('runs one sync and limits each user to one manual sync per 30 seconds across both endpoints', async () => {
-    runKamSync.mockResolvedValue(done);
-    const first = await post(sara, '/work/sync');
-    expect(first.status).toBe(200);
-    expect(first.body.data).toEqual({ ok: true, created: 2, filled: 1, rowsRead: 9, errors: 0, message: null });
-    expect(runKamSync).toHaveBeenCalledWith(expect.anything(), { trigger: 'MANUAL', userId: sara.id });
-
-    const again = await post(sara, `/work/projects/${pA}/refresh`);
-    expect(again.status).toBe(429);
-    expect(again.body.message).toMatch(/wait (\d+) seconds/);
-    const secs = Number(/wait (\d+) seconds/.exec(again.body.message)![1]);
-    expect(secs).toBeGreaterThan(0);
-    expect(secs).toBeLessThanOrEqual(30);
-    expect((await post(sara, '/work/sync')).status).toBe(429);
-    expect(runKamSync).toHaveBeenCalledTimes(1);
-
-    // Another user is not limited by Sara.
-    expect((await post(oscar, '/work/sync')).status).toBe(200);
-  });
-
-  it('a project refresh returns the project after the sync', async () => {
-    runKamSync.mockResolvedValue(done);
-    const res = await post(olive, `/work/projects/${pA}/refresh`);
-    expect(res.status).toBe(200);
-    expect(res.body.data).toMatchObject({ ok: true, project: { project: { id: pA } } });
-    expect(runKamSync).toHaveBeenCalledWith(expect.anything(), { trigger: 'PROJECT', userId: olive.id });
-  });
-
-  it('an unreachable sheet or a crash answers 200 with ok false', async () => {
-    runKamSync.mockResolvedValue({ status: 'failed', ok: false, created: 0, filled: 0, rowsRead: 0, errors: 0, message: 'secret detail 403' });
-    const res = await post(sara, `/work/projects/${pA}/refresh`);
-    expect(res.status).toBe(200);
-    expect(res.body.data).toMatchObject({ ok: false, message: "Couldn't reach the KAM sheet. Showing saved data.", project: { project: { id: pA } } });
-    expect(JSON.stringify(res.body)).not.toContain('secret detail');
-
-    runKamSync.mockRejectedValue(new Error('boom'));
-    const crash = await post(oscar, '/work/sync');
-    expect(crash.status).toBe(200);
-    expect(crash.body.data.ok).toBe(false);
-  });
-
-  it('Viewers cannot refresh; a project outside scope is not found', async () => {
-    expect((await post(viewer, '/work/sync')).status).toBe(403);
-    expect((await post(oscar, `/work/projects/${pN}/refresh`)).status).toBe(404);
-    expect(runKamSync).not.toHaveBeenCalled();
+  // ADR 0058 §4.1: no manual full sync any more; a project fills its blanks through /kam-fill (tests/work/kam-fill.test.ts).
+  it('the manual full sync and the per-project refresh are gone', async () => {
+    expect((await post(sara, '/work/sync')).status).toBe(404);
+    expect((await post(sara, `/work/projects/${pA}/refresh`)).status).toBe(404);
   });
 });
 

@@ -103,6 +103,19 @@ export const canChangeTeam = (actor: Actor, scope: WorkScope, p: ProjectSides): 
 };
 
 /**
+ * ADR 0058 §3.4: who may press "Sync from KAM". Viewers never; Super Admin; the project's Sales team (members,
+ * Lead, Managers above it); the Lead and Operation Managers of the assigned Operation team. With no Operation
+ * team yet, every Operation Manager. Operation team members never.
+ */
+export const canKamFill = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => {
+  if (!isWriter(actor)) return false;
+  if (actor.systemRole === 'SUPER_ADMIN') return true;
+  if (p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) return true;
+  if (p.teamId) return scope.leads.has(p.teamId);
+  return scope.opsManager;
+};
+
+/**
  * Projects the person sees, as a Prisma filter. A project with no team reaches Operation people only when
  * `noTeam` is asked for, and then only Operation managers (ADR 0035).
  */

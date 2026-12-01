@@ -14,17 +14,19 @@ router.get('/open-projects', requireActor(), C.openProjects);
 router.get('/maintenance/options', requireActor(), C.maintenanceOptions);
 router.get('/maintenance/lookup', requireActor(), C.maintenanceLookup);
 router.post('/maintenance', requireActor(), C.maintenanceCreate);
+// ADR 0058: import from KAM and fill blanks from KAM.
+router.get('/kam-import', requireActor(), C.kamImportSearch);
+router.post('/kam-import', requireActor(), C.kamImport);
+router.post('/projects/:id/kam-fill', requireActor(), C.kamFill);
 router.get('/projects', requireActor(), C.projects);
 router.get('/search', requireActor(), C.search);
 router.get('/projects/:id', requireActor(), C.project);
 router.get('/projects/:id/history', requireActor(), C.history);
 router.get('/projects/:id/changes', requireActor(), C.changes);
 router.get('/projects/:id/log', requireActor(), C.log);
-// T-170 / ADR 0035: refresh, sync status, change team.
-router.post('/sync', requireActor(), C.sync);
+// T-170 / ADR 0035: sync status, change team (ADR 0058 removed the manual full sync and refresh).
 router.get('/sync-status', requireActor(), C.syncStatus);
 router.get('/team-choices', requireActor(), C.teamChoices);
-router.post('/projects/:id/refresh', requireActor(), C.refresh);
 router.patch('/projects/:id/team', requireActor(), C.changeTeam);
 router.post('/projects/:id/items', requireActor(), C.post);
 router.post('/projects/:id/quick', requireActor(), C.quick);

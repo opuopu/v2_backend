@@ -1,0 +1,276 @@
+import { randomUUID } from 'crypto';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// T-260 / ADR 0058 §1: Sales imports a project from the current KAM tab; the Portal Bot line goes with it.
+
+vi.mock('../../src/lib/prisma', async () => {
+  const { createTestPrisma } = await import('../helpers/db');
+  return { prisma: createTestPrisma() };
+});
+vi.mock('../../src/lib/realtime', () => {
+  const push = async () => undefined;
+  return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
+});
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
+vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
+  ...(await orig<typeof import('../../src/modules/Push/push.deliver')>()),
+  pushNotice: async () => undefined,
+}));
+
+import app from '../../src/app';
+import { invalidateOrgTree } from '../../src/authz/orgTree';
+import { prisma } from '../../src/lib/prisma';
+import { kamSheet } from '../../src/modules/Work/work.kamImport';
+
+const tag = randomUUID().slice(0, 8);
+const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
+type U = { id: string };
+const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
+  prisma.user.create({
+    data: { employeeId: `KI-${tag}-${name}`, fullName: name, email: `ki-${tag}-${name.toLowerCase()}@example.test`, accountStatus: 'ACTIVE', ...over },
+    select: { id: true },
+  });
+
+let salesA: U, salesB: U, opsMember: U, admin: U, viewer: U;
+const units: string[] = [];
+let sourceId = '';
+let squad = '';
+const squadName = `Tech Squad ${tag}`;
+const alpha = `ki_${tag}_alpha`;
+const client = (n: number) => `KI${tag}-${n}`;
+
+const HEADER = ['Order Number', 'E. ID', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID', 'Total Project Value', 'Instruction Sheet'];
+type R = { order?: string; team?: string; status?: string; date?: string; profile?: string; client: string; total?: string; sheet?: string };
+const row = (r: R) => [r.order ?? '', '', r.team ?? `${squadName} | Rifat`, r.status ?? 'WIP', r.date ?? '20/11/2026', r.profile ?? alpha, r.client, r.total ?? '$250', r.sheet ?? 'https://docs.example/brief'];
+let tab: string[][] = [];
+
+const dept = async (kind: 'SALES' | 'OPERATION') => {
+  const found = await prisma.orgUnit.findFirst({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } });
+  if (found) return found.id;
+  const created = await prisma.orgUnit.create({ data: { name: `${kind} ${tag}`, type: 'DEPARTMENT', departmentKind: kind }, select: { id: true } });
+  units.push(created.id);
+  return created.id;
+};
+const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: string) => {
+  const id = (await prisma.orgUnit.create({ data: { name, type, parentId }, select: { id: true } })).id;
+  units.push(id);
+  return id;
+};
+
+const get = (as: U, q: string) => request(app).get(`/api/v1/work/kam-import?clientUserId=${encodeURIComponent(q)}`).set(auth(as.id));
+const create = (as: U, clientUserId: string, profileName = alpha) => request(app).post('/api/v1/work/kam-import').set(auth(as.id)).send({ clientUserId, profileName });
+const byClient = (c: string) => prisma.project.findMany({ where: { clientUserId: c } });
+
+beforeAll(async () => {
+  [salesA, salesB, opsMember] = await Promise.all(['SalesA', 'SalesB', 'Ops'].map((n) => mk(n)));
+  admin = await mk('Admin', { systemRole: 'SUPER_ADMIN' });
+  viewer = await mk('Viewer', { systemRole: 'VIEWER' });
+  const opsLine = await unit(`KI ops line ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
+  squad = await unit(squadName, 'TEAM', opsLine);
+  const salesLine = await unit(`KI sales line ${tag}`, 'SERVICE_LINE', await dept('SALES'));
+  const teamA = await unit(`KI sales A ${tag}`, 'TEAM', salesLine);
+  const teamB = await unit(`KI sales B ${tag}`, 'TEAM', salesLine);
+  await prisma.membership.createMany({
+    data: [
+      { userId: salesA.id, unitId: teamA },
+      { userId: salesB.id, unitId: teamB },
+      { userId: opsMember.id, unitId: squad },
+    ],
+  });
+  await prisma.profile.create({ data: { name: alpha, salesTeamId: teamA } });
+  invalidateOrgTree();
+  sourceId = (
+    await prisma.sheetSource.create({
+      data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `ki ${tag}`, createdById: admin.id },
+      select: { id: true },
+    })
+  ).id;
+  kamSheet.currentSource = async () => ({ id: sourceId, spreadsheetId: 'x', tabName: `ki ${tag}` });
+  kamSheet.readTab = async () => tab;
+});
+
+beforeEach(() => {
+  kamSheet.currentSource = async () => ({ id: sourceId, spreadsheetId: 'x', tabName: `ki ${tag}` });
+  kamSheet.readTab = async () => tab;
+});
+
+afterAll(async () => {
+  const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `KI-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  const ids = (await prisma.project.findMany({ where: { clientUserId: { startsWith: `KI${tag}-` } }, select: { id: true } })).map((p) => p.id);
+  await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
+  const convs = (await prisma.conversation.findMany({ where: { projectId: { in: ids } }, select: { id: true } })).map((c) => c.id);
+  await prisma.conversation.updateMany({ where: { id: { in: convs } }, data: { lastMessageId: null } });
+  await prisma.message.deleteMany({ where: { conversationId: { in: convs } } });
+  await prisma.conversationMember.deleteMany({ where: { conversationId: { in: convs } } });
+  await prisma.conversation.deleteMany({ where: { id: { in: convs } } });
+  await prisma.workProjectRead.deleteMany({ where: { userId: { in: userIds } } });
+  await prisma.workEvent.deleteMany({ where: { projectId: { in: ids } } });
+  await prisma.project.deleteMany({ where: { id: { in: ids } } });
+  await prisma.profile.deleteMany({ where: { name: { startsWith: `ki_${tag}_` } } });
+  await prisma.sheetSource.deleteMany({ where: { id: sourceId } });
+  await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
+  for (const id of [...units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
+  await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+  invalidateOrgTree();
+  await prisma.$disconnect();
+});
+
+describe('search', () => {
+  it('returns one card per Client User ID + Profile, from the latest row, exact and case-insensitive', async () => {
+    tab = [
+      HEADER,
+      row({ client: client(1), total: '$100', date: '10/11/2026', sheet: 'https://docs.example/old' }),
+      row({ client: ` ${client(1).toLowerCase()} `, total: '$250', date: '20/11/2026' }),
+      row({ client: client(1), profile: 'Ghost Profile', team: '' }),
+      row({ client: `${client(1)}0` }),
+    ];
+    const res = await get(salesA, client(1).toUpperCase());
+    expect(res.status).toBe(200);
+    const rows = res.body.data.rows;
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      profileName: alpha,
+      profileKnown: true,
+      totalValueCents: '25000',
+      instructionUrl: 'https://docs.example/brief',
+      teamId: squad,
+      teamName: squadName,
+      sheetRows: [2, 3],
+      rowCount: 2,
+      missing: [],
+      existing: null,
+      name: `${client(1).toLowerCase()} | ${alpha} | $250`,
+    });
+    expect(rows[1]).toMatchObject({ profileName: 'Ghost Profile', profileKnown: false, profileId: null, teamId: null, deliveredBy: null, sheetRows: [4] });
+  });
+
+  it('is for Sales and Super Admin only', async () => {
+    tab = [HEADER, row({ client: client(1) })];
+    expect((await get(admin, client(1))).status).toBe(200);
+    expect((await get(salesB, client(1))).status).toBe(200);
+    expect((await get(opsMember, client(1))).status).toBe(403);
+    expect((await get(viewer, client(1))).status).toBe(403);
+  });
+});
+
+describe('create', () => {
+  it('creates the project as the sync did, with the Portal Bot line, and only once', async () => {
+    tab = [HEADER, row({ client: client(2), order: `KI-${tag}-O2`, status: 'Delivered', total: '$1,250' })];
+    const res = await create(salesA, client(2));
+    expect(res.status).toBe(201);
+    expect(res.body.data).toMatchObject({ created: true, project: { name: `${client(2)} | ${alpha} | $1,250` } });
+    expect(res.body.message).toBe(`Project created: ${client(2)} | ${alpha} | $1,250`);
+    const [p] = await byClient(client(2));
+    expect(p).toMatchObject({
+      origin: 'KAM',
+      status: 'DELIVERED',
+      teamId: squad,
+      sourceId,
+      sheetRow: 2,
+      orderNumber: `KI-${tag}-O2`,
+      totalValueCents: BigInt(125000),
+      instructionUrl: 'https://docs.example/brief',
+      projectKey: `${client(2).toLowerCase()}|${alpha}`,
+    });
+
+    // The bot event: no actor, the link in meta, and it did not move workActivityAt past the create.
+    const events = await prisma.workEvent.findMany({ where: { projectId: p.id }, select: { type: true, actorId: true, meta: true, createdAt: true } });
+    expect(events).toEqual([expect.objectContaining({ type: 'INSTRUCTION_SHEET', actorId: null, meta: { url: 'https://docs.example/brief' } })]);
+    expect(p.workActivityAt?.getTime()).toBe(events[0].createdAt.getTime());
+
+    // The thread of the project returns it for the bot bubble.
+    const detail = await request(app).get(`/api/v1/work/projects/${p.id}?peek=1`).set(auth(opsMember.id));
+    expect(detail.status).toBe(200);
+    expect(detail.body.data.events).toEqual([expect.objectContaining({ type: 'INSTRUCTION_SHEET', itemId: null, actor: null, meta: { url: 'https://docs.example/brief' } })]);
+
+    // "New project assigned" to the Operation team; the bot line itself notifies nobody.
+    const notes = await prisma.notification.findMany({ where: { payload: { path: ['projectId'], equals: p.id } }, select: { type: true, recipientId: true } });
+    expect(notes).toEqual([{ type: 'PROJECT_TEAM_CHANGED', recipientId: opsMember.id }]);
+
+    // The project group got the same line as a SYSTEM message.
+    const group = await prisma.conversation.findUnique({ where: { projectId: p.id }, select: { id: true } });
+    expect(group).not.toBeNull();
+    const msgs = await prisma.message.findMany({ where: { conversationId: group!.id }, select: { type: true, body: true } });
+    expect(msgs).toEqual([{ type: 'SYSTEM', body: 'Portal Bot · Instruction Sheet: https://docs.example/brief' }]);
+
+    // Again: already in portal, nothing changes.
+    tab = [HEADER, row({ client: client(2), status: 'WIP', total: '$9,999' })];
+    const again = await create(salesB, client(2).toLowerCase());
+    expect(again.status).toBe(200);
+    expect(again.body.data).toEqual({ created: false, project: { id: p.id, name: p.name } });
+    const after = await byClient(client(2));
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ status: 'DELIVERED', totalValueCents: BigInt(125000) });
+    const card = (await get(salesA, client(2))).body.data.rows[0];
+    expect(card.existing).toEqual({ id: p.id, name: p.name });
+  });
+
+  it.each([
+    ['Amount', { total: '' }, 'Fill these in the KAM sheet first, then try again: Amount.'],
+    ['Instruction Sheet', { sheet: '' }, 'Fill these in the KAM sheet first, then try again: Instruction Sheet.'],
+    ['both', { total: '', sheet: '' }, 'Fill these in the KAM sheet first, then try again: Amount, Instruction Sheet.'],
+  ])('blocks a row with no %s', async (_what, over, message) => {
+    const c = client(3);
+    tab = [HEADER, row({ client: c, ...over })];
+    const card = (await get(salesA, c)).body.data.rows[0];
+    expect(card.missing.length).toBeGreaterThan(0);
+    const res = await create(salesA, c);
+    expect(res.status).toBe(422);
+    expect(res.body.message).toBe(message);
+    expect(await byClient(c)).toHaveLength(0);
+  });
+
+  it('creates without a team when Delivered By is empty or not linked', async () => {
+    tab = [HEADER, row({ client: client(4), team: '' }), row({ client: client(5), team: 'Pixel Crew' })];
+    for (const n of [4, 5]) {
+      const res = await create(salesA, client(n));
+      expect(res.status).toBe(201);
+      const [p] = await byClient(client(n));
+      expect(p.teamId).toBeNull();
+      expect(await prisma.notification.count({ where: { payload: { path: ['projectId'], equals: p.id } } })).toBe(0);
+    }
+    expect((await byClient(client(5)))[0].deliveredBy).toBe('Pixel Crew');
+  });
+
+  it('refuses a profile that is not set up in the portal and never creates it', async () => {
+    tab = [HEADER, row({ client: client(6), profile: `ki_${tag}_ghost` })];
+    const res = await create(salesA, client(6), `ki_${tag}_ghost`);
+    expect(res.status).toBe(422);
+    expect(res.body.message).toBe('This profile is not set up in the portal yet. Ask an admin to add it.');
+    expect(await byClient(client(6))).toHaveLength(0);
+    expect(await prisma.profile.count({ where: { name: `ki_${tag}_ghost` } })).toBe(0);
+  });
+
+  it("lets a Sales user import another team's profile; Operation users may not", async () => {
+    tab = [HEADER, row({ client: client(7) })];
+    expect((await create(opsMember, client(7))).status).toBe(403);
+    const res = await create(salesB, client(7));
+    expect(res.status).toBe(201);
+    expect(await byClient(client(7))).toHaveLength(1);
+  });
+
+  it('validates the body strictly', async () => {
+    const res = await request(app).post('/api/v1/work/kam-import').set(auth(salesA.id)).send({ clientUserId: client(8), profileName: alpha, sheetRow: 2 });
+    expect(res.status).toBe(400);
+  });
+});
+
+describe('sheet problems', () => {
+  it('answers 503 when the sheet cannot be read and 409 when no tab is set; nothing is written', async () => {
+    kamSheet.readTab = async () => {
+      throw new Error('boom');
+    };
+    const down = await get(salesA, client(9));
+    expect(down.status).toBe(503);
+    expect(down.body.message).toBe('KAM sheet not reachable, try again later.');
+    const downCreate = await create(salesA, client(9));
+    expect(downCreate.status).toBe(503);
+    kamSheet.currentSource = async () => null;
+    const none = await create(salesA, client(9));
+    expect(none.status).toBe(409);
+    expect(none.body.message).toBe('No KAM sheet is set for this month yet.');
+    expect(await byClient(client(9))).toHaveLength(0);
+  });
+});

@@ -24,6 +24,8 @@ async function main() {
     schedule: (name, cron, data, options) => boss.schedule(name, cron, data, options),
     work: (name, handler) => boss.work(name, async () => handler()),
   };
+  // ADR 0058: the 2-minute full KAM sync is gone; drop its stored schedule so nothing queues it again.
+  await boss.unschedule('kamSync').catch(() => undefined);
   await startJobs(queue, getJobs(), notifyAlertHook);
   // ADR 0051: notification and My Work events, one broadcast each.
   await startRealtimeFanoutWorker(boss);

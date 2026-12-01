@@ -1,0 +1,209 @@
+import { z } from 'zod';
+import type { HeaderResult } from '../../lib/google/headers';
+import { findHeaders } from '../../lib/google/headers';
+import { readSheetTab } from '../../lib/google/readTab';
+import { prisma } from '../../lib/prisma';
+import { isSuperAdmin, isWriter } from '../../authz/rules';
+import type { Actor, OrgTree } from '../../authz/types';
+import AppError from '../../errors/AppError';
+import { syncProjectGroupSafely } from '../Conversation/projectGroup';
+import { linkIssues } from '../Issue/issue.link';
+import { postSystemMessage } from '../Message/systemMessage';
+import { queueFanout } from '../Notification/notification.fanout';
+import { kamProjectData, loadLookups, loadProfiles, newProjectNotice, shownProfile } from '../Sync/kam.create';
+import { latestStatus, type KeyRow } from '../Sync/kam.plan';
+import { parseRow, type Lookups } from '../Sync/kam.row';
+import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
+import { projectKeyOf, projectName } from '../Sync/project.name';
+import { workScope } from './work.access';
+import { projectNotice } from './work.notify';
+
+// ADR 0058 §1: Sales imports a project from the current KAM tab by Client User ID + Profile. Nothing is created
+// from the sheet any other way.
+
+export const KAM_DOWN = 'KAM sheet not reachable, try again later.';
+export const NO_TAB = 'No KAM sheet is set for this month yet.';
+const SALES_ONLY = 'Only Sales can import from KAM';
+const PROFILE_UNKNOWN = 'This profile is not set up in the portal yet. Ask an admin to add it.';
+const NOT_IN_SHEET = "No row in this month's KAM sheet has this Client User ID and profile.";
+
+export const kamImportQuerySchema = z.object({ clientUserId: z.string().trim().min(1, 'Enter the Client User ID').max(200) });
+export const kamImportBodySchema = z
+  .object({
+    clientUserId: z.string().trim().min(1, 'Enter the Client User ID').max(200),
+    profileName: z.string().trim().min(1, 'Pick a profile').max(200),
+  })
+  .strict();
+export type KamImportBody = z.infer<typeof kamImportBodySchema>;
+
+type Source = { id: string; spreadsheetId: string; tabName: string };
+
+/** Where the current tab comes from. Tests replace these. */
+export const kamSheet = {
+  readTab: (spreadsheetId: string, tabName: string): Promise<string[][]> => readSheetTab(spreadsheetId, tabName),
+  currentSource: (): Promise<Source | null> =>
+    prisma.sheetSource.findFirst({ where: { isCurrent: true }, select: { id: true, spreadsheetId: true, tabName: true } }),
+};
+
+export type CurrentTab = { source: Source; rows: string[][]; headers: Extract<HeaderResult, { ok: true }> };
+
+/** The current month's tab: 409 when none is registered, 503 when it cannot be read. Writes nothing. */
+export const readCurrentTab = async (): Promise<CurrentTab> => {
+  const source = await kamSheet.currentSource();
+  if (!source) throw new AppError(409, NO_TAB);
+  let rows: string[][];
+  try {
+    rows = await kamSheet.readTab(source.spreadsheetId, source.tabName);
+  } catch (err) {
+    console.error('Reading the KAM sheet failed', (err as Error).message);
+    throw new AppError(503, KAM_DOWN);
+  }
+  const headers = findHeaders(rows[0] ?? []);
+  if (!headers.ok) throw new AppError(503, KAM_DOWN);
+  return { source, rows, headers };
+};
+
+export type KamGroup = { key: string; rows: KeyRow[]; latest: KeyRow };
+
+/** Rows of the tab that `match`, grouped by Client User ID + Profile (ADR 0035), in sheet order. */
+export const groupsOf = (tab: CurrentTab, lookups: Lookups, match: (r: { clientUserId: string; projectKey: string }) => boolean): KamGroup[] => {
+  const byKey = new Map<string, KeyRow[]>();
+  tab.rows.slice(1).forEach((raw, i) => {
+    const parsed = parseRow(raw, tab.headers.columns, lookups);
+    if (parsed.kind !== 'row' || !match(parsed.row)) return;
+    byKey.set(parsed.row.projectKey, [...(byKey.get(parsed.row.projectKey) ?? []), { row: parsed.row, sheetRow: i + 2 }]);
+  });
+  return [...byKey].map(([key, rows]) => ({ key, rows, latest: latestRow(rows) }));
+};
+
+/** The row with the latest Incoming Date; a later sheet row wins a tie, a row with no date loses. */
+const latestRow = (rows: KeyRow[]): KeyRow => {
+  let best = rows[0];
+  let bestAt = Number.NEGATIVE_INFINITY;
+  for (const r of rows) {
+    const at = r.row.orderDate ? r.row.orderDate.getTime() : Number.NEGATIVE_INFINITY;
+    if (at >= bestAt) {
+      best = r;
+      bestAt = at;
+    }
+  }
+  return best;
+};
+
+const missingOf = (g: KamGroup): ('Amount' | 'Instruction Sheet')[] => [
+  ...(g.latest.row.totalValueCents === null ? (['Amount'] as const) : []),
+  ...(g.latest.row.instructionUrl === null ? (['Instruction Sheet'] as const) : []),
+];
+
+const requireImporter = (actor: Actor, tree: OrgTree) => {
+  if (isSuperAdmin(actor)) return;
+  if (!isWriter(actor) || workScope(actor, tree).salesTeams.size === 0) throw new AppError(403, SALES_ONLY);
+};
+
+/** GET /work/kam-import: one card per Client User ID + Profile group whose Client User ID matches exactly. */
+export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamImportQuerySchema>) => {
+  requireImporter(actor, tree);
+  const tab = await readCurrentTab();
+  const wanted = q.clientUserId.toLowerCase();
+  const [lookups, profiles] = await Promise.all([loadLookups(), loadProfiles(prisma)]);
+  const groups = groupsOf(tab, { ...lookups, profiles: profiles.byKey }, (r) => r.clientUserId.trim().toLowerCase() === wanted);
+  if (groups.length === 0) return { rows: [] };
+  const shown = shownProfile(profiles);
+  const teamIds = [...new Set(groups.map((g) => g.latest.row.team?.teamId).filter((x): x is string => !!x))];
+  const [existing, teams] = await Promise.all([
+    prisma.project.findMany({ where: { projectKey: { in: groups.map((g) => g.key) } }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, projectKey: true } }),
+    prisma.orgUnit.findMany({ where: { id: { in: teamIds } }, select: { id: true, name: true } }),
+  ]);
+  const teamName = new Map(teams.map((t) => [t.id, t.name]));
+  return {
+    rows: groups.map((g) => {
+      const r = g.latest.row;
+      const found = existing.find((p) => p.projectKey === g.key);
+      return {
+        clientUserId: r.clientUserId,
+        profileName: r.profileName,
+        profileId: r.profileId,
+        profileKnown: r.profileId !== null,
+        totalValueCents: r.totalValueCents === null ? null : r.totalValueCents.toString(),
+        instructionUrl: r.instructionUrl,
+        deliveredBy: r.deliveredBy,
+        teamId: r.team?.teamId ?? null,
+        teamName: r.team ? (teamName.get(r.team.teamId) ?? null) : null,
+        sheetRows: g.rows.map((x) => x.sheetRow),
+        rowCount: g.rows.length,
+        missing: missingOf(g),
+        existing: found ? { id: found.id, name: found.name } : null,
+        name: projectName(r.clientUserId, shown(r.profileId, r.profileName), r.totalValueCents),
+      };
+    }),
+  };
+};
+
+export type ImportResult = { created: boolean; project: { id: string; name: string } };
+
+/** The Portal Bot line (ADR 0058 §1.9). */
+export const botLine = (url: string) => `Portal Bot · Instruction Sheet: ${url}`;
+
+/**
+ * POST /work/kam-import: reads the tab again, finds the group by its key and creates the project as the sync did.
+ * Runs under the KAM lock, so two people (or the status job) never make the same project twice.
+ */
+export const importProject = async (actor: Actor, tree: OrgTree, body: KamImportBody): Promise<ImportResult> => {
+  requireImporter(actor, tree);
+  const tab = await readCurrentTab();
+  const lookups = await loadLookups();
+  const key = projectKeyOf(body.clientUserId, body.profileName);
+  const now = new Date();
+
+  const out = await prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
+      const existing = await tx.project.findFirst({ where: { projectKey: key }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true } });
+      if (existing) return { created: false as const, project: existing };
+
+      const profiles = await loadProfiles(tx);
+      const [g] = groupsOf(tab, { ...lookups, profiles: profiles.byKey }, (r) => r.projectKey === key);
+      if (!g) throw new AppError(404, NOT_IN_SHEET);
+      const missing = missingOf(g);
+      if (missing.length > 0) throw new AppError(422, `Fill these in the KAM sheet first, then try again: ${missing.join(', ')}.`);
+      const r = g.latest.row;
+      if (!r.profileId) throw new AppError(422, PROFILE_UNKNOWN);
+
+      // Order Number is unique; a number another project already holds is left empty, as in the sync.
+      const orderNumber = r.orderNumber && !(await tx.project.findFirst({ where: { orderNumber: r.orderNumber }, select: { id: true } })) ? r.orderNumber : null;
+      const name = projectName(r.clientUserId, shownProfile(profiles)(r.profileId, r.profileName), r.totalValueCents);
+      const status = latestStatus(g.rows) ?? 'WIP';
+      const created = await tx.project.create({
+        data: kamProjectData({ row: r, status, sheetRow: g.latest.sheetRow, sourceId: tab.source.id, name, orderNumber, now }),
+        select: { id: true, name: true },
+      });
+      // The Portal Bot line: no actor, and it does not move workActivityAt.
+      await tx.workEvent.create({ data: { projectId: created.id, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url: r.instructionUrl }, createdAt: now } });
+      const publish = r.team ? (await projectNotice(tx, tree, created.id, newProjectNotice(r.team.teamId, name), now)).publish : null;
+      return { created: true as const, project: created, publish, teamId: r.team?.teamId ?? null, url: r.instructionUrl as string };
+    },
+    { timeout: 60_000, maxWait: 60_000 },
+  );
+  if (!out.created) return { created: false, project: out.project };
+
+  const projectId = out.project.id;
+  if (out.publish) await out.publish();
+  if (out.teamId) {
+    const members = await prisma.membership.findMany({ where: { unitId: out.teamId }, select: { userId: true } });
+    await queueFanout({ userIds: members.map((m) => m.userId), event: { type: 'projects_changed', teamId: out.teamId } });
+  }
+  await syncProjectGroupSafely(projectId);
+  try {
+    await linkIssues();
+  } catch (err) {
+    console.error('Linking issues after a KAM import failed', (err as Error).message);
+  }
+  // ADR 0052: the same line goes to the project group when chat is on (postSystemMessage checks the switch).
+  try {
+    const group = await prisma.conversation.findUnique({ where: { projectId }, select: { id: true } });
+    if (group) await postSystemMessage({ conversationId: group.id, senderId: actor.id, clientId: `kam-instruction-${projectId}`, body: botLine(out.url) });
+  } catch (err) {
+    console.error('Posting the instruction sheet line failed', projectId, (err as Error).message);
+  }
+  return { created: true, project: out.project };
+};

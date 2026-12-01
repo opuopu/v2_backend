@@ -1241,6 +1241,7 @@ enum WorkEventType {
   CLOSED // ADR 0038: meta { side }
   PROJECT_CREATED // ADR 0040: meta { side }
   REOPENED // ADR 0038: meta { side, byName }
+  INSTRUCTION_SHEET // ADR 0058: Portal Bot line on import, meta { url }, no actor
 }
 
 /// One thing one side sent the other on a project. Quick updates have no status.

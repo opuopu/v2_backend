@@ -42,6 +42,15 @@ export class PgRateLimitStore implements RateLimitStore {
       WHERE "key" = ${hashKey(key)} AND "count" > 0`;
   }
 
+  /** Reads the key's live window without counting an attempt; null when there is none or it has ended. */
+  async peek(key: string): Promise<RateLimitHit | null> {
+    const rows = await this.db.$queryRaw<Array<{ count: number; resetAt: Date }>>`
+      SELECT "count", "resetAt" FROM "rate_limit_counters"
+      WHERE "key" = ${hashKey(key)} AND "resetAt" > ${new Date(this.now())}`;
+    const row = rows[0];
+    return row ? { count: Number(row.count), resetAt: new Date(row.resetAt).getTime() } : null;
+  }
+
   async reset(key: string): Promise<void> {
     await this.db.$executeRaw`DELETE FROM "rate_limit_counters" WHERE "key" = ${hashKey(key)}`;
   }

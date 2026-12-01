@@ -1,0 +1,212 @@
+import { randomUUID } from 'crypto';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// T-261 / ADR 0058 §3: "Sync from KAM" inside a project fills blanks only, mainly the Operation team.
+
+vi.mock('../../src/lib/prisma', async () => {
+  const { createTestPrisma } = await import('../helpers/db');
+  return { prisma: createTestPrisma() };
+});
+vi.mock('../../src/lib/realtime', () => {
+  const push = async () => undefined;
+  return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
+});
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
+vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
+  ...(await orig<typeof import('../../src/modules/Push/push.deliver')>()),
+  pushNotice: async () => undefined,
+}));
+const { groupSync } = vi.hoisted(() => ({ groupSync: vi.fn(async (_id: string) => undefined) }));
+vi.mock('../../src/modules/Conversation/projectGroup', () => ({ syncProjectGroupSafely: groupSync }));
+
+import app from '../../src/app';
+import { invalidateOrgTree } from '../../src/authz/orgTree';
+import { prisma } from '../../src/lib/prisma';
+import { kamSheet } from '../../src/modules/Work/work.kamImport';
+
+const tag = randomUUID().slice(0, 8);
+const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
+type U = { id: string };
+const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
+  prisma.user.create({
+    data: { employeeId: `KF-${tag}-${name}`, fullName: name, email: `kf-${tag}-${name.toLowerCase()}@example.test`, accountStatus: 'ACTIVE', ...over },
+    select: { id: true },
+  });
+
+let salesA: U, salesB: U, opsMember: U, opsLead: U, opsMgr: U, otherLead: U, admin: U, viewer: U;
+const units: string[] = [];
+let sourceId = '';
+let squad = '';
+let profileId = '';
+const squadName = `Fill Squad ${tag}`;
+const alpha = `kf_${tag}_alpha`;
+const client = (n: number) => `KF${tag}-${n}`;
+
+const HEADER = ['Order Number', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID', 'Total Project Value', 'Instruction Sheet'];
+const row = (c: string, over: { team?: string; status?: string; total?: string; sheet?: string } = {}) => [
+  '',
+  over.team ?? `${squadName} | Rifat`,
+  over.status ?? 'Delivered',
+  '20/11/2026',
+  alpha,
+  c,
+  over.total ?? '$999',
+  over.sheet ?? 'https://docs.example/new',
+];
+let tab: string[][] = [];
+
+const dept = async (kind: 'SALES' | 'OPERATION') => {
+  const found = await prisma.orgUnit.findFirst({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } });
+  if (found) return found.id;
+  const created = await prisma.orgUnit.create({ data: { name: `${kind} ${tag}`, type: 'DEPARTMENT', departmentKind: kind }, select: { id: true } });
+  units.push(created.id);
+  return created.id;
+};
+const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: string) => {
+  const id = (await prisma.orgUnit.create({ data: { name, type, parentId }, select: { id: true } })).id;
+  units.push(id);
+  return id;
+};
+
+/** A KAM project as it was imported: amount and instruction sheet set, maybe no team. */
+const project = async (n: number, teamId: string | null) =>
+  prisma.project.create({
+    data: {
+      projectKey: `${client(n).toLowerCase()}|${alpha}`,
+      name: `${client(n)} | ${alpha} | $250`,
+      clientUserId: client(n),
+      profileName: alpha,
+      profileId,
+      sourceId,
+      rowHash: 'h',
+      totalValueCents: BigInt(25000),
+      instructionUrl: 'https://docs.example/old',
+      orderDate: new Date('2026-11-20'),
+      teamId,
+      serviceLineId: null,
+      deliveredBy: teamId ? squadName : null,
+      status: 'WIP',
+      lastSyncedAt: new Date(),
+    },
+  });
+
+const fill = (as: U, id: string) => request(app).post(`/api/v1/work/projects/${id}/kam-fill`).set(auth(as.id)).send({});
+
+beforeAll(async () => {
+  [salesA, salesB, opsMember, opsLead, opsMgr, otherLead] = await Promise.all(['SalesA', 'SalesB', 'OpsMember', 'OpsLead', 'OpsMgr', 'OtherLead'].map((n) => mk(n)));
+  admin = await mk('Admin', { systemRole: 'SUPER_ADMIN' });
+  viewer = await mk('Viewer', { systemRole: 'VIEWER' });
+  const opsLine = await unit(`KF ops line ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
+  squad = await unit(squadName, 'TEAM', opsLine);
+  const otherOps = await unit(`KF other ops ${tag}`, 'TEAM', opsLine);
+  const salesLine = await unit(`KF sales line ${tag}`, 'SERVICE_LINE', await dept('SALES'));
+  const teamA = await unit(`KF sales A ${tag}`, 'TEAM', salesLine);
+  const teamB = await unit(`KF sales B ${tag}`, 'TEAM', salesLine);
+  await prisma.membership.createMany({
+    data: [
+      { userId: salesA.id, unitId: teamA },
+      { userId: salesB.id, unitId: teamB },
+      { userId: opsMember.id, unitId: squad },
+      { userId: opsLead.id, unitId: squad, position: 'HEAD' },
+      { userId: otherLead.id, unitId: otherOps, position: 'HEAD' },
+      { userId: opsMgr.id, unitId: opsLine, position: 'HEAD' },
+    ],
+  });
+  profileId = (await prisma.profile.create({ data: { name: alpha, salesTeamId: teamA }, select: { id: true } })).id;
+  invalidateOrgTree();
+  sourceId = (
+    await prisma.sheetSource.create({
+      data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `kf ${tag}`, createdById: admin.id },
+      select: { id: true },
+    })
+  ).id;
+});
+
+beforeEach(() => {
+  kamSheet.currentSource = async () => ({ id: sourceId, spreadsheetId: 'x', tabName: `kf ${tag}` });
+  kamSheet.readTab = async () => tab;
+});
+
+afterAll(async () => {
+  const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `KF-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  const ids = (await prisma.project.findMany({ where: { clientUserId: { startsWith: `KF${tag}-` } }, select: { id: true } })).map((p) => p.id);
+  await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
+  await prisma.workProjectRead.deleteMany({ where: { userId: { in: userIds } } });
+  await prisma.workEvent.deleteMany({ where: { projectId: { in: ids } } });
+  await prisma.project.deleteMany({ where: { id: { in: ids } } });
+  await prisma.profile.deleteMany({ where: { name: { startsWith: `kf_${tag}_` } } });
+  await prisma.sheetSource.deleteMany({ where: { id: sourceId } });
+  await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
+  for (const id of [...units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
+  await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+  invalidateOrgTree();
+  await prisma.$disconnect();
+});
+
+describe('fill', () => {
+  it('fills the team only, overwrites nothing and leaves the status; a second press finds nothing new', async () => {
+    const p = await project(1, null);
+    tab = [HEADER, row(client(1))];
+    const res = await fill(salesA, p.id);
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ filled: ['teamId'], message: `Filled from the KAM sheet: Operation team (${squadName}).` });
+    const after = await prisma.project.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after).toMatchObject({ teamId: squad, status: 'WIP', totalValueCents: BigInt(25000), instructionUrl: 'https://docs.example/old', name: p.name });
+    const events = await prisma.workEvent.findMany({ where: { projectId: p.id }, select: { type: true, actorId: true } });
+    expect(events).toEqual([{ type: 'TEAM_ASSIGNED', actorId: null }]);
+    // Today's team-fill side effects: the project group and "New project assigned" to the team.
+    expect(groupSync).toHaveBeenCalledWith(p.id);
+    const notes = await prisma.notification.findMany({ where: { type: 'PROJECT_TEAM_CHANGED', payload: { path: ['projectId'], equals: p.id } }, select: { recipientId: true } });
+    expect(notes.map((n) => n.recipientId)).toContain(opsMember.id);
+
+    const again = await fill(salesA, p.id);
+    expect(again.body.data).toEqual({ filled: [], message: 'Nothing new in the KAM sheet yet.' });
+  });
+
+  it("says when the project's row is not in the sheet", async () => {
+    const p = await project(2, null);
+    tab = [HEADER, row(client(99))];
+    const res = await fill(salesA, p.id);
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ filled: [], message: "This project's row is not in this month's KAM sheet." });
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: p.id } })).teamId).toBeNull();
+  });
+
+  it('answers 503 when the sheet is down and writes nothing', async () => {
+    const p = await project(3, null);
+    kamSheet.readTab = async () => {
+      throw new Error('boom');
+    };
+    const res = await fill(salesA, p.id);
+    expect(res.status).toBe(503);
+    expect(res.body.message).toBe('KAM sheet not reachable, try again later.');
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: p.id } })).teamId).toBeNull();
+  });
+});
+
+describe('who may fill', () => {
+  it('with a team: the Sales team, the Ops Lead and Ops Manager, and Super Admin; never an Ops member', async () => {
+    const p = await project(4, squad);
+    tab = [HEADER, row(client(4))];
+    for (const u of [salesA, opsLead, opsMgr, admin]) expect((await fill(u, p.id)).status).toBe(200);
+    for (const u of [opsMember, viewer]) expect((await fill(u, p.id)).status).toBe(403);
+    // Not in scope at all: not found.
+    for (const u of [salesB, otherLead]) expect((await fill(u, p.id)).status).toBe(404);
+
+    const flag = async (u: U) => (await request(app).get(`/api/v1/work/projects/${p.id}?peek=1`).set(auth(u.id))).body.data.canKamFill;
+    expect(await flag(salesA)).toBe(true);
+    expect(await flag(opsLead)).toBe(true);
+    expect(await flag(opsMgr)).toBe(true);
+    expect(await flag(admin)).toBe(true);
+    expect(await flag(opsMember)).toBe(false);
+  });
+
+  it('with no team: the Sales team, every Operation Manager and Super Admin', async () => {
+    const p = await project(5, null);
+    tab = [HEADER, row(client(5), { team: '' })];
+    for (const u of [salesA, opsMgr, admin]) expect((await fill(u, p.id)).status).toBe(200);
+    for (const u of [opsLead, opsMember, otherLead]) expect([403, 404]).toContain((await fill(u, p.id)).status);
+  });
+});

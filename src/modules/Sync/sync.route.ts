@@ -4,7 +4,8 @@ import { SyncController } from './sync.controller';
 
 const router = Router();
 
-router.post('/run', requireActor(), SyncController.run);
+// ADR 0058: POST /run (the full sync) is gone; only the status sync can be asked for.
+router.post('/status-now', requireActor(), SyncController.statusNow);
 router.get('/status', requireActor(), SyncController.status);
 router.get('/runs', requireActor(), SyncController.runs);
 // Public on purpose: it carries a shared secret instead of a login (see PUBLIC_ROUTES in the route guard test).

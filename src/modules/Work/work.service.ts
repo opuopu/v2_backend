@@ -9,6 +9,7 @@ import { LATE_MS, QUICK_PHRASES, TAB_STATUSES, type Tab } from './work.constant'
 import {
   actingSide,
   canChangeTeam,
+  canKamFill,
   canSeeWorkProject,
   canTakeOver,
   otherSide,
@@ -440,6 +441,8 @@ export const projectHeader = async (actor: Actor, scope: WorkScope, p: ProjectRo
     mySide: side,
     readOnly: side === null,
     canChangeTeam: canChangeTeam(actor, scope, sidesOf(p)),
+    // ADR 0058: the "Sync from KAM" button.
+    canKamFill: canKamFill(actor, scope, sidesOf(p)),
     // ADR 0038: in the Open tab, and whether this person may close it.
     open: p.workOpen,
     canClose: side !== null && p.workOpen,

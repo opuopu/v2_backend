@@ -417,10 +417,15 @@ describe('kam sync', () => {
     expect(by.W3).toMatchObject({ reason: 'BAD_AMOUNT', detail: 'Delivered Amount is empty' });
     expect(by.W4).toMatchObject({ reason: 'BAD_AMOUNT', detail: 'Delivered Amount: lots' });
     expect(by.W2).toBeUndefined();
-    // Once the sheet is fixed, the next run resolves them.
+    // A new project keeps its Instruction Sheet link; a missing one is stored as null.
+    const proj = (o: string) => db.projects.find((p) => p.orderNumber === o)!;
+    expect(proj('W2').instructionUrl).toBe('https://x.test/i');
+    expect(proj('W1').instructionUrl ?? null).toBeNull();
+    // Once the sheet is fixed, the next run resolves them and fills the link in.
     tab = [[...HEADER, 'Instruction Sheet'], [...row({ order: 'W1' }), 'https://x.test/i'], [...row({ order: 'W3', amount: '$5.00' }), 'https://x.test/i']];
     await sync();
     expect(db.issues.filter((i) => ['W1', 'W3'].includes(i.orderNumber) && i.resolvedAt === null)).toHaveLength(0);
+    expect(proj('W1').instructionUrl).toBe('https://x.test/i');
   });
 
   it('marks a project Not in sheet when its row loses the client, and reports the row', async () => {

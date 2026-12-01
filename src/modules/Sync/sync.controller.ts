@@ -10,20 +10,21 @@ const context = (req: Request) => {
   return { actor: req.actor, tree: req.orgTree };
 };
 
-const run = catchAsync(async (req, res) => {
+const statusNow = catchAsync(async (req, res) => {
   const { actor, tree } = context(req);
-  const data = await Service.syncNow(actor, tree);
-  sendResponse(res, {
-    statusCode: 202,
-    success: true,
-    message: data.queued ? 'Sync queued' : 'A sync is already waiting',
-    data,
-  });
+  const data = await Service.syncStatusNow(actor, tree);
+  const message = `Status synced. ${data.changed} project${data.changed === 1 ? '' : 's'} changed.`;
+  sendResponse(res, { statusCode: 200, success: true, message, data });
 });
 
 const webhook = catchAsync(async (req, res) => {
   const data = await Service.handleWebhook(req.header('x-sync-secret'));
-  sendResponse(res, { statusCode: 202, success: true, message: 'Sync queued', data });
+  sendResponse(res, {
+    statusCode: 202,
+    success: true,
+    message: data.ran ? 'Status synced' : 'Status synced recently; skipped',
+    data,
+  });
 });
 
 const status = catchAsync(async (req, res) => {
@@ -39,4 +40,4 @@ const runs = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Sync runs retrieved', data: rows, meta });
 });
 
-export const SyncController = { run, webhook, status, runs };
+export const SyncController = { statusNow, webhook, status, runs };

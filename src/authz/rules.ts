@@ -564,6 +564,16 @@ export const canSyncNow = (actor: Actor, tree: OrgTree): boolean => {
   return headMemberships(actor, tree, ['DEPARTMENT', 'SERVICE_LINE']).length > 0;
 };
 
+/**
+ * ADR 0058 §4.4: "Sync status now". Every Sales user, an Operation team Lead (HEAD of a team), an Operation
+ * Manager (HEAD of the Operation department or a service line in it) and Super Admin. Operation members do not.
+ */
+export const canSyncStatus = (actor: Actor, tree: OrgTree): boolean => {
+  if (!isWriter(actor)) return false;
+  if (actor.systemRole === 'SUPER_ADMIN' || isSalesMember(actor, tree)) return true;
+  return actor.memberships.some((m) => runsUnit(m.position) && tree.has(m.unitId) && departmentKindOf(tree, m.unitId) === 'OPERATION');
+};
+
 // ───────────────────────── Projects ─────────────────────────
 
 export const canAssign = (

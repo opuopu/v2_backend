@@ -9,6 +9,8 @@ import * as S from './work.service';
 import * as T from './work.team';
 import * as M from './work.maintenance';
 import * as H from './work.history';
+import * as KI from './work.kamImport';
+import { kamFill } from './work.kamFill';
 import './work.files';
 import {
   filterQuerySchema,
@@ -142,6 +144,21 @@ export const WorkController = {
     const { actor, tree } = caller(req);
     ok(res, 'Maintenance project created', await M.create(actor, tree, M.maintenanceBodySchema.parse(req.body)));
   }),
+  // ADR 0058
+  kamImportSearch: catchAsync(async (req, res) => {
+    const { actor, tree } = caller(req);
+    ok(res, 'KAM rows retrieved', await KI.search(actor, tree, KI.kamImportQuerySchema.parse(req.query)));
+  }),
+  kamImport: catchAsync(async (req, res) => {
+    const { actor, tree } = caller(req);
+    const data = await KI.importProject(actor, tree, KI.kamImportBodySchema.parse(req.body));
+    sendResponse(res, { statusCode: data.created ? 201 : 200, success: true, message: data.created ? `Project created: ${data.project.name}` : 'Already in portal', data });
+  }),
+  kamFill: catchAsync(async (req, res) => {
+    const { actor, tree } = caller(req);
+    const data = await kamFill(actor, tree, idOf(req, 'Project'));
+    ok(res, data.message, data);
+  }),
   // ADR 0038
   close: catchAsync(async (req, res) => {
     const { actor, tree } = caller(req);
@@ -172,16 +189,6 @@ export const WorkController = {
     ok(res, 'cancel' in body ? 'Meeting cancelled' : 'Meeting rescheduled', await E.changeMeeting(actor, tree, idOf(req, 'Meeting'), body));
   }),
   // T-170 / ADR 0035
-  sync: catchAsync(async (req, res) => {
-    const { actor } = caller(req);
-    const data = await T.syncAll(actor);
-    ok(res, data.ok ? 'KAM sheet synced' : (data.message ?? T.UNREACHABLE), data);
-  }),
-  refresh: catchAsync(async (req, res) => {
-    const { actor, tree } = caller(req);
-    const data = await T.refreshProject(actor, tree, idOf(req, 'Project'));
-    ok(res, data.ok ? 'Project refreshed' : (data.message ?? T.UNREACHABLE), data);
-  }),
   syncStatus: catchAsync(async (req, res) => {
     const { actor } = caller(req);
     ok(res, 'Sync status retrieved', await T.syncStatus(actor));

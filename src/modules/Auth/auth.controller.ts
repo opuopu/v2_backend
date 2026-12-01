@@ -11,6 +11,7 @@ import {
   canManageUnassignedProfiles,
   canSeeNoTeamProjects,
   canSyncNow,
+  canSyncStatus,
 } from '../../authz/rules';
 import * as AuthService from './auth.service';
 import { clearRefreshCookieOptions, REFRESH_COOKIE, refreshCookieOptions } from './auth.utils';
@@ -69,6 +70,8 @@ const access = catchAsync(async (req, res) => {
         ? {
             canRegisterSheet: canRegisterSheetTab(req.actor, tree),
             canSyncNow: canSyncNow(req.actor, tree),
+            // ADR 0058: "Sync status now".
+            canSyncStatus: canSyncStatus(req.actor, tree),
             canMapTeamNames: [...tree.values()].some((n) => n.type === 'TEAM' && canMapTeamAlias(req.actor!, tree, n.id)),
             canOpenStations: [...tree.values()].some((n) => canSeeSalesTeam(req.actor!, tree, n.id)),
             // ADR 0048: the Profiles page (with Unassigned) and the "No team" project filter.
