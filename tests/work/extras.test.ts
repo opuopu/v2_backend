@@ -18,7 +18,9 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueue
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
 import { sendProjectMeetingReminders } from '../../src/modules/Work/work.extras';
+import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -42,6 +44,7 @@ let rakib: U, sumaiya: U, imran: U, mona: U, nadia: U, tanvir: U, lina: U, outsi
 const made: { units: string[]; sources: string[] } = { units: [], sources: [] };
 let harbor = '';
 let other = '';
+const holdShifts: string[] = [];
 
 const dept = async (kind: 'SALES' | 'OPERATION') => {
   const found = await prisma.orgUnit.findFirst({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } });
@@ -99,10 +102,14 @@ beforeAll(async () => {
       .then((p) => p.id);
   harbor = await project('harbor', crafters, 'WIP');
   other = await project('other', otherOps, 'MAINTENANCE');
+  // T-281: on the Sales side the holder and the Head hear work notices; Tanvir holds the profile, Nadia does not.
+  holdShifts.push(await holdProfile(prisma, tanvir.id, profile));
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WX-${tag}-` } }, [rakib.id, sumaiya.id], true);
 });
 
 afterAll(async () => {
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `WX-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  await dropHolds(prisma, userIds, holdShifts);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.updateMeeting.deleteMany({ where: { projectId: { in: [harbor, other].filter(Boolean) } } });
   await prisma.issueActivity.deleteMany({ where: { issue: { projectId: { in: [harbor, other].filter(Boolean) } } } });
@@ -135,10 +142,10 @@ describe('raise issue', () => {
     expect(res.body.data.project.issueOpen).toBe(true);
     const note = res.body.data.project.events.find((e: { type: string }) => e.type === 'ISSUE_RAISED');
     expect(note).toMatchObject({ actor: { fullName: 'Nadia', side: 'SALES' }, meta: { reason: 'CLIENT_MAY_CANCEL', issueId } });
-    // ADR 0043: everyone active on both sides (members, Leads, Managers), never the actor or another team.
+    // T-281: Ops team members and Lead, the Sales holder and Head; never the actor, a Manager (no escalation) or another team.
     const told = (await notes('ISSUE_RAISED', 'issueId', issueId)).map((n) => n.recipientId);
-    for (const u of [imran, mona, lina, tanvir, rakib, sumaiya]) expect(told).toContain(u.id);
-    for (const u of [nadia, outsider]) expect(told).not.toContain(u.id);
+    for (const u of [imran, lina, tanvir, rakib, sumaiya]) expect(told).toContain(u.id);
+    for (const u of [nadia, mona, outsider]) expect(told).not.toContain(u.id);
     const row = await prisma.issueEntry.findUniqueOrThrow({ where: { id: issueId } });
     expect(row).toMatchObject({ reason: 'CLIENT_MAY_CANCEL', summary: 'Threatened to cancel', projectId: harbor });
     // It is not an item: nothing new in the Open queue.
@@ -200,11 +207,10 @@ describe('meetings', () => {
     meetingId = res.body.data.meetingId;
     expect(res.body.data.project.nextMeeting).toMatchObject({ id: meetingId });
     expect(res.body.data.project.events.at(-1)).toMatchObject({ type: 'MEETING_SCHEDULED', meta: { meetingId } });
-    // ADR 0037: both sides hear it; the person who scheduled it does not.
+    // ADR 0037 / T-281: both sides hear it (Sales: holder and Head); not the scheduler, a Manager or another team.
     const told = (await notes('MEETING_SCHEDULED', 'meetingId', meetingId)).map((n) => n.recipientId);
-    for (const u of [rakib, sumaiya, imran, mona, tanvir, lina]) expect(told).toContain(u.id);
-    expect(told).not.toContain(nadia.id);
-    expect(told).not.toContain(outsider.id);
+    for (const u of [rakib, sumaiya, imran, tanvir, lina]) expect(told).toContain(u.id);
+    for (const u of [nadia, mona, outsider]) expect(told).not.toContain(u.id);
   });
 
   it('lists it as upcoming for both teams, with Reschedule only for Sales', async () => {
@@ -224,8 +230,9 @@ describe('meetings', () => {
   it('reminds both teams once, 30 minutes before', async () => {
     expect(await sendProjectMeetingReminders()).toBeGreaterThanOrEqual(1);
     const told = (await notes('MEETING_REMINDER', 'meetingId', meetingId)).map((n) => n.recipientId);
-    for (const u of [rakib, sumaiya, imran, mona, nadia, tanvir, lina]) expect(told).toContain(u.id);
-    expect(told).not.toContain(outsider.id);
+    // T-281: Sales holder and Head only; a member without the profile and a Manager hear nothing.
+    for (const u of [rakib, sumaiya, imran, tanvir, lina]) expect(told).toContain(u.id);
+    for (const u of [nadia, mona, outsider]) expect(told).not.toContain(u.id);
     await sendProjectMeetingReminders();
     expect((await notes('MEETING_REMINDER', 'meetingId', meetingId)).length).toBe(told.length);
   });

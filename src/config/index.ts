@@ -46,7 +46,16 @@ const envSchema = z.object({
   PGBOSS_POOL_MAX: z.coerce.number().int().min(1).max(50).default(5),
   // ADR 0053 (T-241): the origins Centrifugo accepts; required (real https origins) in production.
   CENTRIFUGO_ALLOWED_ORIGINS: z.string().optional(),
+  // ADR 0063 (T-309): AI drafts on Gemini. All optional: without a key the server starts and AI is "not set up".
+  AI_PROVIDER: z.string().optional(),
+  AI_MODEL: z.string().optional(),
+  AI_API_KEY: z.string().optional(),
+  AI_KEY_TIER: z.string().optional(),
 });
+
+export const AI_PROVIDERS = ['gemini', 'fake'] as const;
+export type AiProviderName = (typeof AI_PROVIDERS)[number];
+export const AI_DEFAULT_MODEL = 'gemini-2.5-flash';
 
 export const loadConfig = (env: NodeJS.ProcessEnv) => {
   const parsed = envSchema.safeParse(env);
@@ -76,6 +85,12 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
   // ADR 0053 (T-241): an empty, placeholder or http origin list would refuse (or wrongly allow) live connections.
   const originsProblem = e.NODE_ENV === 'production' ? allowedOriginsProblem(e.CENTRIFUGO_ALLOWED_ORIGINS) : null;
   if (originsProblem) throw new Error(`Invalid environment configuration: ${originsProblem}`);
+  // ADR 0063: an unknown provider or tier is a typo, not "off". The fake provider exists for tests only.
+  const aiProvider = (e.AI_PROVIDER?.trim().toLowerCase() || (e.AI_API_KEY?.trim() ? 'gemini' : null)) as AiProviderName | null;
+  if (aiProvider && !AI_PROVIDERS.includes(aiProvider)) throw new Error('Invalid environment configuration: AI_PROVIDER must be gemini or empty');
+  if (aiProvider === 'fake' && e.NODE_ENV === 'production') throw new Error('Invalid environment configuration: AI_PROVIDER=fake is for tests only');
+  const aiKeyTier = e.AI_KEY_TIER?.trim().toLowerCase() || 'free';
+  if (aiKeyTier !== 'free' && aiKeyTier !== 'paid') throw new Error('Invalid environment configuration: AI_KEY_TIER must be free or paid');
   return {
     app_url: e.APP_URL.replace(/\/+$/, ''),
     resend_api_key: resendApiKey,
@@ -105,6 +120,12 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     allow_test_accounts: e.ALLOW_TEST_ACCOUNTS?.trim() === 'true',
     chat_enabled: e.CHAT_ENABLED?.trim() === 'true',
     pgboss_pool_max: e.PGBOSS_POOL_MAX,
+    ai: {
+      provider: aiProvider,
+      model: e.AI_MODEL?.trim() || AI_DEFAULT_MODEL,
+      apiKey: e.AI_API_KEY?.trim() || null,
+      keyTier: aiKeyTier as 'free' | 'paid',
+    },
     vapid: vapidPublic && vapidPrivate && vapidSubject ? { publicKey: vapidPublic, privateKey: vapidPrivate, subject: vapidSubject } : null,
   };
 };

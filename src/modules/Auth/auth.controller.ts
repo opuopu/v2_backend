@@ -12,7 +12,11 @@ import {
   canSeeNoTeamProjects,
   canSyncNow,
   canSyncStatus,
+  canEditShifts,
 } from '../../authz/rules';
+import { canHoldProfiles } from '../Shift/shiftSession.service';
+import { leadsAnySalesTeam } from '../Shift/shiftHold.service';
+import { canUseOpsDesk, isOpsMember } from '../Work/work.desk';
 import * as AuthService from './auth.service';
 import { clearRefreshCookieOptions, REFRESH_COOKIE, refreshCookieOptions } from './auth.utils';
 import {
@@ -77,6 +81,14 @@ const access = catchAsync(async (req, res) => {
             // ADR 0048: the Profiles page (with Unassigned) and the "No team" project filter.
             canManageProfiles: canManageUnassignedProfiles(req.actor, tree),
             canSeeNoTeamProjects: canSeeNoTeamProjects(req.actor, tree),
+            // T-283 / ADR 0060: shift screens. The shift routes check the same rules again.
+            canHoldProfiles: canHoldProfiles(req.actor, tree),
+            canEditShifts: canEditShifts(req.actor, tree),
+            canSeeLiveProfiles: leadsAnySalesTeam(req.actor, tree),
+            // The shell menu: the same checks as GET /work/ops-desk and GET /work/my-tasks.
+            canUseOpsDesk: await canUseOpsDesk(req.actor, tree),
+            isOpsMember: isOpsMember(req.actor, tree),
+            isTeamLead: req.actor.memberships.some((m) => m.position === 'HEAD' && tree.get(m.unitId)?.type === 'TEAM'),
           }
         : {}),
     },

@@ -21,12 +21,16 @@ import { ProfileStationRoutes } from '../modules/ProfileStation/profileStation.r
 import { TeamProfileRoutes } from '../modules/TeamProfile/teamProfile.route';
 import { IssueRoutes } from '../modules/Issue/issue.route';
 import { MembershipRoutes } from '../modules/Membership/membership.route';
+import { OpsTeamRoutes } from '../modules/OpsTeam/opsTeam.route';
 import { OrgUnitRoutes } from '../modules/OrgUnit/orgUnit.route';
 import { SavedViewRoutes } from '../modules/SavedView/savedView.route';
 import { SheetSourceRoutes } from '../modules/SheetSource/sheetSource.route';
+import { ShiftRoutes } from '../modules/Shift/shift.route';
 import { SyncRoutes } from '../modules/Sync/sync.route';
 import { SyncIssueRoutes } from '../modules/SyncIssue/syncIssue.route';
 import { TeamAliasRoutes } from '../modules/TeamAlias/teamAlias.route';
+import { TicketRoutes } from '../modules/Ticket/ticket.route';
+import { AiRoutes } from '../modules/Ai/ai.route';
 import { ToolPermissionRoutes } from '../modules/ToolPermission/toolPermission.route';
 import { UpdateSheetRoutes } from '../modules/UpdateSheet/updateSheet.route';
 import { TeamMemberRoutes, UserRoutes } from '../modules/User/user.route';
@@ -63,6 +67,7 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/complaints', route: ComplaintRoutes },
   { path: '/update-sheet', route: UpdateSheetRoutes },
   { path: '/work', route: WorkRoutes },
+  { path: '/ops-teams', route: OpsTeamRoutes },
   { path: '/announcements', route: AnnouncementRoutes },
   { path: '/profiles', route: ProfileRoutes },
   { path: '/profile-stations', route: ProfileStationRoutes },
@@ -78,6 +83,9 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/sync-issues', route: SyncIssueRoutes },
   { path: '/team-aliases', route: TeamAliasRoutes },
   { path: '/push', route: PushRoutes },
+  { path: '/shifts', route: ShiftRoutes },
+  { path: '/tickets', route: TicketRoutes },
+  { path: '/ai', route: AiRoutes },
 ];
 
 router.get('/health', (_req, res) => {

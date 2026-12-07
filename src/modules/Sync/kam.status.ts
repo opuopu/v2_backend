@@ -7,6 +7,8 @@ import { notifyNow } from '../Notification/notification.service';
 import { SYNC_LOCK_KEY } from './kam.sync';
 import { latestStatus } from './kam.plan';
 import { parseRow, type Lookups, type ParsedRow } from './kam.row';
+import { refreshMirrorSafely } from './kam.mirror';
+import { syncOrdersFromTabSafely } from '../Work/work.orderSync';
 
 // ADR 0058 §4: the only automatic KAM work left. It reads four columns of the current tab and moves the status
 // of projects that came from KAM. It never creates a project and never changes any other field.
@@ -177,7 +179,15 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
     return fail(source, (err as Error).message, startedAt, clock(), opts);
   }
 
-  await logRun(startedAt, clock(), opts, true, rowsRead, changed, `Status sync: ${changed} changed`);
+  // ADR 0060 §3.1: the same read refreshes the KAM mirror. A mirror failure is logged and does not undo the statuses.
+  const mirror = await refreshMirrorSafely(source.id, rows, headers.columns, now);
+  const mirrorNote = mirror ? `; mirror ${mirror.inserted} new, ${mirror.updated} changed, ${mirror.deleted} removed` : '; mirror not refreshed';
+  // ADR 0060 §3.3 (T-270, T-271): new orders on existing projects, and order status and dates. Never a new project.
+  const orders = await syncOrdersFromTabSafely(source.id, rows, headers.columns, now);
+  const orderNote = orders
+    ? `; orders ${orders.added} added, ${orders.blocked} waiting, ${orders.statusChanged + orders.datesChanged + orders.filled} changed${orders.failed ? `, ${orders.failed} failed` : ''}`
+    : '; orders not synced';
+  await logRun(startedAt, clock(), opts, true, rowsRead, changed, `Status sync: ${changed} changed${mirrorNote}${orderNote}`);
   return { status: 'done', changed, rowsRead, syncedAt: now };
 };
 

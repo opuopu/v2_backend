@@ -24,6 +24,7 @@ vi.mock('../../src/modules/Conversation/projectGroup', () => ({ syncProjectGroup
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
 import { kamSheet } from '../../src/modules/Work/work.kamImport';
 
 const tag = randomUUID().slice(0, 8);
@@ -159,10 +160,12 @@ describe('fill', () => {
     // Today's team-fill side effects: the project group and "New project assigned" to the team.
     expect(groupSync).toHaveBeenCalledWith(p.id);
     const notes = await prisma.notification.findMany({ where: { type: 'PROJECT_TEAM_CHANGED', payload: { path: ['projectId'], equals: p.id } }, select: { recipientId: true } });
-    expect(notes.map((n) => n.recipientId)).toContain(opsMember.id);
+    expect(notes.map((n) => n.recipientId)).toContain(opsLead.id) // T-294: no assignee yet, so the Lead (and the away backup) hear it, not the members;
 
     const again = await fill(salesA, p.id);
     expect(again.body.data).toEqual({ filled: [], message: 'Nothing new in the KAM sheet yet.' });
+    // T-268 / ADR 0060 §3.2: the same sheet read refreshed the KAM mirror.
+    expect(await prisma.kamRow.findMany({ where: { sourceId }, select: { sheetRow: true, clientUserId: true } })).toEqual([{ sheetRow: 2, clientUserId: client(1) }]);
   });
 
   it("says when the project's row is not in the sheet", async () => {
@@ -189,6 +192,7 @@ describe('fill', () => {
 describe('who may fill', () => {
   it('with a team: the Sales team, the Ops Lead and Ops Manager, and Super Admin; never an Ops member', async () => {
     const p = await project(4, squad);
+    await linkOpsMembers(prisma, { id: p.id }, [opsMember.id]);
     tab = [HEADER, row(client(4))];
     for (const u of [salesA, opsLead, opsMgr, admin]) expect((await fill(u, p.id)).status).toBe(200);
     for (const u of [opsMember, viewer]) expect((await fill(u, p.id)).status).toBe(403);

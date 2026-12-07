@@ -180,7 +180,7 @@ describe('job failure alert', () => {
     await notifyAlertHook.jobFailedRepeatedly('cleanup', 3, new Error('x'));
     expect(db.notes).toHaveLength(1);
     expect(db.notes[0].recipientId).toBe(B);
-    expect(db.notes[0].payload).toEqual({ jobName: 'cleanup', failures: 3 });
+    expect(db.notes[0].payload).toEqual({ jobName: 'cleanup', failures: 3, delivery: 'normal' });
     expect(broadcastMock).not.toHaveBeenCalled();
   });
 

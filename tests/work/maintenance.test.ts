@@ -29,6 +29,7 @@ import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { syncSource } from '../../src/modules/Sync/kam.sync';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -108,6 +109,7 @@ beforeAll(async () => {
       select: { id: true },
     })
   ).id;
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WM-${tag}-` } }, [rakib.id, sumaiya.id], true);
 });
 
 afterAll(async () => {
@@ -191,6 +193,7 @@ describe('create', () => {
     const p = await prisma.project.findUniqueOrThrow({ where: { id: projectId } });
     expect(p).toMatchObject({ status: 'MAINTENANCE', origin: 'PORTAL', sourceId: null, createdById: nadia.id, name: `${newClient(2)} | wm_${tag}_a | $1,500`, workOpen: true });
     expect(p.teamId).toBe(teamId);
+    await linkOpsMembers(prisma, { id: projectId }, [rakib.id]);
     const queue = (await get(rakib, '/queue')).body.data;
     expect(queue.some((i: { project: { id: string }; latestWaiting: { kind: string } }) => i.project.id === projectId && i.latestWaiting.kind === 'CLIENT_MESSAGE')).toBe(true);
     const events = await prisma.workEvent.findMany({ where: { projectId }, orderBy: { id: 'asc' }, select: { type: true, actorId: true, meta: true } });
@@ -198,8 +201,9 @@ describe('create', () => {
     expect(events.filter((e) => e.type === 'REOPENED')).toHaveLength(0);
     const notes = await prisma.notification.findMany({ where: { payload: { path: ['projectId'], equals: projectId } }, select: { type: true, recipientId: true, payload: true } });
     expect(new Set(notes.map((n) => n.type))).toEqual(new Set(['MAINTENANCE_PROJECT_CREATED']));
-    for (const u of [rakib, sumaiya, imran, mona]) expect(notes.map((n) => n.recipientId)).toContain(u.id);
-    for (const u of [nadia, tanvir, lina, blocked, outsider]) expect(notes.map((n) => n.recipientId)).not.toContain(u.id);
+    // T-281: the Ops team's members and Lead; the line Head (a Manager) gets escalations only.
+    expect(notes.map((n) => n.recipientId)).toContain(imran.id); // T-294: no assignee yet, so the Lead (and the away backup)
+    for (const u of [rakib, sumaiya, mona, nadia, tanvir, lina, blocked, outsider]) expect(notes.map((n) => n.recipientId)).not.toContain(u.id);
     expect((notes[0].payload as { text: string }).text).toBe(`New maintenance project · ${newClient(2)} | wm_${tag}_a | $1,500 · from Nadia`);
     expect((await get(rakib, '/projects?tab=MAINTENANCE')).body.data.some((r: { id: string }) => r.id === projectId)).toBe(true);
   });

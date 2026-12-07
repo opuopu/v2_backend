@@ -29,6 +29,8 @@ vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
+import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -62,6 +64,7 @@ const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: strin
   return id;
 };
 
+const holdShifts: string[] = [];
 beforeAll(async () => {
   [rakib, sumaiya, imran, mona, nadia, tanvir, lina, outsider] = await Promise.all(
     ['Rakib', 'Sumaiya', 'Imran', 'Mona', 'Nadia', 'Tanvir', 'Lina', 'Outsider'].map((n) => mk(n)),
@@ -92,6 +95,7 @@ beforeAll(async () => {
   await prisma.user.update({ where: { id: lina.id }, data: { notifyBrowser: false } });
   invalidateOrgTree();
   const profile = (await prisma.profile.create({ data: { name: `wo_${tag}_a`, salesTeamId: teamA }, select: { id: true } })).id;
+  holdShifts.push(await holdProfile(prisma, nadia.id, profile)); // T-279: Sales members list only held profiles
   const sourceId = (
     await prisma.sheetSource.create({
       data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `wo ${tag}`, createdById: mona.id },
@@ -119,9 +123,11 @@ beforeAll(async () => {
     });
   second = (await extra('second', crafters)).id;
   third = (await extra('third', otherOps)).id;
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WO-${tag}-` } }, [rakib.id, sumaiya.id], true);
 });
 
 afterAll(async () => {
+  await dropHolds(prisma, [nadia.id], holdShifts);
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `WO-${tag}-` } }, select: { id: true } })).map((u) => u.id);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.workEvent.deleteMany({ where: { projectId: { in: [harbor, second, third] } } });
@@ -187,8 +193,10 @@ describe('ADR 0056: Open = open projects of my teams', () => {
     const from = pushed.live.length;
     const itemId = (await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Teammates refresh' })).body.data.itemId;
     const got = changedFor(from);
-    for (const u of [nadia, tanvir, lina]) expect(got.has(u.id)).toBe(true);
-    for (const u of [rakib, sumaiya, imran, mona]) expect(got.has(u.id)).toBe(false);
+    for (const u of [nadia, lina]) expect(got.has(u.id)).toBe(true);
+    // T-282: Tanvir does not hold the profile, so the project is not in his lists and he gets none of its events.
+    // T-281: the Ops Manager gets no notice but still sees the list change (quiet work_changed).
+    for (const u of [rakib, sumaiya, imran, tanvir]) expect(got.has(u.id)).toBe(false);
     expect((await rows('WORK_ITEM_NEW', itemId)).map((r) => r.recipientId)).toContain(rakib.id);
   });
 });
@@ -200,7 +208,7 @@ describe('ADR 0056: Close and reopen move the count for both sides, live', () =>
     expect((await close(by)).status).toBe(200);
     expect(await both()).toEqual({ ops: before.ops - 1, sales: before.sales - 1, opsTab: before.opsTab - 1, salesTab: before.salesTab - 1 });
     const got = changedFor(from);
-    for (const u of [rakib, sumaiya, imran, mona, nadia, tanvir, lina]) expect(got.has(u.id)).toBe(true);
+    for (const u of [rakib, sumaiya, imran, mona, nadia, lina]) expect(got.has(u.id)).toBe(true);
     return { ops: before.ops - 1, sales: before.sales - 1 };
   };
   const reopenCheck = async (send: () => Promise<{ status: number }>, closed: { ops: number; sales: number }) => {
@@ -210,7 +218,7 @@ describe('ADR 0056: Close and reopen move the count for both sides, live', () =>
     const got = changedFor(from);
     // The fan-out job (run inline here) has reached both sides by the time the request answers.
     expect(Date.now() - t0).toBeLessThan(1000);
-    for (const u of [rakib, sumaiya, imran, mona, nadia, tanvir, lina]) expect(got.has(u.id)).toBe(true);
+    for (const u of [rakib, sumaiya, imran, mona, nadia, lina]) expect(got.has(u.id)).toBe(true);
     expect(got.has(outsider.id)).toBe(false);
     const c = await both();
     expect(c.ops).toBe(closed.ops + 1);

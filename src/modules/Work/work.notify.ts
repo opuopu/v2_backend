@@ -1,9 +1,12 @@
 import type { Prisma } from '../../../generated/prisma/client';
+import { ancestorsOf } from '../../authz/rules';
 import type { OrgTree } from '../../authz/types';
 import { prisma } from '../../lib/prisma';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
+import { DELIVERY, isEscalationType, leadSoundOnAmong, type Delivery } from '../Notification/notification.delivery';
 import { queueFanout } from '../Notification/notification.fanout';
 import { notify } from '../Notification/notification.service';
+import { awayBackupsOf, leadBackupsOf, opsLeadsOf } from '../Ticket/ticket.owner';
 import { sidePeopleIds, type Side } from './work.access';
 
 // ADR 0037: one place that decides who hears about a My Work event and what the small payload says.
@@ -18,6 +21,8 @@ export type NoticeProject = {
   orderNumber: string | null;
   clientUserId: string;
   teamId: string | null;
+  /** T-281: the profile whose current holder hears Ops actions; looked up by project id when left out. */
+  profileId?: string | null;
   team?: { name: string } | null;
   profile?: { salesTeamId: string | null; salesTeam?: { name: string } | null } | null;
 };
@@ -35,16 +40,77 @@ const POST_LINE: Record<string, string> = {
   ASK_FEEDBACK: 'Feedback asked',
 };
 
+/** T-308 (v4 wording, Notifications): the first words of a post, for "<what> on <client>: <first words>". */
+const FIRST_WORDS = 60;
+const firstWords = (t: string | null | undefined): string => {
+  const s = (t ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > FIRST_WORDS ? `${s.slice(0, FIRST_WORDS - 1)}…` : s;
+};
+
+/** T-308: "3 Dec, 10:00 PM" in Asia/Dhaka, the portal's time zone. */
+export const meetingWhen = (iso: string): string => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const day = d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'Asia/Dhaka' });
+  const time = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Dhaka' });
+  return `${day}, ${time}`;
+};
+
+/** T-308: the bell lines of the v4 Client issue, Meeting and Daily log posts; null for the other kinds. */
+const v4Line = (v: { kind?: string; client: string; preview?: string | null; scheduledAt?: string | null; progress?: number | null }): string | null => {
+  switch (v.kind) {
+    case 'CLIENT_ISSUE': {
+      const words = firstWords(v.preview);
+      return `Client issue on ${v.client}${words ? `: ${words}` : ''}`;
+    }
+    case 'MEETING':
+      return `Meeting on ${v.client}${v.scheduledAt ? ` · ${meetingWhen(v.scheduledAt)}` : ''}`;
+    case 'DAILY_LOG':
+      return `Daily log on ${v.client}${typeof v.progress === 'number' ? ` · ${v.progress}%` : ''}`;
+    default:
+      return null;
+  }
+};
+
+/** T-308: the push titles of the same posts, "<client> · Client issue". */
+const V4_TITLE: Record<string, string> = { CLIENT_ISSUE: 'Client issue', MEETING: 'Meeting', DAILY_LOG: 'Daily log' };
+
+/** ADR 0059: Draft and Delivery name themselves in the notice; Update keeps the usual words. */
+export const TYPE_WORD: Record<string, string> = { DRAFT: 'Draft', DELIVERY: 'Delivery' };
+
+/** ADR 0059: "<team> posted a Draft · <project>", or null for a plain update. */
+export const typedLine = (v: { projectName: string; actorName: string; teamName?: string | null; updateType?: string | null }): string | null => {
+  const word = TYPE_WORD[v.updateType ?? ''];
+  return word ? `${v.teamName || v.actorName} posted a ${word} · ${v.projectName}` : null;
+};
+
 const STATUS_WORD: Record<string, string> = { ACKNOWLEDGED: 'Acknowledged', DONE: 'Done', RESOLVED: 'resolved', WIP: 'in progress' };
 
 /** The one-line text shown in the toast, the bell and the browser notification. */
 export const noticeText = (
   type: NotificationType,
-  v: { projectName: string; actorName: string; kind?: string; phrase?: string; status?: string },
+  v: {
+    projectName: string;
+    actorName: string;
+    kind?: string;
+    phrase?: string;
+    status?: string;
+    teamName?: string | null;
+    updateType?: string | null;
+    orderNumber?: string | null;
+    client?: string | null;
+    preview?: string | null;
+    scheduledAt?: string | null;
+    progress?: number | null;
+  },
 ): string => {
   switch (type) {
     case NOTIFICATION_TYPE.WORK_ITEM_NEW:
-      return `${POST_LINE[v.kind ?? ''] ?? 'New update'} · ${v.projectName} · from ${v.actorName}`;
+      return (
+        typedLine(v) ??
+        v4Line({ ...v, client: v.client || v.projectName }) ??
+        `${POST_LINE[v.kind ?? ''] ?? 'New update'} · ${v.projectName} · from ${v.actorName}`
+      );
     case NOTIFICATION_TYPE.MAINTENANCE_PROJECT_CREATED:
       return `New maintenance project · ${v.projectName} · from ${v.actorName}`;
     case NOTIFICATION_TYPE.WORK_QUICK_UPDATE:
@@ -65,6 +131,8 @@ export const noticeText = (
       return `Meeting cancelled · ${v.projectName} · by ${v.actorName}`;
     case NOTIFICATION_TYPE.MEETING_REMINDER:
       return `Meeting in 30 minutes · ${v.projectName}`;
+    case NOTIFICATION_TYPE.ORDER_ADDED:
+      return `New order #${v.orderNumber ?? ''} on ${v.client ?? v.projectName}`;
     case NOTIFICATION_TYPE.PROJECT_TEAM_CHANGED:
       return `New project assigned · ${v.projectName}${v.actorName ? ` · by ${v.actorName}` : ''}`;
     default:
@@ -87,7 +155,10 @@ const TITLE_WORD: Partial<Record<NotificationType, string>> = {
 };
 
 /** ADR 0043: the push title, "New client message · <project>". */
-export const noticeTitle = (type: NotificationType, projectName: string, kind?: string): string => {
+export const noticeTitle = (type: NotificationType, projectName: string, kind?: string, client?: string | null): string => {
+  // v4 UI wording, Notifications: the push title of a new order is just "New order".
+  if (type === NOTIFICATION_TYPE.ORDER_ADDED) return 'New order';
+  if (type === NOTIFICATION_TYPE.WORK_ITEM_NEW && V4_TITLE[kind ?? '']) return `${client || projectName} · ${V4_TITLE[kind ?? '']}`;
   const what = type === NOTIFICATION_TYPE.WORK_ITEM_NEW ? (POST_LINE[kind ?? ''] ?? 'New update') : (TITLE_WORD[type] ?? 'Portal');
   return `${what} · ${projectName}`;
 };
@@ -110,14 +181,213 @@ export const noticeUrl = (projectId: string, itemId?: string, extra?: Record<str
   return itemUrl(projectId, itemId);
 };
 
+/** The people of one side's team by role: team members, the team's Lead (Head), and the Managers above it. */
+type SideRoles = { members: string[]; leads: string[]; deputies: string[]; managers: string[] };
+
 /**
- * Who hears about it (ADR 0056, replaces ADR 0051 point 7): the people of each side in `to`, minus the actor, minus
- * Super Admins (no work notifications), and, when the acting side is not itself a target, minus everyone on the
- * acting side of this project: its team's members, the Leads and Deputies above it and its department Managers. A
- * leader above both teams, or anyone sitting on both teams, is on the acting side and hears nothing. No team on the
- * target side means nobody there. Events addressed to both sides (issues, meetings) still reach both, minus the actor.
- * sidePeopleIds already keeps only active, not deleted users.
+ * T-281: the same people as sidePeopleIds (active, not deleted), split by role. Managers are the Heads and Deputies of
+ * the units between the team and its department (service line) and the department's Managers.
  */
+export const sideRoles = async (db: Tx, tree: OrgTree, teamId: string | null): Promise<SideRoles> => {
+  const out: SideRoles = { members: [], leads: [], deputies: [], managers: [] };
+  if (!teamId || !tree.has(teamId)) return out;
+  const chain = ancestorsOf(tree, teamId).filter((u) => u.id !== teamId);
+  const above = chain.filter((u) => u.type !== 'DEPARTMENT').map((u) => u.id);
+  const departments = chain.filter((u) => u.type === 'DEPARTMENT').map((u) => u.id);
+  const rows = await db.membership.findMany({
+    where: {
+      OR: [
+        { unitId: teamId },
+        ...(above.length ? [{ unitId: { in: above }, position: { in: ['HEAD' as const, 'DEPUTY' as const] } }] : []),
+        ...(departments.length ? [{ unitId: { in: departments }, position: 'MANAGER' as const }] : []),
+      ],
+      user: { accountStatus: 'ACTIVE', deletedAt: null },
+    },
+    select: { userId: true, unitId: true, position: true },
+  });
+  for (const r of rows) {
+    if (r.unitId !== teamId) out.managers.push(r.userId);
+    else if (r.position === 'HEAD') out.leads.push(r.userId);
+    else if (r.position === 'DEPUTY') out.deputies.push(r.userId);
+    else out.members.push(r.userId);
+  }
+  return out;
+};
+
+/** T-281: the active person holding the project's profile now (looked up at send time), or null. */
+export const currentHolderId = async (db: Tx, p: NoticeProject): Promise<string | null> => {
+  const profileId = p.profileId !== undefined ? p.profileId : ((await db.project.findUnique({ where: { id: p.id }, select: { profileId: true } }))?.profileId ?? null);
+  if (!profileId) return null;
+  const hold = await db.profileHold.findFirst({
+    where: { profileId, endedAt: null, user: { accountStatus: 'ACTIVE', deletedAt: null } },
+    orderBy: { startedAt: 'desc' },
+    select: { userId: true },
+  });
+  return hold?.userId ?? null;
+};
+
+/**
+ * T-294 / ADR 0060 §6.3: the Operation people linked to the project, read at send time. `assignee` is the current
+ * order's assignee (for a new order, `last`: whoever was assigned most recently on the project); `helpers` the
+ * helpers; `linked` everyone who is the assignee of any order or a helper. Only active people still in the team count,
+ * the same people who can open the project (`projectWhere`).
+ */
+export const opsLinks = async (
+  db: Tx,
+  p: NoticeProject,
+  opts: { last?: boolean } = {},
+): Promise<{ assignee: string | null; helpers: string[]; linked: string[] }> => {
+  const none = { assignee: null, helpers: [], linked: [] };
+  if (!p.teamId) return none;
+  const [orders, helperRows, current] = await Promise.all([
+    db.order.findMany({ where: { projectId: p.id, assigneeId: { not: null } }, select: { id: true, assigneeId: true, assignedAt: true } }),
+    db.projectHelper.findMany({ where: { projectId: p.id }, select: { userId: true } }),
+    db.project.findUnique({ where: { id: p.id }, select: { currentOrder: { select: { assigneeId: true } } } }),
+  ]);
+  const candidates = [...new Set([...orders.map((o) => o.assigneeId!), ...helperRows.map((h) => h.userId)])];
+  if (candidates.length === 0) return none;
+  const inTeam = new Set(
+    (
+      await db.membership.findMany({
+        where: { unitId: p.teamId, userId: { in: candidates }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
+        select: { userId: true },
+      })
+    ).map((m) => m.userId),
+  );
+  const latest = [...orders].sort((a, b) => (b.assignedAt?.getTime() ?? 0) - (a.assignedAt?.getTime() ?? 0))[0]?.assigneeId ?? null;
+  const pick = opts.last ? latest : (current?.currentOrder?.assigneeId ?? null);
+  return {
+    assignee: pick && inTeam.has(pick) ? pick : null,
+    helpers: helperRows.map((h) => h.userId).filter((id) => inTeam.has(id)),
+    linked: candidates.filter((id) => inTeam.has(id)),
+  };
+};
+
+/**
+ * T-282 / ADR 0060 §5: who gets the ids-only project events (work_changed, order.created) of a project. Operation side:
+ * the team's people (sidePeopleIds). Sales side: the team's Leads and the Managers above it, and the person holding
+ * the profile now (looked up at send time). Plain Sales members who do not hold the profile see none of its projects
+ * (T-279), so a member who lost the profile gets no more of its project events. T-294: on the Operation side the same
+ * holds for members: the team's Leads and Managers, plus the people linked as assignee or helper (`opsLinks`), so the
+ * person who lost an order gets no more of the project's events.
+ */
+export const projectEventPeople = async (db: Tx, tree: OrgTree, p: NoticeProject, sides: Side[] = ['OPERATION', 'SALES']): Promise<string[]> => {
+  const ids = new Set<string>();
+  for (const s of sides) {
+    const teamId = sideTeamId(p, s);
+    if (!teamId) continue;
+    for (const id of await sidePeopleIds(db, tree, teamId, { leadersOnly: true })) ids.add(id);
+    if (s === 'OPERATION') for (const id of (await opsLinks(db, p)).linked) ids.add(id);
+    if (s === 'SALES') {
+      const holder = await currentHolderId(db, p);
+      if (holder) ids.add(holder);
+    }
+  }
+  return [...ids];
+};
+
+/** Sets a class unless the person already has a louder one (normal or escalation beats silent). */
+const put = (m: Map<string, Delivery>, id: string, d: Delivery) => {
+  const had = m.get(id);
+  if (!had || had === DELIVERY.SILENT) m.set(id, d);
+};
+
+/**
+ * Who hears about it and how loud (ADR 0056, amended by ADR 0060 §5.4, T-281). Computed when the notice is sent.
+ * - Sales side: the person holding the profile now (normal) and the Sales team's Lead. The Lead is silent (row, count
+ *   and live list only) unless the notice is an escalation, nobody holds the profile ("Nobody holding": loud), or the
+ *   Lead turned "Play sound for every notification" on. Other Sales members get nothing.
+ * - Operation side (T-294 / ADR 0060 §6.3): the current order's assignee and the helpers (normal) and the Ops Lead
+ *   (silent, same rules). With no assignee: the Ops Lead and the Lead's backup only, both normal. A new order goes to
+ *   the last assignee instead. Plain members who are neither assignee nor helper get nothing, not even the quiet list.
+ *   `leadersOnly` (waiting reminders) keeps the Lead (silent) and the Deputies (normal), as before.
+ * - Managers (service line Heads and Deputies, department Managers) only for escalations.
+ * - Escalations are loud for everyone. Then, as ADR 0056: minus the actor, minus Super Admins, and, when the acting
+ *   side is not itself a target, minus everyone on the acting side of this project.
+ * `quiet` lists the target sides' other people, who get a live list update instead of a notice.
+ */
+export const noticeAudience = async (
+  db: Tx,
+  tree: OrgTree,
+  p: NoticeProject,
+  to: Side[],
+  fromSide: Side | null,
+  actorId: string | null,
+  opts: { leadersOnly?: boolean; type?: string } = {},
+): Promise<{ delivery: Map<string, Delivery>; quiet: string[] }> => {
+  const escalation = !!opts.type && isEscalationType(opts.type);
+  const m = new Map<string, Delivery>();
+  const everyone = new Set<string>();
+  const leads: string[] = [];
+  for (const s of to) {
+    const r = await sideRoles(db, tree, sideTeamId(p, s));
+    // T-282: a plain Sales member reaches a project only while holding its profile (T-279), so they are not in the
+    // quiet list; the holder is added below. A member who lost the profile gets no more of its project events.
+    // T-294: the same for plain Operation members; the assignee and helpers are added below.
+    for (const id of [...r.leads, ...r.deputies, ...r.managers]) everyone.add(id);
+    if (escalation) for (const id of r.managers) put(m, id, DELIVERY.ESCALATION);
+    if (s === 'SALES') {
+      if (!sideTeamId(p, s)) continue;
+      const holder = opts.leadersOnly ? null : await currentHolderId(db, p);
+      if (holder) {
+        everyone.add(holder);
+        put(m, holder, escalation ? DELIVERY.ESCALATION : DELIVERY.NORMAL);
+      }
+      const nobodyHolds = !opts.leadersOnly && !holder;
+      for (const id of r.leads) {
+        if (escalation) put(m, id, DELIVERY.ESCALATION);
+        else if (nobodyHolds) put(m, id, DELIVERY.NORMAL);
+        else leads.push(id);
+      }
+    } else {
+      const loud = escalation ? DELIVERY.ESCALATION : DELIVERY.NORMAL;
+      const teamId = sideTeamId(p, s);
+      if (!teamId) continue;
+      if (opts.leadersOnly) {
+        for (const id of r.deputies) put(m, id, loud);
+        for (const id of r.leads) {
+          if (escalation) put(m, id, DELIVERY.ESCALATION);
+          else leads.push(id);
+        }
+        continue;
+      }
+      const links = await opsLinks(db, p, { last: opts.type === NOTIFICATION_TYPE.ORDER_ADDED });
+      for (const id of links.linked) everyone.add(id);
+      const lead = (await opsLeadsOf(db, [teamId])).get(teamId)?.id ?? null;
+      if (lead) everyone.add(lead);
+      if (links.assignee) {
+        put(m, links.assignee, loud);
+        for (const id of links.helpers) put(m, id, loud);
+        if (lead) {
+          if (escalation) put(m, lead, DELIVERY.ESCALATION);
+          else leads.push(lead);
+        }
+      } else {
+        const backup = (await leadBackupsOf(db, [teamId])).get(teamId)?.id ?? null;
+        for (const id of [lead, backup]) if (id) {
+          everyone.add(id);
+          put(m, id, loud);
+        }
+      }
+    }
+  }
+  if (leads.length) {
+    const soundOn = await leadSoundOnAmong(db, leads);
+    for (const id of leads) put(m, id, soundOn.has(id) ? DELIVERY.NORMAL : DELIVERY.SILENT);
+  }
+  if (actorId) {
+    m.delete(actorId);
+    everyone.delete(actorId);
+  }
+  if (fromSide && !to.includes(fromSide) && m.size) {
+    for (const id of await sidePeopleIds(db, tree, sideTeamId(p, fromSide))) m.delete(id);
+  }
+  const kept = new Set(await withoutSuperAdmins(db, [...m.keys()]));
+  for (const id of [...m.keys()]) if (!kept.has(id)) m.delete(id);
+  return { delivery: m, quiet: [...everyone].filter((id) => !m.has(id)) };
+};
+
+/** The recipients of noticeAudience, without their classes. */
 export const noticeRecipients = async (
   db: Tx,
   tree: OrgTree,
@@ -125,16 +395,8 @@ export const noticeRecipients = async (
   to: Side[],
   fromSide: Side | null,
   actorId: string | null,
-  opts: { leadersOnly?: boolean } = {},
-): Promise<string[]> => {
-  const ids = new Set<string>();
-  for (const s of to) for (const id of await sidePeopleIds(db, tree, sideTeamId(p, s), opts)) ids.add(id);
-  if (actorId) ids.delete(actorId);
-  if (fromSide && !to.includes(fromSide) && ids.size) {
-    for (const id of await sidePeopleIds(db, tree, sideTeamId(p, fromSide))) ids.delete(id);
-  }
-  return withoutSuperAdmins(db, [...ids]);
-};
+  opts: { leadersOnly?: boolean; type?: string } = {},
+): Promise<string[]> => [...(await noticeAudience(db, tree, p, to, fromSide, actorId, opts)).delivery.keys()];
 
 /** ADR 0056: Super Admin gets no work notifications, even with a team membership. */
 export const withoutSuperAdmins = async (db: Tx, ids: string[]): Promise<string[]> => {
@@ -154,6 +416,8 @@ export type WorkNoticeInput = {
   popup: boolean;
   leadersOnly?: boolean;
   kind?: string;
+  /** ADR 0059: the work update's type. */
+  updateType?: string;
   phrase?: string;
   status?: string;
   /** ADR 0043: the post's text; only its first 100 characters are kept. */
@@ -173,22 +437,31 @@ export const mutedAmong = async (db: Tx, projectId: string, userIds: string[]): 
 
 /** Saves the rows in the caller's transaction; `publish()` after the commit sends them live and, for popups, to Web Push. */
 export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: WorkNoticeInput, at: Date = new Date()) => {
-  const ids = await noticeRecipients(tx, tree, p, n.to, n.fromSide, n.actorId, { leadersOnly: n.leadersOnly });
-  if (ids.length === 0) return { recipients: ids, publish: async () => undefined };
+  const { delivery, quiet } = await noticeAudience(tx, tree, p, n.to, n.fromSide, n.actorId, { leadersOnly: n.leadersOnly, type: n.type });
+  const ids = [...delivery.keys()];
+  // T-281: the target sides' people who get no notice still see their lists and counts change.
+  const announceQuiet = () => (quiet.length ? queueFanout({ userIds: quiet, event: { type: 'work_changed', projectId: p.id, byId: n.actorId } }) : Promise.resolve());
+  if (ids.length === 0) return { recipients: ids, publish: announceQuiet };
   const actorName = n.actorId ? ((await tx.user.findUnique({ where: { id: n.actorId }, select: { fullName: true } }))?.fullName ?? 'Someone') : '';
-  const text = noticeText(n.type, { projectName: p.name, actorName, kind: n.kind, phrase: n.phrase, status: n.status });
+  const teamName = sideTeamName(p, n.fromSide);
+  const orderNumber = typeof n.extra?.orderNumber === 'string' ? n.extra.orderNumber : null;
+  const scheduledAt = typeof n.extra?.scheduledAt === 'string' ? n.extra.scheduledAt : null;
+  const progress = typeof n.extra?.progress === 'number' ? n.extra.progress : null;
+  const text = noticeText(n.type, { projectName: p.name, actorName, kind: n.kind, phrase: n.phrase, status: n.status, teamName, updateType: n.updateType, orderNumber, client: p.clientUserId, preview: n.preview, scheduledAt, progress });
+  const typed = n.type === NOTIFICATION_TYPE.WORK_ITEM_NEW && !!TYPE_WORD[n.updateType ?? ''];
   const preview = previewOf(n.preview);
   const payload = {
     projectId: p.id,
     itemId: n.itemId ?? null,
     projectName: p.name,
     actorName,
-    teamName: sideTeamName(p, n.fromSide),
+    teamName,
     time: at.toISOString(),
     popup: n.popup,
     text,
     preview,
     kind: n.kind ?? null,
+    updateType: n.updateType ?? null,
     orderNumber: p.orderNumber,
     name: p.name,
     clientName: p.clientUserId,
@@ -200,9 +473,10 @@ export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: Wor
   const muted = n.popup ? await mutedAmong(tx, p.id, ids) : new Set<string>();
   const push = n.popup
     ? {
-        userIds: ids.filter((id) => !muted.has(id)),
+        // T-281: silent people (a Lead's default) get the row and the live count, never a push.
+        userIds: ids.filter((id) => !muted.has(id) && delivery.get(id) !== DELIVERY.SILENT),
         notice: {
-          title: noticeTitle(n.type, p.name, n.kind),
+          title: typed ? text : noticeTitle(n.type, p.name, n.kind, p.clientUserId),
           body: preview && actorName ? `${actorName}: ${preview}` : text,
           tag: `work-${p.id}`,
           url: noticeUrl(p.id, n.itemId, n.extra),
@@ -212,25 +486,42 @@ export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: Wor
       }
     : undefined;
   // ADR 0051: publish() queues one fan-out job (one broadcast, then the pushes in the worker).
-  const sent = await notify(tx, ids, n.type, payload as Prisma.InputJsonValue, push ? { push } : {});
-  return { recipients: ids, publish: sent.publish };
+  const sent = await notify(tx, ids, n.type, payload as Prisma.InputJsonValue, { delivery, ...(push ? { push } : {}) });
+  return {
+    recipients: ids,
+    publish: async () => {
+      await sent.publish();
+      await announceQuiet();
+    },
+  };
 };
 
 /** ADR 0046: more than this many new projects for one Operation team in one sync run send one summary instead. */
 export const BULK_NOTICE_OVER = 5;
 
 /**
- * ADR 0046: "<n> new projects assigned · <team>" to the same people as a new-project notice (the team, its
- * leaders above and the Manager, active only). Opens My Work; web push like any popup notice.
+ * ADR 0046: "<n> new projects assigned · <team>" to the same people as a new-project notice (the team's members
+ * and its Lead, active only; T-281: Managers no longer). Opens My Work; web push like any popup notice.
  */
 export const teamSummaryNotice = async (tx: Tx, tree: OrgTree, team: { id: string; name: string }, count: number, at: Date = new Date()) => {
-  const ids = await withoutSuperAdmins(tx, await sidePeopleIds(tx, tree, team.id));
+  // ADR 0060 §6.3 (T-298): the summary is the Lead's work (they assign), so it goes to the team's Lead and, while the
+  // Lead is away, the backup standing in today; never to members or Deputies. Each is silent unless sound is on (T-281);
+  // Managers get no ordinary notice.
+  const r = await sideRoles(tx, tree, team.id);
+  const backup = (await awayBackupsOf(tx, [team.id], at)).get(team.id)?.id;
+  const people = [...new Set([...r.leads, ...(backup ? [backup] : [])])];
+  const delivery = new Map<string, Delivery>();
+  const soundOn = await leadSoundOnAmong(tx, people);
+  for (const id of people) put(delivery, id, soundOn.has(id) ? DELIVERY.NORMAL : DELIVERY.SILENT);
+  const ids = await withoutSuperAdmins(tx, [...delivery.keys()]);
   if (ids.length === 0) return { recipients: ids, publish: async () => undefined };
+  const loud = ids.filter((id) => delivery.get(id) !== DELIVERY.SILENT);
   const type = NOTIFICATION_TYPE.PROJECT_BULK_ASSIGNED;
   const text = `${count} new projects assigned · ${team.name}`;
   const payload = { projectId: null, teamId: team.id, teamName: team.name, count, time: at.toISOString(), popup: true, text, actorName: '', fromSide: null, byId: null };
   const sent = await notify(tx, ids, type, payload as Prisma.InputJsonValue, {
-    push: { userIds: ids, notice: { title: text, body: 'Open My Work to see them', tag: `team-${team.id}`, url: '/my-work', type } },
+    delivery,
+    push: { userIds: loud, notice: { title: text, body: 'Open My Work to see them', tag: `team-${team.id}`, url: '/my-work', type } },
   });
   return { recipients: ids, publish: sent.publish };
 };
@@ -241,6 +532,7 @@ export const noticeProjectSelect = {
   orderNumber: true,
   clientUserId: true,
   teamId: true,
+  profileId: true,
   team: { select: { name: true } },
   profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } },
 } as const;
@@ -260,8 +552,7 @@ export const projectNotice = async (tx: Tx, tree: OrgTree, projectId: string, n:
  */
 export const announceWorkChange = async (tree: OrgTree, p: NoticeProject, actorId: string, sides: Side[] = ['OPERATION', 'SALES']) => {
   try {
-    const ids = new Set<string>([actorId]);
-    for (const s of sides) for (const id of await sidePeopleIds(prisma, tree, sideTeamId(p, s))) ids.add(id);
+    const ids = new Set<string>([actorId, ...(await projectEventPeople(prisma, tree, p, sides))]);
     // byId lets the person's own screens skip it in the "new updates" bar (ADR 0039). ADR 0051: one queued fan-out job.
     await queueFanout({ userIds: [...ids], event: { type: 'work_changed', projectId: p.id, byId: actorId } });
   } catch (err) {

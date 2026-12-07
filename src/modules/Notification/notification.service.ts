@@ -4,6 +4,7 @@ import AppError from '../../errors/AppError';
 import { decodeCursor, encodeCursor } from '../../lib/cursor';
 import { prisma } from '../../lib/prisma';
 import type { NoticePush } from '../Push/push.deliver';
+import { defaultDelivery, DELIVERY, type Delivery } from './notification.delivery';
 import { queueFanout } from './notification.fanout';
 import { FILTER_TYPES, isSystemType, SYSTEM_TYPES, type ActivityFilter, type NotificationType } from './notification.constant';
 
@@ -29,7 +30,7 @@ export const notify = async (
   recipients: string[],
   type: NotificationType,
   payload: Json,
-  opts: { push?: { userIds: string[]; notice: NoticePush } } = {},
+  opts: { push?: { userIds: string[]; notice: NoticePush }; delivery?: Map<string, Delivery>; eventType?: 'notification' | 'sla.alert' } = {},
 ): Promise<{ publish: () => Promise<void> }> => {
   let ids = [...new Set(recipients)];
   const system = isSystemType(type);
@@ -43,16 +44,23 @@ export const notify = async (
   const eventId = randomUUID();
   const projectId = uuidField(payload, 'projectId');
   const itemId = uuidField(payload, 'itemId');
+  // ADR 0060 §5.4 (T-281): each row keeps its delivery class (normal, silent, escalation) in the payload.
+  const base = defaultDelivery(type);
+  const classOf = (id: string): Delivery => opts.delivery?.get(id) ?? base;
+  const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Record<string, Json>) : null;
   const rows: Created[] = await tx.notification.createManyAndReturn({
-    data: ids.map((recipientId) => ({ recipientId, type, payload, eventId, projectId, itemId })),
+    data: ids.map((recipientId) => ({ recipientId, type, payload: obj ? { ...obj, delivery: classOf(recipientId) } : payload, eventId, projectId, itemId })),
     select: { id: true, recipientId: true, type: true, payload: true, createdAt: true },
   });
   // System notices make no live toast or badge change; they wait on the System log.
   if (system) return { publish: async () => undefined };
   const saved = new Set(rows.map((r) => r.recipientId));
-  const event = sharedEvent(eventId, type, payload, { projectId, itemId, createdAt: rows[0]?.createdAt ?? new Date() });
-  // Push only to people who got a row (never a Super-Admin-only filter bypass) and whom the caller allowed.
-  const push = opts.push ? { userIds: opts.push.userIds.filter((id) => saved.has(id)), notice: opts.push.notice } : undefined;
+  // T-282: an SLA alert (Nobody holding) goes out as `sla.alert`; the browser treats it as a loud notification.
+  // T-281: one shared event; silentFor names the people whose screens count it without a sound.
+  const silentFor = [...saved].filter((id) => classOf(id) === DELIVERY.SILENT);
+  const event = { ...sharedEvent(eventId, type, payload, { projectId, itemId, createdAt: rows[0]?.createdAt ?? new Date() }), delivery: base, silentFor, ...(opts.eventType ? { type: opts.eventType } : {}) };
+  // Push only to people who got a row (never a Super-Admin-only filter bypass), whom the caller allowed, and who are not silent.
+  const push = opts.push ? { userIds: opts.push.userIds.filter((id) => saved.has(id) && classOf(id) !== DELIVERY.SILENT), notice: opts.push.notice } : undefined;
   return { publish: () => queueFanout({ userIds: [...saved], event, ...(push ? { push } : {}) }) };
 };
 

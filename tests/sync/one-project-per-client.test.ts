@@ -86,7 +86,8 @@ beforeAll(async () => {
   const line = await unit(`Line ${tag}`, 'SERVICE_LINE', dept);
   teamA = await unit(TEAM_A, 'TEAM', line);
   teamB = await unit(TEAM_B, 'TEAM', line);
-  await prisma.membership.create({ data: { userId: memberId, unitId: teamA } });
+  // T-294: with no order assignee, the Operation side's notice goes to the team Lead only, so this member is the Lead.
+  await prisma.membership.create({ data: { userId: memberId, unitId: teamA, position: 'HEAD' } });
   invalidateOrgTree();
   sourceId = (
     await prisma.sheetSource.create({

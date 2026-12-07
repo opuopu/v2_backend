@@ -258,6 +258,8 @@ export const listMeetings = async (actor: Actor, tree: OrgTree, when: 'upcoming'
         id: true,
         scheduledAt: true,
         note: true,
+        link: true,
+        joinIds: true,
         createdBy: person,
         project: { select: { id: true, orderNumber: true, name: true, totalValueCents: true, clientUserId: true, profileName: true, teamId: true, team: { select: { name: true } }, profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } } } },
       },
@@ -267,6 +269,11 @@ export const listMeetings = async (actor: Actor, tree: OrgTree, when: 'upcoming'
   ]);
   const rows = found.slice(0, pg.limit);
   const last = rows[rows.length - 1];
+  // T-308 / ADR 0061: who joins, by name, with one query for the page.
+  const joinIds = [...new Set(rows.flatMap((m) => m.joinIds))];
+  const names = new Map(
+    (joinIds.length ? await prisma.user.findMany({ where: { id: { in: joinIds } }, select: { id: true, fullName: true } }) : []).map((u) => [u.id, u]),
+  );
   return {
     counts: { upcoming, past },
     nextCursor: found.length > pg.limit && last ? encodeCursor({ p: 0, t: last.scheduledAt.toISOString(), id: last.id }) : null,
@@ -274,6 +281,8 @@ export const listMeetings = async (actor: Actor, tree: OrgTree, when: 'upcoming'
       id: m.id,
       scheduledAt: m.scheduledAt,
       note: m.note,
+      link: m.link,
+      joins: m.joinIds.map((id) => names.get(id)).filter((u): u is { id: string; fullName: string } => !!u),
       scheduledBy: m.createdBy,
       project: m.project ? projectCard(m.project) : null,
       canChange: !!m.project && changesProjectItems(actor, scope, { teamId: m.project.teamId, salesTeamId: m.project.profile?.salesTeamId ?? null }),

@@ -22,6 +22,7 @@ vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -107,6 +108,7 @@ beforeAll(async () => {
   ];
   await prisma.workEvent.createMany({ data: events });
   totalEvents = events.length;
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WH-${tag}-` } }, [rakib.id]);
 });
 
 afterAll(async () => {

@@ -18,6 +18,7 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueue
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -119,6 +120,7 @@ beforeAll(async () => {
   await post(sam, `/projects/${pr2}/issues`, { reason: 'CLIENT_UNHAPPY' });
   await post(sam, `/projects/${pr1}/meetings`, { scheduledAt: inMinutes(600) });
   await post(sam, `/projects/${pr2}/meetings`, { scheduledAt: inMinutes(700) });
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WF-${tag}-` } }, [oscar.id]);
 });
 
 afterAll(async () => {

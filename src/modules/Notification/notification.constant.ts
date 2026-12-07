@@ -30,6 +30,32 @@ export const NOTIFICATION_TYPE = {
   COMPLAINT_CREATED: 'COMPLAINT_CREATED',
   COMPLAINT_STATUS_CHANGED: 'COMPLAINT_STATUS_CHANGED',
   CHAT_MENTION: 'CHAT_MENTION',
+  // ADR 0060 (T-270): a new order on an existing project, to both sides.
+  ORDER_ADDED: 'ORDER_ADDED',
+  // ADR 0060 (T-277): profile hold changes made by someone else, to the person affected.
+  HOLD_TAKEN_OVER: 'HOLD_TAKEN_OVER',
+  HOLD_RELEASED: 'HOLD_RELEASED',
+  HOLD_GIVEN: 'HOLD_GIVEN',
+  HOLD_TEMP_ACCESS: 'HOLD_TEMP_ACCESS',
+  // ADR 0060 (T-278): the minute job's auto release (to the member) and Nobody holding (to the team's Lead).
+  SHIFT_AUTO_ENDED: 'SHIFT_AUTO_ENDED',
+  NOBODY_HOLDING: 'NOBODY_HOLDING',
+  // ADR 0060 (T-280): an Ops user found nothing and asks the profile's Sales Lead to add the project.
+  ASK_SALES_TO_ADD: 'ASK_SALES_TO_ADD',
+  // ADR 0060 (T-290): a ticket was answered or resolved, to the person who opened it.
+  TICKET_CLOSED: 'TICKET_CLOSED',
+  // ADR 0060 (T-291): the minute job's reminder (to the owner) and escalation (to the next person, loud).
+  TICKET_REMINDER: 'TICKET_REMINDER',
+  TICKET_ESCALATED: 'TICKET_ESCALATED',
+  // ADR 0060 (T-292): an order given to the new assignee, and taken from the old one.
+  ORDER_ASSIGNED: 'ORDER_ASSIGNED',
+  ORDER_REASSIGNED_AWAY: 'ORDER_REASSIGNED_AWAY',
+  // ADR 0060 (T-293): "Added as helper", to the helper.
+  HELPER_ADDED: 'HELPER_ADDED',
+  // ADR 0060 (T-296): QC waiting (to the Ops Lead or backup), Sent back (to the assignee), Request delivery (to the holder).
+  QC_WAITING: 'QC_WAITING',
+  QC_SENT_BACK: 'QC_SENT_BACK',
+  REQUEST_DELIVERY: 'REQUEST_DELIVERY',
 } as const;
 
 export type NotificationType = (typeof NOTIFICATION_TYPE)[keyof typeof NOTIFICATION_TYPE];
@@ -50,6 +76,16 @@ export const FILTER_TYPES: Record<'updates' | 'meetings' | 'issues', Notificatio
     NOTIFICATION_TYPE.PROJECT_BULK_ASSIGNED,
     NOTIFICATION_TYPE.UPDATE_SHEET_CREATED,
     NOTIFICATION_TYPE.UPDATE_WAITING,
+    NOTIFICATION_TYPE.ORDER_ADDED,
+    NOTIFICATION_TYPE.TICKET_CLOSED,
+    NOTIFICATION_TYPE.TICKET_REMINDER,
+    NOTIFICATION_TYPE.TICKET_ESCALATED,
+    NOTIFICATION_TYPE.ORDER_ASSIGNED,
+    NOTIFICATION_TYPE.ORDER_REASSIGNED_AWAY,
+    NOTIFICATION_TYPE.HELPER_ADDED,
+    NOTIFICATION_TYPE.QC_WAITING,
+    NOTIFICATION_TYPE.QC_SENT_BACK,
+    NOTIFICATION_TYPE.REQUEST_DELIVERY,
   ],
   meetings: [NOTIFICATION_TYPE.MEETING_SCHEDULED, NOTIFICATION_TYPE.MEETING_CHANGED, NOTIFICATION_TYPE.MEETING_CANCELLED, NOTIFICATION_TYPE.MEETING_REMINDER],
   issues: [NOTIFICATION_TYPE.ISSUE_RAISED, NOTIFICATION_TYPE.ISSUE_STATUS_CHANGED, NOTIFICATION_TYPE.ISSUE_LINKED],

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { MAX_FILES, MAX_TEXT, POST_KINDS } from './work.constant';
+import { MAX_FILES, MAX_TEXT, MEETING_JOIN_MAX, POST_KINDS, UPDATE_TYPES } from './work.constant';
 
 export const idSchema = z.string().uuid();
 
@@ -14,7 +14,19 @@ export const postBodySchema = z.object({
   kind: z.enum(POST_KINDS),
   body: z.string().max(MAX_TEXT).optional().default(''),
   readyToShare: z.boolean().optional().default(false),
+  /** ADR 0059: only WORK_UPDATE may be DRAFT or DELIVERY. */
+  updateType: z.enum(UPDATE_TYPES).optional().default('UPDATE'),
   attachments: z.array(attachment).max(MAX_FILES).optional().default([]),
+  /** T-289: Daily log only, 0 to 100 in steps of 10. Range and step are checked in the service for a friendly message. */
+  progress: z.number({ invalid_type_error: 'Pick a progress from 0 to 100%' }).optional(),
+  /** T-289: Meeting only. T-308 / ADR 0061: the link (https://, 500 max, checked in the service) and who joins (user ids). */
+  meeting: z
+    .object({
+      scheduledAt: z.string().max(40).optional(),
+      link: z.string().trim().max(2000).optional(),
+      joinIds: z.array(z.string().uuid()).max(MEETING_JOIN_MAX, 'Pick up to 50 people').optional(),
+    })
+    .optional(),
 });
 export type PostBody = z.infer<typeof postBodySchema>;
 
@@ -120,7 +132,7 @@ export const syncRunsQuerySchema = z.object({
 // ───────── T-194 / ADR 0041: history pages, changes, log, search ─────────
 
 export const historyQuerySchema = z
-  .object({ before: z.string().max(500).optional(), after: z.string().max(500).optional(), around: z.string().uuid().optional() })
+  .object({ before: z.string().max(500).optional(), after: z.string().max(500).optional(), around: z.string().uuid().optional(), orderId: z.string().uuid().optional() })
   .refine((q) => [q.before, q.after, q.around].filter(Boolean).length <= 1, { message: 'Use one of before, after or around' });
 export type HistoryQuery = z.infer<typeof historyQuerySchema>;
 

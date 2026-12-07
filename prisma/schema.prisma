@@ -219,6 +219,16 @@ enum AuditEntity {
   ISSUE
   QUEUE
   COMPLAINT
+  ORDER // ADR 0060
+  SHIFT // ADR 0060 Phase 2
+  SHIFT_SESSION
+  PROFILE_HOLD
+  PROFILE_ALLOW
+  TICKET // ADR 0060 Phase 3
+  PROJECT_HELPER
+  LEAD_BACKUP
+  OPS_OFF_DAY
+  APP_SETTING
 }
 
 enum AuditAction {
@@ -238,6 +248,65 @@ enum AuditAction {
   PROFILE_MOVE
   PROFILE_RENAME
   PROFILE_DELETE
+  ORDER_ADD // ADR 0060: a new order by the job or by import
+  SHIFT_START // ADR 0060 Phase 2: shift sessions
+  SHIFT_END
+  HOLD_TAKE // ADR 0060 Phase 2: profile holds
+  HOLD_RELEASE
+  HOLD_TAKE_OVER
+  HOLD_GIVE
+  TEMP_ACCESS
+  ASSIGN // ADR 0060 Phase 3: order assignee
+  REASSIGN
+  STAGE_CHANGE
+  HELPER_ADD
+  HELPER_REMOVE
+  QC_PASS
+  QC_SEND_BACK
+  ESCALATE
+  CLIENT_UPDATED // T-310: Mark client updated
+}
+
+// ADR 0060 §5.2: why a hold or a shift session ended. "Give to" ends the old hold as LEAD_RELEASE.
+enum HoldEndReason {
+  END_SHIFT
+  LOGOUT
+  LEAD_RELEASE
+  TAKEN_OVER
+  AUTO_SHIFT_END
+}
+
+// ADR 0060: the Ops board stage of an order. DONE marks an order KAM closed (Delivered or Cancelled).
+enum OpsStage {
+  TODO
+  IN_PROGRESS
+  WAITING_ON_SALES
+  QC
+  DELIVERY_REQUESTED
+  DONE
+}
+
+enum OrderPriority {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+// ADR 0060 §6: ticket types. The last four are system types; a person never opens them.
+enum TicketType {
+  REQUEST_INFO
+  CLIENT_ISSUE
+  REQUEST_DELIVERY
+  CLIENT_WANTS_UPDATE
+  NEW_ORDER_UNASSIGNED
+  QC_WAITING
+  NO_DAILY_LOG
+  CLIENT_UPDATE_DUE
+}
+
+enum TicketStatus {
+  OPEN
+  CLOSED
 }
 
 // ─────────────────── Organization and access ───────────────────
@@ -288,6 +357,7 @@ model User {
 
   salesProjects       Project[]         @relation("ProjectSalesPerson")
   projectAssignments  ProjectAssignee[] @relation("Assignee")
+  orderAssignments    Order[]           @relation("OrderAssignee") // ADR 0060
   assignmentsMade     ProjectAssignee[] @relation("AssignedBy")
   sheetSourcesCreated SheetSource[]     @relation("SourceCreatedBy")
   syncRuns            SyncRun[]         @relation("SyncRunUser")
@@ -331,6 +401,25 @@ model User {
   workEvents             WorkEvent[]
   workReads              WorkProjectRead[]
 
+  shiftSessions      ShiftSession[] // ADR 0060
+  profileHolds       ProfileHold[]  @relation("HoldUser")
+  holdsEnded         ProfileHold[]  @relation("HoldEndedBy")
+  holdsGranted       ProfileHold[]  @relation("HoldGrantedBy")
+  profileAllows      ProfileAllow[] @relation("AllowUser")
+  profileAllowsAdded ProfileAllow[] @relation("AllowAddedBy")
+
+  ticketsOpened       Ticket[]        @relation("TicketOpenedBy") // ADR 0060 Phase 3
+  ticketsClosed       Ticket[]        @relation("TicketClosedBy")
+  projectHelping      ProjectHelper[] @relation("HelperUser")
+  helpersAdded        ProjectHelper[] @relation("HelperAddedBy")
+  leadBackupsAsLead   LeadBackup[]    @relation("BackupLead")
+  leadBackupsAsBackup LeadBackup[]    @relation("BackupUser")
+  leadBackupsCreated  LeadBackup[]    @relation("BackupCreatedBy")
+  aiCalls             AiCall[] // ADR 0063
+  aiResults           AiResult[]
+  opsOffDays          OpsOffDay[]     @relation("OffDayUser")
+  opsOffDaysSet       OpsOffDay[]     @relation("OffDaySetBy")
+
   @@index([accountStatus])
   @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_name_trgm")
   @@index([employeeId(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_empid_trgm")
@@ -362,7 +451,10 @@ model OrgUnit {
   issuesTeam          IssueEntry[]       @relation("IssueTeam")
   issuesLine          IssueEntry[]       @relation("IssueServiceLine")
   salesProfiles       Profile[]          @relation("ProfileSalesTeam")
+  deliveredOrders     Order[]            @relation("OrderDeliveredByTeam")
   profileStations     ProfileStation[]   @relation("StationSalesTeam")
+  defaultOpsProfiles  Profile[]          @relation("ProfileDefaultOpsTeam") // ADR 0060 Q3
+  leadBackups         LeadBackup[]       @relation("BackupTeam")
 
   @@unique([parentId, name])
   @@index([type])
@@ -457,13 +549,21 @@ model Profile {
   stationId   String?         @db.Uuid
   station     ProfileStation? @relation(fields: [stationId], references: [id], onDelete: SetNull)
 
-  isTest        Boolean          @default(false) // ADR 0049: made by the test-data script
+  isTest        Boolean            @default(false) // ADR 0049: made by the test-data script
   testLink      TestProfileLink?
   projects      Project[]
   updateEntries UpdateSheetEntry[]
   names         ProfileName[]
+  holds         ProfileHold[] // ADR 0060
+  allows        ProfileAllow[] // ADR 0060
+  tickets       Ticket[] // ADR 0060 Phase 3
+
+  // ADR 0060 Q3: routes a new order to one Ops Lead when Delivered By names no team.
+  defaultOpsTeamId String?  @db.Uuid
+  defaultOpsTeam   OrgUnit? @relation("ProfileDefaultOpsTeam", fields: [defaultOpsTeamId], references: [id], onDelete: Restrict)
 
   @@index([salesTeamId])
+  @@index([defaultOpsTeamId])
   @@index([stationId])
   @@map("profiles")
 }
@@ -531,6 +631,8 @@ model SheetSource {
 
   projects   Project[]
   syncIssues SyncIssue[]
+  orders     Order[]
+  kamRows    KamRow[]
 
   @@map("sheet_sources")
 }
@@ -551,16 +653,16 @@ model TeamAlias {
 
 // One synced sheet row. Sheet fields are read-only in the portal; the sync overwrites them.
 model Project {
-  id              String      @id @default(uuid()) @db.Uuid
-  orderNumber     String?     @unique // from the row that created the project; null allowed (ADR 0035)
-  projectKey      String      @default("") // lower(clientUserId)|lower(profileName); indexed, not unique
-  name            String      @default("") // <client> | <profile> | $<total>; ADR 0035
+  id              String        @id @default(uuid()) @db.Uuid
+  orderNumber     String?       @unique // from the row that created the project; null allowed (ADR 0035)
+  projectKey      String        @default("") // lower(clientUserId)|lower(profileName); indexed, not unique
+  name            String        @default("") // <client> | <profile> | $<total>; ADR 0035
   totalValueCents BigInt? // Total Project Value, USD cents
-  sourceId        String?      @db.Uuid // tab it was last seen in; null for a project made in the portal (ADR 0040)
-  source          SheetSource? @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  sourceId        String?       @db.Uuid // tab it was last seen in; null for a project made in the portal (ADR 0040)
+  source          SheetSource?  @relation(fields: [sourceId], references: [id], onDelete: Restrict)
   origin          ProjectOrigin @default(KAM) // ADR 0040
-  createdById     String?      @db.Uuid // ADR 0040: the Sales user who made it by hand
-  createdBy       User?        @relation("ProjectCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  createdById     String?       @db.Uuid // ADR 0040: the Sales user who made it by hand
+  createdBy       User?         @relation("ProjectCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
   sheetRow        Int? // row number in that tab, for links back to the sheet
   rowHash         String // hash of the synced fields; unchanged rows are skipped
 
@@ -609,6 +711,19 @@ model Project {
   meetings       UpdateMeeting[]
   mutes          ProjectMute[]
   testLink       TestProjectLink? // ADR 0049
+
+  // ADR 0060: orders
+  orders         Order[] @relation("ProjectOrders")
+  currentOrderId String? @db.Uuid
+  currentOrder   Order?  @relation("ProjectCurrentOrder", fields: [currentOrderId], references: [id], onDelete: SetNull)
+
+  // ADR 0060 Phase 3
+  tickets Ticket[]
+  helpers ProjectHelper[]
+
+  // ADR 0063
+  aiCalls   AiCall[]
+  aiResults AiResult[]
 
   @@index([sourceId, status])
   @@index([teamId, status])
@@ -974,8 +1089,14 @@ model UpdateMeeting {
   createdBy      User              @relation("UpdateMeetingCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
   cancelledAt    DateTime?         @db.Timestamptz(3)
   reminderSentAt DateTime?         @db.Timestamptz(3)
+  orderId        String?           @db.Uuid // ADR 0060: the project's current order; null for thread meetings
+  order          Order?            @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  link           String? // ADR 0061: https:// only, at most 500 characters
+  joinIds        String[]          @default([]) @db.Uuid // ADR 0061: who joins (user ids who can see the project)
   createdAt      DateTime          @default(now()) @db.Timestamptz(3)
   updatedAt      DateTime          @updatedAt @db.Timestamptz(3)
+
+  workItems WorkItem[]
 
   @@index([scheduledAt, id])
   @@index([updateId])
@@ -1216,6 +1337,17 @@ enum WorkItemKind {
   CLIENT_WANTS_UPDATE
   ASK_FEEDBACK
   QUICK_UPDATE
+  CLIENT_ISSUE // ADR 0060 Phase 3
+  MEETING
+  DAILY_LOG
+  REQUEST_DELIVERY // T-298: the Portal Bot bubble QC pass posts (Ops side); its ticket carries the item
+}
+
+/// ADR 0059: what a work update is. Only WORK_UPDATE items carry DRAFT or DELIVERY; fixed once sent.
+enum WorkUpdateType {
+  UPDATE
+  DRAFT
+  DELIVERY
 }
 
 enum WorkItemStatus {
@@ -1242,6 +1374,21 @@ enum WorkEventType {
   PROJECT_CREATED // ADR 0040: meta { side }
   REOPENED // ADR 0038: meta { side, byName }
   INSTRUCTION_SHEET // ADR 0058: Portal Bot line on import, meta { url }, no actor
+  ORDER_ADDED // ADR 0060: meta { orderId, orderNumber, valueCents, by }
+  ORDER_DATE_CHANGED // ADR 0060: meta { orderId, field, from, to }
+  HOLD_STARTED // ADR 0060: meta { profileId, userId, isTemporary, grantedById? }
+  HOLD_ENDED // ADR 0060: meta { profileId, userId, reason, endedById? }
+  STAGE_CHANGED // ADR 0060 Phase 3: meta { orderId, from, to, auto? }
+  ASSIGNED // meta { orderId, fromUserId?, toUserId }
+  HELPER_ADDED // meta { userId }
+  HELPER_REMOVED // meta { userId }
+  TICKET_OPENED // meta { ticketId, type, ownerSide }
+  TICKET_CLOSED // meta { ticketId, type, afterMinutes, by }
+  TICKET_REMINDER // meta { ticketId, step, hours, toUserIds }
+  TICKET_ESCALATED // meta { ticketId, step, hours, toRole, toUserIds }
+  QC_PASSED // meta { orderId, checklist }
+  QC_SENT_BACK // meta { orderId, notes }
+  CLIENT_UPDATED // T-310 / ADR 0063: Sales marked the client updated; meta { orderId, byName, line }
 }
 
 /// One thing one side sent the other on a project. Quick updates have no status.
@@ -1253,6 +1400,7 @@ model WorkItem {
   fromSide        UpdateSide
   body            String          @default("") // plain text
   readyToShare    Boolean         @default(false)
+  updateType      WorkUpdateType  @default(UPDATE) // ADR 0059
   status          WorkItemStatus? // null for QUICK_UPDATE
   ownerId         String?         @db.Uuid
   owner           User?           @relation("WorkItemOwner", fields: [ownerId], references: [id], onDelete: Restrict)
@@ -1264,12 +1412,19 @@ model WorkItem {
   waitingAlertAt  DateTime?       @db.Timestamptz(3) // ADR 0037: the one "still New" alert was sent
   createdById     String          @db.Uuid
   createdBy       User            @relation("WorkItemCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  orderId         String?         @db.Uuid // ADR 0060: the project's current order when written
+  order           Order?          @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  progress        Int? // ADR 0060 Phase 3: 0-100, only for DAILY_LOG
+  meetingId       String?         @db.Uuid // ADR 0061: a Meeting item's meeting row
+  meeting         UpdateMeeting?  @relation(fields: [meetingId], references: [id], onDelete: SetNull)
   createdAt       DateTime        @default(now()) @db.Timestamptz(3)
 
   attachments WorkItemAttachment[]
   events      WorkEvent[]
+  tickets     Ticket[]
 
   @@index([projectId, createdAt, id])
+  @@index([orderId, createdAt, id])
   @@index([status, fromSide, createdAt, id])
   @@map("work_items")
 }
@@ -1299,10 +1454,13 @@ model WorkEvent {
   actorId   String?       @db.Uuid // null for the KAM sync
   actor     User?         @relation(fields: [actorId], references: [id], onDelete: Restrict)
   meta      Json?
+  orderId   String?       @db.Uuid // ADR 0060: the project's current order when written
+  order     Order?        @relation(fields: [orderId], references: [id], onDelete: SetNull)
   createdAt DateTime      @default(now()) @db.Timestamptz(3)
 
   @@index([projectId, id])
   @@index([itemId, id])
+  @@index([orderId, id])
   @@map("work_events")
 }
 
@@ -1352,4 +1510,314 @@ model TestProjectLink {
   createdAt             DateTime @default(now()) @db.Timestamptz(3)
 
   @@map("test_project_links")
+}
+
+// ───────────────────────── v4 orders (ADR 0060, T-267) ─────────────────────────
+
+/// One order of a project: project + Order Number. Rows repeating the number in one project are one order.
+model Order {
+  id                 String        @id @default(uuid()) @db.Uuid
+  projectId          String        @db.Uuid
+  project            Project       @relation("ProjectOrders", fields: [projectId], references: [id], onDelete: Cascade)
+  orderKey           String // Order Number, or client|profile|Incoming Date when blank
+  orderNumber        String? // as the sheet has it; null when the key is the fallback
+  startDate          DateTime?     @db.Date // Incoming Date of the latest row
+  deadlineAt         DateTime?     @db.Timestamptz(3) // Deli_Last_Time of the latest row, Asia/Dhaka
+  valueCents         BigInt? // sum of Delivered Amount over the rows, USD cents
+  instructionUrl     String?
+  deliveredBy        String? // raw Delivered By text
+  deliveredByTeamId  String?       @db.Uuid
+  deliveredByTeam    OrgUnit?      @relation("OrderDeliveredByTeam", fields: [deliveredByTeamId], references: [id], onDelete: Restrict)
+  kamStatus          ProjectStatus
+  opsStage           OpsStage      @default(TODO)
+  stageBeforeWaiting OpsStage?
+  assigneeId         String?       @db.Uuid
+  assignee           User?         @relation("OrderAssignee", fields: [assigneeId], references: [id], onDelete: Restrict)
+  assignedAt         DateTime?     @db.Timestamptz(3)
+  priority           OrderPriority @default(MEDIUM)
+  internalDeadlineAt DateTime?     @db.Timestamptz(3)
+  progress           Int?
+  lastLogAt          DateTime?     @db.Timestamptz(3)
+  sourceId           String?       @db.Uuid
+  source             SheetSource?  @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  sheetRow           Int?
+  lastSyncedAt       DateTime?     @db.Timestamptz(3)
+  createdAt          DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime      @updatedAt @db.Timestamptz(3)
+
+  currentFor Project[]       @relation("ProjectCurrentOrder")
+  workItems  WorkItem[]
+  workEvents WorkEvent[]
+  meetings   UpdateMeeting[]
+  tickets    Ticket[]
+
+  @@unique([projectId, orderKey])
+  @@index([projectId, startDate])
+  @@index([assigneeId, opsStage])
+  @@index([deliveredByTeamId, opsStage])
+  @@index([kamStatus])
+  @@index([deadlineAt])
+  @@map("orders")
+}
+
+/// A copy of one row of the current KAM tab. Never a source of truth (ADR 0060 §3).
+model KamRow {
+  id           String      @id @default(uuid()) @db.Uuid
+  sourceId     String      @db.Uuid
+  source       SheetSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  sheetRow     Int
+  orderKey     String
+  clientUserId String
+  profileName  String
+  projectKey   String // lower(clientUserId)|lower(profileName)
+  values       Json // cells by column name
+  fingerprint  String // hash of values
+  lastSeenAt   DateTime    @db.Timestamptz(3)
+
+  @@unique([sourceId, sheetRow])
+  @@index([projectKey])
+  @@index([orderKey])
+  @@index([lastSeenAt])
+  @@index([clientUserId(ops: raw("gin_trgm_ops"))], type: Gin, map: "kam_rows_client_trgm")
+  @@index([orderKey(ops: raw("gin_trgm_ops"))], type: Gin, map: "kam_rows_order_trgm")
+  @@map("kam_rows")
+}
+
+// ───────────────────── v4 shifts and holding (ADR 0060 §5, T-274) ─────────────────────
+
+/// A shift that Super Admin edits. Times are HH:mm Asia/Dhaka; endTime earlier than startTime ends the next day.
+model Shift {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @unique
+  startTime String
+  endTime   String
+  isActive  Boolean  @default(true) // an old shift is switched off, not deleted
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  sessions ShiftSession[]
+  holds    ProfileHold[]
+
+  @@map("shifts")
+}
+
+/// One row per person per shift worked. One open session per user: partial unique index
+/// "shift_sessions_one_open_per_user" (WHERE "endedAt" IS NULL), written in the migration SQL.
+model ShiftSession {
+  id           String         @id @default(uuid()) @db.Uuid
+  userId       String         @db.Uuid
+  user         User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  shiftId      String         @db.Uuid
+  shift        Shift          @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  startedAt    DateTime       @db.Timestamptz(3)
+  plannedEndAt DateTime       @db.Timestamptz(3) // auto release runs 30 minutes after it
+  endedAt      DateTime?      @db.Timestamptz(3)
+  endedReason  HoldEndReason? // only END_SHIFT, LOGOUT or AUTO_SHIFT_END
+
+  holds ProfileHold[]
+
+  @@index([userId, startedAt])
+  @@index([endedAt, plannedEndAt])
+  @@map("shift_sessions")
+}
+
+/// Who runs a profile now, and who did. One open hold per profile: partial unique index
+/// "profile_holds_one_open_per_profile" (WHERE "endedAt" IS NULL), written in the migration SQL.
+model ProfileHold {
+  id             String         @id @default(uuid()) @db.Uuid
+  profileId      String         @db.Uuid
+  profile        Profile        @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  userId         String         @db.Uuid
+  user           User           @relation("HoldUser", fields: [userId], references: [id], onDelete: Restrict)
+  shiftId        String         @db.Uuid
+  shift          Shift          @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  shiftSessionId String         @db.Uuid
+  shiftSession   ShiftSession   @relation(fields: [shiftSessionId], references: [id], onDelete: Restrict)
+  startedAt      DateTime       @db.Timestamptz(3)
+  endedAt        DateTime?      @db.Timestamptz(3)
+  endedReason    HoldEndReason?
+  endedById      String?        @db.Uuid // the Lead who released or the person who took over; null when automatic
+  endedBy        User?          @relation("HoldEndedBy", fields: [endedById], references: [id], onDelete: Restrict)
+  isTemporary    Boolean        @default(false)
+  grantedById    String?        @db.Uuid // the Lead who gave temporary access or used "Give to"
+  grantedBy      User?          @relation("HoldGrantedBy", fields: [grantedById], references: [id], onDelete: Restrict)
+
+  @@index([userId, endedAt])
+  @@index([shiftSessionId])
+  @@index([profileId, startedAt])
+  @@map("profile_holds")
+}
+
+/// Optional per-member allow list. A member with no rows may take any profile of their Sales team.
+model ProfileAllow {
+  id        String   @id @default(uuid()) @db.Uuid
+  profileId String   @db.Uuid
+  profile   Profile  @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  userId    String   @db.Uuid
+  user      User     @relation("AllowUser", fields: [userId], references: [id], onDelete: Cascade)
+  addedById String   @db.Uuid
+  addedBy   User     @relation("AllowAddedBy", fields: [addedById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([profileId, userId])
+  @@index([userId])
+  @@map("profile_allows")
+}
+
+// ───────────────────── v4 tickets and Ops (ADR 0060 §6, T-288) ─────────────────────
+
+/// A ticket stores its side and its profile or order, never an owner person (ADR 0060 §6.1).
+/// One open system ticket per order and type: partial unique index
+/// "tickets_one_open_system_per_order", written in the migration SQL.
+model Ticket {
+  id         String       @id @default(uuid()) @db.Uuid
+  projectId  String       @db.Uuid
+  project    Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  orderId    String?      @db.Uuid // the project's current order when opened; always set for OPERATION
+  order      Order?       @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  itemId     String?      @db.Uuid // the work item that opened it; null for system tickets
+  item       WorkItem?    @relation(fields: [itemId], references: [id], onDelete: SetNull)
+  type       TicketType
+  ownerSide  UpdateSide
+  profileId  String?      @db.Uuid // set for a SALES ticket, copied from the project
+  profile    Profile?     @relation(fields: [profileId], references: [id], onDelete: SetNull)
+  status     TicketStatus @default(OPEN)
+  openedAt   DateTime     @default(now()) @db.Timestamptz(3) // timers count from here
+  openedById String?      @db.Uuid // null for system tickets
+  openedBy   User?        @relation("TicketOpenedBy", fields: [openedById], references: [id], onDelete: Restrict)
+  dueAt      DateTime?    @db.Timestamptz(3) // next step not yet fired; null when none is left
+  closedAt   DateTime?    @db.Timestamptz(3)
+  closedById String?      @db.Uuid // null when the system closes it
+  closedBy   User?        @relation("TicketClosedBy", fields: [closedById], references: [id], onDelete: Restrict)
+
+  steps TicketStep[]
+
+  @@index([status, dueAt])
+  @@index([profileId, status])
+  @@index([orderId, status])
+  @@index([projectId, status])
+  @@index([itemId])
+  @@map("tickets")
+}
+
+/// One row per reminder or escalation that fired; the unique key makes each step fire once.
+model TicketStep {
+  id       String   @id @default(uuid()) @db.Uuid
+  ticketId String   @db.Uuid
+  ticket   Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  step     String // REMINDER, ESCALATION_1 or ESCALATION_2
+  firedAt  DateTime @default(now()) @db.Timestamptz(3)
+  meta     Json? // { hours, notifiedUserIds } as sent
+
+  @@unique([ticketId, step])
+  @@map("ticket_steps")
+}
+
+/// Another team member who may see and post in one project.
+model ProjectHelper {
+  id        String   @id @default(uuid()) @db.Uuid
+  projectId String   @db.Uuid
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId    String   @db.Uuid
+  user      User     @relation("HelperUser", fields: [userId], references: [id], onDelete: Restrict)
+  addedById String   @db.Uuid
+  addedBy   User     @relation("HelperAddedBy", fields: [addedById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([projectId, userId])
+  @@index([userId])
+  @@map("project_helpers")
+}
+
+/// Away dates of a team Lead and who stands in. With no row for today, the team's Deputy is the backup.
+model LeadBackup {
+  id           String   @id @default(uuid()) @db.Uuid
+  teamId       String   @db.Uuid
+  team         OrgUnit  @relation("BackupTeam", fields: [teamId], references: [id], onDelete: Restrict)
+  leadId       String   @db.Uuid
+  lead         User     @relation("BackupLead", fields: [leadId], references: [id], onDelete: Restrict)
+  backupUserId String   @db.Uuid
+  backupUser   User     @relation("BackupUser", fields: [backupUserId], references: [id], onDelete: Restrict)
+  awayFrom     DateTime @db.Date // first day away, Asia/Dhaka
+  awayTo       DateTime @db.Date // last day away, inclusive
+  createdById  String   @db.Uuid
+  createdBy    User     @relation("BackupCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([teamId, awayFrom, awayTo])
+  @@map("lead_backups")
+}
+
+/// The Lead's "Off today" toggle. Only labels the assign list; it does not block an assign.
+model OpsOffDay {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  user      User     @relation("OffDayUser", fields: [userId], references: [id], onDelete: Restrict)
+  day       DateTime @db.Date // Asia/Dhaka
+  setById   String   @db.Uuid
+  setBy     User     @relation("OffDaySetBy", fields: [setById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([userId, day])
+  @@map("ops_off_days")
+}
+
+// ───────────────────────── AI drafts (ADR 0063, T-309) ─────────────────────────
+
+enum AiCallStatus {
+  OK
+  FAILED
+  CAPPED
+  REFUSED
+}
+
+enum AiResultStatus {
+  PENDING
+  OK
+  FAILED
+  CAPPED
+  REFUSED
+}
+
+/// One AI run, for spend and audit. Never holds prompt or answer text.
+model AiCall {
+  id        String       @id @default(uuid()) @db.Uuid
+  userId    String       @db.Uuid
+  user      User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  projectId String?      @db.Uuid
+  project   Project?     @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  feature   String
+  model     String
+  tokensIn  Int          @default(0)
+  tokensOut Int          @default(0)
+  costUsd   Decimal      @default(0) @db.Decimal(12, 6)
+  ms        Int          @default(0)
+  status    AiCallStatus
+  createdAt DateTime     @default(now()) @db.Timestamptz(3)
+
+  results AiResult[]
+
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@map("ai_calls")
+}
+
+/// What one AI run produced, for the feature that shows it. Readable only by the person who asked.
+model AiResult {
+  id         String         @id @default(uuid()) @db.Uuid
+  userId     String         @db.Uuid
+  user       User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId  String?        @db.Uuid
+  project    Project?       @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  feature    String
+  input      Json? // the feature's parameters (ids, a question); never sent anywhere but its prompt builder
+  status     AiResultStatus @default(PENDING)
+  text       String? // the draft; null until OK
+  callId     String?        @db.Uuid
+  call       AiCall?        @relation(fields: [callId], references: [id], onDelete: SetNull)
+  createdAt  DateTime       @default(now()) @db.Timestamptz(3)
+  finishedAt DateTime?      @db.Timestamptz(3)
+
+  @@index([userId, createdAt])
+  @@map("ai_results")
 }

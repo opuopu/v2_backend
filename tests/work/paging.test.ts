@@ -19,6 +19,8 @@ import app from '../../src/app';
 import { encodeCursor } from '../../src/lib/cursor';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
+import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -68,6 +70,7 @@ const walk = async (as: U, path: string, pick: (body: { data: unknown }) => { id
   return { ids, pages };
 };
 
+const holdShifts: string[] = [];
 beforeAll(async () => {
   [rakib, nadia] = await Promise.all([mk('Rakib'), mk('Nadia')]);
   opsLine = await unit('Ops line', 'SERVICE_LINE', await dept('OPERATION'));
@@ -78,6 +81,8 @@ beforeAll(async () => {
   invalidateOrgTree();
   const profileA = (await prisma.profile.create({ data: { name: `wp_${tag}_a`, salesTeamId: teamA }, select: { id: true } })).id;
   profileB = (await prisma.profile.create({ data: { name: `wp_${tag}_b`, salesTeamId: teamA }, select: { id: true } })).id;
+  holdShifts.push(await holdProfile(prisma, nadia.id, profileA)); // T-279: Sales members list only held profiles
+  holdShifts.push(await holdProfile(prisma, nadia.id, profileB)); // T-279: Sales members list only held profiles
   const sourceId = (
     await prisma.sheetSource.create({
       data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `wp ${tag}`, createdById: rakib.id },
@@ -140,9 +145,11 @@ beforeAll(async () => {
   await prisma.updateMeeting.createMany({
     data: Array.from({ length: 25 }, (_, i) => ({ projectId: wipIds[i], scheduledAt: new Date(Date.now() + 86_400_000 + Math.floor(i / 2) * 60_000), createdById: nadia.id })),
   });
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WP-${tag}-` } }, [rakib.id]);
 });
 
 afterAll(async () => {
+  await dropHolds(prisma, [nadia.id], holdShifts);
   await prisma.updateMeeting.deleteMany({ where: { projectId: { in: wipIds } } });
   await prisma.issueEntry.deleteMany({ where: { orderNumber: { startsWith: `WP-${tag}-` } } });
   await prisma.workItem.deleteMany({ where: { projectId: { in: wipIds } } });

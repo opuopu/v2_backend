@@ -37,6 +37,7 @@ vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -112,6 +113,9 @@ beforeAll(async () => {
       .then((p) => p.id);
   harbor = await project('Harbor', crafters);
   hidden = await project('Hidden', otherOps);
+  // T-294: a plain Operation member sees a project only as an order's assignee or helper; with no assignee the
+  // Operation side is the Lead only, so rakib is made the assignee.
+  await linkOpsMembers(prisma, { id: harbor }, [rakib.id], true);
 });
 
 afterAll(async () => {
@@ -120,6 +124,7 @@ afterAll(async () => {
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.pushSubscription.deleteMany({ where: { userId: { in: userIds } } });
   await prisma.projectMute.deleteMany({ where: { userId: { in: userIds } } });
+  await prisma.appSetting.deleteMany({ where: { key: { in: userIds.map((id) => `notify.leadSoundAll.${id}`) } } });
   await prisma.updateMeeting.deleteMany({ where: { projectId: { in: projects } } });
   await prisma.issueActivity.deleteMany({ where: { issue: { projectId: { in: projects } } } });
   await prisma.issueEntry.deleteMany({ where: { projectId: { in: projects } } });
@@ -221,6 +226,8 @@ describe('mute per project (T-208)', () => {
 
   it('muted: the row and the live event still arrive (one shared event, the client applies mute), Activity shows it, but no push', async () => {
     await api(rakib).put(`/notifications/mutes/${harbor}`);
+    // T-281: a team Head is silent by default (no push); Imran turns "Play sound for every notification" on so he is pushed.
+    await api(imran).patch('/users/me/notification-settings', { leadSoundAll: true });
     try {
       const res = await api(nadia).post(`/work/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Muted test' });
       expect(res.status).toBe(200);
@@ -241,6 +248,7 @@ describe('mute per project (T-208)', () => {
       expect((await api(imran).get('/notifications?filter=updates')).body.data[0]).toMatchObject({ muted: false });
     } finally {
       await api(rakib).del(`/notifications/mutes/${harbor}`);
+      await api(imran).patch('/users/me/notification-settings', { leadSoundAll: false });
     }
   });
 });

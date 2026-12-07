@@ -16,6 +16,8 @@ const { db, fake, notifyNow, notify, broadcast, counters, linkIssues, groupSync,
     assignees: [] as Row[],
     events: [] as Row[],
     runs: [] as Row[],
+    // T-281: who turned "Play sound for every notification" on.
+    leadSound: [] as string[],
   };
   const counters = { projectWrites: 0 };
   let seq = 0;
@@ -64,6 +66,9 @@ const { db, fake, notifyNow, notify, broadcast, counters, linkIssues, groupSync,
       findUnique: async () => null,
     },
     $executeRawUnsafe: async () => 0,
+    appSetting: { findMany: async () => db.leadSound.map((u) => ({ key: `notify.leadSoundAll.${u}`, value: true })) },
+    // T-298: the team summary also reads the Lead's away backup; none here.
+    leadBackup: { findMany: async () => [] },
     membership: {
       findMany: async ({ where }: Row) =>
         db.members.filter((m) => (where.OR ? where.OR.some((w: Row) => memberMatch(m, w)) : memberMatch(m, where))),
@@ -217,6 +222,7 @@ beforeEach(() => {
     { userId: 'u-co5', unitId: 'team-5', position: 'DEPUTY' },
     { userId: 'u-dev5', unitId: 'team-5', position: 'MEMBER' },
   ];
+  db.leadSound = [];
   tab = [HEADER, row()];
   tabError = null;
 });
@@ -529,17 +535,19 @@ describe('kam sync', () => {
     const perProject = () => notify.mock.calls.filter((c) => c[2] === 'PROJECT_TEAM_CHANGED');
     const summaries = () => notify.mock.calls.filter((c) => c[2] === 'PROJECT_BULK_ASSIGNED');
 
-    it('6 new projects for one team give one summary to the team, its Lead and Manager, with a push to My Work', async () => {
+    // T-281: Managers no longer get the summary; the Lead is silent unless "Play sound for every notification" is on.
+    it('6 new projects for one team give one summary to the team and its Lead, with a push to My Work', async () => {
+      db.leadSound = ['u-lead'];
       tab = [HEADER, ...rows(6, 'S')];
       expect(await sync()).toMatchObject({ created: 6 });
       expect(perProject()).toHaveLength(0);
       expect(summaries()).toHaveLength(1);
       const [, to, , payload] = summaries()[0];
-      expect([...to].sort()).toEqual(['u-lead', 'u-mgr']);
+      expect([...to].sort()).toEqual(['u-lead']);
       expect(payload).toMatchObject({ projectId: null, teamId: 'team-4', count: 6, popup: true, text: '6 new projects assigned · Team Four' });
       // ADR 0051: the push travels with the notice into the fan-out job.
       const opts = (summaries()[0] as unknown[])[4] as { push: { userIds: string[]; notice: Record<string, unknown> } };
-      expect([...opts.push.userIds].sort()).toEqual(['u-lead', 'u-mgr']);
+      expect([...opts.push.userIds].sort()).toEqual(['u-lead']);
       expect(opts.push.notice).toMatchObject({ title: '6 new projects assigned · Team Four', url: '/my-work', type: 'PROJECT_BULK_ASSIGNED' });
     });
 
@@ -563,6 +571,8 @@ describe('kam sync', () => {
       expect(await sync()).toMatchObject({ created: 8 });
       expect(summaries()).toHaveLength(1);
       expect(summaries()[0][3]).toMatchObject({ teamId: 'team-4', count: 6 });
+      // T-281: with sound off the Lead still gets the row, but no push.
+      expect(((summaries()[0] as unknown[])[4] as { push: { userIds: string[] } }).push.userIds).toEqual([]);
       expect(perProject()).toHaveLength(2);
       expect(perProject().every((c) => (c[3] as { toTeamId: string }).toTeamId === 'team-5')).toBe(true);
       expect([...perProject()[0][1]].sort()).toEqual(['u-co5', 'u-dev5', 'u-lead5', 'u-mgr']);
@@ -577,6 +587,8 @@ describe('kam sync', () => {
       expect(perProject()).toHaveLength(0);
       expect(summaries()).toHaveLength(1);
       expect(summaries()[0][3]).toMatchObject({ teamId: 'team-5', count: 6, text: '6 new projects assigned · Team Five' });
+      // T-298: the Lead only; the team's Deputy and members get no summary.
+      expect([...summaries()[0][1]]).toEqual(['u-lead5']);
     });
   });
 });

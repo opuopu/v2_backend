@@ -1,0 +1,475 @@
+import type { Request } from 'express';
+import { z } from 'zod';
+import type { OpsStage, OrderPriority, Prisma } from '../../../generated/prisma/client';
+import type { Actor, OrgTree } from '../../authz/types';
+import AppError from '../../errors/AppError';
+import { prisma } from '../../lib/prisma';
+import catchAsync from '../../utils/catchAsync';
+import sendResponse from '../../utils/sendResponse';
+import { orderSummariesFor } from '../Ai/features/orderSummary';
+import { durationText, TICKET_NAME } from '../Ticket/ticket.constant';
+import { dhakaDay, opsTeamOf, ownerSelect, ownersOf } from '../Ticket/ticket.owner';
+import { listScope, projectListWhere, projectWhere, workScope, type WorkScope } from './work.access';
+import { dhakaToday } from './work.assign';
+import { needsAttention, REASON_LABEL } from './work.attention';
+import { BOARD_STAGES, boardTeamsOf, STAGE_LABEL } from './work.stage';
+import { loadProject, NOT_FOUND } from './work.service';
+
+// T-299 / ADR 0060 §6, C8, v4 UI wording 3.4, 3.5, 3.6, 3.14: the read side of the three work screens. Read-only.
+//
+//  Ops desk (GET /work/ops-desk): the four card counts, the New orders list, the team's open tickets and the members
+//    with their load. Who: the teams of the board rule (`boardTeamsOf`: Lead, Head or Manager above, Super Admin, the
+//    backup inside the away dates). The QC waiting list is GET /work/qc and the At risk list is GET
+//    /work/needs-attention; their counts here use the same filters, so a card always equals its list.
+//  My tasks (GET /work/my-tasks): the caller's assigned orders and helper projects, inside the project access rule.
+//  Sales desk (GET /work/sales-desk): the four Home cards with their lists. A member counts the profiles they hold
+//    now, a Lead the teams they lead; always inside `projectListWhere`.
+//  Work stage (GET /work/projects/:id/work-stage): the Project panel line; access is opening the project (404).
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const DHAKA = 6 * HOUR;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export const DESK_NOT_ALLOWED = 'Only an Ops Lead can see the Ops desk.';
+export const TASKS_NOT_ALLOWED = 'My tasks is for the Operation team.';
+export const SALES_DESK_NOT_ALLOWED = 'Only Sales can see this.';
+
+const label = (o: { orderNumber: string | null; orderKey: string }) => o.orderNumber ?? o.orderKey;
+const cents = (v: bigint | null): number | null => (v === null ? null : Number(v));
+const minutesBetween = (a: Date, b: Date) => Math.round((b.getTime() - a.getTime()) / MINUTE);
+/** The same team rule as the board, QC and Needs attention lists. */
+const teamOrderWhere = (teams: string[]): Prisma.OrderWhereInput => ({
+  OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }],
+});
+
+/** "Due 10 Dec" (Asia/Dhaka). */
+export const dueText = (d: Date) => {
+  const x = new Date(d.getTime() + DHAKA);
+  return `Due ${x.getUTCDate()} ${MONTHS[x.getUTCMonth()]}`;
+};
+/** "Late by 2 d", "Late by 3 h". */
+export const lateText = (minutes: number) => `Late by ${minutes >= 24 * 60 ? `${Math.floor(minutes / (24 * 60))} d` : durationText(minutes)}`;
+
+const deadlineView = (deadlineAt: Date | null, now: Date) => {
+  if (!deadlineAt) return { lateMinutes: null, deadlineText: null };
+  const late = minutesBetween(deadlineAt, now);
+  return late > 0 ? { lateMinutes: late, deadlineText: lateText(late) } : { lateMinutes: null, deadlineText: dueText(deadlineAt) };
+};
+
+const riskOf = (deadlineAt: Date | null, now: Date) => {
+  if (!deadlineAt) return null;
+  if (deadlineAt < now) return { code: 'LATE' as const, label: REASON_LABEL.LATE };
+  if (dhakaDay(deadlineAt).getTime() === dhakaDay(now).getTime()) return { code: 'DEADLINE_TODAY' as const, label: REASON_LABEL.DEADLINE_TODAY };
+  return null;
+};
+
+const ticketBrief = (t: { id: string; type: string; ownerSide: string; openedAt: Date; dueAt: Date | null }, now: Date) => {
+  const minutesLeft = t.dueAt ? minutesBetween(now, t.dueAt) : null;
+  return {
+    id: t.id,
+    type: t.type,
+    name: TICKET_NAME[t.type],
+    ownerSide: t.ownerSide,
+    openedAt: t.openedAt,
+    ageMinutes: Math.max(0, minutesBetween(t.openedAt, now)),
+    dueAt: t.dueAt,
+    minutesLeft,
+    late: minutesLeft !== null && minutesLeft < 0,
+  };
+};
+
+// ───────────────────────── Ops desk ─────────────────────────
+
+/** Whether GET /work/ops-desk lets the caller in (no team filter). Also the `canUseOpsDesk` flag on /auth/me/access. */
+export const canUseOpsDesk = async (actor: Actor, tree: OrgTree, now: Date = new Date()) => (await boardTeamsOf(actor, tree, now)).length > 0;
+
+/** Whether GET /work/my-tasks lets the caller in. Also the `isOpsMember` flag on /auth/me/access. */
+export const isOpsMember = (actor: Actor, tree: OrgTree) => {
+  const scope = workScope(actor, tree);
+  return Boolean(scope.userId) && scope.opsTeams.size > 0;
+};
+
+export const opsDesk = async (actor: Actor, tree: OrgTree, teamId?: string, now: Date = new Date()) => {
+  let teams = await boardTeamsOf(actor, tree, now);
+  if (teamId) teams = teams.filter((t) => t === teamId);
+  if (teams.length === 0) throw new AppError(403, DESK_NOT_ALLOWED);
+  const byTeam = teamOrderWhere(teams);
+  const ticketWhere: Prisma.TicketWhereInput = {
+    status: 'OPEN',
+    ownerSide: 'OPERATION',
+    OR: [
+      { order: { deliveredByTeamId: { in: teams } } },
+      { order: { deliveredByTeamId: null }, project: { teamId: { in: teams } } },
+      { orderId: null, project: { teamId: { in: teams } } },
+    ],
+  };
+  const day = dhakaDay(now);
+  const [newRows, qcCount, attention, ticketRows, memberRows, standIn] = await Promise.all([
+    prisma.order.findMany({
+      where: { assigneeId: null, opsStage: { in: [...BOARD_STAGES] }, ...byTeam },
+      orderBy: [{ deadlineAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }],
+      select: {
+        id: true,
+        projectId: true,
+        orderNumber: true,
+        orderKey: true,
+        opsStage: true,
+        startDate: true,
+        deadlineAt: true,
+        internalDeadlineAt: true,
+        priority: true,
+        valueCents: true,
+        instructionUrl: true,
+        deliveredByTeamId: true,
+        project: { select: { teamId: true, name: true, clientUserId: true, profileName: true, instructionUrl: true } },
+      },
+    }),
+    prisma.order.count({ where: { opsStage: 'QC', ...byTeam } }),
+    needsAttention(actor, tree, teamId, now),
+    prisma.ticket.findMany({
+      where: ticketWhere,
+      orderBy: { openedAt: 'asc' },
+      select: {
+        ...ownerSelect,
+        projectId: true,
+        orderId: true,
+        openedAt: true,
+        dueAt: true,
+        project: { select: { teamId: true, name: true, clientUserId: true } },
+        order: { select: { assigneeId: true, deliveredByTeamId: true, orderNumber: true, orderKey: true, assignee: { select: { fullName: true } } } },
+      },
+    }),
+    prisma.membership.findMany({
+      where: { unitId: { in: teams }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
+      select: { unitId: true, user: { select: { id: true, fullName: true } } },
+    }),
+    prisma.leadBackup.findMany({
+      where: { backupUserId: actor.id, teamId: { in: teams }, awayFrom: { lte: day }, awayTo: { gte: day } },
+      orderBy: { createdAt: 'desc' },
+      select: { teamId: true, awayTo: true, lead: { select: { id: true, fullName: true } } },
+    }),
+  ]);
+
+  // Team members with their load (one groupBy) and Off today (one query).
+  const memberIds = [...new Set(memberRows.map((m) => m.user.id))];
+  const [active, off, prev, owners] = await Promise.all([
+    memberIds.length
+      ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: memberIds }, opsStage: { not: 'DONE' } }, _count: { _all: true } })
+      : Promise.resolve([]),
+    memberIds.length ? prisma.opsOffDay.findMany({ where: { userId: { in: memberIds }, day: dhakaToday(now) }, select: { userId: true } }) : Promise.resolve([]),
+    // "Assign to <last assignee>" for every new order at once (the batch form of work.assign's suggestionFor).
+    newRows.length
+      ? prisma.order.findMany({
+          where: { projectId: { in: [...new Set(newRows.map((o) => o.projectId))] }, assigneeId: { not: null } },
+          orderBy: [{ projectId: 'asc' }, { assignedAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
+          distinct: ['projectId'],
+          select: { projectId: true, assigneeId: true, deliveredByTeamId: true },
+        })
+      : Promise.resolve([]),
+    ownersOf(prisma, ticketRows),
+  ]);
+  const load = new Map(active.map((a) => [a.assigneeId, a._count._all]));
+  const offSet = new Set(off.map((o) => o.userId));
+  const membersOf = new Map<string, Map<string, string>>();
+  for (const m of memberRows) {
+    const team = membersOf.get(m.unitId) ?? new Map<string, string>();
+    team.set(m.user.id, m.user.fullName);
+    membersOf.set(m.unitId, team);
+  }
+  const prevOf = new Map(prev.map((p) => [p.projectId, p]));
+
+  // T-313: the AI summary, only for the Lead, the backup today and the Managers above, and only while AI is set up.
+  const summaries = await orderSummariesFor(actor, tree, newRows.map((o) => ({ orderId: o.id, projectId: o.projectId, teamId: opsTeamOf({ order: o, project: o.project }) })), standIn.map((b) => b.teamId));
+  const newOrders = newRows.map((o) => {
+    const team = opsTeamOf({ order: o, project: o.project });
+    const last = prevOf.get(o.projectId);
+    const lastTeam = last ? (last.deliveredByTeamId ?? o.project.teamId) : null;
+    const name = last?.assigneeId && team && lastTeam === team ? membersOf.get(team)?.get(last.assigneeId) : undefined;
+    return {
+      orderId: o.id,
+      projectId: o.projectId,
+      orderNumber: label(o),
+      client: o.project.clientUserId,
+      projectName: o.project.name,
+      profileName: o.project.profileName,
+      teamId: team,
+      stage: o.opsStage,
+      startDate: o.startDate,
+      deadlineAt: o.deadlineAt,
+      internalDeadlineAt: o.internalDeadlineAt,
+      priority: o.priority,
+      valueCents: cents(o.valueCents),
+      instructionUrl: o.instructionUrl ?? o.project.instructionUrl,
+      risk: riskOf(o.deadlineAt, now),
+      suggestion: name && last?.assigneeId ? { userId: last.assigneeId, name, label: `Assign to ${name}` } : null,
+      ...(summaries.has(o.id) ? { aiSummary: summaries.get(o.id) ?? null } : {}),
+    };
+  });
+
+  const openTickets = ticketRows.map((t) => {
+    const owner = owners.get(t.id);
+    return {
+      ...ticketBrief(t, now),
+      projectId: t.projectId,
+      orderId: t.orderId,
+      orderNumber: t.order ? label(t.order) : null,
+      client: t.project.clientUserId,
+      projectName: t.project.name,
+      teamId: opsTeamOf(t),
+      owner: owner ? { userId: owner.userId, name: owner.name, via: owner.via } : null,
+      ownerLine: owner?.line ?? null,
+    };
+  });
+
+  const members = teams.map((team) => ({
+    teamId: team,
+    members: [...(membersOf.get(team) ?? new Map<string, string>()).entries()]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([id, name]) => {
+        const activeOrders = load.get(id) ?? 0;
+        return { id, name, activeOrders, offToday: offSet.has(id), line: `${name} · ${activeOrders} active orders` };
+      }),
+  }));
+
+  const seen = new Set<string>();
+  const backupFor = standIn
+    .filter((b) => (seen.has(b.teamId) ? false : (seen.add(b.teamId), true)))
+    .map((b) => ({ teamId: b.teamId, leadId: b.lead.id, leadName: b.lead.fullName, until: b.awayTo }));
+
+  return {
+    teams,
+    backupFor,
+    counts: { newOrders: newOrders.length, qcWaiting: qcCount, atRisk: attention.orders.length, openTickets: openTickets.length },
+    lists: { qcWaiting: 'GET /work/qc', atRisk: 'GET /work/needs-attention' },
+    newOrders,
+    openTickets,
+    members,
+  };
+};
+
+// ───────────────────────── My tasks ─────────────────────────
+
+const PRIORITY_RANK: Record<OrderPriority, number> = { HIGH: 0, MEDIUM: 1, LOW: 2 };
+
+const taskOrderSelect = {
+  id: true,
+  projectId: true,
+  orderNumber: true,
+  orderKey: true,
+  opsStage: true,
+  priority: true,
+  deadlineAt: true,
+  internalDeadlineAt: true,
+  progress: true,
+  lastLogAt: true,
+  tickets: { where: { status: 'OPEN' }, orderBy: { openedAt: 'asc' }, select: { id: true, type: true, ownerSide: true, openedAt: true, dueAt: true } },
+} as const satisfies Prisma.OrderSelect;
+type TaskOrder = Prisma.OrderGetPayload<{ select: typeof taskOrderSelect }>;
+
+export const myTasks = async (actor: Actor, tree: OrgTree, now: Date = new Date()) => {
+  if (!isOpsMember(actor, tree)) throw new AppError(403, TASKS_NOT_ALLOWED);
+  const scope = workScope(actor, tree);
+  const me = scope.userId!;
+  const visible = projectWhere(scope);
+  const projectSelect = { select: { name: true, clientUserId: true } } as const;
+  const [assigned, helping] = await Promise.all([
+    prisma.order.findMany({
+      where: { assigneeId: me, opsStage: { not: 'DONE' }, project: visible },
+      select: { ...taskOrderSelect, project: projectSelect },
+    }),
+    prisma.projectHelper.findMany({
+      where: { userId: me, project: { AND: [visible, { NOT: { orders: { some: { assigneeId: me, opsStage: { not: 'DONE' } } } } }] } },
+      select: { project: { select: { id: true, name: true, clientUserId: true, currentOrder: { select: taskOrderSelect } } } },
+    }),
+  ]);
+  const today = dhakaDay(now).getTime();
+  const row = (helper: boolean, project: { id: string; name: string; clientUserId: string }, o: TaskOrder | null) => {
+    const noLogToday = !!o && o.opsStage === 'IN_PROGRESS' && (!o.lastLogAt || dhakaDay(o.lastLogAt).getTime() !== today);
+    const reminders = o ? o.tickets.map((t) => ticketBrief(t, now)) : [];
+    return {
+      projectId: project.id,
+      projectName: project.name,
+      client: project.clientUserId,
+      orderId: o?.id ?? null,
+      orderNumber: o ? label(o) : null,
+      stage: (o?.opsStage ?? null) as OpsStage | null,
+      stageLabel: o ? STAGE_LABEL[o.opsStage] : null,
+      priority: o?.priority ?? null,
+      deadlineAt: o?.deadlineAt ?? null,
+      ...deadlineView(o?.deadlineAt ?? null, now),
+      internalDeadlineAt: o?.internalDeadlineAt ?? null,
+      progress: o?.progress ?? null,
+      progressText: o?.progress != null ? `${o.progress}%` : null,
+      helper,
+      noLogToday,
+      marks: [...(helper ? ['Helper'] : []), ...(noLogToday ? ['No log today'] : [])],
+      openTickets: reminders.length,
+      reminders,
+    };
+  };
+  const tasks = [
+    ...assigned.map((o) => row(false, { id: o.projectId, ...o.project }, o)),
+    ...helping.map((h) => row(true, h.project, h.project.currentOrder)),
+  ].sort(
+    (a, b) =>
+      (a.priority ? PRIORITY_RANK[a.priority] : 3) - (b.priority ? PRIORITY_RANK[b.priority] : 3) ||
+      (a.deadlineAt?.getTime() ?? Infinity) - (b.deadlineAt?.getTime() ?? Infinity),
+  );
+  return { count: tasks.length, tasks };
+};
+
+// ───────────────────────── Sales desk Home ─────────────────────────
+
+/**
+ * The projects a Sales desk counts: inside `projectListWhere`, and on the Sales side only: a Lead's teams, or the
+ * profiles a member holds now. Needs a scope from `listScope` (holds loaded); without them a member sees nothing.
+ */
+const salesHomeWhere = (scope: WorkScope): Prisma.ProjectWhereInput => {
+  const led = [...scope.salesTeams].filter((t) => !scope.salesMemberTeams.has(t));
+  const member = [...scope.salesMemberTeams];
+  return {
+    AND: [
+      projectListWhere(scope),
+      {
+        OR: [
+          { profile: { salesTeamId: { in: led } } },
+          ...(member.length ? [{ profileId: { in: scope.held ?? [] }, profile: { salesTeamId: { in: member } } }] : []),
+        ],
+      },
+    ],
+  };
+};
+
+export const salesDesk = async (actor: Actor, tree: OrgTree, now: Date = new Date()) => {
+  const scope = await listScope(prisma, actor, tree);
+  if (!scope.userId || scope.salesTeams.size === 0) throw new AppError(403, SALES_DESK_NOT_ALLOWED);
+  const project = salesHomeWhere(scope);
+  const start = new Date(dhakaDay(now).getTime() - DHAKA);
+  const end = new Date(start.getTime() + DAY);
+  const ticketSelect = {
+    id: true,
+    type: true,
+    ownerSide: true,
+    openedAt: true,
+    dueAt: true,
+    projectId: true,
+    orderId: true,
+    project: { select: { name: true, clientUserId: true, profileName: true } },
+    order: { select: { orderNumber: true, orderKey: true } },
+  } as const;
+  const tickets = (type: 'REQUEST_INFO' | 'CLIENT_UPDATE_DUE' | 'REQUEST_DELIVERY') =>
+    prisma.ticket.findMany({ where: { status: 'OPEN', ownerSide: 'SALES', type, project }, orderBy: { openedAt: 'asc' }, select: ticketSelect });
+  const [requests, updates, meetings, delivery] = await Promise.all([
+    tickets('REQUEST_INFO'),
+    tickets('CLIENT_UPDATE_DUE'),
+    prisma.updateMeeting.findMany({
+      where: { cancelledAt: null, scheduledAt: { gte: start, lt: end }, project },
+      orderBy: { scheduledAt: 'asc' },
+      select: { id: true, projectId: true, orderId: true, scheduledAt: true, note: true, link: true, project: { select: { name: true, clientUserId: true, profileName: true } } },
+    }),
+    tickets('REQUEST_DELIVERY'),
+  ]);
+  type T = (typeof requests)[number];
+  const view = (t: T) => ({
+    ...ticketBrief(t, now),
+    projectId: t.projectId,
+    orderId: t.orderId,
+    orderNumber: t.order ? label(t.order) : null,
+    client: t.project.clientUserId,
+    projectName: t.project.name,
+    profileName: t.project.profileName,
+  });
+  const lists = {
+    requestsFromOps: requests.map(view),
+    clientUpdatesDue: updates.map(view),
+    meetingsToday: meetings.map((m) => ({
+      id: m.id,
+      projectId: m.projectId,
+      orderId: m.orderId,
+      scheduledAt: m.scheduledAt,
+      note: m.note,
+      link: m.link,
+      client: m.project?.clientUserId ?? null,
+      projectName: m.project?.name ?? null,
+      profileName: m.project?.profileName ?? null,
+    })),
+    readyToDeliver: delivery.map(view),
+  };
+  return {
+    lead: [...scope.salesTeams].some((t) => !scope.salesMemberTeams.has(t)),
+    heldProfileIds: scope.held ?? [],
+    counts: {
+      requestsFromOps: lists.requestsFromOps.length,
+      clientUpdatesDue: lists.clientUpdatesDue.length,
+      meetingsToday: lists.meetingsToday.length,
+      readyToDeliver: lists.readyToDeliver.length,
+    },
+    ...lists,
+  };
+};
+
+// ───────────────────────── Project panel: Work stage ─────────────────────────
+
+export const workStage = async (actor: Actor, tree: OrgTree, projectId: string) => {
+  await loadProject(workScope(actor, tree), projectId, { noTeam: true });
+  const p = await prisma.project.findUniqueOrThrow({
+    where: { id: projectId },
+    select: {
+      currentOrder: { select: { id: true, orderNumber: true, orderKey: true, opsStage: true, progress: true, deadlineAt: true, assignee: { select: { id: true, fullName: true } } } },
+      _count: { select: { tickets: { where: { status: 'OPEN' } } } },
+    },
+  });
+  const o = p.currentOrder;
+  const stage = o
+    ? {
+        orderId: o.id,
+        orderNumber: label(o),
+        stage: o.opsStage,
+        stageLabel: STAGE_LABEL[o.opsStage],
+        progress: o.progress,
+        deadlineAt: o.deadlineAt,
+        assignee: o.assignee ? { id: o.assignee.id, name: o.assignee.fullName } : null,
+        line: o.assignee ? `${STAGE_LABEL[o.opsStage]} · ${o.progress ?? 0}% · ${o.assignee.fullName}` : `${STAGE_LABEL[o.opsStage]} · not assigned yet`,
+      }
+    : null;
+  // The Open tickets list itself is GET /tickets/projects/:projectId (same filter: the project's open tickets).
+  return { projectId, workStage: stage, openTickets: p._count.tickets };
+};
+
+// ───────────────────────── Route handlers ─────────────────────────
+
+const idSchema = z.string().uuid();
+const caller = (req: Request) => {
+  if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
+  return { actor: req.actor, tree: req.orgTree };
+};
+
+/** GET /work/ops-desk?teamId= */
+export const opsDeskHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = caller(req);
+  const team = typeof req.query.teamId === 'string' ? idSchema.safeParse(req.query.teamId) : null;
+  if (team && !team.success) throw new AppError(403, DESK_NOT_ALLOWED);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Ops desk', data: await opsDesk(actor, tree, team?.data) });
+});
+
+/** GET /work/my-tasks */
+export const myTasksHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = caller(req);
+  sendResponse(res, { statusCode: 200, success: true, message: 'My tasks', data: await myTasks(actor, tree) });
+});
+
+/** GET /work/sales-desk */
+export const salesDeskHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = caller(req);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Sales desk', data: await salesDesk(actor, tree) });
+});
+
+/** GET /work/projects/:id/work-stage */
+export const workStageHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = caller(req);
+  const id = idSchema.safeParse(req.params.id);
+  if (!id.success) throw new AppError(404, NOT_FOUND);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Work stage', data: await workStage(actor, tree, id.data) });
+});

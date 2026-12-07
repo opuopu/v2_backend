@@ -1,0 +1,83 @@
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// T-283: the shift capability flags on GET /auth/me/access, per role.
+const { db, fake } = vi.hoisted(() => {
+  type Row = Record<string, any>;
+  const db = { user: null as Row | null };
+  const fake: Row = {
+    user: {
+      findUnique: async () => (db.user ? { ...db.user, toolPermissions: [], complaintManager: null } : null),
+    },
+    // The Ops desk flag asks whether the caller stands in for an away Lead today: nobody does here.
+    leadBackup: { findMany: async () => [] },
+    membership: { findMany: async () => [] },
+    orgUnit: {
+      findMany: async () => [
+        { id: 'sales-dept', type: 'DEPARTMENT', departmentKind: 'SALES', parentId: null, isActive: true },
+        { id: 'sales-team', type: 'TEAM', departmentKind: null, parentId: 'sales-dept', isActive: true },
+        { id: 'ops-dept', type: 'DEPARTMENT', departmentKind: 'OPERATION', parentId: null, isActive: true },
+        { id: 'ops-team', type: 'TEAM', departmentKind: null, parentId: 'ops-dept', isActive: true },
+      ],
+    },
+  };
+  return { db, fake };
+});
+
+vi.mock('../../src/lib/prisma', () => ({ prisma: fake }));
+
+import app from '../../src/app';
+import { invalidateOrgTree } from '../../src/authz/orgTree';
+
+const ID = '20000000-0000-4000-8000-000000000002';
+const auth = `Bearer ${jwt.sign({ userId: ID, sessionVersion: 0 }, 'test_access_secret')}`;
+const as = (systemRole: string, memberships: { unitId: string; position: string }[]) => {
+  db.user = { id: ID, employeeId: 'E2', fullName: 'Rina', systemRole, accountStatus: 'ACTIVE', sessionVersion: 0, deletedAt: null, memberships };
+};
+const flags = async () => {
+  const res = await request(app).get('/api/v1/auth/me/access').set('Authorization', auth);
+  expect(res.status).toBe(200);
+  const c = res.body.data.capabilities;
+  return { hold: c.canHoldProfiles, edit: c.canEditShifts, live: c.canSeeLiveProfiles, lead: c.isTeamLead };
+};
+
+beforeEach(() => invalidateOrgTree());
+
+describe('GET /auth/me/access shift flags', () => {
+  it('Sales team member: may hold, nothing else', async () => {
+    as('USER', [{ unitId: 'sales-team', position: 'MEMBER' }]);
+    expect(await flags()).toEqual({ hold: true, edit: false, live: false, lead: false });
+  });
+
+  it('Sales team Lead: holds, sees Live profiles, is a team lead', async () => {
+    as('USER', [{ unitId: 'sales-team', position: 'HEAD' }]);
+    expect(await flags()).toEqual({ hold: true, edit: false, live: true, lead: true });
+  });
+
+  it('Sales Manager above the team: edits shifts and sees Live profiles, does not hold', async () => {
+    as('USER', [{ unitId: 'sales-dept', position: 'MANAGER' }]);
+    expect(await flags()).toEqual({ hold: false, edit: true, live: true, lead: false });
+  });
+
+  it('Ops team member: none', async () => {
+    as('USER', [{ unitId: 'ops-team', position: 'MEMBER' }]);
+    expect(await flags()).toEqual({ hold: false, edit: false, live: false, lead: false });
+  });
+
+  it('Ops team Head: a team lead, but no shift flags', async () => {
+    as('USER', [{ unitId: 'ops-team', position: 'HEAD' }]);
+    expect(await flags()).toEqual({ hold: false, edit: false, live: false, lead: true });
+  });
+
+  it('Super Admin: edits shifts and sees Live profiles, does not hold', async () => {
+    as('SUPER_ADMIN', []);
+    expect(await flags()).toEqual({ hold: false, edit: true, live: true, lead: false });
+  });
+
+  it('Viewer in a Sales team: none', async () => {
+    as('VIEWER', [{ unitId: 'sales-team', position: 'HEAD' }]);
+    const f = await flags();
+    expect([f.hold, f.edit, f.live]).toEqual([false, false, false]);
+  });
+});

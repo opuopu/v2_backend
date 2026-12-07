@@ -106,7 +106,8 @@ export const WorkController = {
     const { actor, tree } = caller(req);
     const body = postBodySchema.parse(req.body);
     const data = await A.post(actor, tree, idOf(req, 'Project'), body);
-    const to = body.kind === 'WORK_UPDATE' || body.kind === 'ASK_FEEDBACK' ? SIDE_LABEL.SALES : SIDE_LABEL.OPERATION;
+    // T-308: Sales can send a work update too, so the receiving side follows the sender's side.
+    const to = data.side === 'OPERATION' ? SIDE_LABEL.SALES : SIDE_LABEL.OPERATION;
     ok(res, `Sent to ${to}`, data);
   }),
   quick: catchAsync(async (req, res) => {
@@ -115,6 +116,8 @@ export const WorkController = {
   }),
   status: catchAsync(async (req, res) => {
     const { actor, tree } = caller(req);
+    // T-289: the type is fixed once sent.
+    if (req.body && typeof req.body === 'object' && ('kind' in req.body || 'updateType' in req.body)) throw new AppError(400, 'The type cannot change after sending');
     const body = statusBodySchema.parse(req.body);
     const label = body.status === 'DONE' ? 'Done' : 'Acknowledged';
     ok(res, body.copied ? 'Copied for client · marked Done' : `Marked ${label}`, await A.setStatus(actor, tree, idOf(req, 'Item'), body));
@@ -178,6 +181,10 @@ export const WorkController = {
     const q = issueListQuerySchema.parse(req.query);
     const pg = sidePageSchema.parse(req.query);
     pagedBlock(res, 'Issues retrieved', pg.limit, await E.listIssues(actor, tree, q.filter, q.projectId, filterQuerySchema.parse(req.query), pg));
+  }),
+  people: catchAsync(async (req, res) => {
+    const { actor, tree } = caller(req);
+    ok(res, 'People retrieved', await A.meetingPeople(actor, tree, idOf(req, 'Project')));
   }),
   scheduleMeeting: catchAsync(async (req, res) => {
     const { actor, tree } = caller(req);

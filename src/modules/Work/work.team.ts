@@ -82,7 +82,7 @@ export const changeTeam = async (actor: Actor, tree: OrgTree, projectId: string,
       side,
       meta: { fromTeamId, toTeamId: teamId, fromTeamName: p.team?.name ?? null, toTeamName: team.name },
     }, now);
-    // ADR 0043: the new team's whole side (members, Lead, Manager) through workNotice, the actor excepted.
+    // ADR 0043 / T-281: the new team (members, Lead) through workNotice, the actor excepted; Managers only for escalations.
     return (
       await projectNotice(tx, tree, projectId, {
         type: NOTIFICATION_TYPE.PROJECT_TEAM_CHANGED,

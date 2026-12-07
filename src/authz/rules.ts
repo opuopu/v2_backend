@@ -436,6 +436,10 @@ export const canPostAnnouncement = (actor: Actor): boolean =>
 
 export const canEditDesignations = (actor: Actor): boolean => isSuperAdmin(actor);
 
+/** ADR 0060 §5: the shift list is edited by the Super Admin and the Managers of the Sales department. */
+export const canEditShifts = (actor: Actor, tree: OrgTree): boolean =>
+  isWriter(actor) && (isSuperAdmin(actor) || isSalesDepartmentManager(actor, tree));
+
 // ───────────────────────── Update Sheet ─────────────────────────
 
 /** Where an Update Sheet entry belongs: who wrote it and which team and service line. */

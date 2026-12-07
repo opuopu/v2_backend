@@ -20,3 +20,7 @@ process.env.CHAT_ENABLED = 'true';
 process.env.VAPID_PUBLIC_KEY = '';
 process.env.VAPID_PRIVATE_KEY = '';
 process.env.VAPID_SUBJECT = '';
+// ADR 0063: tests never reach Gemini. The fake provider is selected and any developer key is blanked.
+process.env.AI_PROVIDER = 'fake';
+process.env.AI_API_KEY = '';
+process.env.AI_KEY_TIER = 'free';

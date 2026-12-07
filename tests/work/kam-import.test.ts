@@ -22,6 +22,9 @@ vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
+import { findHeaders } from '../../src/lib/google/headers';
+import { refreshMirrorSafely } from '../../src/modules/Sync/kam.mirror';
 import { kamSheet } from '../../src/modules/Work/work.kamImport';
 
 const tag = randomUUID().slice(0, 8);
@@ -33,7 +36,7 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
     select: { id: true },
   });
 
-let salesA: U, salesB: U, opsMember: U, admin: U, viewer: U;
+let salesA: U, salesB: U, salesLead: U, opsMember: U, admin: U, viewer: U;
 const units: string[] = [];
 let sourceId = '';
 let squad = '';
@@ -59,12 +62,18 @@ const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: strin
   return id;
 };
 
-const get = (as: U, q: string) => request(app).get(`/api/v1/work/kam-import?clientUserId=${encodeURIComponent(q)}`).set(auth(as.id));
+const search = (as: U, q: string) => request(app).get(`/api/v1/work/kam-import?clientUserId=${encodeURIComponent(q)}`).set(auth(as.id));
+// T-268 / ADR 0060 §3.2: search reads the KAM mirror, so the test first does what the 5-minute job does.
+const get = async (as: U, q: string) => {
+  const headers = findHeaders(tab[0] ?? []);
+  if (headers.ok) await refreshMirrorSafely(sourceId, tab, headers.columns);
+  return search(as, q);
+};
 const create = (as: U, clientUserId: string, profileName = alpha) => request(app).post('/api/v1/work/kam-import').set(auth(as.id)).send({ clientUserId, profileName });
 const byClient = (c: string) => prisma.project.findMany({ where: { clientUserId: c } });
 
 beforeAll(async () => {
-  [salesA, salesB, opsMember] = await Promise.all(['SalesA', 'SalesB', 'Ops'].map((n) => mk(n)));
+  [salesA, salesB, salesLead, opsMember] = await Promise.all(['SalesA', 'SalesB', 'SalesLead', 'Ops'].map((n) => mk(n)));
   admin = await mk('Admin', { systemRole: 'SUPER_ADMIN' });
   viewer = await mk('Viewer', { systemRole: 'VIEWER' });
   const opsLine = await unit(`KI ops line ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
@@ -77,6 +86,7 @@ beforeAll(async () => {
       { userId: salesA.id, unitId: teamA },
       { userId: salesB.id, unitId: teamB },
       { userId: opsMember.id, unitId: squad },
+      { userId: salesLead.id, unitId: salesLine, position: 'HEAD' },
     ],
   });
   await prisma.profile.create({ data: { name: alpha, salesTeamId: teamA } });
@@ -146,10 +156,22 @@ describe('search', () => {
     expect(rows[1]).toMatchObject({ profileName: 'Ghost Profile', profileKnown: false, profileId: null, teamId: null, deliveredBy: null, sheetRows: [4] });
   });
 
+  it("hides another Sales team's profile from cards and counts (ADR 0060); unknown profiles stay", async () => {
+    tab = [HEADER, row({ client: client(1) }), row({ client: client(1), profile: 'Ghost Profile', team: '' })];
+    const other = (await get(salesB, client(1))).body.data.rows;
+    expect(other).toHaveLength(1);
+    expect(other[0]).toMatchObject({ profileName: 'Ghost Profile', profileKnown: false });
+    for (const who of [salesA, salesLead, admin]) {
+      const rows = (await get(who, client(1))).body.data.rows;
+      expect(rows.map((r: { profileName: string }) => r.profileName)).toEqual([alpha, 'Ghost Profile']);
+    }
+  });
+
   it('is for Sales and Super Admin only', async () => {
     tab = [HEADER, row({ client: client(1) })];
     expect((await get(admin, client(1))).status).toBe(200);
     expect((await get(salesB, client(1))).status).toBe(200);
+    expect((await get(salesLead, client(1))).status).toBe(200);
     expect((await get(opsMember, client(1))).status).toBe(403);
     expect((await get(viewer, client(1))).status).toBe(403);
   });
@@ -181,13 +203,14 @@ describe('create', () => {
     expect(p.workActivityAt?.getTime()).toBe(events[0].createdAt.getTime());
 
     // The thread of the project returns it for the bot bubble.
+    await linkOpsMembers(prisma, { id: p.id }, [opsMember.id]);
     const detail = await request(app).get(`/api/v1/work/projects/${p.id}?peek=1`).set(auth(opsMember.id));
     expect(detail.status).toBe(200);
     expect(detail.body.data.events).toEqual([expect.objectContaining({ type: 'INSTRUCTION_SHEET', itemId: null, actor: null, meta: { url: 'https://docs.example/brief' } })]);
 
     // "New project assigned" to the Operation team; the bot line itself notifies nobody.
     const notes = await prisma.notification.findMany({ where: { payload: { path: ['projectId'], equals: p.id } }, select: { type: true, recipientId: true } });
-    expect(notes).toEqual([{ type: 'PROJECT_TEAM_CHANGED', recipientId: opsMember.id }]);
+    expect(notes).toEqual([]); // T-294: no assignee yet, so only the Lead and the away backup are told; this team has neither
 
     // The project group got the same line as a SYSTEM message.
     const group = await prisma.conversation.findUnique({ where: { projectId: p.id }, select: { id: true } });
@@ -197,7 +220,10 @@ describe('create', () => {
 
     // Again: already in portal, nothing changes.
     tab = [HEADER, row({ client: client(2), status: 'WIP', total: '$9,999' })];
-    const again = await create(salesB, client(2).toLowerCase());
+    const otherTeam = await create(salesB, client(2).toLowerCase());
+    expect(otherTeam.status).toBe(403);
+    expect(otherTeam.body.message).toBe('This profile belongs to another team. Only its own team can import it.');
+    const again = await create(salesA, client(2).toLowerCase());
     expect(again.status).toBe(200);
     expect(again.body.data).toEqual({ created: false, project: { id: p.id, name: p.name } });
     const after = await byClient(client(2));
@@ -243,12 +269,21 @@ describe('create', () => {
     expect(await prisma.profile.count({ where: { name: `ki_${tag}_ghost` } })).toBe(0);
   });
 
-  it("lets a Sales user import another team's profile; Operation users may not", async () => {
+  it("refuses another Sales team's profile (ADR 0060); Operation users may not import", async () => {
     tab = [HEADER, row({ client: client(7) })];
     expect((await create(opsMember, client(7))).status).toBe(403);
     const res = await create(salesB, client(7));
-    expect(res.status).toBe(201);
-    expect(await byClient(client(7))).toHaveLength(1);
+    expect(res.status).toBe(403);
+    expect(res.body.message).toBe('This profile belongs to another team. Only its own team can import it.');
+    expect(await byClient(client(7))).toHaveLength(0);
+  });
+
+  it('lets the Lead above the team and Super Admin import the profile', async () => {
+    tab = [HEADER, row({ client: client(10) }), row({ client: client(11) })];
+    expect((await create(salesLead, client(10))).status).toBe(201);
+    expect((await create(admin, client(11))).status).toBe(201);
+    expect(await byClient(client(10))).toHaveLength(1);
+    expect(await byClient(client(11))).toHaveLength(1);
   });
 
   it('validates the body strictly', async () => {
@@ -258,16 +293,19 @@ describe('create', () => {
 });
 
 describe('sheet problems', () => {
-  it('answers 503 when the sheet cannot be read and 409 when no tab is set; nothing is written', async () => {
+  it('search keeps working from the mirror while the sheet is down; create answers 503, and 409 when no tab is set; nothing is written', async () => {
+    tab = [HEADER, row({ client: client(9) })];
+    await get(salesA, client(9));
     kamSheet.readTab = async () => {
       throw new Error('boom');
     };
-    const down = await get(salesA, client(9));
-    expect(down.status).toBe(503);
-    expect(down.body.message).toBe('KAM sheet not reachable, try again later.');
+    const down = await search(salesA, client(9));
+    expect(down.status).toBe(200);
+    expect(down.body.data.rows).toHaveLength(1);
     const downCreate = await create(salesA, client(9));
     expect(downCreate.status).toBe(503);
     kamSheet.currentSource = async () => null;
+    expect((await search(salesA, client(9))).status).toBe(409);
     const none = await create(salesA, client(9));
     expect(none.status).toBe(409);
     expect(none.body.message).toBe('No KAM sheet is set for this month yet.');

@@ -19,6 +19,7 @@ import {
   searchWhere,
   sidesOf,
   windowView,
+  withJoinNames,
   type EventRow,
   type ItemRow,
 } from './work.service';
@@ -55,12 +56,14 @@ const itemCursor = (s: string): Cursor & { t: string } => {
 const DESC: Prisma.WorkItemOrderByWithRelationInput[] = [{ createdAt: 'desc' }, { id: 'desc' }];
 const ASC: Prisma.WorkItemOrderByWithRelationInput[] = [{ createdAt: 'asc' }, { id: 'asc' }];
 
-const items = (projectId: string, where: Record<string, unknown>, orderBy: Prisma.WorkItemOrderByWithRelationInput[], take: number) =>
-  prisma.workItem.findMany({ where: { AND: [{ projectId, cancelledAt: null }, where as Prisma.WorkItemWhereInput] }, orderBy, take, select: itemSelect });
+const itemsOf = (projectId: string, orderId: string | undefined, where: Record<string, unknown>, orderBy: Prisma.WorkItemOrderByWithRelationInput[], take: number) =>
+  prisma.workItem.findMany({ where: { AND: [{ projectId, cancelledAt: null, ...(orderId ? { orderId } : {}) }, where as Prisma.WorkItemWhereInput] }, orderBy, take, select: itemSelect });
 const olderThan = (c: Cursor | null) => afterKey('createdAt', 'desc', c);
 const newerThan = (c: Cursor | null) => afterKey('createdAt', 'asc', c);
 
-export const historyWindow = async (projectId: string, mode: WindowMode): Promise<HistoryWindow> => {
+/** `orderId` (T-272): only that order's items and events. */
+export const historyWindow = async (projectId: string, mode: WindowMode, orderId?: string): Promise<HistoryWindow> => {
+  const items = (pid: string, where: Record<string, unknown>, orderBy: Prisma.WorkItemOrderByWithRelationInput[], take: number) => itemsOf(pid, orderId, where, orderBy, take);
   let page: ItemRow[];
   let hasOlder: boolean;
   let hasNewer: boolean;
@@ -87,7 +90,7 @@ export const historyWindow = async (projectId: string, mode: WindowMode): Promis
     hasOlder = true;
     upper = hasNewer ? got[HISTORY_PAGE].createdAt : null;
   } else {
-    const target = await prisma.workItem.findFirst({ where: { id: mode.around, projectId, cancelledAt: null }, select: itemSelect });
+    const target = await prisma.workItem.findFirst({ where: { id: mode.around, projectId, cancelledAt: null, ...(orderId ? { orderId } : {}) }, select: itemSelect });
     if (!target) throw new AppError(404, 'Item not found');
     const at: Cursor = { p: 0, t: target.createdAt.toISOString(), id: target.id };
     const [older, newer] = await Promise.all([items(projectId, olderThan(at), DESC, AROUND + 1), items(projectId, newerThan(at), ASC, AROUND + 1)]);
@@ -100,7 +103,7 @@ export const historyWindow = async (projectId: string, mode: WindowMode): Promis
   const lower = hasOlder && page.length > 0 ? page[0].createdAt : null;
   const range: Prisma.DateTimeFilter = { ...(lower ? { gte: lower } : {}), ...(upper ? { lt: upper } : {}) };
   const loose: Prisma.WorkEventWhereInput = {
-    AND: [{ OR: [{ itemId: null }, { item: { cancelledAt: { not: null } } }] }, ...(lower || upper ? [{ createdAt: range }] : [])],
+    AND: [{ OR: [{ itemId: null }, { item: { cancelledAt: { not: null } } }] }, ...(orderId ? [{ orderId }] : []), ...(lower || upper ? [{ createdAt: range }] : [])],
   };
   const events = await prisma.workEvent.findMany({
     where: { projectId, OR: [...(page.length ? [{ itemId: { in: page.map((i) => i.id) } }] : []), loose] },
@@ -128,7 +131,7 @@ const open = async (actor: Actor, tree: OrgTree, id: string) => {
 export const history = async (actor: Actor, tree: OrgTree, id: string, q: HistoryQuery) => {
   const { scope, p, side } = await open(actor, tree, id);
   const mode: WindowMode = q.around ? { around: q.around } : q.before ? { before: q.before } : q.after ? { after: q.after } : { latest: true };
-  return windowView(actor, scope, p, side, await historyWindow(id, mode));
+  return windowView(actor, scope, p, side, await historyWindow(id, mode, q.orderId));
 };
 
 /**
@@ -157,7 +160,7 @@ export const changes = async (actor: Actor, tree: OrgTree, id: string, q: Change
     syncedAt: now,
     lastEventId: events.length ? events[events.length - 1].id.toString() : q.sinceEventId,
     hasMore: found.length > MAX_CHANGES,
-    items: touched.filter((i) => !i.cancelledAt).map(view),
+    items: await withJoinNames(touched.filter((i) => !i.cancelledAt).map(view)),
     removedItemIds: touched.filter((i) => i.cancelledAt).map((i) => i.id),
     events: events.map(eventView),
   };
@@ -180,7 +183,7 @@ export const log = async (actor: Actor, tree: OrgTree, id: string, q: LogQuery) 
   const last = events[events.length - 1];
   return {
     events: events.map(eventView),
-    items: quoted.map(itemView),
+    items: await withJoinNames(quoted.map(itemView)),
     nextCursor: found.length > q.limit && last ? encodeCursor({ p: 0, id: last.id.toString() }) : null,
   };
 };

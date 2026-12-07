@@ -93,7 +93,7 @@ export const requireActor = (options: RequireActorOptions = {}): RequestHandler 
       };
 
       if (actor.systemRole === 'VIEWER' && !READ_METHODS.has(req.method)) {
-        throw new AppError(403, 'You are not allowed to do this');
+        throw new AppError(403, 'You have view-only access.');
       }
 
       req.actor = actor;

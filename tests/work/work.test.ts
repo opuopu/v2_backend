@@ -19,6 +19,8 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueue
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
+import { dropHolds, holdProfile } from '../helpers/hold';
 import { undo } from '../../src/modules/Work/work.actions';
 
 const tag = randomUUID().slice(0, 8);
@@ -58,6 +60,7 @@ const queueIds = async (as: U) =>
   ((await get(as, '/queue')).body.data as { oldestWaiting: { id: string }; latestWaiting: { id: string } }[]).flatMap((r) => [r.oldestWaiting.id, r.latestWaiting.id]);
 const myWorkCount = async (as: U) => (await get(as, '/counts')).body.data.myWork as number;
 
+const holdShifts: string[] = [];
 beforeAll(async () => {
   [rakib, sumaiya, imran, mona, nadia, tanvir, lina, outsider, admin, viewer] = await Promise.all([
     mk('Rakib'), mk('Sumaiya'), mk('Imran'), mk('Mona'), mk('Nadia'), mk('Tanvir'), mk('Lina'), mk('Outsider'),
@@ -84,6 +87,7 @@ beforeAll(async () => {
   });
   invalidateOrgTree();
   const profile = (await prisma.profile.create({ data: { name: `wk_${tag}_a`, salesTeamId: teamA }, select: { id: true } })).id;
+  holdShifts.push(await holdProfile(prisma, nadia.id, profile)); // T-279: Sales members list only held profiles
   const sourceId = (await prisma.sheetSource.create({ data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `wk ${tag}`, createdById: admin.id }, select: { id: true } })).id;
   made.sources.push(sourceId);
   const project = (n: string, teamId: string, status: 'WIP' | 'MAINTENANCE') =>
@@ -98,9 +102,11 @@ beforeAll(async () => {
       .then((p) => p.id);
   harbor = await project('harbor', crafters, 'WIP');
   other = await project('other', otherOps, 'MAINTENANCE');
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WK-${tag}-` } }, [rakib.id, sumaiya.id]);
 });
 
 afterAll(async () => {
+  await dropHolds(prisma, [nadia.id], holdShifts);
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `WK-${tag}-` } }, select: { id: true } })).map((u) => u.id);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.workEvent.deleteMany({ where: { projectId: { in: [harbor, other].filter(Boolean) } } });
@@ -216,7 +222,9 @@ describe('2. Operation delivers an update', () => {
     expect(res.status).toBe(200);
     expect(res.body.message).toBe('Sent to Sales');
     item = res.body.data.itemId;
-    expect(await queueIds(tanvir)).toContain(item);
+    // T-279: the queue is a list, so it shows to the Sales member who holds the profile (Nadia), not to Tanvir.
+    expect(await queueIds(nadia)).toContain(item);
+    expect(await queueIds(tanvir)).not.toContain(item);
     expect(await queueIds(lina)).toContain(item);
     expect((await itemOf(tanvir, item)).readyToShare).toBe(true);
   });
@@ -225,11 +233,11 @@ describe('2. Operation delivers an update', () => {
     const res = await post(tanvir, `/items/${item}/status`, { status: 'DONE', copied: true });
     expect(res.status).toBe(200);
     expect(res.body.message).toBe('Copied for client · marked Done');
-    expect(await queueIds(tanvir)).not.toContain(item);
+    expect(await queueIds(nadia)).not.toContain(item);
     const u = await post(tanvir, `/items/${item}/undo`);
     expect(u.status).toBe(200);
     expect((await itemOf(tanvir, item))).toMatchObject({ status: 'NEW', owner: null });
-    expect(await queueIds(tanvir)).toContain(item);
+    expect(await queueIds(nadia)).toContain(item);
   });
 
   it('refuses Undo after the window and by someone else', async () => {
@@ -263,7 +271,8 @@ describe('3. Sales chases an update', () => {
   });
 
   it('refuses a kind that belongs to the other side', async () => {
-    expect((await post(nadia, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'hello' })).status).toBe(403);
+    // T-308: Sales may send a plain work update, but not a Draft.
+    expect((await post(nadia, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'hello', updateType: 'DRAFT' })).status).toBe(403);
     expect((await post(rakib, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' })).status).toBe(403);
   });
 

@@ -28,6 +28,8 @@ vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
+import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -61,6 +63,7 @@ const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: strin
 const opsPeople = () => [rakib, sumaiya, imran, mona].map((u) => u.id);
 const salesPeople = () => [nadia, tanvir, lina].map((u) => u.id);
 
+const holdShifts: string[] = [];
 beforeAll(async () => {
   [rakib, sumaiya, imran, mona, nadia, tanvir, lina, outsider] = await Promise.all(
     ['Rakib', 'Sumaiya', 'Imran', 'Mona', 'Nadia', 'Tanvir', 'Lina', 'Outsider'].map((n) => mk(n)),
@@ -91,6 +94,7 @@ beforeAll(async () => {
   await prisma.user.update({ where: { id: lina.id }, data: { notifyBrowser: false } });
   invalidateOrgTree();
   const profile = (await prisma.profile.create({ data: { name: `wc_${tag}_a`, salesTeamId: teamA }, select: { id: true } })).id;
+  holdShifts.push(await holdProfile(prisma, nadia.id, profile)); // T-279: Sales members list only held profiles
   const sourceId = (
     await prisma.sheetSource.create({
       data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `wc ${tag}`, createdById: mona.id },
@@ -107,9 +111,11 @@ beforeAll(async () => {
       select: { id: true },
     })
   ).id;
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WC-${tag}-` } }, [rakib.id, sumaiya.id]);
 });
 
 afterAll(async () => {
+  await dropHolds(prisma, [nadia.id], holdShifts);
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `WC-${tag}-` } }, select: { id: true } })).map((u) => u.id);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.workEvent.deleteMany({ where: { projectId: harbor } });
@@ -162,9 +168,11 @@ describe('close and reopen', () => {
     const closed = await events('CLOSED');
     expect(closed).toHaveLength(1);
     expect(closed[0]).toMatchObject({ actorId: nadia.id, meta: { side: 'SALES' } });
-    const live = pushed.live.find((l) => l.event.type === 'work_changed');
-    for (const u of [rakib, imran, mona, nadia, tanvir, lina]) expect(live?.ids).toContain(u.id);
-    expect(live?.ids).not.toContain(outsider.id);
+    // The close announcement is the last work_changed (the label change before it sends a quiet one).
+    const live = pushed.live.filter((l) => l.event.type === 'work_changed').at(-1);
+    for (const u of [rakib, imran, mona, nadia, lina]) expect(live?.ids).toContain(u.id);
+    // T-282: a Sales member who does not hold the profile does not see the project, so gets none of its events.
+    for (const u of [outsider, tanvir]) expect(live?.ids).not.toContain(u.id);
   });
 
   it('closing again changes nothing and logs nothing; read-only and outside people are refused', async () => {

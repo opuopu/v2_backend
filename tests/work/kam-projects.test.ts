@@ -24,6 +24,8 @@ import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import type { Actor } from '../../src/authz/types';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
+import { dropHolds, holdProfile } from '../helpers/hold';
 import { syncStatus } from '../../src/modules/Work/work.team';
 
 const tag = randomUUID().slice(0, 8);
@@ -73,6 +75,7 @@ const project = (teamId: string | null, profileId: string, totalValueCents: bigi
     .then((p) => p.id);
 };
 
+const holdShifts: string[] = [];
 beforeAll(async () => {
   [omar, omar2, olive, oscar, odin, otto, sara, sid, admin, viewer] = await Promise.all([
     mk('Omar'), mk('Omar2'), mk('Olive'), mk('Oscar'), mk('Odin'), mk('Otto'), mk('Sara'), mk('Sid'),
@@ -104,6 +107,8 @@ beforeAll(async () => {
   invalidateOrgTree();
   p1 = (await prisma.profile.create({ data: { name: `kp_${tag}`, salesTeamId: s1 }, select: { id: true } })).id;
   p2 = (await prisma.profile.create({ data: { name: `kp_${tag}_two`, salesTeamId: s2 }, select: { id: true } })).id;
+  holdShifts.push(await holdProfile(prisma, sara.id, p1)); // T-279: Sales members list only held profiles
+  holdShifts.push(await holdProfile(prisma, sid.id, p2)); // T-279: Sales members list only held profiles
   sourceId = (
     await prisma.sheetSource.create({
       data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `kp ${tag}`, createdById: admin.id },
@@ -114,9 +119,11 @@ beforeAll(async () => {
   pA = await project(o1, p1, BigInt(500000));
   pN = await project(null, p1, null);
   pM = await project(o1, p1, null);
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `KP-${tag}-` } }, [oscar.id, otto.id]);
 });
 
 afterAll(async () => {
+  await dropHolds(prisma, [sara.id, sid.id], holdShifts);
   const projects = (await prisma.project.findMany({ where: { orderNumber: { startsWith: `KP-${tag}-` } }, select: { id: true } })).map((p) => p.id);
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `KP-${tag}-` } }, select: { id: true } })).map((u) => u.id);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
@@ -210,6 +217,7 @@ describe('change team', () => {
 
   it('refuses Viewer, an Operation member, a leader of another team, a Sales user of another team and a manager outside', async () => {
     const pT = await project(o1, p1, BigInt(100));
+    await linkOpsMembers(prisma, { id: pT }, [oscar.id]);
     for (const u of [viewer, oscar, odin, sid, omar2]) {
       const res = await patchTeam(u, pT, o2);
       expect([403, 404]).toContain(res.status);
@@ -235,7 +243,8 @@ describe('change team', () => {
     expect(ev.meta).toMatchObject({ fromTeamId: o1, toTeamId: o2 });
     const notes = await prisma.notification.findMany({ where: { type: 'PROJECT_TEAM_CHANGED', recipientId: { in: [otto.id, odin.id, omar.id] } } });
     const forThis = notes.filter((n) => (n.payload as { projectId?: string }).projectId === pT);
-    expect(forThis.map((n) => n.recipientId).sort()).toEqual(sorted(otto.id, odin.id, omar.id));
+    // T-281: with no assignee only the new team's Lead (and the away backup) hear it; the line Head (a Manager) gets escalations only.
+    expect(forThis.map((n) => n.recipientId).sort()).toEqual(sorted(odin.id));
     expect((forThis[0].payload as { message: string }).message).toBe(`New project assigned: ${p.name}`);
     expect(groupSync).toHaveBeenCalledWith(pT);
   });
