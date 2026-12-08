@@ -16,6 +16,7 @@ import {
   listShiftsQuerySchema,
   shiftIdSchema,
   startShiftBodySchema,
+  takeOverBodySchema,
   updateShiftBodySchema,
 } from './shift.validation';
 
@@ -108,7 +109,8 @@ const idParam = (value: unknown, notFound: string): string => {
 const takeOver = catchAsync(async (req, res) => {
   const actor = actorOf(req);
   const profileId = idParam(req.params.profileId, HoldService.PROFILE_GONE);
-  const data = await HoldService.takeOver(actor, profileId);
+  const { shiftId } = parseBody(takeOverBodySchema, req.body ?? {});
+  const data = await HoldService.takeOver(actor, profileId, shiftId ?? null);
   const name = data?.holds.find((h) => h.profileId === profileId)?.profileName ?? 'the profile';
   sendResponse(res, { statusCode: 200, success: true, message: `You now hold ${name}.`, data });
 });

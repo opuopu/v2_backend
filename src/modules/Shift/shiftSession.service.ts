@@ -394,6 +394,27 @@ export const startShift = async (actor: Actor, input: { shiftId: string; profile
 export const openSession = (userId: string) =>
   prisma.shiftSession.findFirst({ where: { userId, endedAt: null }, select: { id: true, shiftId: true } });
 
+/** The active shift a session is started on; 404 when missing or switched off. */
+export const activeShift = async (shiftId: string) => {
+  const shift = await prisma.shift.findUnique({ where: { id: shiftId }, select: { id: true, endTime: true, isActive: true } });
+  if (!shift || !shift.isActive) throw new AppError(404, NOT_FOUND);
+  return shift;
+};
+
+/**
+ * Changeover (2026-12-08): opens the caller's shift inside a take-over transaction, so a person who arrives before the
+ * outgoing holder releases can start by taking a held profile. Refuses when a session opened meanwhile.
+ */
+export const openSessionIn = async (tx: Tx, userId: string, shift: { id: string; endTime: string }, now: Date, profileIds: string[]) => {
+  if (await tx.shiftSession.findFirst({ where: { userId, endedAt: null }, select: { id: true } })) throw new AppError(409, ALREADY_ON_SHIFT);
+  const session = await tx.shiftSession.create({
+    data: { userId, shiftId: shift.id, startedAt: now, plannedEndAt: plannedEndFor(shift.endTime, now) },
+    select: { id: true, shiftId: true },
+  });
+  await writeAudit(tx, { entity: 'SHIFT_SESSION', entityId: session.id, action: 'SHIFT_START', actorId: userId, meta: { shiftId: shift.id, profileIds, via: 'TAKE_OVER' } });
+  return session;
+};
+
 /** Mid-shift: take one more free profile. */
 export const addProfile = async (actor: Actor, profileId: string) => {
   const teams = await requireHolder(actor);

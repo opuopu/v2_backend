@@ -4,11 +4,12 @@ import { notify } from '../Notification/notification.service';
 import { dhakaMinutes, runningFor } from './shift.service';
 import { autoEndSession } from './shiftSession.service';
 
-// T-278 / ADR 0060 §5.2: the minute job. (a) A session still open 30 minutes after its planned end is ended as
+// T-278 / ADR 0060 §5.2: the minute job. (a) A session still open at its planned end (shift end time) is ended as
 // AUTO_SHIFT_END. (b) 30 minutes into a running shift, each team profile with open projects and nobody holding it
 // alerts the team's Lead once per profile per shift. Both steps are safe when two workers run the same minute.
 
-export const AUTO_RELEASE_AFTER_MIN = 30;
+// 2026-12-08 (client): profiles are released when the shift time ends; someone takes them again or takes over before.
+export const AUTO_RELEASE_AFTER_MIN = 0;
 export const NOBODY_ALERT_AFTER_MIN = 30;
 const MINUTE = 60_000;
 /** The dedupe row outlives the shift; the rate-limit cleanup removes it after this. */

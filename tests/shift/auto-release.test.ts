@@ -158,17 +158,17 @@ describe('Nobody holding alert', () => {
 });
 
 describe('Auto release', () => {
-  it('releases nothing 29 minutes after the planned end', async () => {
-    await autoReleaseSessions(at('2026-01-11T00:29:00.000Z'));
+  it('releases nothing one minute before the planned end', async () => {
+    await autoReleaseSessions(at('2026-01-10T23:59:00.000Z'));
     const s = await prisma.shiftSession.findUniqueOrThrow({ where: { id: sessionId } });
     expect(s.endedAt).toBeNull();
     expect(await prisma.profileHold.findFirst({ where: { profileId: prof.held, endedAt: null } })).not.toBeNull();
   });
 
-  it('ends the overnight session and its holds at 30 minutes, once, with audit and events', async () => {
-    const now = at('2026-01-11T00:30:00.000Z');
+  it('ends the overnight session and its holds at the planned end, once, with audit and events', async () => {
+    const now = at('2026-01-11T00:00:00.000Z');
     await autoReleaseSessions(now);
-    await autoReleaseSessions(at('2026-01-11T00:31:00.000Z'));
+    await autoReleaseSessions(at('2026-01-11T00:01:00.000Z'));
 
     const s = await prisma.shiftSession.findUniqueOrThrow({ where: { id: sessionId } });
     expect(s.endedReason).toBe('AUTO_SHIFT_END');

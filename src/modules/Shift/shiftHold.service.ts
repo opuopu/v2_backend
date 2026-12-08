@@ -14,6 +14,8 @@ import { nobodyHoldingProfiles } from './shiftAuto.service';
 import {
   NOT_ON_SHIFT,
   SOMETHING_CHANGED,
+  activeShift,
+  openSessionIn,
   VIEW_ONLY,
   checkRequested,
   countsFor,
@@ -152,12 +154,17 @@ const runHoldTx = <T>(profile: ProfileRow, fn: (tx: Tx) => Promise<T>): Promise<
 
 // ───────────────────────── Take over (member) ─────────────────────────
 
-/** A Sales member on shift takes a profile of their team (allow list respected) from whoever holds it. */
-export const takeOver = async (actor: Actor, profileId: string) => {
+/**
+ * A Sales member takes a profile of their team (allow list respected) from whoever holds it. Changeover
+ * (2026-12-08): someone not on shift yet may pass `shiftId`; the shift opens in the same transaction, so the incoming
+ * person never waits for the outgoing one to release.
+ */
+export const takeOver = async (actor: Actor, profileId: string, shiftId: string | null = null) => {
   const teams = await requireHolder(actor);
   await limitTakeOver(actor.id);
-  const session = await openSession(actor.id);
-  if (!session) throw new AppError(409, NOT_ON_SHIFT);
+  const open = await openSession(actor.id);
+  if (!open && !shiftId) throw new AppError(409, NOT_ON_SHIFT);
+  const shift = open ? null : await activeShift(shiftId as string);
   const [profile] = await checkRequested(prisma, actor.id, teams, [profileId]);
   const old = await currentHold(profileId);
   if (old?.userId === actor.id) throw new AppError(409, youHold(profile.name));
@@ -165,6 +172,7 @@ export const takeOver = async (actor: Actor, profileId: string) => {
   const byName = await actorName(actor.id);
 
   const publish = await runHoldTx(profile, async (tx) => {
+    const session = open ?? (await openSessionIn(tx, actor.id, shift!, now, [profileId]));
     // T-290: open tickets on the profile need no update; their owner is the current holder, worked out when read.
     if (old) await endHold(tx, old, 'TAKEN_OVER', actor.id, now);
     const hold = await startHold(tx, actor.id, actor.id, session, profileId, now);

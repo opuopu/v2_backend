@@ -51,6 +51,9 @@ export const addProfileBodySchema = z
   .object({ profileId: uuid(NOTHING_TICKED) }, { required_error: NOTHING_TICKED, invalid_type_error: NOTHING_TICKED })
   .strict(BAD_INPUT);
 
+/** Take over: `shiftId` only when the caller is not on shift yet (the shift opens with the take over). */
+export const takeOverBodySchema = z.object({ shiftId: uuid(BAD_INPUT).optional() }, { invalid_type_error: BAD_INPUT }).strict(BAD_INPUT);
+
 export type StartShiftInput = z.infer<typeof startShiftBodySchema>;
 
 // T-277: Give to, Temporary access and the allow list name a member; Live profiles may name a team.

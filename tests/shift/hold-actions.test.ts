@@ -173,6 +173,29 @@ describe('take over', () => {
     expect(res.body.message).toBe('You are not on shift. Start a shift first.');
   });
 
+  it('changeover: not on shift, passing shiftId opens the shift and takes the held profile at once', async () => {
+    expect((await openHold(prof.free))?.userId).toBe(rahat.id);
+    const res = await request(app).post(`${base}/holds/${prof.free}/take-over`).set(auth(member.id)).send({ shiftId });
+    expect(res.status).toBe(200);
+    const session = await prisma.shiftSession.findFirst({ where: { userId: member.id, endedAt: null } });
+    expect(session?.shiftId).toBe(shiftId);
+    const hold = await openHold(prof.free);
+    expect(hold).toMatchObject({ userId: member.id, shiftSessionId: session!.id });
+    expect(await prisma.auditLog.count({ where: { actorId: member.id, action: 'SHIFT_START', entityId: session!.id } })).toBe(1);
+    expect(await prisma.notification.count({ where: { recipientId: rahat.id, type: 'HOLD_TAKEN_OVER' } })).toBe(1);
+    // Back as it was for the later tests: member off shift, Rahat holds free.
+    await prisma.profileHold.updateMany({ where: { id: hold!.id }, data: { endedAt: new Date(), endedReason: 'END_SHIFT' } });
+    await prisma.shiftSession.update({ where: { id: session!.id }, data: { endedAt: new Date(), endedReason: 'END_SHIFT' } });
+    await prisma.profileHold.create({ data: { profileId: prof.free, userId: rahat.id, shiftId, shiftSessionId: (await prisma.shiftSession.findFirstOrThrow({ where: { userId: rahat.id, endedAt: null } })).id, startedAt: new Date() } });
+  });
+
+  it('changeover: an unknown or switched-off shift is refused and nothing changes', async () => {
+    const res = await request(app).post(`${base}/holds/${prof.free}/take-over`).set(auth(member.id)).send({ shiftId: randomUUID() });
+    expect(res.status).toBe(404);
+    expect(await prisma.shiftSession.count({ where: { userId: member.id, endedAt: null } })).toBe(0);
+    expect((await openHold(prof.free))?.userId).toBe(rahat.id);
+  });
+
   it("refuses another team's profile", async () => {
     expect((await takeOver(racer1, prof.other)).status).toBe(403);
   });
