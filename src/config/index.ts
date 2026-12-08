@@ -55,7 +55,7 @@ const envSchema = z.object({
 
 export const AI_PROVIDERS = ['gemini', 'fake'] as const;
 export type AiProviderName = (typeof AI_PROVIDERS)[number];
-export const AI_DEFAULT_MODEL = 'gemini-2.5-flash';
+export const AI_DEFAULT_MODEL = 'gemini-3.5-flash';
 
 export const loadConfig = (env: NodeJS.ProcessEnv) => {
   const parsed = envSchema.safeParse(env);

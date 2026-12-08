@@ -408,17 +408,19 @@ model User {
   profileAllows      ProfileAllow[] @relation("AllowUser")
   profileAllowsAdded ProfileAllow[] @relation("AllowAddedBy")
 
-  ticketsOpened       Ticket[]        @relation("TicketOpenedBy") // ADR 0060 Phase 3
-  ticketsClosed       Ticket[]        @relation("TicketClosedBy")
-  projectHelping      ProjectHelper[] @relation("HelperUser")
-  helpersAdded        ProjectHelper[] @relation("HelperAddedBy")
-  leadBackupsAsLead   LeadBackup[]    @relation("BackupLead")
-  leadBackupsAsBackup LeadBackup[]    @relation("BackupUser")
-  leadBackupsCreated  LeadBackup[]    @relation("BackupCreatedBy")
+  ticketsOpened       Ticket[]           @relation("TicketOpenedBy") // ADR 0060 Phase 3
+  ticketsClosed       Ticket[]           @relation("TicketClosedBy")
+  projectHelping      ProjectHelper[]    @relation("HelperUser")
+  helpersAdded        ProjectHelper[]    @relation("HelperAddedBy")
+  leadBackupsAsLead   LeadBackup[]       @relation("BackupLead")
+  leadBackupsAsBackup LeadBackup[]       @relation("BackupUser")
+  leadBackupsCreated  LeadBackup[]       @relation("BackupCreatedBy")
   aiCalls             AiCall[] // ADR 0063
   aiResults           AiResult[]
-  opsOffDays          OpsOffDay[]     @relation("OffDayUser")
-  opsOffDaysSet       OpsOffDay[]     @relation("OffDaySetBy")
+  opsOffDays          OpsOffDay[]        @relation("OffDayUser")
+  opsOffDaysSet       OpsOffDay[]        @relation("OffDaySetBy")
+  meetingRecordings   MeetingRecording[] @relation("MeetingRecordingUploadedBy") // T-316
+  meetingTasks        MeetingTask[]      @relation("MeetingTaskAssignee")
 
   @@index([accountStatus])
   @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_name_trgm")
@@ -1078,30 +1080,68 @@ model AiQuestion {
 
 // ADR 0031: a client meeting scheduled on an update thread. Visibility comes from the thread.
 model UpdateMeeting {
-  id             String            @id @default(uuid()) @db.Uuid
-  updateId       String?           @db.Uuid // ADR 0031 thread meetings; null for project meetings
-  update         UpdateSheetEntry? @relation(fields: [updateId], references: [id], onDelete: Cascade)
-  projectId      String?           @db.Uuid // ADR 0033: a meeting scheduled from the project
-  project        Project?          @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  scheduledAt    DateTime          @db.Timestamptz(3)
-  note           String?
-  createdById    String            @db.Uuid
-  createdBy      User              @relation("UpdateMeetingCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
-  cancelledAt    DateTime?         @db.Timestamptz(3)
-  reminderSentAt DateTime?         @db.Timestamptz(3)
-  orderId        String?           @db.Uuid // ADR 0060: the project's current order; null for thread meetings
-  order          Order?            @relation(fields: [orderId], references: [id], onDelete: SetNull)
-  link           String? // ADR 0061: https:// only, at most 500 characters
-  joinIds        String[]          @default([]) @db.Uuid // ADR 0061: who joins (user ids who can see the project)
-  createdAt      DateTime          @default(now()) @db.Timestamptz(3)
-  updatedAt      DateTime          @updatedAt @db.Timestamptz(3)
+  id                  String            @id @default(uuid()) @db.Uuid
+  updateId            String?           @db.Uuid // ADR 0031 thread meetings; null for project meetings
+  update              UpdateSheetEntry? @relation(fields: [updateId], references: [id], onDelete: Cascade)
+  projectId           String?           @db.Uuid // ADR 0033: a meeting scheduled from the project
+  project             Project?          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  scheduledAt         DateTime          @db.Timestamptz(3)
+  note                String?
+  createdById         String            @db.Uuid
+  createdBy           User              @relation("UpdateMeetingCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  cancelledAt         DateTime?         @db.Timestamptz(3)
+  reminderSentAt      DateTime?         @db.Timestamptz(3)
+  orderId             String?           @db.Uuid // ADR 0060: the project's current order; null for thread meetings
+  order               Order?            @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  link                String? // ADR 0061: https:// only, at most 500 characters
+  joinIds             String[]          @default([]) @db.Uuid // ADR 0061: who joins (user ids who can see the project)
+  recordingReminderAt DateTime?         @db.Timestamptz(3) // T-316: the one "no recording yet" morning reminder was sent
+  createdAt           DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime          @updatedAt @db.Timestamptz(3)
 
   workItems WorkItem[]
+  recording MeetingRecording? // T-316
+  tasks     MeetingTask[]
 
   @@index([scheduledAt, id])
   @@index([updateId])
   @@index([projectId, scheduledAt])
   @@map("update_meetings")
+}
+
+/// T-316 / ADR 0063: the one recording of a project meeting (S3 key scoped to project and meeting). Replaced by a new upload.
+model MeetingRecording {
+  id           String        @id @default(uuid()) @db.Uuid
+  meetingId    String        @unique @db.Uuid
+  meeting      UpdateMeeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  key          String        @unique
+  contentType  String
+  size         Int
+  uploadedById String        @db.Uuid
+  uploadedBy   User          @relation("MeetingRecordingUploadedBy", fields: [uploadedById], references: [id], onDelete: Restrict)
+  createdAt    DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime      @updatedAt @db.Timestamptz(3)
+
+  @@map("meeting_recordings")
+}
+
+/// T-316 / ADR 0063: a meeting's AI action item, a task for the order's assignee. Created once per meeting.
+model MeetingTask {
+  id         String        @id @default(uuid()) @db.Uuid
+  meetingId  String        @db.Uuid
+  meeting    UpdateMeeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  orderId    String?       @db.Uuid
+  order      Order?        @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  assigneeId String        @db.Uuid
+  assignee   User          @relation("MeetingTaskAssignee", fields: [assigneeId], references: [id], onDelete: Restrict)
+  position   Int
+  text       String
+  doneAt     DateTime?     @db.Timestamptz(3)
+  createdAt  DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@unique([meetingId, position])
+  @@index([assigneeId, doneAt])
+  @@map("meeting_tasks")
 }
 
 model UpdateSheetEntry {
@@ -1545,11 +1585,12 @@ model Order {
   createdAt          DateTime      @default(now()) @db.Timestamptz(3)
   updatedAt          DateTime      @updatedAt @db.Timestamptz(3)
 
-  currentFor Project[]       @relation("ProjectCurrentOrder")
-  workItems  WorkItem[]
-  workEvents WorkEvent[]
-  meetings   UpdateMeeting[]
-  tickets    Ticket[]
+  currentFor   Project[]       @relation("ProjectCurrentOrder")
+  workItems    WorkItem[]
+  workEvents   WorkEvent[]
+  meetings     UpdateMeeting[]
+  tickets      Ticket[]
+  meetingTasks MeetingTask[] // T-316
 
   @@unique([projectId, orderKey])
   @@index([projectId, startDate])

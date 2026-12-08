@@ -10,7 +10,7 @@ import type { RateLimiter } from '../../lib/rateLimiter';
 import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
 import { queueFanout, REALTIME_EVENT } from '../Notification/notification.fanout';
 import { refOf } from '../Project/project.service';
-import { composePrompt } from './ai.privacy';
+import { composePrompt, type AiPromptSpec } from './ai.privacy';
 import { AiProviderError, costUsd, getAiProvider } from './ai.provider';
 import { getAiFeature } from './ai.registry';
 import { AI_MESSAGES, checkAiGate, gateError } from './ai.settings';
@@ -102,6 +102,12 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
     await publish(row);
   };
 
+  // T-318: the asker again, for every feature: blocked, deleted or made a Viewer since queueing means no call.
+  const asker = await prisma.user.findUnique({ where: { id: row.userId }, select: { systemRole: true, accountStatus: true, deletedAt: true } });
+  if (!asker || asker.deletedAt !== null || asker.accountStatus !== 'ACTIVE' || asker.systemRole === 'VIEWER') {
+    await finish('FAILED', { ...base, model: config.ai.model, status: 'FAILED' });
+    return;
+  }
   // The gate again: the cap or the switch may have changed since the request queued this.
   const gate = await checkAiGate(prisma, now);
   if (!gate.ok) {
@@ -113,6 +119,7 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
   const feature = getAiFeature(row.feature);
   let prompt: { system: string; prompt: string };
   let maxOutputTokens = DEFAULT_MAX_OUTPUT;
+  let files: AiPromptSpec['files'];
   try {
     if (!feature) throw new Error('unknown feature');
     const spec = await feature.build({ userId: row.userId, projectId: row.projectId, input: row.input, db: prisma });
@@ -124,6 +131,7 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
     }
     prompt = composePrompt(spec);
     maxOutputTokens = spec.maxOutputTokens ?? DEFAULT_MAX_OUTPUT;
+    files = spec.files;
   } catch (err) {
     console.warn('AI prompt build failed', row.feature, (err as Error).name);
     await finish('FAILED', { ...base, model: config.ai.model, status: 'FAILED' });
@@ -131,7 +139,7 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
   }
   const started = Date.now();
   try {
-    const reply = await provider.generate({ model: config.ai.model, system: prompt.system, prompt: prompt.prompt, maxOutputTokens });
+    const reply = await provider.generate({ model: config.ai.model, system: prompt.system, prompt: prompt.prompt, maxOutputTokens, ...(files?.length ? { files } : {}) });
     // T-314: a feature may check the text before it is stored (a failure here is FAILED, like a provider error).
     if (feature?.finish) reply.text = await feature.finish(reply.text, { userId: row.userId, projectId: row.projectId, input: row.input, db: prisma });
     const ms = Date.now() - started;

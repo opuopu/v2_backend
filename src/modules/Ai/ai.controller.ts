@@ -3,6 +3,7 @@ import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { getAiResult, startAiRun, startRunSchema } from './ai.service';
+import { createDeliveryProofUpload, proofUploadSchema } from './features/deliveryProof';
 import { BAD_AI_SETTINGS, getAiSettings, getAiStatus, requireAiAdmin, updateAiSettings, updateAiSettingsSchema } from './ai.settings';
 
 const caller = (req: Request) => {
@@ -40,4 +41,11 @@ const result = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'AI result', data: await getAiResult(actor, String(req.params.id)) });
 });
 
-export const AiController = { status, settings, updateSettings, run, result };
+const proofUpload = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  const body = proofUploadSchema.safeParse(req.body);
+  if (!body.success) throw new AppError(400, 'This upload request is not valid.');
+  sendResponse(res, { statusCode: 200, success: true, message: 'Upload URL created', data: await createDeliveryProofUpload(actor, tree, body.data) });
+});
+
+export const AiController = { status, settings, updateSettings, run, result, proofUpload };

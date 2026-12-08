@@ -31,6 +31,7 @@ import { SyncIssueRoutes } from '../modules/SyncIssue/syncIssue.route';
 import { TeamAliasRoutes } from '../modules/TeamAlias/teamAlias.route';
 import { TicketRoutes } from '../modules/Ticket/ticket.route';
 import { AiRoutes } from '../modules/Ai/ai.route';
+import { MeetingRecordingRoutes } from '../modules/MeetingRecording/meetingRecording.route';
 import { ToolPermissionRoutes } from '../modules/ToolPermission/toolPermission.route';
 import { UpdateSheetRoutes } from '../modules/UpdateSheet/updateSheet.route';
 import { TeamMemberRoutes, UserRoutes } from '../modules/User/user.route';
@@ -86,6 +87,7 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/shifts', route: ShiftRoutes },
   { path: '/tickets', route: TicketRoutes },
   { path: '/ai', route: AiRoutes },
+  { path: '/work', route: MeetingRecordingRoutes }, // T-316
 ];
 
 router.get('/health', (_req, res) => {

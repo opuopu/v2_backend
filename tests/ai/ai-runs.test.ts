@@ -214,6 +214,29 @@ describe('a run', () => {
   });
 });
 
+describe('the asker in the worker (T-318)', () => {
+  it('a person blocked or made a Viewer after queueing gets FAILED and nothing is sent', async () => {
+    const turn = await mk(`Turn${randomUUID().slice(0, 4)}`, { systemRole: 'SUPER_ADMIN' });
+    try {
+      for (const change of [{ accountStatus: 'BLOCKED' }, { systemRole: 'VIEWER' }] as const) {
+        await prisma.user.update({ where: { id: turn.id }, data: { accountStatus: 'ACTIVE', systemRole: 'SUPER_ADMIN' } });
+        const res = await run(turn);
+        expect(res.status).toBe(202);
+        const id = res.body.data.resultId as string;
+        await prisma.user.update({ where: { id: turn.id }, data: change });
+        await runAiJob(id);
+        expect(asked).toHaveLength(0);
+        expect(built).toHaveLength(0);
+        expect((await prisma.aiResult.findUniqueOrThrow({ where: { id } })).status).toBe('FAILED');
+      }
+    } finally {
+      await prisma.aiResult.deleteMany({ where: { userId: turn.id } });
+      await prisma.aiCall.deleteMany({ where: { userId: turn.id } });
+      await prisma.user.deleteMany({ where: { id: turn.id } });
+    }
+  });
+});
+
 describe('the cap and the free key', () => {
   it('cap reached: the request is refused, a CAPPED row is written and the provider is never called', async () => {
     await setSettings(true, 0);

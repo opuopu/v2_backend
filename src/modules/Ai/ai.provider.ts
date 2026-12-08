@@ -4,7 +4,9 @@ import config from '../../config';
 // The API key travels in a header, never in the URL, so it cannot end up in an access log. Errors carry the
 // HTTP status only: a provider's error body can echo the prompt, so it is never read into a message or a log.
 
-export type AiRequest = { model: string; system: string; prompt: string; maxOutputTokens: number };
+/** An image or audio file sent with the prompt as inline data (T-315 proof screenshot, T-316 recording). */
+export type AiFile = { mimeType: string; dataBase64: string };
+export type AiRequest = { model: string; system: string; prompt: string; maxOutputTokens: number; files?: AiFile[] };
 export type AiReply = { text: string; tokensIn: number; tokensOut: number };
 
 export interface AiProvider {
@@ -40,7 +42,15 @@ export const createGeminiProvider = (apiKey: string, fetchImpl: typeof fetch = f
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: req.system }] },
-          contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                ...(req.files ?? []).map((f) => ({ inlineData: { mimeType: f.mimeType, data: f.dataBase64 } })),
+                { text: req.prompt },
+              ],
+            },
+          ],
           generationConfig: { maxOutputTokens: req.maxOutputTokens, temperature: 0.3 },
         }),
         signal: AbortSignal.timeout(AI_TIMEOUT_MS),

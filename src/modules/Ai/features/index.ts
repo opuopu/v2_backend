@@ -4,3 +4,5 @@ import './askThread';
 import './handoverNote';
 import './orderSummary';
 import './clientUpdate';
+import './deliveryProof';
+import './meetingRecording';

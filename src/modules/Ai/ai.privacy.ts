@@ -10,8 +10,13 @@ const RULES: [RegExp, string][] = [
   // Links of any kind: access links, shared drives, invite links.
   [/\b(?:https?|ftp|sftp):\/\/[^\s<>"'`]+/gi, '[link removed]'],
   [/\bwww\.[^\s<>"'`]+/gi, '[link removed]'],
-  // Tokens with a known shape.
+  // T-318: links written without a scheme ("drive.google.com/x", "bit.ly/y", "staging.client.app"), common endings
+  // only, so "Node.js/React" or "logo.png" stay.
+  [/\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|net|org|io|co|ly|gl|me|app|dev|ai|bd|uk|us|info|biz|xyz|link|site|online|page|cloud|tech|to|gg|so|sh|edu|gov)\b(?:[/:?#][^\s<>"'`]*)?/gi, '[link removed]'],
+  // Tokens with a known shape. An "Authorization:" header value goes whole (Basic, Digest, Bearer).
+  [/\bAuthorization\s*:\s*(?:(?:Basic|Digest|Bearer|Token)\s+)?[^\s,;]+/gi, 'Authorization: [token removed]'],
   [/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, '[token removed]'],
+  [/\bBasic\s+(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{12,}=*/g, '[token removed]'],
   [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+/g, '[token removed]'],
   [/\b(?:AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g, '[key removed]'],
   // "password: x", "pwd = x", "password is x", "pass - x".
@@ -54,6 +59,8 @@ export type AiPromptSpec = {
   maxOutputTokens?: number;
   /** T-310: when set, the run stores this text as the result and the model is not called (no ai_calls row). */
   fixedText?: string;
+  /** T-315: images sent with the prompt as inline data. Never stored or logged. */
+  files?: { mimeType: string; dataBase64: string }[];
 };
 
 /** The final system text and prompt: every data piece redacted, then wrapped. */

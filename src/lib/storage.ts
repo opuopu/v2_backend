@@ -52,3 +52,21 @@ export const putObject = async (key: string, bytes: Buffer, contentType: string)
 export const deleteObject =async (key: string): Promise<void> => {
   await client.send(new DeleteObjectCommand({ Bucket: config.s3_bucket, Key: key }));
 };
+
+/**
+ * The bytes and stored type of an object, read on the server (T-315 delivery proof). Null when it does not exist.
+ * Throws when the stored size is over maxBytes, before the body is read.
+ */
+export const getObjectBytes = async (key: string, maxBytes: number): Promise<{ bytes: Buffer; contentType: string | null } | null> => {
+  try {
+    const res = await client.send(new GetObjectCommand({ Bucket: config.s3_bucket, Key: key }));
+    if ((res.ContentLength ?? 0) > maxBytes) throw new Error('object too large');
+    const bytes = Buffer.from((await res.Body?.transformToByteArray()) ?? new Uint8Array());
+    if (bytes.length > maxBytes) throw new Error('object too large');
+    return { bytes, contentType: res.ContentType ?? null };
+  } catch (err) {
+    const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+    if (e.name === 'NoSuchKey' || e.name === 'NotFound' || e.$metadata?.httpStatusCode === 404) return null;
+    throw err;
+  }
+};
