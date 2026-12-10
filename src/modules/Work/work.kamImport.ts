@@ -94,21 +94,45 @@ export const groupRows = (
   return [...byKey].map(([key, list]) => ({ key, rows: list, latest: latestRow(list) }));
 };
 
+/** ADR 0076: a search that misses the mirror reads the sheet at most once in this window, for all users. */
+export const LIVE_MISS_WINDOW_MS = 20_000;
+let lastLiveMissRead = 0;
+/** Tests only: forget the last live read. */
+export const resetLiveMissRead = () => {
+  lastLiveMissRead = 0;
+};
+
 /**
- * ADR 0060 §3.2: search reads the KAM mirror, not the sheet. Only when the mirror holds nothing for the current
- * tab yet (the job has not run since the tab was registered) is the sheet read once, and the mirror filled from it.
+ * ADR 0060 §3.2: search reads the KAM mirror, not the sheet. The sheet is read, and the mirror filled from it, when
+ * the mirror holds nothing for the current tab yet, or (ADR 0076) when it holds no row for this Client User ID: a row
+ * just typed into the sheet is then found at once instead of after the next 5-minute status run. Misses share one
+ * live read per LIVE_MISS_WINDOW_MS, so repeated searches for an ID that is not in the sheet stay cheap.
  */
 const mirrorRowsFor = async (clientUserId: string) => {
   const source = await kamSheet.currentSource();
   if (!source) throw new AppError(409, NO_TAB);
-  if ((await prisma.kamRow.count({ where: { sourceId: source.id } })) === 0) {
+  const find = () =>
+    prisma.kamRow.findMany({
+      where: { sourceId: source.id, clientUserId: { equals: clientUserId, mode: 'insensitive' } },
+      select: { sheetRow: true, values: true },
+    });
+  const empty = (await prisma.kamRow.count({ where: { sourceId: source.id } })) === 0;
+  let found = empty ? [] : await find();
+  const now = Date.now();
+  if (empty) {
     const tab = await readCurrentTab();
     await refreshMirrorSafely(tab.source.id, tab.rows, tab.headers.columns);
+    found = await find();
+  } else if (found.length === 0 && now - lastLiveMissRead >= LIVE_MISS_WINDOW_MS) {
+    lastLiveMissRead = now;
+    try {
+      const tab = await readCurrentTab();
+      await refreshMirrorSafely(tab.source.id, tab.rows, tab.headers.columns);
+      found = await find();
+    } catch {
+      // The sheet is down: answer from the mirror as before (ADR 0060 §3.2).
+    }
   }
-  const found = await prisma.kamRow.findMany({
-    where: { sourceId: source.id, clientUserId: { equals: clientUserId, mode: 'insensitive' } },
-    select: { sheetRow: true, values: true },
-  });
   return mirrorTabOf(found);
 };
 

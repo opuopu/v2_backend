@@ -25,7 +25,7 @@ import { prisma } from '../../src/lib/prisma';
 import { linkOpsMembers } from '../helpers/opsLink';
 import { findHeaders } from '../../src/lib/google/headers';
 import { refreshMirrorSafely } from '../../src/modules/Sync/kam.mirror';
-import { kamSheet } from '../../src/modules/Work/work.kamImport';
+import { kamSheet, resetLiveMissRead } from '../../src/modules/Work/work.kamImport';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -310,5 +310,34 @@ describe('sheet problems', () => {
     expect(none.status).toBe(409);
     expect(none.body.message).toBe('No KAM sheet is set for this month yet.');
     expect(await byClient(client(9))).toHaveLength(0);
+  });
+});
+
+describe('a row added after the last mirror refresh (ADR 0076)', () => {
+  it('a miss reads the sheet once and finds the new row; a second miss within the window does not read again; a down sheet still answers 200', async () => {
+    tab = [HEADER, row({ client: client(20) })];
+    await get(salesA, client(20)); // the mirror now holds client 20 only
+    tab = [...tab, row({ client: client(21) })]; // typed into the sheet after the job ran
+    resetLiveMissRead();
+    let reads = 0;
+    kamSheet.readTab = async () => {
+      reads++;
+      return tab;
+    };
+    const fresh = await search(salesA, client(21));
+    expect(fresh.status).toBe(200);
+    expect(fresh.body.data.rows).toHaveLength(1);
+    expect(reads).toBe(1);
+    const unknown = await search(salesA, client(22));
+    expect(unknown.status).toBe(200);
+    expect(unknown.body.data.rows).toHaveLength(0);
+    expect(reads).toBe(1); // inside the window: no second read
+    resetLiveMissRead();
+    kamSheet.readTab = async () => {
+      throw new Error('boom');
+    };
+    const down = await search(salesA, client(23));
+    expect(down.status).toBe(200);
+    expect(down.body.data.rows).toHaveLength(0);
   });
 });
