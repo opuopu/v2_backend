@@ -21,6 +21,7 @@ vi.mock('../../src/lib/realtime', () => {
 });
 vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async (n: string, d: unknown) => (await import('../helpers/fanoutInline')).enqueueInline(n, d) }));
 
+import { TURN_TIMERS } from '../../src/config/turn';
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
@@ -206,24 +207,27 @@ describe('T-291 minute job: steps at their hour', () => {
     expect((await noticesOf(id)).map((x) => x.recipientId)).toEqual([tanvir.id]);
   });
 
-  it('Client issue: reminder to the assignee, then Ops Lead at 8 h, then Operation Manager at 24 h', async () => {
+  it('Client issue: reminder to the assignee at 1 h, then Ops Lead at 4 h, and nothing after (ADR 0070 §7)', async () => {
+    // The Client issue hours come from the one turn config (src/config/turn.ts): reminder 1 h, escalation 4 h.
+    const { reminderHours, escalationHours } = TURN_TIMERS.clientIssue;
+    expect([reminderHours, escalationHours]).toEqual([1, 4]);
     await prisma.order.update({ where: { id: currentOrder }, data: { assigneeId: rakib.id } });
-    const { id, t0 } = await open('CLIENT_ISSUE', 4);
-    await run(at(t0, 4 * HOUR - MIN));
+    const { id, t0 } = await open('CLIENT_ISSUE', reminderHours);
+    await run(at(t0, reminderHours * HOUR - MIN));
     expect(await stepsOf(id)).toEqual([]);
-    await run(at(t0, 4 * HOUR));
-    await run(at(t0, 8 * HOUR));
+    await run(at(t0, reminderHours * HOUR));
+    await run(at(t0, escalationHours * HOUR));
     await run(at(t0, 24 * HOUR));
     await run(at(t0, 25 * HOUR));
-    expect((await stepsOf(id)).map((s) => s.step)).toEqual(['REMINDER', 'ESCALATION_1', 'ESCALATION_2']);
-    expect(await linesOf(id)).toEqual(['Reminder sent to Rakib · 4 h', 'Escalated to Ops Lead · 8 h', 'Escalated to Operation Manager · 24 h']);
+    // No Operation Manager step any more: the Client issue ladder ends at the Ops Lead.
+    expect((await stepsOf(id)).map((s) => s.step)).toEqual(['REMINDER', 'ESCALATION_1']);
+    expect(await linesOf(id)).toEqual(['Reminder sent to Rakib · 1 h', 'Escalated to Ops Lead · 4 h']);
     const n = await noticesOf(id);
     expect(n.map((x) => [x.recipientId, x.type])).toEqual([
       [rakib.id, 'TICKET_REMINDER'],
       [imran.id, 'TICKET_ESCALATED'],
-      [opsMgr.id, 'TICKET_ESCALATED'],
     ]);
-    expect(await prisma.auditLog.count({ where: { entity: 'TICKET', entityId: id, action: 'ESCALATE' } })).toBe(2);
+    expect(await prisma.auditLog.count({ where: { entity: 'TICKET', entityId: id, action: 'ESCALATE' } })).toBe(1);
   });
 
   it('Client wants update uses the Client issue hours; with no assignee the reminder goes to the Ops Lead', async () => {

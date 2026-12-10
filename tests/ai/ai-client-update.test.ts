@@ -194,7 +194,11 @@ describe('access', () => {
     reply = 'Homepage layout is done and checkout is next.';
     expect((await run(nadia, A.projectId)).status).toBe(202);
     expect((await run(lina, A.projectId)).status).toBe(202);
-    for (const u of [rakib, sami]) expect((await run(u, A.projectId)).status).toBe(404);
+    expect((await run(rakib, A.projectId)).status).toBe(404);
+    // T-334 / ADR 0071 §6: a Sales member of the team who does not hold the profile is told who holds it (403).
+    const unheld = await run(sami, A.projectId);
+    expect(unheld.status).toBe(403);
+    expect(unheld.body.code).toBe('PROFILE_NOT_HELD');
     expect([403, 404]).toContain((await run(viewer, A.projectId)).status); // a Viewer may not write at all
     for (const u of [rakib, viewer, sami]) expect((await mark(u, A.projectId)).status).toBe(403);
   });

@@ -600,8 +600,13 @@ describe('Seeing projects', () => {
   // ADR 0025: Sales sees a project only through its profile's sales team.
   it('P-177 Sales Team Lead sees own team profile projects only', () =>
     expect([R.canSeeProject(stl1, tree, projT1), R.canSeeProject(stl1, tree, projT3)]).toEqual([true, false]));
-  it('P-178 Sales member sees own team profile projects only', () =>
-    expect([R.canSeeProject(sm1, tree, projT1), R.canSeeProject(sm1, tree, projT3)]).toEqual([true, false]));
+  // T-334 / ADR 0071 §6: a plain Sales member only while holding the profile.
+  it('P-178 Sales member sees own team profile projects only, and only held ones', () =>
+    expect([
+      R.canSeeProject(sm1, tree, { ...projT1, holderIds: ['sm1'] }),
+      R.canSeeProject(sm1, tree, projT1),
+      R.canSeeProject(sm1, tree, { ...projT3, holderIds: ['sm1'] }),
+    ]).toEqual([true, false, false]));
   it('P-179 Ops Head sees any ops project', () => expect(R.canSeeProject(opsHead, tree, projT3)).toBe(true));
   // ADR 0025: a Head position no longer opens projects outside the person's own scope.
   it('P-180 SL Manager sees own line, not another line', () =>
@@ -616,7 +621,7 @@ describe('Seeing projects', () => {
   });
   it('moving the profile to another team moves visibility with it', () => {
     const moved = { ...projT1, salesTeamId: 'ST2' };
-    expect([R.canSeeProject(sm1, tree, moved), R.canSeeProject(sm2, tree, moved)]).toEqual([false, true]);
+    expect([R.canSeeProject(sm1, tree, { ...moved, holderIds: ['sm1'] }), R.canSeeProject(sm2, tree, { ...moved, holderIds: ['sm2'] })]).toEqual([false, true]);
   });
   it('P-182 Ops member sees own team project not assigned to them', () =>
     expect(R.canSeeProject(dev1, tree, projT1Unassigned)).toBe(true));
@@ -640,7 +645,9 @@ describe('Raising issues', () => {
   it('P-189 SL Manager raises an issue', () => expect(R.canRaiseIssue(fsdMgr, tree, projT1)).toBe(true));
   it('P-190 team Heads raise an issue', () =>
     expect(R.canRaiseIssue(tl1, tree, projT1) && R.canRaiseIssue(stl1, tree, projT1)).toBe(true));
-  it('P-191 Sales member raises an issue', () => expect(R.canRaiseIssue(sm1, tree, projT1)).toBe(true));
+  // T-334 / ADR 0071 §6: on a profile they hold now.
+  it('P-191 Sales member raises an issue', () =>
+    expect([R.canRaiseIssue(sm1, tree, { ...projT1, holderIds: ['sm1'] }), R.canRaiseIssue(sm1, tree, projT1)]).toEqual([true, false]));
   it('a Sales member may not raise an issue on another team profile', () =>
     expect(R.canRaiseIssue(sm1, tree, projT3)).toBe(false));
   it('P-192 Ops member raises an issue on own team project', () =>
@@ -668,8 +675,8 @@ describe('Changing issue status', () => {
     expect(R.canResolveIssue(co1, tree, issueOf(projT1))).toBe(true));
   it('P-201 Team Leader and Co-leader may not resolve on another team', () =>
     expect(R.canResolveIssue(tl1, tree, issueOf(projT2)) || R.canResolveIssue(co1, tree, issueOf(projT2))).toBe(false));
-  it('P-202 Sales member resolves where they are the sales person', () =>
-    expect(R.canResolveIssue(sm1, tree, issueOf(projT1))).toBe(true));
+  it('P-202 Sales member resolves where they are the sales person (T-334: while holding the profile)', () =>
+    expect(R.canResolveIssue(sm1, tree, issueOf({ ...projT1, holderIds: ['sm1'] }))).toBe(true));
   it('P-203 Sales member may not resolve on a project sold by someone else', () =>
     expect(R.canResolveIssue(sm1, tree, issueOf(soldBySm2))).toBe(false));
   it('P-204 Ops member resolves on a project they are assigned to', () =>

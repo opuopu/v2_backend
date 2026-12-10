@@ -159,14 +159,16 @@ describe('structure refusals', () => {
     for (const parentId of [lineA, sales, bdt]) expect((await createTeam(admin, parentId, (await free()).id)).status).toBe(201);
   });
 
-  it('allows MANAGER only on the Sales or BDT department, and more than one', async () => {
+  it('allows MANAGER only on the BDT department, and more than one; Sales has none (ADR 0075)', async () => {
     for (const unitId of [ops, lineA, teamA1]) {
       expect((await addMember(admin, unitId, (await free()).id, 'MANAGER')).status).toBe(400);
     }
-    expect((await addMember(admin, sales, salesMgr2.id, 'MANAGER')).status).toBe(201);
+    const refused = await addMember(admin, sales, salesMgr2.id, 'MANAGER');
+    expect(refused.status).toBe(400);
+    expect(refused.body.message).toBe('Sales has no Manager. The Super Admin manages Sales; give the person a team as Lead or member.');
     expect((await addMember(admin, bdt, (await free()).id, 'MANAGER')).status).toBe(201);
-    const managers = await prisma.membership.count({ where: { unitId: sales, position: 'MANAGER', userId: { in: [salesMgr.id, salesMgr2.id] } } });
-    expect(managers).toBe(2);
+    expect((await addMember(admin, bdt, (await free()).id, 'MANAGER')).status).toBe(201);
+    expect(await prisma.membership.count({ where: { unitId: sales, position: 'MANAGER', userId: salesMgr2.id } })).toBe(0);
   });
 
   it('refuses HEAD and DEPUTY on any department', async () => {
@@ -179,7 +181,7 @@ describe('structure refusals', () => {
 
   it('lets only Super Admin set a Manager', async () => {
     for (const as of [salesMgr, bdtMgr, lineAMgr, opsHead, tlSales]) {
-      expect((await addMember(as, sales, (await free()).id, 'MANAGER')).status).toBe(403);
+      expect((await addMember(as, bdt, (await free()).id, 'MANAGER')).status).toBe(403);
     }
   });
 });
@@ -221,6 +223,44 @@ describe('create a team in one step', () => {
     const res = await createTeam(admin, sales, devA1.id);
     expect(res.status).toBe(409);
     expect(await prisma.orgUnit.count({ where: { parentId: sales } })).toBe(before);
+  });
+
+  it('moves a plain department member (as an invite leaves them) into the new team as its Lead', async () => {
+    const invited = await free();
+    await prisma.membership.create({ data: { userId: invited.id, unitId: sales, position: 'MEMBER' } });
+    invalidateOrgTree();
+    const res = await createTeam(admin, sales, invited.id);
+    expect(res.status).toBe(201);
+    const own = await prisma.membership.findMany({ where: { userId: invited.id }, select: { unitId: true, position: true } });
+    expect(own).toEqual([{ unitId: res.body.data.id, position: 'HEAD' }]);
+    // A department member elsewhere (another department) still refuses.
+    const other = await free();
+    await prisma.membership.create({ data: { userId: other.id, unitId: bdt, position: 'MEMBER' } });
+    invalidateOrgTree();
+    expect((await createTeam(admin, sales, other.id)).status).toBe(409);
+    // Change Lead takes a plain department member too.
+    const next = await free();
+    await prisma.membership.create({ data: { userId: next.id, unitId: sales, position: 'MEMBER' } });
+    invalidateOrgTree();
+    expect((await changeLead(admin, res.body.data.id, next.id)).status).toBe(200);
+    expect(await headOf(res.body.data.id)).toEqual([next.id]);
+  });
+
+  it('adding a plain department member to a team moves them, never two units', async () => {
+    const t = (await createTeam(admin, sales, (await free()).id)).body.data;
+    const invited = await free();
+    await prisma.membership.create({ data: { userId: invited.id, unitId: sales, position: 'MEMBER' } });
+    invalidateOrgTree();
+    expect((await addMember(admin, t.id, invited.id, 'MEMBER')).status).toBe(201);
+    const own = await prisma.membership.findMany({ where: { userId: invited.id }, select: { unitId: true } });
+    expect(own).toEqual([{ unitId: t.id }]);
+  });
+
+  it('adding someone who is in another team says where they are (409), not "not allowed"', async () => {
+    const t = (await createTeam(admin, sales, (await free()).id)).body.data;
+    const res = await addMember(admin, t.id, devA1.id, 'MEMBER');
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/is already in .+\. Use "Move to another team" there/);
   });
 
   it('refuses a blocked or unknown Lead, a duplicate name and a missing Lead', async () => {

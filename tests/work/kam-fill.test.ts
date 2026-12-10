@@ -24,6 +24,7 @@ vi.mock('../../src/modules/Conversation/projectGroup', () => ({ syncProjectGroup
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { dropHolds, holdProfile } from '../helpers/hold';
 import { linkOpsMembers } from '../helpers/opsLink';
 import { kamSheet } from '../../src/modules/Work/work.kamImport';
 
@@ -36,6 +37,7 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
     select: { id: true },
   });
 
+const holdShifts: string[] = [];
 let salesA: U, salesB: U, opsMember: U, opsLead: U, opsMgr: U, otherLead: U, admin: U, viewer: U;
 const units: string[] = [];
 let sourceId = '';
@@ -116,6 +118,8 @@ beforeAll(async () => {
     ],
   });
   profileId = (await prisma.profile.create({ data: { name: alpha, salesTeamId: teamA }, select: { id: true } })).id;
+  // T-334 / ADR 0071 §6: a Sales member reaches only the projects of the profiles they hold now; SalesA holds this one.
+  holdShifts.push(await holdProfile(prisma, salesA.id, profileId));
   invalidateOrgTree();
   sourceId = (
     await prisma.sheetSource.create({
@@ -137,6 +141,7 @@ afterAll(async () => {
   await prisma.workProjectRead.deleteMany({ where: { userId: { in: userIds } } });
   await prisma.workEvent.deleteMany({ where: { projectId: { in: ids } } });
   await prisma.project.deleteMany({ where: { id: { in: ids } } });
+  await dropHolds(prisma, userIds, holdShifts);
   await prisma.profile.deleteMany({ where: { name: { startsWith: `kf_${tag}_` } } });
   await prisma.sheetSource.deleteMany({ where: { id: sourceId } });
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
@@ -205,6 +210,19 @@ describe('who may fill', () => {
     expect(await flag(opsMgr)).toBe(true);
     expect(await flag(admin)).toBe(true);
     expect(await flag(opsMember)).toBe(false);
+  });
+
+  it('sync all (no team): an Operation Manager sets every team found and the Lead hears it; others are refused', async () => {
+    const p = await project(6, null);
+    tab = [HEADER, row(client(6))];
+    for (const u of [salesA, opsLead, opsMember, viewer]) expect((await request(app).post('/api/v1/work/kam-fill-no-team').set(auth(u.id)).send({})).status).toBe(403);
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: p.id } })).teamId).toBeNull();
+    const res = await request(app).post('/api/v1/work/kam-fill-no-team').set(auth(opsMgr.id)).send({});
+    expect(res.status).toBe(200);
+    expect(res.body.data.teamsSet).toBeGreaterThanOrEqual(1);
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: p.id } })).teamId).toBe(squad);
+    const notes = await prisma.notification.findMany({ where: { type: 'PROJECT_TEAM_CHANGED', payload: { path: ['projectId'], equals: p.id } }, select: { recipientId: true } });
+    expect(notes.map((n) => n.recipientId)).toContain(opsLead.id);
   });
 
   it('with no team: the Sales team, every Operation Manager and Super Admin', async () => {

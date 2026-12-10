@@ -348,6 +348,6 @@ describe('the list', () => {
   it('lists the 8 quick updates per side', async () => {
     const p = (await get(rakib, '/quick-phrases')).body.data;
     expect(p.SALES).toHaveLength(8);
-    expect(p.OPERATION[2]).toBe('Done, please check and share with client');
+    expect(p.OPERATION[2]).toBe('Done, submitting for QC'); // T-325: Submit for QC replaces it
   });
 });

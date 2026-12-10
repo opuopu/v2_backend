@@ -71,6 +71,7 @@ const walk = async (as: U, path: string, pick: (body: { data: unknown }) => { id
 };
 
 const holdShifts: string[] = [];
+const extraUsers: string[] = [];
 beforeAll(async () => {
   [rakib, nadia] = await Promise.all([mk('Rakib'), mk('Nadia')]);
   opsLine = await unit('Ops line', 'SERVICE_LINE', await dept('OPERATION'));
@@ -156,7 +157,7 @@ afterAll(async () => {
   await prisma.project.deleteMany({ where: { orderNumber: { startsWith: `WP-${tag}-` } } });
   await prisma.profile.deleteMany({ where: { name: { startsWith: `wp_${tag}_` } } });
   await prisma.sheetSource.deleteMany({ where: { id: { in: made.sources } } });
-  const userIds = [rakib.id, nadia.id];
+  const userIds = [rakib.id, nadia.id, ...extraUsers];
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
   for (const id of [...made.units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
@@ -226,6 +227,75 @@ describe('cursor pages', () => {
     const { ids, pages } = await walk(rakib, '/meetings?when=upcoming', pick);
     expect(pages).toBe(2);
     expect(new Set(ids).size).toBe(25);
+  });
+
+  // T-323: numbered pages on the Issues and Meetings pages.
+  it('issues: numbered pages carry meta, keep the order and the filters, and the counts stay whole', async () => {
+    const pick = (b: { data: unknown }) => (b.data as { items: { id: string }[] }).items;
+    const cursorIds = (await walk(rakib, '/issues?filter=all', pick)).ids;
+    const pages = await Promise.all([1, 2, 3, 4].map((n) => get(rakib, `/issues?filter=all&page=${n}`)));
+    expect(pages.map((r) => r.status)).toEqual([200, 200, 200, 200]);
+    expect(pages[0].body.meta).toEqual({ page: 1, limit: 20, total: 45, totalPage: 3 });
+    expect(pages[2].body.meta).toEqual({ page: 3, limit: 20, total: 45, totalPage: 3 });
+    expect(pages.map((r) => r.body.data.items.length)).toEqual([20, 20, 5, 0]);
+    // Same rows in the same order as the cursor pages; page 2 crosses from open to resolved.
+    expect(pages.flatMap((r) => pick(r.body).map((i) => i.id))).toEqual(cursorIds);
+    for (const r of pages) expect(r.body.data.counts).toEqual({ open: 25, resolved: 20 });
+
+    const open2 = await get(rakib, '/issues?filter=open&page=2&limit=10');
+    expect(open2.body.meta).toEqual({ page: 2, limit: 10, total: 25, totalPage: 3 });
+    expect(pick(open2.body).map((i) => i.id)).toEqual(cursorIds.slice(10, 20));
+    expect(open2.body.data.counts).toEqual({ open: 25, resolved: 20 });
+    const resolved = await get(rakib, '/issues?filter=resolved&page=1&limit=100');
+    expect(resolved.body.meta).toEqual({ page: 1, limit: 100, total: 20, totalPage: 1 });
+    expect(pick(resolved.body).map((i) => i.id)).toEqual(cursorIds.slice(25));
+
+    // projectId and teamIds still narrow rows, total and counts.
+    const one = await get(rakib, `/issues?filter=all&page=1&projectId=${wipIds[30]}`);
+    expect(one.body.meta).toEqual({ page: 1, limit: 20, total: 1, totalPage: 1 });
+    expect(one.body.data.counts).toEqual({ open: 0, resolved: 1 });
+    const team = await get(rakib, `/issues?filter=all&page=1&teamIds=${crafters}`);
+    expect(team.body.meta.total).toBe(45);
+    // A Sales team id that is not the projects' Sales team gives nothing.
+    const none = await get(rakib, `/issues?filter=all&page=1&salesTeamId=${crafters}`);
+    expect(none.body.meta).toEqual({ page: 1, limit: 20, total: 0, totalPage: 0 });
+    expect(none.body.data.items).toEqual([]);
+  });
+
+  it('meetings: numbered pages carry meta and the upcoming / past filter', async () => {
+    const pick = (b: { data: unknown }) => (b.data as { items: { id: string }[] }).items;
+    const cursorIds = (await walk(rakib, '/meetings?when=upcoming', pick)).ids;
+    const first = await get(rakib, '/meetings?when=upcoming&page=1');
+    const second = await get(rakib, '/meetings?when=upcoming&page=2');
+    expect(first.body.meta).toEqual({ page: 1, limit: 20, total: 25, totalPage: 2 });
+    expect(second.body.meta).toEqual({ page: 2, limit: 20, total: 25, totalPage: 2 });
+    expect([...pick(first.body), ...pick(second.body)].map((m) => m.id)).toEqual(cursorIds);
+    expect(second.body.data.counts).toEqual({ upcoming: 25, past: 0 });
+    const past = await get(rakib, '/meetings?when=past&page=1');
+    expect(past.body.meta).toEqual({ page: 1, limit: 20, total: 0, totalPage: 0 });
+    expect(past.body.data.items).toEqual([]);
+    expect(past.body.data.counts).toEqual({ upcoming: 25, past: 0 });
+    const small = await get(rakib, `/meetings?when=upcoming&page=3&limit=10&teamIds=${crafters}`);
+    expect(small.body.meta).toEqual({ page: 3, limit: 10, total: 25, totalPage: 3 });
+    expect(pick(small.body).map((m) => m.id)).toEqual(cursorIds.slice(20));
+  });
+
+  it('numbered pages: 100 rows at most, a bad page answers 400, and visibility does not widen', async () => {
+    expect((await get(rakib, '/issues?filter=all&page=1&limit=100')).body.data.items).toHaveLength(45);
+    for (const path of ['/issues?page=1&limit=101', '/meetings?page=1&limit=101', '/issues?page=0', '/meetings?page=abc', '/issues?page=1&limit=0']) {
+      expect((await get(rakib, path)).status).toBe(400);
+    }
+    // Without `page` the cursor pages keep their own limit.
+    expect((await get(rakib, '/issues?limit=21')).status).toBe(400);
+    // Someone with no team sees nothing, on any page.
+    const outsider = await mk('Outsider');
+    extraUsers.push(outsider.id);
+    for (const path of ['/issues?filter=all&page=1', '/issues?filter=all&page=2', '/meetings?when=upcoming&page=1']) {
+      const res = await get(outsider, path);
+      expect(res.status).toBe(200);
+      expect(res.body.data.items).toEqual([]);
+      expect(res.body.meta.total).toBe(0);
+    }
   });
 
   it('a bad cursor answers 400; a limit over the max answers 400', async () => {

@@ -149,7 +149,8 @@ describe('T-289 · types by side', () => {
       [nadia, { kind: 'CLIENT_WANTS_UPDATE' }],
       [nadia, { kind: 'MEETING', meeting: { scheduledAt: soon(120) } }],
       [rakib, { kind: 'WORK_UPDATE', body: 'Homepage ready' }],
-      [rakib, { kind: 'WORK_UPDATE', body: 'Homepage draft', updateType: 'DRAFT' }],
+      // ADR 0068 §5: Operation sends no Draft or Delivery; a Meeting may come from either side (T-326).
+      [rakib, { kind: 'MEETING', meeting: { scheduledAt: soon(150) } }],
       [rakib, { kind: 'ASK_FEEDBACK' }],
       [rakib, { kind: 'DAILY_LOG', body: 'Built the header', progress: 20 }],
     ];
@@ -166,7 +167,7 @@ describe('T-289 · types by side', () => {
       [rakib, { kind: 'CLIENT_MESSAGE', body: 'Client says hello' }],
       [rakib, { kind: 'CLIENT_ISSUE', body: 'Client is unhappy' }],
       [rakib, { kind: 'CLIENT_WANTS_UPDATE' }],
-      [rakib, { kind: 'MEETING', meeting: { scheduledAt: soon(120) } }],
+      // T-326 / ADR 0068 §5: a Meeting may be sent from either side, so it is not in this list any more.
       [nadia, { kind: 'WORK_UPDATE', body: 'Homepage draft', updateType: 'DRAFT' }],
       [nadia, { kind: 'ASK_FEEDBACK' }],
       [nadia, { kind: 'DAILY_LOG', body: 'Built the header', progress: 20 }],

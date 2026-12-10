@@ -39,7 +39,7 @@ const flags = async () => {
   const res = await request(app).get('/api/v1/auth/me/access').set('Authorization', auth);
   expect(res.status).toBe(200);
   const c = res.body.data.capabilities;
-  return { hold: c.canHoldProfiles, edit: c.canEditShifts, live: c.canSeeLiveProfiles, lead: c.isTeamLead };
+  return { hold: c.canHoldProfiles, edit: c.canEditShifts, live: c.canSeeLiveProfiles, lead: c.isTeamLead, board: c.canSeeProfilesBoard };
 };
 
 beforeEach(() => invalidateOrgTree());
@@ -47,37 +47,37 @@ beforeEach(() => invalidateOrgTree());
 describe('GET /auth/me/access shift flags', () => {
   it('Sales team member: may hold, nothing else', async () => {
     as('USER', [{ unitId: 'sales-team', position: 'MEMBER' }]);
-    expect(await flags()).toEqual({ hold: true, edit: false, live: false, lead: false });
+    expect(await flags()).toEqual({ hold: true, edit: false, live: false, lead: false, board: true });
   });
 
   it('Sales team Lead: holds, sees Live profiles, is a team lead', async () => {
     as('USER', [{ unitId: 'sales-team', position: 'HEAD' }]);
-    expect(await flags()).toEqual({ hold: true, edit: false, live: true, lead: true });
+    expect(await flags()).toEqual({ hold: true, edit: false, live: true, lead: true, board: true });
   });
 
   it('Sales Manager above the team: edits shifts and sees Live profiles, does not hold', async () => {
     as('USER', [{ unitId: 'sales-dept', position: 'MANAGER' }]);
-    expect(await flags()).toEqual({ hold: false, edit: true, live: true, lead: false });
+    expect(await flags()).toEqual({ hold: false, edit: true, live: true, lead: false, board: true });
   });
 
   it('Ops team member: none', async () => {
     as('USER', [{ unitId: 'ops-team', position: 'MEMBER' }]);
-    expect(await flags()).toEqual({ hold: false, edit: false, live: false, lead: false });
+    expect(await flags()).toEqual({ hold: false, edit: false, live: false, lead: false, board: false });
   });
 
   it('Ops team Head: a team lead, but no shift flags', async () => {
     as('USER', [{ unitId: 'ops-team', position: 'HEAD' }]);
-    expect(await flags()).toEqual({ hold: false, edit: false, live: false, lead: true });
+    expect(await flags()).toEqual({ hold: false, edit: false, live: false, lead: true, board: false });
   });
 
   it('Super Admin: edits shifts and sees Live profiles, does not hold', async () => {
     as('SUPER_ADMIN', []);
-    expect(await flags()).toEqual({ hold: false, edit: true, live: true, lead: false });
+    expect(await flags()).toEqual({ hold: false, edit: true, live: true, lead: false, board: true });
   });
 
   it('Viewer in a Sales team: none', async () => {
     as('VIEWER', [{ unitId: 'sales-team', position: 'HEAD' }]);
     const f = await flags();
-    expect([f.hold, f.edit, f.live]).toEqual([false, false, false]);
+    expect([f.hold, f.edit, f.live, f.board]).toEqual([false, false, false, false]);
   });
 });

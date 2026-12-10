@@ -97,6 +97,7 @@ const ticket = (name: string, type: 'REQUEST_INFO' | 'REQUEST_DELIVERY' | 'CLIEN
     },
   });
 
+let salesTeam = '';
 beforeAll(async () => {
   [imran, rakib, sumon, bina, pavel, otherHead, otherMember, nadia, tania, lina, otherSalesLead, admin] = await Promise.all([
     mk('Imran'), mk('Rakib'), mk('Sumon'), mk('Bina'), mk('Pavel'), mk('Otherhead'), mk('Othermember'),
@@ -106,7 +107,7 @@ beforeAll(async () => {
   crafters = await unit('Code Crafters', 'TEAM', opsLine);
   otherOps = await unit('Other ops', 'TEAM', opsLine);
   const salesLine = await unit('Sales line', 'SERVICE_LINE', await dept('SALES'));
-  const salesTeam = await unit('Sales Team', 'TEAM', salesLine);
+  salesTeam = await unit('Sales Team', 'TEAM', salesLine);
   const otherSales = await unit('Other sales', 'TEAM', salesLine);
   await prisma.membership.createMany({
     data: [
@@ -155,6 +156,11 @@ beforeAll(async () => {
   await ticket('Sumon', 'NO_DAILY_LOG', 'A');
   await ticket('Other', 'REQUEST_INFO', 'C');
   await ticket('Other', 'NO_DAILY_LOG', 'C');
+  // ADR 0070 §6: Requests from Operation are open threads whose turn is on Sales (the Request info put it there).
+  for (const name of ['High', 'Other']) {
+    await prisma.project.update({ where: { id: projects[name] }, data: { workOpen: true } });
+    await prisma.threadTurn.create({ data: { projectId: projects[name], side: 'SALES', since: new Date(Date.now() - 2 * HOUR) } });
+  }
   const noon = new Date(today.getTime() - 6 * HOUR + 12 * HOUR);
   await prisma.updateMeeting.createMany({
     data: [
@@ -268,13 +274,14 @@ describe('T-299 · My tasks', () => {
 });
 
 describe('T-299 · Sales desk Home', () => {
-  type Home = { counts: Record<string, number>; requestsFromOps: Row[]; clientUpdatesDue: Row[]; meetingsToday: Row[]; readyToDeliver: Row[] };
+  type Home = { counts: Record<string, number>; requestsFromOps: Row[]; clientUpdatesDue: Row[]; meetingsToday: Row[]; readyToDeliver: Row[]; clientIssues: Row[] };
   const countsMatch = (d: Home) => {
     expect(d.counts).toEqual({
       requestsFromOps: d.requestsFromOps.length,
       clientUpdatesDue: d.clientUpdatesDue.length,
       meetingsToday: d.meetingsToday.length,
       readyToDeliver: d.readyToDeliver.length,
+      clientIssues: d.clientIssues.length,
     });
   };
 
@@ -283,14 +290,15 @@ describe('T-299 · Sales desk Home', () => {
     expect(res.status).toBe(200);
     const d = res.body.data as Home;
     countsMatch(d);
-    expect(d.counts).toEqual({ requestsFromOps: 1, clientUpdatesDue: 1, meetingsToday: 1, readyToDeliver: 0 });
+    // ADR 0070 §6: Requests from Operation are the threads waiting on Sales (High); Client update due is its own list.
+    expect(d.counts).toEqual({ requestsFromOps: 1, clientUpdatesDue: 1, meetingsToday: 1, readyToDeliver: 0, clientIssues: 0 });
     expect(has(d.requestsFromOps, 'High')).toBe(true);
   });
 
   it('gives zero to a member with no shift', async () => {
     const res = await get(tania, '/work/sales-desk');
     expect(res.status).toBe(200);
-    expect(res.body.data.counts).toEqual({ requestsFromOps: 0, clientUpdatesDue: 0, meetingsToday: 0, readyToDeliver: 0 });
+    expect(res.body.data.counts).toEqual({ requestsFromOps: 0, clientUpdatesDue: 0, meetingsToday: 0, readyToDeliver: 0, clientIssues: 0 });
   });
 
   it('gives a Lead the team, never another Sales team', async () => {
@@ -298,8 +306,13 @@ describe('T-299 · Sales desk Home', () => {
     expect(res.status).toBe(200);
     const d = res.body.data as Home;
     countsMatch(d);
-    expect(d.counts).toEqual({ requestsFromOps: 1, clientUpdatesDue: 1, meetingsToday: 1, readyToDeliver: 1 });
-    for (const list of [d.requestsFromOps, d.meetingsToday]) expect(has(list, 'Other')).toBe(false);
+    // ADR 0070 §10: a Lead's own waiting threads ("Mine") are the free profiles of the team; High is on profile A,
+    // which Nadia holds, so it waits on her, not on the Lead. The Team view (teamId) has it.
+    expect(d.counts).toEqual({ requestsFromOps: 0, clientUpdatesDue: 1, meetingsToday: 1, readyToDeliver: 1, clientIssues: 0 });
+    const team = (await get(lina, `/work/sales-desk?teamId=${salesTeam}`)).body.data as Home;
+    countsMatch(team);
+    expect(team.requestsFromOps.map((r) => r.projectId)).toEqual([projects.High]);
+    for (const list of [d.requestsFromOps, d.meetingsToday, team.requestsFromOps, team.meetingsToday]) expect(has(list, 'Other')).toBe(false);
     const other = (await get(otherSalesLead, '/work/sales-desk')).body.data as Home;
     countsMatch(other);
     expect(other.requestsFromOps.map((r) => r.projectId)).toEqual([projects.Other]);

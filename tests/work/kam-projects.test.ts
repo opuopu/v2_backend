@@ -190,7 +190,10 @@ describe('filters and row fields', () => {
     expect(rows.find((r) => r.id === pN)).toMatchObject({ name: expect.stringContaining('$ —'), amountMissing: true, noTeam: true, operationTeamId: null });
     expect(rows.find((r) => r.id === pA)).toMatchObject({ name: expect.stringContaining('$5,000'), amountMissing: false, noTeam: false, operationTeamId: o1 });
 
-    expect((await get(olive, `/work/projects/${pA}?peek=1`)).body.data).toMatchObject({ canChangeTeam: true, project: { amountMissing: false, noTeam: false } });
+    // ADR 0065: on the Operation side only a Manager above the team; the Team Lead no longer.
+    expect((await get(omar, `/work/projects/${pA}?peek=1`)).body.data).toMatchObject({ canChangeTeam: true, project: { amountMissing: false, noTeam: false } });
+    expect((await get(olive, `/work/projects/${pA}?peek=1`)).body.data.canChangeTeam).toBe(false);
+    expect((await get(sara, `/work/projects/${pA}?peek=1`)).body.data.canChangeTeam).toBe(true);
     expect((await get(oscar, `/work/projects/${pA}?peek=1`)).body.data.canChangeTeam).toBe(false);
     expect((await get(viewer, `/work/projects/${pA}?peek=1`)).body.data.canChangeTeam).toBe(false);
 
@@ -215,7 +218,7 @@ describe('filters and row fields', () => {
 describe('change team', () => {
   const teamOf = async (id: string) => (await prisma.project.findUniqueOrThrow({ where: { id }, select: { teamId: true } })).teamId;
 
-  it('refuses Viewer, an Operation member, a leader of another team, a Sales user of another team and a manager outside', async () => {
+  it('refuses Viewer, an Operation member, the team own Lead, a leader of another team, a Sales user of another team and a manager outside', async () => {
     const pT = await project(o1, p1, BigInt(100));
     await linkOpsMembers(prisma, { id: pT }, [oscar.id]);
     for (const u of [viewer, oscar, odin, sid, omar2]) {
@@ -224,22 +227,24 @@ describe('change team', () => {
     }
     expect((await patchTeam(viewer, pT, o2)).status).toBe(403);
     expect((await patchTeam(oscar, pT, o2)).status).toBe(403);
+    // ADR 0065: the current team's own Lead may not move it.
+    expect((await patchTeam(olive, pT, o2)).status).toBe(403);
     expect((await patchTeam(odin, pT, o2)).status).toBe(404);
     expect(await teamOf(pT)).toBe(o1);
     // A Viewer cannot change a project with no team either.
     expect((await patchTeam(viewer, pN, o1)).status).toBe(403);
   });
 
-  it('the current team leader moves it: event, notification, chat group, service line and Delivered By', async () => {
+  it('the Operation Manager moves it: event, notification, chat group, service line and Delivered By', async () => {
     const pT = await project(o1, p1, BigInt(100));
     groupSync.mockClear();
-    const res = await patchTeam(olive, pT, o2);
+    const res = await patchTeam(omar, pT, o2);
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({ teamId: o2, teamName: `Ops two ${tag}` });
     const p = await prisma.project.findUniqueOrThrow({ where: { id: pT }, select: { teamId: true, serviceLineId: true, deliveredBy: true, name: true } });
     expect(p).toMatchObject({ teamId: o2, serviceLineId: opsLine, deliveredBy: `Ops two ${tag}` });
     const ev = await prisma.workEvent.findFirstOrThrow({ where: { projectId: pT, type: 'TEAM_CHANGED' } });
-    expect(ev.actorId).toBe(olive.id);
+    expect(ev.actorId).toBe(omar.id);
     expect(ev.meta).toMatchObject({ fromTeamId: o1, toTeamId: o2 });
     const notes = await prisma.notification.findMany({ where: { type: 'PROJECT_TEAM_CHANGED', recipientId: { in: [otto.id, odin.id, omar.id] } } });
     const forThis = notes.filter((n) => (n.payload as { projectId?: string }).projectId === pT);

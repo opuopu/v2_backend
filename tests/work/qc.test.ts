@@ -257,7 +257,7 @@ describe('T-296 · QC pass', () => {
 });
 
 describe('T-296 · Send back', () => {
-  it('needs notes; then In progress, QC_SENT_BACK with the notes, audit, notice to the assignee', async () => {
+  it('needs notes; then QC failed, QC_SENT_BACK with the notes, audit, notice to the assignee', async () => {
     await inQc();
     const empty = await sendBack(imran, '   ');
     expect(empty.status).toBe(422);
@@ -268,7 +268,7 @@ describe('T-296 · Send back', () => {
     const res = await sendBack(imran, 'Logo colours do not match the sheet');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.message).toBe('Sent back to Rakib.');
-    expect(await stage()).toBe('IN_PROGRESS');
+    expect(await stage()).toBe('QC_FAILED');
     expect((await lastEvent('QC_SENT_BACK')).meta).toMatchObject({ notes: 'Logo colours do not match the sheet', toUserId: rakib.id, line: 'Sent back by Imran' });
     expect(await prisma.auditLog.count({ where: { entity: 'ORDER', entityId: order, action: 'QC_SEND_BACK' } })).toBe(1);
     expect(await openOf('QC_WAITING')).toHaveLength(0);
@@ -286,11 +286,11 @@ describe('T-296 · Request delivery closes', () => {
     return t;
   };
 
-  it('when the holder replies', async () => {
+  it('stays open when the holder replies (ADR 0070 §4: Request delivery waits for the proof)', async () => {
     const t = await passed();
     const r = await post(nadia, { kind: 'WORK_UPDATE', body: 'Delivered it on Fiverr just now' });
     expect(r.status, JSON.stringify(r.body)).toBe(200);
-    expect((await prisma.ticket.findUniqueOrThrow({ where: { id: t.id } })).status).toBe('CLOSED');
+    expect((await prisma.ticket.findUniqueOrThrow({ where: { id: t.id } })).status).toBe('OPEN');
   });
 
   it('when the holder presses Resolve', async () => {

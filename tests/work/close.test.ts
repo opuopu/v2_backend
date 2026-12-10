@@ -196,7 +196,10 @@ describe('close and reopen', () => {
   });
 
   it('every kind of message reopens it', async () => {
-    const kinds: [U, string][] = [[nadia, 'CLIENT_MESSAGE'], [tanvir, 'CLIENT_WANTS_UPDATE'], [rakib, 'WORK_UPDATE'], [imran, 'ASK_FEEDBACK']];
+    // T-334 / ADR 0071 §6: a Sales member who does not hold the profile cannot post on it, so the Sales Lead posts the
+    // second kind; Tanvir (same team, no hold) is refused.
+    expect((await post(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE', body: 'Another update here' })).status).toBe(403);
+    const kinds: [U, string][] = [[nadia, 'CLIENT_MESSAGE'], [lina, 'CLIENT_WANTS_UPDATE'], [rakib, 'WORK_UPDATE'], [imran, 'ASK_FEEDBACK']];
     for (const [who, kind] of kinds) {
       await post(lina, `/projects/${harbor}/close`);
       expect(await inOpenTab(rakib)).toBe(false);

@@ -39,6 +39,7 @@ vi.mock('../../src/lib/storage', () => ({
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -53,6 +54,7 @@ const send = (as: U, method: 'post' | 'delete', path: string, body: object = {})
 
 // Nusrat: assignee of the order on P.a. Hasan: helper on P.h. Rafi: in the team, neither. Omar: member of another Ops
 // team. Imran: Ops Lead of Crafters. Mona: service line Head (Manager). Nadia: Sales member, Lina: Sales Lead.
+const holdShifts: string[] = [];
 let nusrat: U, hasan: U, rafi: U, omar: U, imran: U, mona: U, nadia: U, lina: U;
 const units: string[] = [];
 const P = { a: '', h: '', none: '', other: '' };
@@ -103,6 +105,8 @@ beforeAll(async () => {
   });
   invalidateOrgTree();
   profileId = (await prisma.profile.create({ data: { name: `ov_${tag}_a`, salesTeamId: teamA }, select: { id: true } })).id;
+  // T-334 / ADR 0071 §6: a Sales member posts only on the profiles they hold now; Nadia holds this one.
+  holdShifts.push(await holdProfile(prisma, nadia.id, profileId));
   sourceId = (
     await prisma.sheetSource.create({
       data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `ov ${tag}`, createdById: mona.id },
@@ -155,6 +159,7 @@ afterAll(async () => {
   await prisma.projectHelper.deleteMany({ where: { projectId: { in: projectIds } } });
   await prisma.order.deleteMany({ where: { projectId: { in: projectIds } } });
   await prisma.project.deleteMany({ where: { id: { in: projectIds } } });
+  await dropHolds(prisma, userIds, holdShifts);
   await prisma.profile.deleteMany({ where: { id: profileId } });
   await prisma.sheetSource.deleteMany({ where: { id: sourceId } });
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });

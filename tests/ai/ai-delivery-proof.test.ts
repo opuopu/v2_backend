@@ -46,6 +46,7 @@ import type { AiProvider, AiRequest } from '../../src/modules/Ai/ai.provider';
 import { setAiProviderForTests } from '../../src/modules/Ai/ai.provider';
 import { aiRateLimitStore, runAiJob } from '../../src/modules/Ai/ai.service';
 import { AI_CAP_KEY, AI_ENABLED_KEY } from '../../src/modules/Ai/ai.settings';
+import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -77,6 +78,7 @@ let projectId = '';
 let otherProjectId = '';
 let orderId = '';
 let sourceId = '';
+const holdShifts: string[] = [];
 let savedSettings: { key: string; value: unknown; updatedById: string | null }[] = [];
 
 const dept = async (kind: 'SALES' | 'OPERATION') => {
@@ -137,6 +139,8 @@ beforeAll(async () => {
   ).id;
   projectId = await mkProject('A', opsTeam, profileId);
   otherProjectId = await mkProject('B', opsTeam, profileId);
+  // T-334 / ADR 0071 §6: a Sales member reaches only the projects of the profiles they hold now; the seller holds this one.
+  holdShifts.push(await holdProfile(prisma, seller.id, profileId));
   orderId = (
     await prisma.order.create({ data: { projectId, orderKey: `FO-${tag}`, orderNumber: `FO-${tag}`, kamStatus: 'WIP', deliveredByTeamId: opsTeam }, select: { id: true } })
   ).id;
@@ -162,6 +166,7 @@ afterAll(async () => {
   await prisma.appSetting.deleteMany({ where: { key: { in: [AI_ENABLED_KEY, AI_CAP_KEY] } } });
   for (const s of savedSettings) await prisma.appSetting.create({ data: { key: s.key, value: s.value as never, updatedById: s.updatedById } });
   await prisma.order.deleteMany({ where: { projectId: { in: ids } } });
+  await dropHolds(prisma, userIds, holdShifts);
   await prisma.project.deleteMany({ where: { id: { in: ids } } });
   await prisma.profile.deleteMany({ where: { id: profileId } });
   await prisma.sheetSource.deleteMany({ where: { id: sourceId } });

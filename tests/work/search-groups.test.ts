@@ -3,8 +3,9 @@ import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-// T-280 / ADR 0060 §3.2, §5.3: search groups (My projects, My team with Held by, Closed, From KAM), paging, held-by
-// on open, and Ask Sales to add. Real database; the KAM sheet is never read.
+// T-280 / ADR 0060 §3.2: search groups (My projects, Closed, From KAM), paging, held-by on open, and Ask Sales to
+// add. T-334 / ADR 0071 §6 removed My team: a Sales member finds only projects of profiles they hold now. Real
+// database; the KAM sheet is never read.
 
 vi.mock('../../src/lib/prisma', async () => {
   const { createTestPrisma } = await import('../helpers/db');
@@ -177,30 +178,27 @@ afterAll(async () => {
 });
 
 describe('search groups by role', () => {
-  it('Sales member holding: own projects in My projects, a teammate’s under My team with Held by, closed in Closed', async () => {
+  it('Sales member holding: own projects in My projects and Closed; a teammate’s profile is in no group (T-334)', async () => {
     const g = await groupsOf(nadia, T);
-    expect(Object.keys(g)).toEqual(['mine', 'team', 'closed', 'kam']);
+    expect(Object.keys(g)).toEqual(['mine', 'closed', 'kam']);
     expect(ids(g.mine)).toEqual([pid.alpha]);
-    expect(ids(g.team).sort()).toEqual([pid.beta, pid.free].sort());
-    expect(g.team.rows.find((r) => r.id === pid.beta)?.heldBy?.name).toBe(`Rahat ${tag}`);
-    expect(g.team.rows.find((r) => r.id === pid.free)?.heldBy).toBeNull();
     expect(ids(g.closed)).toEqual([pid.gamma]);
+    const all = Object.values(g).flatMap((x) => ids(x));
+    expect(all).not.toContain(pid.beta);
+    expect(all).not.toContain(pid.free);
   });
 
-  it('Rahat finds Nadia’s client under My team, "Held by Nadia"', async () => {
+  it('Rahat does not find Nadia’s client', async () => {
     const g = await groupsOf(rahat, `${T}-alpha`);
-    expect(ids(g.mine)).toEqual([]);
-    expect(ids(g.team)).toEqual([pid.alpha]);
-    expect(g.team.rows[0].heldBy?.name).toBe(`Nadia ${tag}`);
+    expect(Object.values(g).flatMap((x) => ids(x))).not.toContain(pid.alpha);
   });
 
-  it('Sales member holding nothing: no My projects, the whole team under My team', async () => {
+  it('Sales member holding nothing: finds no team project', async () => {
     await prisma.profileHold.updateMany({ where: { userId: rahat.id, endedAt: null }, data: { endedAt: new Date(), endedReason: 'END_SHIFT' } });
     try {
       const g = await groupsOf(rahat, T);
-      expect(ids(g.mine)).toEqual([]);
-      expect(ids(g.team).sort()).toEqual([pid.alpha, pid.beta, pid.free].sort());
-      expect(g.team.rows.find((r) => r.id === pid.beta)?.heldBy).toBeNull();
+      // From KAM rows carry no project id; no portal project is found.
+      expect(Object.values(g).flatMap((x) => ids(x)).filter(Boolean)).toEqual([]);
     } finally {
       await prisma.profileHold.updateMany({ where: { userId: rahat.id, profileId: prof.a2 }, data: { endedAt: null, endedReason: null } });
     }
@@ -238,7 +236,7 @@ describe('search groups by role', () => {
     }
     const b = await groupsOf(memberB, T);
     expect(ids(b.mine)).toEqual([pid.bravo]);
-    expect(ids(b.team)).toEqual([]);
+    expect(b.team).toBeUndefined();
     expect(Object.values(b).flatMap((x) => ids(x))).not.toContain(pid.alpha);
   });
 });
@@ -256,16 +254,16 @@ describe('search fields', () => {
 
 describe('paging', () => {
   it('20 per group, then "Show more" loads only that group', async () => {
-    const g = await groupsOf(nadia, `SGP${tag}`);
-    expect(g.team.rows).toHaveLength(20);
-    expect(g.team.hasMore).toBe(true);
-    const more = await search(nadia, `SGP${tag}`, { group: 'team', cursor: g.team.nextCursor as string });
+    const g = await groupsOf(rahat, `SGP${tag}`);
+    expect(g.mine.rows).toHaveLength(20);
+    expect(g.mine.hasMore).toBe(true);
+    const more = await search(rahat, `SGP${tag}`, { group: 'mine', cursor: g.mine.nextCursor as string });
     expect(more.status).toBe(200);
     const groups = more.body.data.groups as Group[];
-    expect(groups.map((x) => x.key)).toEqual(['team']);
+    expect(groups.map((x) => x.key)).toEqual(['mine']);
     expect(groups[0].rows).toHaveLength(5);
     expect(groups[0].hasMore).toBe(false);
-    expect(new Set([...ids(g.team), ...ids(groups[0])]).size).toBe(25);
+    expect(new Set([...ids(g.mine), ...ids(groups[0])]).size).toBe(25);
   });
 });
 
@@ -290,14 +288,16 @@ describe('From KAM', () => {
 });
 
 describe('held-by on project open', () => {
-  it('gives the holder and whether the caller may take over or take the profile', async () => {
-    const r = await request(app).get(`/api/v1/work/projects/${pid.alpha}`).query({ peek: 1 }).set(auth(rahat.id));
-    expect(r.status).toBe(200);
-    expect(r.body.data.holding).toMatchObject({ profileId: prof.a1, holder: { id: nadia.id, name: `Nadia ${tag}` }, youHold: false, canTakeOver: true, canTakeProfile: false });
+  it('gives the holder their line; a teammate gets 403 naming the holder (T-334); the Lead opens as before', async () => {
     const mine = await request(app).get(`/api/v1/work/projects/${pid.alpha}`).query({ peek: 1 }).set(auth(nadia.id));
-    expect(mine.body.data.holding).toMatchObject({ youHold: true, canTakeOver: false });
+    expect(mine.status).toBe(200);
+    expect(mine.body.data.holding).toMatchObject({ profileId: prof.a1, holder: { id: nadia.id, name: `Nadia ${tag}` }, youHold: true, canTakeOver: false });
+    const r = await request(app).get(`/api/v1/work/projects/${pid.alpha}`).query({ peek: 1 }).set(auth(rahat.id));
+    expect(r.status).toBe(403);
+    expect(r.body).toMatchObject({ code: 'PROFILE_NOT_HELD', message: `Held by Nadia ${tag} — take the profile to open.` });
     const free = await request(app).get(`/api/v1/work/projects/${pid.free}`).query({ peek: 1 }).set(auth(rahat.id));
-    expect(free.body.data.holding).toMatchObject({ holder: null, canTakeOver: false, canTakeProfile: true });
+    expect(free.status).toBe(403);
+    expect(free.body.message).toContain('is free — take the profile to open');
     const asLead = await request(app).get(`/api/v1/work/projects/${pid.alpha}`).query({ peek: 1 }).set(auth(lead.id));
     expect(asLead.body.data.holding).toMatchObject({ canTakeOver: false, canTakeProfile: false });
   });

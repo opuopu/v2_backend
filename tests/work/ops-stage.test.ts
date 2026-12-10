@@ -24,7 +24,7 @@ import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
 import { linkOpsMembers } from '../helpers/opsLink';
-import { afterCommit, dailyLogPosted, recordKamStage, setOpsStage } from '../../src/modules/Work/work.stage';
+import { afterCommit, dailyLogPosted, kamStageChanged, setOpsStage } from '../../src/modules/Work/work.stage';
 import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
@@ -231,26 +231,27 @@ describe('T-295 · automatic changes', () => {
     expect((await row(order)).opsStage).toBe('TODO');
   });
 
-  for (const status of ['DELIVERED', 'CANCELLED'] as const) {
-    it(`KAM ${status} sets Done (as the KAM copy writes it), logs it, and the card leaves the board`, async () => {
+  // T-325: KAM Delivered sets Delivered, Cancelled sets Done; both through setOpsStage.
+  for (const [status, to] of [['DELIVERED', 'DELIVERED'], ['CANCELLED', 'DONE']] as const) {
+    it(`KAM ${status} sets ${to} (through setOpsStage), logs it, and the card leaves the board`, async () => {
       await prisma.order.update({ where: { id: order }, data: { opsStage: 'WAITING_ON_SALES', stageBeforeWaiting: 'IN_PROGRESS' } });
       const later = afterCommit();
       await prisma.$transaction(async (tx) => {
         // The same update work.orderSync.ts makes, then its added call.
-        await tx.order.update({ where: { id: order }, data: { kamStatus: status, opsStage: 'DONE' } });
-        later.add(await recordKamStage(tx, order, 'WAITING_ON_SALES', 'DONE', new Date()));
+        await tx.order.update({ where: { id: order }, data: { kamStatus: status } });
+        later.add(await kamStageChanged(tx, order, to, new Date()));
       });
       await later.send();
-      expect(await row(order)).toMatchObject({ opsStage: 'DONE', stageBeforeWaiting: null });
-      expect((await lastStageLine(order)).meta).toMatchObject({ from: 'WAITING_ON_SALES', to: 'DONE', auto: true });
+      expect(await row(order)).toMatchObject({ opsStage: to, stageBeforeWaiting: null });
+      expect((await lastStageLine(order)).meta).toMatchObject({ from: 'WAITING_ON_SALES', to, auto: true });
       await waitForStageEvent();
       const b = await boardOf(imran);
       expect(b.status).toBe(200);
       const ids = (b.body.data.columns as { cards: { orderId: string }[] }[]).flatMap((c) => c.cards.map((x) => x.orderId));
       expect(ids).not.toContain(order);
-      // A Request info on a Done order changes nothing.
+      // A Request info on a Delivered or Done order changes nothing.
       await askSales();
-      expect((await row(order)).opsStage).toBe('DONE');
+      expect((await row(order)).opsStage).toBe(to);
     });
   }
 });
@@ -314,7 +315,7 @@ describe('T-295 · board', () => {
     const res = await boardOf(imran);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const cols = res.body.data.columns as { stage: string; label: string; cards: Record<string, unknown>[] }[];
-    expect(cols.map((c) => c.label)).toEqual(['To do', 'In progress', 'Waiting on Sales', 'QC', 'Delivery requested']);
+    expect(cols.map((c) => c.label)).toEqual(['To do', 'In progress', 'Waiting on Sales', 'QC', 'QC failed', 'Delivery requested', 'Revision']);
     const all = cols.flatMap((c) => c.cards);
     expect(all.map((c) => c.orderId)).not.toContain(otherOrder);
     const card = cols[1].cards.find((c) => c.orderId === order);

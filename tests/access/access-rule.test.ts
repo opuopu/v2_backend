@@ -4,7 +4,8 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // T-279 / ADR 0060 §5.3: one access rule. A Sales member's list (and its counts) holds only the projects of the
-// profiles they hold now; they may still open and post in any project of their own team. Another Sales team's
+// profiles they hold now; since T-334 / ADR 0071 §6 they also open and post only there (403 on the rest of their own
+// team, the full matrix is in held-only.test.ts). Another Sales team's
 // project is "not found" everywhere. Leads, Managers, Super Admin and Viewer are unchanged. T-294: an Ops member with
 // no order and no helper link sees none of the team's projects (the full Ops matrix is in ops-access.test.ts).
 
@@ -186,10 +187,12 @@ describe('list: which projects each role sees', () => {
   });
 });
 
-describe('open, items, files: own team allowed, other team not found', () => {
-  it('a Sales member opens any project of their own team, held or not, and gets 404 for another team', async () => {
+describe('open, items, files: held profile allowed, rest of the team 403, other team not found', () => {
+  it('a Sales member opens only projects of profiles they hold (403 on the rest of the team), 404 for another team', async () => {
+    for (const id of [P.held, P.heldMaint]) expect(await open(holder, id), `open ${id}`).toBe(200);
+    for (const id of [P.team, P.teamClosed]) expect(await open(holder, id), `open ${id}`).toBe(403);
+    for (const id of [P.held, P.heldMaint, P.team, P.teamClosed]) expect(await open(plain, id), `open ${id}`).toBe(403);
     for (const u of [holder, plain]) {
-      for (const id of [P.held, P.heldMaint, P.team, P.teamClosed]) expect(await open(u, id), `open ${id}`).toBe(200);
       expect(await open(u, P.other)).toBe(404);
       expect((await get(u, `/projects/${P.other}/history`)).status).toBe(404);
     }
@@ -205,30 +208,33 @@ describe('open, items, files: own team allowed, other team not found', () => {
     for (const u of [manager, admin, viewer]) for (const id of all()) expect(await open(u, id)).toBe(200);
   });
 
-  it('a member posts in a team project they do not hold; another team and the Viewer cannot', async () => {
-    const key = `WORK_ATTACHMENT/${plain.id}/${randomUUID()}-shot.png`;
-    const res = await post(plain, `/projects/${P.team}/items`, {
+  it('a member posts only in a project they hold; another team and the Viewer cannot', async () => {
+    const key = `WORK_ATTACHMENT/${holder.id}/${randomUUID()}-shot.png`;
+    const res = await post(holder, `/projects/${P.held}/items`, {
       kind: 'CLIENT_MESSAGE', body: 'Client asks for a change', attachments: [{ key, name: 'shot.png', contentType: 'image/png', size: 1000 }],
     });
     expect(res.status).toBe(200);
     fileKey = key;
+    expect((await post(plain, `/projects/${P.held}/items`, { kind: 'CLIENT_MESSAGE', body: 'x' })).status).toBe(403);
     expect((await post(plain, `/projects/${P.other}/items`, { kind: 'CLIENT_MESSAGE', body: 'x' })).status).toBe(404);
     expect((await post(memberB, `/projects/${P.team}/items`, { kind: 'CLIENT_MESSAGE', body: 'x' })).status).toBe(404);
     expect((await post(viewer, `/projects/${P.team}/quick`, { phrase: 0 })).status).toBe(403);
-    // The item shows to the team, held or not.
-    const items = (await get(holder, `/projects/${P.team}?peek=1`)).body.data.items as { id: string }[];
+    // The Lead sees the item.
+    const items = (await get(leadA, `/projects/${P.held}?peek=1`)).body.data.items as { id: string }[];
     expect(items.map((i) => i.id)).toContain(res.body.data.itemId);
   });
 
-  it('file links: the project team gets a link, another Sales team gets 404', async () => {
+  it('file links: the holder and the project team leads get a link; a non-holder 403; another Sales team 404', async () => {
     expect(fileKey).not.toBe('');
     for (const u of [holder, leadA, opsLead, viewer]) expect((await download(u, fileKey)).status).toBe(200);
+    expect((await download(plain, fileKey)).status).toBe(403);
     for (const u of [memberB, opsMember]) expect((await download(u, fileKey)).status).toBe(404);
   });
 
-  it('search never finds another team\'s project', async () => {
+  it('search never finds another team project, nor a team project the member does not hold', async () => {
     const found = ((await get(plain, `/search?q=${encodeURIComponent(`AR-${tag}`)}`)).body.data as { id: string }[]).map((p) => p.id);
     expect(found).not.toContain(P.other);
+    expect(found).not.toContain(P.team);
   });
 });
 
@@ -240,7 +246,7 @@ describe('release', () => {
     expect(await ids(holder, 'MAINTENANCE')).not.toContain(P.heldMaint);
     expect(await openIds(holder)).toEqual([]);
     expect(await myWork(holder)).toBe(0);
-    // Still in the team: the project opens by link.
-    expect(await open(holder, P.held)).toBe(200);
+    // T-334: released, the project no longer opens by link either.
+    expect(await open(holder, P.held)).toBe(403);
   });
 });

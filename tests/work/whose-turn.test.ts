@@ -1,0 +1,349 @@
+import { randomUUID } from 'crypto';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+// T-333 / ADR 0070: "whose turn" threads. Test cases 1-10 of the task file. Since T-339 / ADR 0073 My tickets lists
+// only what waits on me (a row missing from the list is not waiting on the caller), and Noted / On it are gone.
+
+vi.mock('../../src/lib/prisma', async () => {
+  const { createTestPrisma } = await import('../helpers/db');
+  return { prisma: createTestPrisma() };
+});
+vi.mock('../../src/lib/realtime', () => {
+  const push = async () => undefined;
+  return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
+});
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => true }));
+
+import app from '../../src/app';
+import { invalidateOrgTree } from '../../src/authz/orgTree';
+import { prisma } from '../../src/lib/prisma';
+import { runTurnTimers } from '../../src/modules/Work/work.turn';
+import { dropHolds, holdProfile } from '../helpers/hold';
+
+const tag = randomUUID().slice(0, 8);
+const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
+type U = { id: string };
+const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
+  prisma.user.create({
+    data: { employeeId: `WT-${tag}-${name}`, fullName: name, email: `wt-${tag}-${name.toLowerCase()}@example.test`, accountStatus: 'ACTIVE', ...over },
+    select: { id: true },
+  });
+
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
+let mona: U, imran: U, rafi: U, sumon: U, sara: U, nadia: U, nila: U, admin: U;
+const units: string[] = [];
+const projects: Record<string, string> = {};
+const orders: Record<string, string> = {};
+const shifts: string[] = [];
+let crafters = '';
+let salesTeam = '';
+let sourceId = '';
+let profP = '';
+let profQ = '';
+let profFree = '';
+
+const dept = async (kind: 'SALES' | 'OPERATION') => {
+  const found = await prisma.orgUnit.findFirst({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } });
+  if (found) return found.id;
+  const created = await prisma.orgUnit.create({ data: { name: `${kind} ${tag}`, type: 'DEPARTMENT', departmentKind: kind }, select: { id: true } });
+  units.push(created.id);
+  return created.id;
+};
+const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: string) => {
+  const id = (await prisma.orgUnit.create({ data: { name: `${name} ${tag}`, type, parentId }, select: { id: true } })).id;
+  units.push(id);
+  return id;
+};
+const profile = async (name: string) =>
+  (await prisma.profile.create({ data: { name: `${name}_${tag}`, salesTeamId: salesTeam }, select: { id: true } })).id;
+const project = async (name: string, profileId: string, assigneeId: string) => {
+  const id = (
+    await prisma.project.create({
+      data: {
+        orderNumber: `WT-${tag}-${name}`, sourceId, rowHash: 'h', profileName: `wt_${tag}`, profileId, clientUserId: `${name} ${tag}`, name: `${name} ${tag}`,
+        deliveredBy: 'x', teamId: crafters, status: 'WIP', orderDate: new Date('2026-11-01'), lastSyncedAt: new Date(), workOpen: true,
+      },
+      select: { id: true },
+    })
+  ).id;
+  projects[name] = id;
+  const o = (
+    await prisma.order.create({
+      data: {
+        projectId: id, orderKey: `WT-${tag}-${name}`, orderNumber: name, kamStatus: 'WIP', deliveredByTeamId: crafters, assigneeId, assignedAt: new Date(Date.now() - DAY),
+        opsStage: 'IN_PROGRESS', priority: 'MEDIUM', deadlineAt: new Date(Date.now() + 5 * DAY), lastLogAt: new Date(),
+      },
+      select: { id: true },
+    })
+  ).id;
+  orders[name] = o;
+  await prisma.project.update({ where: { id }, data: { currentOrderId: o } });
+  return id;
+};
+
+beforeAll(async () => {
+  [mona, imran, rafi, sumon, sara, nadia, nila, admin] = await Promise.all([
+    mk('Mona'), mk('Imran'), mk('Rafi'), mk('Sumon'), mk('Sara'), mk('Nadia'), mk('Nila'), mk('Admin', { systemRole: 'SUPER_ADMIN' }),
+  ]);
+  const opsLine = await unit('Ops line', 'SERVICE_LINE', await dept('OPERATION'));
+  crafters = await unit('Crafters', 'TEAM', opsLine);
+  const salesLine = await unit('Sales line', 'SERVICE_LINE', await dept('SALES'));
+  salesTeam = await unit('Sales Team', 'TEAM', salesLine);
+  await prisma.membership.createMany({
+    data: [
+      { userId: mona.id, unitId: opsLine, position: 'HEAD' },
+      { userId: imran.id, unitId: crafters, position: 'HEAD' },
+      { userId: rafi.id, unitId: crafters },
+      { userId: sumon.id, unitId: crafters },
+      { userId: sara.id, unitId: salesTeam, position: 'HEAD' },
+      { userId: nadia.id, unitId: salesTeam },
+      { userId: nila.id, unitId: salesTeam },
+    ],
+  });
+  invalidateOrgTree();
+  sourceId = (
+    await prisma.sheetSource.create({
+      data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `wt ${tag}`, createdById: admin.id },
+      select: { id: true },
+    })
+  ).id;
+  profP = await profile('wt_p');
+  profQ = await profile('wt_q');
+  profFree = await profile('coord_test_profile');
+  for (const n of ['One', 'Two', 'Three', 'Four', 'Five', 'Six']) await project(n, profP, rafi.id);
+  await project('Moving', profQ, rafi.id);
+  await project('FreeA', profFree, sumon.id);
+  await project('FreeB', profFree, sumon.id);
+  shifts.push(await holdProfile(prisma, nadia.id, profP));
+  shifts.push(await holdProfile(prisma, nadia.id, profQ));
+});
+
+afterAll(async () => {
+  const ids = Object.values(projects);
+  const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `WT-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  const ticketIds = (await prisma.ticket.findMany({ where: { projectId: { in: ids } }, select: { id: true } })).map((t) => t.id);
+  await prisma.auditLog.deleteMany({ where: { OR: [{ actorId: { in: userIds } }, { entityId: { in: [...ticketIds, ...ids, ...Object.values(orders)] } }] } });
+  await prisma.ticket.deleteMany({ where: { projectId: { in: ids } } });
+  await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
+  await prisma.project.updateMany({ where: { id: { in: ids } }, data: { currentOrderId: null } });
+  await prisma.workEvent.deleteMany({ where: { projectId: { in: ids } } });
+  await prisma.workItem.deleteMany({ where: { projectId: { in: ids } } });
+  await prisma.workProjectRead.deleteMany({ where: { userId: { in: userIds } } });
+  await prisma.conversation.deleteMany({ where: { projectId: { in: ids } } });
+  await prisma.order.deleteMany({ where: { projectId: { in: ids } } });
+  await prisma.project.deleteMany({ where: { id: { in: ids } } });
+  await dropHolds(prisma, userIds, shifts);
+  await prisma.profile.deleteMany({ where: { id: { in: [profP, profQ, profFree] } } });
+  await prisma.sheetSource.deleteMany({ where: { id: sourceId } });
+  await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
+  for (const id of [...units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
+  await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+  invalidateOrgTree();
+  await prisma.$disconnect();
+});
+
+const get = (as: U, path: string) => request(app).get(`/api/v1${path}`).set(auth(as.id));
+const post = (as: U, path: string, body: object = {}) => request(app).post(`/api/v1${path}`).set(auth(as.id)).send(body);
+const say = async (as: U, name: string, kind: string, body: string) => {
+  const res = await post(as, `/work/projects/${projects[name]}/items`, { kind, body, attachments: [], readyToShare: false });
+  expect(res.status, JSON.stringify(res.body)).toBeLessThan(300);
+  return res.body.data.itemId as string;
+};
+type Row = { projectId: string; group: string; type: string; clientIssue: unknown };
+const list = async (as: U, filter = 'WAITING_ON_ME') => {
+  const res = await get(as, `/work/my-tickets?filter=${filter}`);
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+  return res.body.data as { counts: { waitingOnMe: number; clear: number }; rows: Row[]; side: string; role: string };
+};
+const groupOf = async (as: U, name: string) => (await list(as)).rows.find((r) => r.projectId === projects[name])?.group;
+const meCount = async (as: U) => (await list(as)).counts.waitingOnMe;
+const stage = async (as: U, name: string) => {
+  const res = await get(as, `/work/projects/${projects[name]}/work-stage`);
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+  return res.body.data;
+};
+const turn = (as: U, name: string, action: string) => post(as, `/work/projects/${projects[name]}/turn`, { action });
+const ago = (name: string, hours: number) => prisma.threadTurn.update({ where: { projectId: projects[name] }, data: { since: new Date(Date.now() - hours * HOUR) } });
+const turnNotices = async (userIds: string[], name: string) =>
+  (await prisma.notification.findMany({ where: { recipientId: { in: userIds }, type: { in: ['TICKET_REMINDER', 'TICKET_ESCALATED'] } }, select: { recipientId: true, type: true, payload: true } })).filter(
+    (n) => (n.payload as { projectId?: string; turn?: boolean }).projectId === projects[name] && (n.payload as { turn?: boolean }).turn,
+  );
+
+describe('T-333 · whose turn', () => {
+  it('case 1: three Sales messages count once for Ops; one Ops reply clears it', async () => {
+    const before = await meCount(rafi);
+    for (const t of ['First', 'Second', 'Third']) await say(nadia, 'One', 'CLIENT_MESSAGE', `${t} message from Sales`);
+    expect(await meCount(rafi)).toBe(before + 1);
+    expect(await groupOf(rafi, 'One')).toBe('WAITING_ON_ME');
+    const nadiaBefore = await meCount(nadia);
+    await say(rafi, 'One', 'WORK_UPDATE', 'Reply from Ops');
+    expect(await meCount(rafi)).toBe(before);
+    expect(await groupOf(rafi, 'One')).toBeUndefined();
+    expect(await meCount(nadia)).toBe(nadiaBefore + 1);
+  });
+
+  it('case 2: Ops clicks Done on a client concern: off both lists, no reply typed', async () => {
+    await say(nadia, 'Two', 'CLIENT_MESSAGE', 'The client is worried about the colours');
+    expect(await groupOf(rafi, 'Two')).toBe('WAITING_ON_ME');
+    const res = await turn(rafi, 'Two', 'DONE');
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data.turn.line).toBe('All clear');
+    expect(await groupOf(rafi, 'Two')).toBeUndefined();
+    expect(await groupOf(nadia, 'Two')).toBeUndefined();
+    const line = await prisma.workEvent.findFirst({ where: { projectId: projects.Two, type: 'TURN_CLEARED' }, select: { meta: true } });
+    expect((line?.meta as { line: string }).line).toBe('✓ Done by Rafi');
+    // Nothing waits on Ops now, so a second Done is refused.
+    expect((await turn(rafi, 'Two', 'DONE')).status).toBe(409);
+  });
+
+  it('case 3: On it and Noted are no longer offered; the reminder fires; Sent to client is Sales only', async () => {
+    await say(nadia, 'Three', 'CLIENT_MESSAGE', 'Any news on the logo?');
+    expect((await turn(rafi, 'Three', 'ON_IT')).status).toBe(400);
+    expect((await turn(rafi, 'Three', 'NOTED')).status).toBe(400);
+    expect((await stage(nadia, 'Three')).turn.onIt).toBeUndefined();
+    await ago('Three', 3);
+    await runTurnTimers(new Date(), { projectIds: [projects.Three] });
+    expect(await turnNotices([rafi.id], 'Three')).toHaveLength(1);
+    expect((await turn(rafi, 'Three', 'SENT_TO_CLIENT')).status).toBe(403);
+  });
+
+  it('case 4: four Ops updates count once for Sales; Sent to client clears it', async () => {
+    const before = await meCount(nadia);
+    for (let i = 1; i <= 4; i += 1) await say(rafi, 'Four', 'WORK_UPDATE', `Update number ${i}`);
+    expect(await meCount(nadia)).toBe(before + 1);
+    const res = await turn(nadia, 'Four', 'SENT_TO_CLIENT');
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await meCount(nadia)).toBe(before);
+    expect(await groupOf(nadia, 'Four')).toBeUndefined();
+    const line = await prisma.workEvent.findFirst({ where: { projectId: projects.Four, type: 'TURN_CLEARED' }, select: { meta: true } });
+    expect((line?.meta as { line: string }).line).toMatch(/^Sent to client by Nadia at \d{1,2}:\d{2} (AM|PM)$/);
+  });
+
+  it('case 5: a Client issue stays open after an Ops reply; Resolve closes it; Sales may reopen within 48 h', async () => {
+    await say(nadia, 'Five', 'CLIENT_ISSUE', 'Wants a darker header');
+    await say(rafi, 'Five', 'WORK_UPDATE', 'Working on it');
+    const issue = await prisma.ticket.findFirst({ where: { projectId: projects.Five, type: 'CLIENT_ISSUE' }, select: { id: true, status: true } });
+    expect(issue?.status).toBe('OPEN');
+    expect(await groupOf(rafi, 'Five')).toBe('WAITING_ON_ME');
+    const header = (await stage(rafi, 'Five')).turn;
+    expect(header.line).toMatch(/^Client issue open · /);
+    expect(header.canResolveIssue).toBe(true);
+    expect((await post(rafi, `/tickets/${issue!.id}/resolve`)).status).toBe(200);
+    expect(await groupOf(rafi, 'Five')).not.toBe('WAITING_ON_ME');
+    const resolved = await prisma.workEvent.findFirst({ where: { projectId: projects.Five, type: 'TICKET_CLOSED' }, orderBy: { id: 'desc' }, select: { meta: true } });
+    expect((resolved?.meta as { line: string }).line).toBe('Resolved by Rafi');
+    expect((await stage(nadia, 'Five')).turn.reopenable.ticketId).toBe(issue!.id);
+    expect((await post(rafi, `/tickets/${issue!.id}/reopen`, { reason: 'Still too light' })).status).toBe(403);
+    expect((await post(nadia, `/tickets/${issue!.id}/reopen`, { reason: 'x' })).status).toBe(400);
+    expect((await post(nadia, `/tickets/${issue!.id}/reopen`, { reason: 'Still too light' })).status).toBe(200);
+    expect(await groupOf(rafi, 'Five')).toBe('WAITING_ON_ME');
+    // Past the 48 h window it is refused.
+    await post(rafi, `/tickets/${issue!.id}/resolve`);
+    await prisma.ticket.update({ where: { id: issue!.id }, data: { closedAt: new Date(Date.now() - 49 * HOUR) } });
+    expect((await post(nadia, `/tickets/${issue!.id}/reopen`, { reason: 'Still too light' })).status).toBe(409);
+  });
+
+  it('case 6: a Client update due reminder never changes any count', async () => {
+    const people = [rafi, imran, nadia, sara];
+    const before = await Promise.all(people.map(async (u) => (await list(u)).counts));
+    const badges = await Promise.all(people.map(async (u) => (await get(u, '/work/counts')).body.data));
+    await prisma.ticket.create({ data: { projectId: projects.Six, orderId: orders.Six, type: 'CLIENT_UPDATE_DUE', ownerSide: 'SALES', profileId: profP, openedAt: new Date() } });
+    const after = await Promise.all(people.map(async (u) => (await list(u)).counts));
+    expect(after).toEqual(before);
+    const badgesAfter = await Promise.all(people.map(async (u) => (await get(u, '/work/counts')).body.data));
+    expect(badgesAfter.map((b) => [b.myTickets, b.sales?.requestsFromOps ?? null])).toEqual(badges.map((b) => [b.myTickets, b.sales?.requestsFromOps ?? null]));
+    expect((await list(nadia)).rows.find((r) => r.projectId === projects.Six)).toBeUndefined();
+    expect((await get(nadia, '/work/my-tickets')).body.data.remindersToday).toBeGreaterThanOrEqual(1);
+  });
+
+  it('case 7: badge = dashboard = My tickets = header for Ops member, Ops lead, Sales member, Sales lead', async () => {
+    // Something waiting on each side, including a free-profile thread for the Sales Lead.
+    await say(nadia, 'Six', 'CLIENT_MESSAGE', 'Question for Ops');
+    await say(sumon, 'FreeA', 'WORK_UPDATE', 'Question for Sales');
+    for (const who of [rafi, imran]) {
+      const page = await list(who, 'WAITING_ON_ME');
+      const badge = (await get(who, '/work/counts')).body.data;
+      const desk = (await get(who, '/work/my-desk')).body.data;
+      expect(page.counts.waitingOnMe).toBeGreaterThan(0);
+      expect(badge.myTickets).toBe(page.counts.waitingOnMe);
+      expect(desk.counts.waitingOnUs).toBe(page.counts.waitingOnMe);
+      expect(page.rows).toHaveLength(page.counts.waitingOnMe);
+      const all = await list(who);
+      for (const r of all.rows) {
+        const h = await get(who, `/work/projects/${r.projectId}/work-stage`);
+        expect(h.body.data.waitingOnUs, r.projectId).toBe(r.group === 'WAITING_ON_ME' ? 1 : 0);
+      }
+    }
+    for (const who of [nadia, sara]) {
+      const page = await list(who, 'WAITING_ON_ME');
+      const badge = (await get(who, '/work/counts')).body.data;
+      const desk = (await get(who, '/work/sales-desk')).body.data;
+      expect(page.side).toBe('SALES');
+      expect(page.counts.waitingOnMe).toBeGreaterThan(0);
+      expect(badge.sales.requestsFromOps).toBe(page.counts.waitingOnMe);
+      expect(desk.counts.requestsFromOps).toBe(page.counts.waitingOnMe);
+      const all = await list(who);
+      for (const r of all.rows) {
+        const h = await get(who, `/work/projects/${r.projectId}/work-stage`);
+        expect(h.body.data.waitingOnSales, r.projectId).toBe(r.group === 'WAITING_ON_ME' ? 1 : 0);
+      }
+    }
+  });
+
+  it('case 8: Waiting on Sales moves with the profile at a shift change, and so does the next reminder', async () => {
+    await say(rafi, 'Moving', 'WORK_UPDATE', 'Need the client logo files');
+    expect(await groupOf(nadia, 'Moving')).toBe('WAITING_ON_ME');
+    const nilaBefore = await meCount(nila);
+    // Shift change: Nadia's hold on Q ends, Nila takes it.
+    await prisma.profileHold.updateMany({ where: { profileId: profQ, endedAt: null }, data: { endedAt: new Date(), endedReason: 'END_SHIFT' } });
+    shifts.push(await holdProfile(prisma, nila.id, profQ));
+    expect((await list(nadia)).rows.some((r) => r.projectId === projects.Moving)).toBe(false);
+    expect(await meCount(nila)).toBe(nilaBefore + 1);
+    expect(await groupOf(nila, 'Moving')).toBe('WAITING_ON_ME');
+    await ago('Moving', 3);
+    await runTurnTimers(new Date(), { projectIds: [projects.Moving] });
+    const sent = await turnNotices([nadia.id, nila.id, sara.id], 'Moving');
+    expect(sent.map((n) => [n.recipientId, n.type])).toEqual([[nila.id, 'TICKET_REMINDER']]);
+    // Once per waiting period.
+    await runTurnTimers(new Date(), { projectIds: [projects.Moving] });
+    expect(await turnNotices([nila.id], 'Moving')).toHaveLength(1);
+  });
+
+  it("case 9: nobody holds the profile: the thread is in the Sales Lead's Mine and gets their reminders", async () => {
+    expect(await groupOf(sara, 'FreeA')).toBe('WAITING_ON_ME');
+    // A thread on a profile someone holds is not in the Lead's Mine, only in the Team view.
+    expect((await list(sara)).rows.some((r) => r.projectId === projects.One)).toBe(false);
+    const team = (await get(sara, '/work/my-tickets?team=1')).body.data.rows as Row[];
+    expect(team.some((r) => r.projectId === projects.One)).toBe(true);
+    await ago('FreeA', 13);
+    await runTurnTimers(new Date(), { projectIds: [projects.FreeA] });
+    const sent = await turnNotices([sara.id, nadia.id, nila.id], 'FreeA');
+    expect(sent.map((n) => [n.recipientId, n.type]).sort()).toEqual([
+      [sara.id, 'TICKET_ESCALATED'],
+      [sara.id, 'TICKET_REMINDER'],
+    ]);
+  });
+
+  it('case 10: the Live profiles board reads the turn model; a free profile with 2 waiting threads tops Needs someone, red', async () => {
+    await say(sumon, 'FreeB', 'WORK_UPDATE', 'Second question for Sales');
+    await ago('FreeA', 13);
+    for (const who of [nadia, nila, sara]) {
+      const res = await get(who, '/shifts/live');
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const rows = (res.body.data.profiles as { profileId: string; holder: unknown; waiting: number; oldestWaitAt: string | null }[]).filter((p) => [profP, profQ, profFree].includes(p.profileId));
+      const free = rows.find((p) => p.profileId === profFree)!;
+      expect(free.holder).toBeNull();
+      expect(free.waiting).toBe(2);
+      expect(Date.now() - Date.parse(free.oldestWaitAt!)).toBeGreaterThan(12 * HOUR);
+      const needsSomeone = rows.filter((p) => !p.holder && p.waiting > 0).sort((a, b) => Date.parse(a.oldestWaitAt!) - Date.parse(b.oldestWaitAt!));
+      expect(needsSomeone[0].profileId).toBe(profFree);
+    }
+    // A Client update due on the profile is a reminder, never a wait.
+    await prisma.ticket.create({ data: { projectId: projects.FreeA, orderId: orders.FreeA, type: 'CLIENT_UPDATE_DUE', ownerSide: 'SALES', profileId: profFree, openedAt: new Date() } });
+    const again = ((await get(sara, '/shifts/live')).body.data.profiles as { profileId: string; waiting: number }[]).find((p) => p.profileId === profFree);
+    expect(again?.waiting).toBe(2);
+  });
+});

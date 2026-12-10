@@ -37,6 +37,7 @@ vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { dropHolds, holdProfile } from '../helpers/hold';
 import { linkOpsMembers } from '../helpers/opsLink';
 
 const tag = randomUUID().slice(0, 8);
@@ -60,6 +61,7 @@ let rakib: U, imran: U, nadia: U, lina: U, outsider: U, blocked: U;
 const made: { units: string[]; sources: string[] } = { units: [], sources: [] };
 let harbor = '';
 let hidden = '';
+const holdShifts: string[] = [];
 
 const dept = async (kind: 'SALES' | 'OPERATION') => {
   const found = await prisma.orgUnit.findFirst({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } });
@@ -116,6 +118,8 @@ beforeAll(async () => {
   // T-294: a plain Operation member sees a project only as an order's assignee or helper; with no assignee the
   // Operation side is the Lead only, so rakib is made the assignee.
   await linkOpsMembers(prisma, { id: harbor }, [rakib.id], true);
+  // T-334 / ADR 0071 §6: a Sales member reaches only the projects of the profiles they hold now; Nadia holds this one.
+  holdShifts.push(await holdProfile(prisma, nadia.id, profile));
 });
 
 afterAll(async () => {
@@ -134,6 +138,7 @@ afterAll(async () => {
   await prisma.project.deleteMany({ where: { orderNumber: { startsWith: `NA-${tag}-` } } });
   await prisma.profile.deleteMany({ where: { name: { startsWith: `na_${tag}_` } } });
   await prisma.sheetSource.deleteMany({ where: { id: { in: made.sources } } });
+  await dropHolds(prisma, userIds, holdShifts);
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
   for (const id of [...made.units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });

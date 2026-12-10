@@ -121,6 +121,14 @@ afterAll(async () => {
 type Item = { id: string; kind: string; updateType: string; status: string | null };
 const send = (updateType?: string, body = `Homepage ${updateType ?? 'plain'} ready`) =>
   post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body, ...(updateType ? { updateType } : {}) });
+/** T-325: Operation can no longer send Draft or Delivery; old rows are written straight to the table. */
+const oldTyped = async (updateType: 'DRAFT' | 'DELIVERY') =>
+  (
+    await prisma.workItem.create({
+      data: { projectId: harbor, kind: 'WORK_UPDATE', fromSide: 'OPERATION', body: `Old ${updateType}`, updateType, status: 'NEW', createdById: rakib.id },
+      select: { id: true },
+    })
+  ).id;
 const notices = (itemId: string) =>
   prisma.notification.findMany({ where: { type: 'WORK_ITEM_NEW', payload: { path: ['itemId'], equals: itemId } }, select: { payload: true } });
 
@@ -129,12 +137,18 @@ describe('ADR 0059 · work update type', () => {
     await prisma.project.update({ where: { id: harbor }, data: { name: `Harbor Bites ${tag}` } });
   });
 
-  it('saves each type and returns it in the post reply and the project view', async () => {
-    for (const t of ['UPDATE', 'DRAFT', 'DELIVERY']) {
-      const res = await send(t);
-      expect(res.status).toBe(200);
-      const id = res.body.data.itemId as string;
-      expect((res.body.data.items as Item[]).find((i) => i.id === id)?.updateType).toBe(t);
+  it('saves a plain update; Operation gets 403 on Draft and Delivery (T-325 / ADR 0068 §5)', async () => {
+    const res = await send('UPDATE');
+    expect(res.status).toBe(200);
+    const id = res.body.data.itemId as string;
+    expect((res.body.data.items as Item[]).find((i) => i.id === id)?.updateType).toBe('UPDATE');
+    expect(((await view(nadia)).items as Item[]).find((i) => i.id === id)?.updateType).toBe('UPDATE');
+    for (const t of ['DRAFT', 'DELIVERY']) expect((await send(t)).status, t).toBe(403);
+  });
+
+  it('shows old Draft and Delivery rows with their type', async () => {
+    for (const t of ['DRAFT', 'DELIVERY'] as const) {
+      const id = await oldTyped(t);
       expect(((await view(nadia)).items as Item[]).find((i) => i.id === id)?.updateType).toBe(t);
     }
   });
@@ -159,13 +173,7 @@ describe('ADR 0059 · work update type', () => {
     expect((msg.body.data.items as Item[]).find((i) => i.id === msg.body.data.itemId)?.updateType).toBe('UPDATE');
   });
 
-  it('names the type in the notice text; a plain update keeps the old words', async () => {
-    const draft = (await send('DRAFT')).body.data.itemId as string;
-    const got = await notices(draft);
-    expect(got.length).toBeGreaterThan(0);
-    expect(got[0].payload).toMatchObject({ text: `Code Crafters ${tag} posted a Draft · Harbor Bites ${tag}`, updateType: 'DRAFT' });
-    const delivery = (await send('DELIVERY')).body.data.itemId as string;
-    expect((await notices(delivery))[0].payload).toMatchObject({ text: `Code Crafters ${tag} posted a Delivery · Harbor Bites ${tag}` });
+  it('a plain update keeps the old words in the notice text', async () => {
     const plain = (await send('UPDATE')).body.data.itemId as string;
     expect((await notices(plain))[0].payload).toMatchObject({ text: `New work update · Harbor Bites ${tag} · from Rakib` });
   });
@@ -181,22 +189,15 @@ describe('ADR 0059 · work update type', () => {
     expect(lineText('WORK_UPDATE', 'Homepage v1', 'DRAFT')).toBe('Draft: Homepage v1');
     expect(lineText('WORK_UPDATE', 'All files', 'DELIVERY')).toBe('Delivery: All files');
     expect(lineText('WORK_UPDATE', 'Progress', 'UPDATE')).toBe('Progress');
-    await send('DELIVERY', 'Final files attached');
-    const row = ((await get(nadia, '/projects?tab=WIP')).body.data as { id: string; lastLine: { text: string } | null }[]).find((p) => p.id === harbor);
-    expect(row?.lastLine?.text).toBe('Delivery: Final files attached');
   });
 
-  it('does not change project status, and a Delivery still waits for Sales like any update', async () => {
-    const before = await prisma.project.findUniqueOrThrow({ where: { id: harbor }, select: { status: true } });
-    const id = (await send('DELIVERY')).body.data.itemId as string;
-    const after = await prisma.project.findUniqueOrThrow({ where: { id: harbor }, select: { status: true, workOpen: true } });
-    expect(after.status).toBe(before.status);
-    expect(after.workOpen).toBe(true);
+  it('an old Delivery still waits for Sales like any update', async () => {
+    const id = await oldTyped('DELIVERY');
     expect((await itemOf(nadia, id)).status).toBe('NEW');
   });
 
   it('has no way to change the type after sending', async () => {
-    const id = (await send('DRAFT')).body.data.itemId as string;
+    const id = await oldTyped('DRAFT');
     // The status route ignores any other field; the type stays.
     await post(nadia, `/items/${id}/status`, { status: 'ACKNOWLEDGED', updateType: 'DELIVERY' });
     expect((await itemOf(nadia, id)).updateType).toBe('DRAFT');

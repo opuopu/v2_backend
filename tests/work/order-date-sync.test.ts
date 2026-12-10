@@ -24,12 +24,14 @@ import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { findHeaders } from '../../src/lib/google/headers';
 import { prisma } from '../../src/lib/prisma';
+import { dropHolds, holdProfile } from '../helpers/hold';
 import { kamSheet } from '../../src/modules/Work/work.kamImport';
 import { syncOrdersFromTab } from '../../src/modules/Work/work.orderSync';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
 let sales = '';
+const holdShifts: string[] = [];
 let admin = '';
 const units: string[] = [];
 let sourceId = '';
@@ -96,7 +98,9 @@ beforeAll(async () => {
   const salesLine = await unit(`OD sales line ${tag}`, 'SERVICE_LINE', await dept('SALES'));
   const team = await unit(`OD sales ${tag}`, 'TEAM', salesLine);
   await prisma.membership.create({ data: { userId: sales, unitId: team } });
-  await prisma.profile.create({ data: { name: alpha, salesTeamId: team } });
+  const profileId = (await prisma.profile.create({ data: { name: alpha, salesTeamId: team }, select: { id: true } })).id;
+  // T-334 / ADR 0071 §6: a Sales member opens and syncs only the projects of the profiles they hold now.
+  holdShifts.push(await holdProfile(prisma, sales, profileId));
   invalidateOrgTree();
   sourceId = (
     await prisma.sheetSource.create({
@@ -126,6 +130,7 @@ afterAll(async () => {
   await prisma.project.updateMany({ where: { id: { in: ids } }, data: { currentOrderId: null } });
   await prisma.project.deleteMany({ where: { id: { in: ids } } });
   await prisma.kamRow.deleteMany({ where: { sourceId } });
+  await dropHolds(prisma, userIds, holdShifts);
   await prisma.profile.deleteMany({ where: { name: { startsWith: `od_${tag}_` } } });
   await prisma.sheetSource.deleteMany({ where: { id: sourceId } });
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
@@ -222,7 +227,7 @@ describe('status from KAM', () => {
         { order: num(8), client: c, date: '21/12/2026', status: 'Delivered' },
       ]),
     ).toMatchObject({ statusChanged: 1 });
-    expect(await orderOf(p.id, num(8))).toMatchObject({ kamStatus: 'DELIVERED', opsStage: 'DONE' });
+    expect(await orderOf(p.id, num(8))).toMatchObject({ kamStatus: 'DELIVERED', opsStage: 'DELIVERED' }); // T-325
     expect((await prisma.project.findUniqueOrThrow({ where: { id: p.id } })).currentOrderId).toBe(first.id);
     const status = await prisma.workEvent.findMany({ where: { projectId: p.id, type: 'KAM_STATUS', orderId: second.id } });
     expect(status.map((s) => s.meta)).toEqual([expect.objectContaining({ orderId: second.id, from: 'WIP', to: 'DELIVERED' })]);

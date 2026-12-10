@@ -548,7 +548,7 @@ describe('kam sync', () => {
       // ADR 0051: the push travels with the notice into the fan-out job.
       const opts = (summaries()[0] as unknown[])[4] as { push: { userIds: string[]; notice: Record<string, unknown> } };
       expect([...opts.push.userIds].sort()).toEqual(['u-lead']);
-      expect(opts.push.notice).toMatchObject({ title: '6 new projects assigned · Team Four', url: '/my-work', type: 'PROJECT_BULK_ASSIGNED' });
+      expect(opts.push.notice).toMatchObject({ title: '6 new projects assigned · Team Four', url: '/projects', type: 'PROJECT_BULK_ASSIGNED' });
     });
 
     it('3 new projects give three notices and no summary', async () => {

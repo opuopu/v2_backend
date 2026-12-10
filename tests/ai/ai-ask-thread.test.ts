@@ -205,3 +205,22 @@ describe('askThread access and input', () => {
     }
   });
 });
+
+describe('T-338 · a message held for QC is never AI context', () => {
+  it('leaves PENDING and FAILED items out of the prompt and out of the sources', async () => {
+    const at = new Date(Date.UTC(2026, 10, 1) + 20_000_000);
+    const pending = await mkItem(projectA, `HELD PENDING ${tag}`, at, { kind: 'WORK_UPDATE', updateType: 'DRAFT', status: null, qcState: 'PENDING' });
+    const failed = await mkItem(projectA, `HELD FAILED ${tag}`, at, { kind: 'WORK_UPDATE', updateType: 'DELIVERY', status: null, qcState: 'FAILED', qcNote: `NOTE ${tag}` });
+    const passed = await mkItem(projectA, `HELD PASSED ${tag}`, at, { kind: 'WORK_UPDATE', updateType: 'DRAFT', status: 'NEW', qcState: 'PASSED' });
+    try {
+      reply = `See ${pending} and ${failed}.\nSources: ${pending}, ${failed}, ${passed}`;
+      const r = await askAndRun(admin);
+      const p = asked[asked.length - 1].prompt;
+      for (const bad of [pending, failed, `HELD PENDING ${tag}`, `HELD FAILED ${tag}`, `NOTE ${tag}`]) expect(p).not.toContain(bad);
+      expect(p).toContain(`HELD PASSED ${tag}`);
+      for (const bad of [pending, failed]) expect(r.text ?? '').not.toContain(bad);
+    } finally {
+      await prisma.workItem.deleteMany({ where: { id: { in: [pending, failed, passed] } } });
+    }
+  });
+});

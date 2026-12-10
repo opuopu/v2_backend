@@ -5,6 +5,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 
 // T-290 / ADR 0060 §6.1: tickets open from Request info, Client issue and Client wants update; the owner is worked
 // out when needed (holder or Sales Lead; assignee or Ops Lead); the owner's post or Resolve closes the ticket.
+// ADR 0070 §4: only a Client issue opens a ticket from a post now; Request info and Client wants update move the
+// thread's turn instead. The owner, reply and Resolve rules still hold for their open rows from before the T-333
+// migration, which these tests make directly (`legacy`). A Client issue stays open until Resolve, whatever the reply.
 
 const sent = vi.hoisted(() => [] as { ids: string[]; event: Record<string, unknown> }[]);
 
@@ -26,6 +29,7 @@ import { prisma } from '../../src/lib/prisma';
 import { linkOpsMembers } from '../helpers/opsLink';
 import { countsFor } from '../../src/modules/Shift/shiftSession.service';
 import { dropHolds, holdProfile } from '../helpers/hold';
+import { TURN_TIMERS } from '../../src/config/turn';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -147,50 +151,61 @@ const listOf = (as: U) => request(app).get(`/api/v1/tickets/projects/${harbor}`)
 const resolve = (as: U, id: string) => request(app).post(`/api/v1/tickets/${id}/resolve`).set(auth(as.id));
 const ticketRow = (id: string) => prisma.ticket.findUniqueOrThrow({ where: { id } });
 
-/** Posts a ticket kind and returns its ticket. */
-const open = async (as: U, kind: 'ASK_FEEDBACK' | 'CLIENT_ISSUE' | 'CLIENT_WANTS_UPDATE') => {
-  const res = await send(as, kind === 'CLIENT_ISSUE' ? { kind, body: 'Client is unhappy with the logo' } : { kind });
+/** Posts a Client issue and returns its ticket. */
+const openIssue = async (as: U) => {
+  const res = await send(as, { kind: 'CLIENT_ISSUE', body: 'Client is unhappy with the logo' });
   expect(res.status, JSON.stringify(res.body)).toBe(200);
   const itemId = res.body.data.itemId as string;
   const tickets = await prisma.ticket.findMany({ where: { itemId } });
   expect(tickets).toHaveLength(1); // one ticket per item
   return tickets[0];
 };
+/**
+ * Posts a Request info or Client wants update (which opens no ticket since ADR 0070 §4), then adds the open ticket row
+ * such a post left before the T-333 migration, so the owner, reply and Resolve rules can be checked on it.
+ */
+const legacy = async (as: U, kind: 'ASK_FEEDBACK' | 'CLIENT_WANTS_UPDATE') => {
+  const res = await send(as, { kind });
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+  const itemId = res.body.data.itemId as string;
+  expect(await prisma.ticket.count({ where: { itemId } })).toBe(0);
+  const sales = kind === 'ASK_FEEDBACK';
+  return prisma.ticket.create({
+    data: {
+      projectId: harbor, orderId: currentOrder, itemId, type: sales ? 'REQUEST_INFO' : 'CLIENT_WANTS_UPDATE', ownerSide: sales ? 'SALES' : 'OPERATION',
+      profileId: sales ? profile : null, openedById: as.id, openedAt: new Date(), dueAt: new Date(Date.now() + 3 * 3600_000),
+    },
+  });
+};
 const ownerIn = async (as: U, ticketId: string) => {
   const res = await listOf(as);
   expect(res.status).toBe(200);
   return (res.body.data.tickets as { id: string; owner: { userId: string | null; via: string }; ownerLine: string }[]).find((t) => t.id === ticketId);
 };
-const slaHours = async (key: string, fallback: number) => {
-  const row = await prisma.appSetting.findUnique({ where: { key } });
-  return typeof row?.value === 'number' ? row.value : fallback;
-};
 
 describe('T-290 · opening', () => {
-  it('each kind opens the right type and side, with the order, the profile and dueAt from sla.*', async () => {
-    const ri = await open(rakib, 'ASK_FEEDBACK');
-    expect(ri).toMatchObject({ type: 'REQUEST_INFO', ownerSide: 'SALES', profileId: profile, orderId: currentOrder, status: 'OPEN', openedById: rakib.id });
-    expect(ri.dueAt!.getTime() - ri.openedAt.getTime()).toBe((await slaHours('sla.requestInfo.reminderHours', 3)) * 3600_000);
+  it('a Client issue opens an Operation ticket with the order and dueAt from the turn timers; Request info and Client wants update open none and move the turn', async () => {
+    const ci = await openIssue(nadia);
+    expect(ci).toMatchObject({ type: 'CLIENT_ISSUE', ownerSide: 'OPERATION', profileId: null, orderId: currentOrder, status: 'OPEN', openedById: nadia.id });
+    // ADR 0070 §7: the Client issue reminder comes from the turn config, not sla.*.
+    expect(ci.dueAt!.getTime() - ci.openedAt.getTime()).toBe(TURN_TIMERS.clientIssue.reminderHours * 3600_000);
+    const ev = await prisma.workEvent.findFirstOrThrow({ where: { projectId: harbor, type: 'TICKET_OPENED', itemId: ci.itemId } });
+    expect(ev.meta).toMatchObject({ ticketId: ci.id, type: 'CLIENT_ISSUE', ownerSide: 'OPERATION' });
+    expect(await prisma.auditLog.count({ where: { entity: 'TICKET', entityId: ci.id, action: 'CREATE' } })).toBe(1);
 
-    const ci = await open(nadia, 'CLIENT_ISSUE');
-    expect(ci).toMatchObject({ type: 'CLIENT_ISSUE', ownerSide: 'OPERATION', profileId: null, orderId: currentOrder, openedById: nadia.id });
-    expect(ci.dueAt!.getTime() - ci.openedAt.getTime()).toBe((await slaHours('sla.clientIssue.reminderHours', 4)) * 3600_000);
-
-    const cw = await open(nadia, 'CLIENT_WANTS_UPDATE');
-    expect(cw).toMatchObject({ type: 'CLIENT_WANTS_UPDATE', ownerSide: 'OPERATION', orderId: currentOrder });
-
-    // Log line and audit row for each.
-    for (const t of [ri, ci, cw]) {
-      const ev = await prisma.workEvent.findFirstOrThrow({ where: { projectId: harbor, type: 'TICKET_OPENED', itemId: t.itemId } });
-      expect(ev.meta).toMatchObject({ ticketId: t.id, type: t.type, ownerSide: t.ownerSide });
-      expect(await prisma.auditLog.count({ where: { entity: 'TICKET', entityId: t.id, action: 'CREATE' } })).toBe(1);
+    // ADR 0070 §4: Request info waits on Sales by the thread's turn, Client wants update on Operation; no ticket, no log line.
+    for (const [as, kind, side] of [[rakib, 'ASK_FEEDBACK', 'SALES'], [nadia, 'CLIENT_WANTS_UPDATE', 'OPERATION']] as const) {
+      const res = await send(as, { kind });
+      expect(res.status).toBe(200);
+      const itemId = res.body.data.itemId as string;
+      expect(await prisma.ticket.count({ where: { itemId } })).toBe(0);
+      expect(await prisma.workEvent.count({ where: { type: 'TICKET_OPENED', itemId } })).toBe(0);
+      expect(await prisma.threadTurn.findUniqueOrThrow({ where: { projectId: harbor } })).toMatchObject({ side, latestItemId: itemId });
     }
-    const riLine = (await prisma.workEvent.findFirstOrThrow({ where: { type: 'TICKET_OPENED', itemId: ri.itemId } })).meta as { line: string };
-    expect(riLine.line).toBe('Request info ticket opened for Nadia');
   });
 
   it('sends ticket.opened with ids only', async () => {
-    const t = await open(rakib, 'ASK_FEEDBACK');
+    const t = await openIssue(nadia);
     const ev = sent.find((s) => s.event.type === 'ticket.opened');
     expect(ev?.event).toEqual({ type: 'ticket.opened', ticketId: t.id, projectId: harbor });
     expect(ev?.ids).toEqual(expect.arrayContaining([nadia.id, rakib.id]));
@@ -204,7 +219,7 @@ describe('T-290 · opening', () => {
 
 describe('T-290 · owner', () => {
   it('Sales side: the holder; nobody holding: the Sales Lead; after a take over: the new holder, with no row update', async () => {
-    const t = await open(rakib, 'ASK_FEEDBACK');
+    const t = await legacy(rakib, 'ASK_FEEDBACK');
     const before = await ticketRow(t.id);
     expect(await ownerIn(lina, t.id)).toMatchObject({ owner: { userId: nadia.id, via: 'HOLDER' }, ownerLine: 'Owner: Nadia' });
 
@@ -217,7 +232,7 @@ describe('T-290 · owner', () => {
   });
 
   it('Operation side: the Ops Lead with no assignee; the assignee; follows a reassign with no row update; the order team wins', async () => {
-    const t = await open(nadia, 'CLIENT_ISSUE');
+    const t = await openIssue(nadia);
     const before = await ticketRow(t.id);
     expect(await ownerIn(imran, t.id)).toMatchObject({ owner: { userId: imran.id, via: 'OPS_LEAD' }, ownerLine: 'Owner: Ops Lead · not assigned' });
 
@@ -234,7 +249,7 @@ describe('T-290 · owner', () => {
 
 describe('T-290 · closing by reply', () => {
   it('Request info: another person’s post leaves it open; the owner’s post closes it with the log line, audit, notice and event', async () => {
-    const t = await open(rakib, 'ASK_FEEDBACK');
+    const t = await legacy(rakib, 'ASK_FEEDBACK');
     expect((await send(lina, { kind: 'CLIENT_MESSAGE', body: 'Lead says hi' })).status).toBe(200);
     expect((await ticketRow(t.id)).status).toBe('OPEN');
 
@@ -254,16 +269,18 @@ describe('T-290 · closing by reply', () => {
     expect(sent.find((s) => s.event.type === 'ticket.closed')?.event).toEqual({ type: 'ticket.closed', ticketId: t.id, projectId: harbor });
   });
 
-  it('Client issue: a team member’s post leaves it open; the Ops Lead owner’s post closes it', async () => {
-    const t = await open(nadia, 'CLIENT_ISSUE');
+  it('Client issue: neither a team member’s nor the Ops Lead owner’s post closes it; only Resolve does (ADR 0070 §4)', async () => {
+    const t = await openIssue(nadia);
     expect((await send(rakib, { kind: 'WORK_UPDATE', body: 'Working on it' })).status).toBe(200);
     expect((await ticketRow(t.id)).status).toBe('OPEN');
     expect((await send(imran, { kind: 'WORK_UPDATE', body: 'Fixed the logo' })).status).toBe(200);
+    expect((await ticketRow(t.id)).status).toBe('OPEN');
+    expect((await resolve(imran, t.id)).status).toBe(200);
     expect(await ticketRow(t.id)).toMatchObject({ status: 'CLOSED', closedById: imran.id });
   });
 
   it('a one-tap request from the owner does not count as a reply', async () => {
-    const t = await open(nadia, 'CLIENT_ISSUE');
+    const t = await openIssue(nadia);
     expect((await send(imran, { kind: 'ASK_FEEDBACK' })).status).toBe(200);
     expect((await ticketRow(t.id)).status).toBe('OPEN');
   });
@@ -271,7 +288,7 @@ describe('T-290 · closing by reply', () => {
 
 describe('T-290 · Resolve', () => {
   it('refused for a non-owner, the other side, a Viewer, Super Admin and another team; the owner closes it once', async () => {
-    const t = await open(nadia, 'CLIENT_WANTS_UPDATE');
+    const t = await legacy(nadia, 'CLIENT_WANTS_UPDATE');
     for (const as of [rakib, nadia, admin]) {
       const res = await resolve(as, t.id);
       expect(res.status).toBe(403);
@@ -299,7 +316,7 @@ describe('T-290 · Resolve', () => {
   });
 
   it('a Sales ticket resolves only by the current holder', async () => {
-    const t = await open(rakib, 'ASK_FEEDBACK');
+    const t = await legacy(rakib, 'ASK_FEEDBACK');
     expect((await resolve(lina, t.id)).status).toBe(403);
     await setHolder(tanvir);
     expect((await resolve(nadia, t.id)).status).toBe(403);
@@ -314,16 +331,16 @@ describe('T-290 · Resolve', () => {
 
 describe('T-290 · reads', () => {
   it('the project list is hidden from people who may not see the project', async () => {
-    const t = await open(rakib, 'ASK_FEEDBACK');
+    const t = await openIssue(nadia);
     expect((await listOf(outsider)).status).toBe(404);
     const res = await listOf(viewer);
     expect(res.status).toBe(200);
-    expect(res.body.data.tickets[0]).toMatchObject({ id: t.id, name: 'Request info', late: false });
+    expect(res.body.data.tickets[0]).toMatchObject({ id: t.id, name: 'Client issue', late: false });
   });
 
   it('my tickets and team counts for the Home cards; shift counts count open Sales tickets', async () => {
-    const ri = await open(rakib, 'ASK_FEEDBACK');
-    const ci = await open(nadia, 'CLIENT_ISSUE');
+    const ri = await legacy(rakib, 'ASK_FEEDBACK');
+    const ci = await openIssue(nadia);
     const mine = (as: U) => request(app).get('/api/v1/tickets/mine').set(auth(as.id));
     const n = (await mine(nadia)).body.data;
     expect(n.tickets.map((t: { id: string }) => t.id)).toEqual([ri.id]);
