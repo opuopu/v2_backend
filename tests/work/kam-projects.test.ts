@@ -254,6 +254,23 @@ describe('change team', () => {
     expect(groupSync).toHaveBeenCalledWith(pT);
   });
 
+  it('the open orders move with the project and wait unassigned for the new Lead; a delivered order keeps its team (ADR 0075)', async () => {
+    const pT = await project(o1, p1, BigInt(100));
+    const open = await prisma.order.create({ data: { projectId: pT, orderKey: `KP-${tag}-open`, kamStatus: 'WIP', opsStage: 'IN_PROGRESS', deliveredBy: `Ops one ${tag}`, deliveredByTeamId: o1, assigneeId: oscar.id, assignedAt: new Date() } });
+    const done = await prisma.order.create({ data: { projectId: pT, orderKey: `KP-${tag}-done`, kamStatus: 'DELIVERED', opsStage: 'DELIVERED', deliveredBy: `Ops one ${tag}`, deliveredByTeamId: o1, assigneeId: oscar.id, assignedAt: new Date() } });
+    expect((await patchTeam(omar, pT, o2)).status).toBe(200);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: open.id }, select: { deliveredByTeamId: true, deliveredBy: true, assigneeId: true, assignedAt: true, opsStage: true } })).toEqual({
+      deliveredByTeamId: o2, deliveredBy: `Ops two ${tag}`, assigneeId: null, assignedAt: null, opsStage: 'IN_PROGRESS',
+    });
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: done.id }, select: { deliveredByTeamId: true, assigneeId: true } })).toEqual({ deliveredByTeamId: o1, assigneeId: oscar.id });
+    const audit = await prisma.auditLog.findFirst({ where: { entity: 'ORDER', entityId: open.id, actorId: omar.id } });
+    expect(audit?.changes).toMatchObject({ deliveredByTeamId: { from: o1, to: o2 }, assigneeId: { from: oscar.id, to: null } });
+    // The new team's Lead finds it in New / Unassigned on their desk.
+    const desk = await request(app).get('/api/v1/work/ops-desk').set(auth(odin.id));
+    expect(desk.status).toBe(200);
+    expect(JSON.stringify(desk.body.data.newOrders)).toContain(open.id);
+  });
+
   it('a manager of the current team, a Sales user of the project and Super Admin may move it', async () => {
     const pT = await project(o1, p1, BigInt(100));
     expect((await patchTeam(omar, pT, o2)).status).toBe(200);
