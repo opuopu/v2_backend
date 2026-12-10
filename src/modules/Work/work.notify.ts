@@ -8,6 +8,7 @@ import { queueFanout } from '../Notification/notification.fanout';
 import { notify } from '../Notification/notification.service';
 import { awayBackupsOf, leadBackupsOf, opsLeadsOf } from '../Ticket/ticket.owner';
 import { sidePeopleIds, type Side } from './work.access';
+import { TICKET_KINDS } from './work.constant';
 
 // ADR 0037: one place that decides who hears about a My Work event and what the small payload says.
 // The stored notification row is the bell entry; notify() publishes it live after the commit.
@@ -308,6 +309,23 @@ const put = (m: Map<string, Delivery>, id: string, d: Delivery) => {
  *   side is not itself a target, minus everyone on the acting side of this project.
  * `quiet` lists the target sides' other people, who get a live list update instead of a notice.
  */
+/**
+ * ADR 0077: besides escalations, Operation Managers also hear about new projects and orders, opened tickets (Client issue,
+ * Client wants an update, Request info), issues and meetings. Ordinary messages and updates stay with the team.
+ */
+const MANAGER_TYPES = new Set<string>([
+  NOTIFICATION_TYPE.ORDER_ADDED,
+  NOTIFICATION_TYPE.PROJECT_TEAM_CHANGED,
+  NOTIFICATION_TYPE.MAINTENANCE_PROJECT_CREATED,
+  NOTIFICATION_TYPE.ISSUE_RAISED,
+  NOTIFICATION_TYPE.MEETING_SCHEDULED,
+  NOTIFICATION_TYPE.MEETING_CHANGED,
+  NOTIFICATION_TYPE.MEETING_CANCELLED,
+]);
+const MANAGER_KINDS = new Set<string>([...TICKET_KINDS, 'MEETING']);
+export const managerHears = (type?: string, kind?: string): boolean =>
+  !!type && (MANAGER_TYPES.has(type) || (type === NOTIFICATION_TYPE.WORK_ITEM_NEW && !!kind && MANAGER_KINDS.has(kind)));
+
 export const noticeAudience = async (
   db: Tx,
   tree: OrgTree,
@@ -315,7 +333,7 @@ export const noticeAudience = async (
   to: Side[],
   fromSide: Side | null,
   actorId: string | null,
-  opts: { leadersOnly?: boolean; type?: string } = {},
+  opts: { leadersOnly?: boolean; type?: string; kind?: string } = {},
 ): Promise<{ delivery: Map<string, Delivery>; quiet: string[] }> => {
   const escalation = !!opts.type && isEscalationType(opts.type);
   const m = new Map<string, Delivery>();
@@ -328,6 +346,8 @@ export const noticeAudience = async (
     // T-294: the same for plain Operation members; the assignee and helpers are added below.
     for (const id of [...r.leads, ...r.deputies, ...r.managers]) everyone.add(id);
     if (escalation) for (const id of r.managers) put(m, id, DELIVERY.ESCALATION);
+    // ADR 0077: the Operation Managers only; Sales has no Manager (ADR 0075).
+    else if (s === 'OPERATION' && managerHears(opts.type, opts.kind)) for (const id of r.managers) put(m, id, DELIVERY.NORMAL);
     if (s === 'SALES') {
       if (!sideTeamId(p, s)) continue;
       const holder = opts.leadersOnly ? null : await currentHolderId(db, p);
@@ -397,7 +417,7 @@ export const noticeRecipients = async (
   to: Side[],
   fromSide: Side | null,
   actorId: string | null,
-  opts: { leadersOnly?: boolean; type?: string } = {},
+  opts: { leadersOnly?: boolean; type?: string; kind?: string } = {},
 ): Promise<string[]> => [...(await noticeAudience(db, tree, p, to, fromSide, actorId, opts)).delivery.keys()];
 
 /** ADR 0056: Super Admin gets no work notifications, even with a team membership. */
@@ -439,7 +459,7 @@ export const mutedAmong = async (db: Tx, projectId: string, userIds: string[]): 
 
 /** Saves the rows in the caller's transaction; `publish()` after the commit sends them live and, for popups, to Web Push. */
 export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: WorkNoticeInput, at: Date = new Date()) => {
-  const { delivery, quiet } = await noticeAudience(tx, tree, p, n.to, n.fromSide, n.actorId, { leadersOnly: n.leadersOnly, type: n.type });
+  const { delivery, quiet } = await noticeAudience(tx, tree, p, n.to, n.fromSide, n.actorId, { leadersOnly: n.leadersOnly, type: n.type, kind: n.kind });
   const ids = [...delivery.keys()];
   // T-281: the target sides' people who get no notice still see their lists and counts change.
   const announceQuiet = () => (quiet.length ? queueFanout({ userIds: quiet, event: { type: 'work_changed', projectId: p.id, byId: n.actorId } }) : Promise.resolve());
@@ -515,6 +535,8 @@ export const teamSummaryNotice = async (tx: Tx, tree: OrgTree, team: { id: strin
   const delivery = new Map<string, Delivery>();
   const soundOn = await leadSoundOnAmong(tx, people);
   for (const id of people) put(delivery, id, soundOn.has(id) ? DELIVERY.NORMAL : DELIVERY.SILENT);
+  // ADR 0077: Managers hear about new projects too.
+  for (const id of r.managers) put(delivery, id, DELIVERY.NORMAL);
   const ids = await withoutSuperAdmins(tx, [...delivery.keys()]);
   if (ids.length === 0) return { recipients: ids, publish: async () => undefined };
   const loud = ids.filter((id) => delivery.get(id) !== DELIVERY.SILENT);

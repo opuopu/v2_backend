@@ -286,8 +286,8 @@ describe('T-332 · Live profiles · waiting on Sales and the Lead’s cover fiel
     expect(rows.map((r) => r.profileId)).toEqual(lead.rows.map((r) => r.profileId));
     const SAFE = ['profileId', 'name', 'teamId', 'holder', 'since', 'openProjects', 'openRequests', 'openTickets', 'waiting', 'oldestWaitAt', 'freeSince', 'notified', 'stationId', 'stationName', 'can'];
     for (const r of rows) expect(Object.keys(r).every((k) => SAFE.includes(k))).toBe(true);
-    // A profile she does not hold: who holds it and how many wait, and no other count.
-    expect(row('B')).toMatchObject({ holder: null, waiting: 1, openProjects: 0, openTickets: 0 });
+    // A profile she does not hold: who holds it, how many wait and (ADR 0077) how many tickets are open; no other count.
+    expect(row('B')).toMatchObject({ holder: null, waiting: 1, openProjects: 0, openTickets: lead.row('B').openTickets });
     expect(typeof row('B').freeSince).toBe('string');
     expect(row('B').updatesDue).toBeUndefined();
     // Her own profile keeps its counts.

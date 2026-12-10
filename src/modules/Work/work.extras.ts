@@ -7,7 +7,8 @@ import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
 import { statusChoices } from '../Issue/issue.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
-import { actingSide, changesProjectItems, projectWhere, workFilterWhere, workScope } from './work.access';
+import { isWriter } from '../../authz/rules';
+import { actingSide, projectWhere, workFilterWhere, workScope } from './work.access';
 import { logEvent } from './work.actions';
 import { noticeProjectSelect, workNotice } from './work.notify';
 import { getProject, loadProject, sidesOf, type ProjectRow } from './work.service';
@@ -26,7 +27,7 @@ export const REASON_LABEL = {
 } as const;
 
 const SALES_ONLY = 'Only Sales can do this';
-const CHANGE_MEETING = 'Only the Sales team, the Operation Lead or the Operation Manager can change this meeting';
+const CHANGE_MEETING = 'A viewer cannot change a meeting';
 const OPEN = ['OPEN', 'WIP', 'DISPUTE'] as const;
 export const REMINDER_MS = 30 * 60 * 1000;
 const person = { select: { id: true, fullName: true } } as const;
@@ -231,14 +232,15 @@ export const scheduleMeeting = async (actor: Actor, tree: OrgTree, projectId: st
   return { meetingId, project: await getProject(actor, tree, projectId, { peek: true }) };
 };
 
-/** ADR 0046: reschedule or cancel (Sales team, Operation Lead or Manager). Both leave a note and tell both sides. */
+/** ADR 0046, 0077: reschedule or cancel (anyone who sees the project, not a Viewer). Both leave a note and tell both sides. */
 export const changeMeeting = async (actor: Actor, tree: OrgTree, meetingId: string, body: MeetingChangeBody, now: Date = new Date()) => {
   const m = await prisma.updateMeeting.findUnique({ where: { id: meetingId }, select: { id: true, projectId: true, cancelledAt: true, scheduledAt: true } });
   if (!m || !m.projectId) throw new AppError(404, 'Meeting not found');
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, m.projectId).catch(keepNotHeld('Meeting not found'));
   const sides = sidesOf(p);
-  if (!changesProjectItems(actor, scope, sides)) throw new AppError(403, CHANGE_MEETING);
+  // ADR 0077: anyone who sees the project (either side) may reschedule or cancel its meetings.
+  if (!isWriter(actor)) throw new AppError(403, CHANGE_MEETING);
   // The note is filed under the side the person acts for; an Operation Lead or Manager acts for Operation.
   const side: 'SALES' | 'OPERATION' = sides.salesTeamId && scope.salesTeams.has(sides.salesTeamId) ? 'SALES' : 'OPERATION';
   if (m.cancelledAt) throw new AppError(409, 'This meeting is already cancelled');
@@ -310,7 +312,7 @@ export const listMeetings = async (actor: Actor, tree: OrgTree, when: 'upcoming'
       joins: m.joinIds.map((id) => names.get(id)).filter((u): u is { id: string; fullName: string } => !!u),
       scheduledBy: m.createdBy,
       project: m.project ? projectCard(m.project) : null,
-      canChange: !!m.project && changesProjectItems(actor, scope, { teamId: m.project.teamId, salesTeamId: m.project.profile?.salesTeamId ?? null }),
+      canChange: !!m.project && isWriter(actor),
     })),
   };
 };

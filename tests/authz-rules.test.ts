@@ -359,12 +359,11 @@ describe('Removing and moving members', () => {
         true,
       ));
     // U-07: undecided, denied until decided
-    it('P-074 team Heads or Deputies remove a member of own team', () =>
-      expect(
-        R.canRemoveMember(tl1, tree, dev1, m('T1')) ||
-          R.canRemoveMember(co1, tree, dev1, m('T1')) ||
-          R.canRemoveMember(stl1, tree, sm1, m('ST1')),
-      ).toBe(false));
+    it('P-074 (ADR 0077) a team Lead removes a member of own team; a Deputy still may not', () => {
+      expect(R.canRemoveMember(tl1, tree, dev1, m('T1'))).toBe(true);
+      expect(R.canRemoveMember(stl1, tree, sm1, m('ST1'))).toBe(true);
+      expect(R.canRemoveMember(co1, tree, dev1, m('T1'))).toBe(false);
+    });
     it('P-076 (ADR 0018) a Manager moves a member to another team in their sub-department', () =>
       expect(R.canMoveMember(fsdMgr, tree, dev1, m('T1'), 'T2')).toBe(true));
   });

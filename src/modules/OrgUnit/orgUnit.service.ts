@@ -15,6 +15,7 @@ import {
   canMoveTeamProfiles,
   canSeeTeamPage,
   headsAbove,
+  leadsTeam,
   isLive,
   isSuperAdmin,
   isWriter,
@@ -326,6 +327,8 @@ export type TreeUnit = UnitView & {
   canChangeLead: boolean;
   /** Remove people from, or move people out of, this unit. */
   canRemoveMembers: boolean;
+  /** ADR 0077: the actor leads this team, so may remove its plain members (not move them). */
+  canRemoveTeamMembers: boolean;
   /** Teams in a Sales department: move profiles into this team (Super Admin or Sales Manager). */
   canMoveProfiles: boolean;
   /** Teams in a Sales department: add and remove this team's profiles. */
@@ -405,6 +408,7 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
     canAppointHead: canAppointHead(actor, tree, unit.id),
     canChangeLead: canChangeLead(actor, tree, unit.id),
     canRemoveMembers: headsAbove(actor, tree, unit.id),
+    canRemoveTeamMembers: unit.type === 'TEAM' && leadsTeam(actor, tree, unit.id),
     canMoveProfiles: unit.type === 'TEAM' && canMoveTeamProfiles(actor, tree, unit.id),
     canEditProfiles: unit.type === 'TEAM' && canEditTeamProfiles(actor, tree, unit.id),
     members: memberships

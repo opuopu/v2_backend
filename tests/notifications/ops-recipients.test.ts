@@ -174,3 +174,23 @@ describe('Sales action, Ops side', () => {
     }
   });
 });
+
+describe('Managers hear new projects, tickets, issues and meetings (ADR 0077)', () => {
+  const audience = async (type: string, kind?: string) => {
+    const p = await prisma.project.findUniqueOrThrow({ where: { id: harbor }, select: noticeProjectSelect });
+    return noticeAudience(prisma, await getOrgTree(), p, ['OPERATION'], 'SALES', nadia.id, { type, kind });
+  };
+  it('the Manager gets an issue, a meeting, a new order, a team change and a Client issue post', async () => {
+    for (const [type, kind] of [['ISSUE_RAISED'], ['MEETING_SCHEDULED'], ['MEETING_CHANGED'], ['ORDER_ADDED'], ['PROJECT_TEAM_CHANGED'], ['WORK_ITEM_NEW', 'CLIENT_ISSUE'], ['WORK_ITEM_NEW', 'ASK_FEEDBACK']] as const) {
+      const { delivery } = await audience(type, kind);
+      expect(delivery.get(mona.id), `${type} ${kind ?? ''}`).toBe('normal');
+    }
+  });
+  it('an ordinary message or update stays with the team', async () => {
+    for (const kind of ['WORK_UPDATE', 'CLIENT_MESSAGE']) {
+      const { delivery, quiet } = await audience('WORK_ITEM_NEW', kind);
+      expect(delivery.has(mona.id)).toBe(false);
+      expect(quiet).toContain(mona.id);
+    }
+  });
+});

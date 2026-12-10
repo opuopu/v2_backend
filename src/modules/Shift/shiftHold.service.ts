@@ -510,7 +510,8 @@ export const liveProfiles = async (actor: Actor, teamId?: string) => {
       return {
         ...r,
         // T-332: a member reads the work counts only of a profile they hold; for the rest, waiting on Sales is enough.
-        ...(lead || mine ? {} : { openProjects: 0, openRequests: 0, openTickets: 0 }),
+        // ADR 0077 (client, 2026-12-10): every member also sees how many tickets are open on each profile, to decide what to take over.
+        ...(lead || mine ? {} : { openProjects: 0, openRequests: 0 }),
         ...cover.profile(r),
         stationId: station?.id ?? null,
         stationName: station?.name ?? null,

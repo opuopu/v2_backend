@@ -278,6 +278,10 @@ const holds = (target: Person, m: MembershipRef): boolean =>
 const isProtectedTarget = (actor: Actor, target: Person): boolean =>
   target.id === actor.id || target.systemRole === 'SUPER_ADMIN';
 
+/** ADR 0077: the actor is the Lead (HEAD) of this team. */
+export const leadsTeam = (actor: Actor, tree: OrgTree, unitId: string): boolean =>
+  isWriter(actor) && tree.get(unitId)?.type === 'TEAM' && actor.memberships.some((m) => m.position === 'HEAD' && m.unitId === unitId);
+
 export const canRemoveMember = (
   actor: Actor,
   tree: OrgTree,
@@ -288,6 +292,8 @@ export const canRemoveMember = (
   // U-09: undecided, denied until decided (Super Admin acting on another Super Admin).
   if (isProtectedTarget(actor, target)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
+  // ADR 0077: a team's Lead removes a plain member of their own team.
+  if (membership.position === 'MEMBER' && leadsTeam(actor, tree, membership.unitId)) return true;
   // ADR 0018: a department Head or a sub-department Manager removes people below them in their own scope.
   return actor.memberships.some((own) => {
     const u = unitOf(tree, own);

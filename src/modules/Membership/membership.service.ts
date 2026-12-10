@@ -14,7 +14,7 @@ import {
 import type { Actor, OrgTree, Person, Position } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
-import { onMemberMoved } from './membership.hooks';
+import { onMemberMoved, onMemberRemoved } from './membership.hooks';
 import type { AddMemberInput, MoveMemberInput } from './membership.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -209,6 +209,7 @@ export const removeMember = async (actor: Actor, tree: OrgTree, id: string): Pro
 
   await prisma.$transaction(async (tx) => {
     await tx.membership.delete({ where: { id } });
+    await onMemberRemoved(tx, { userId: membership.userId, unitId: membership.unitId, actorId: actor.id });
     await writeAudit(tx, {
       entity: 'MEMBERSHIP',
       entityId: id,
@@ -271,6 +272,8 @@ export const searchCandidates = async (actor: Actor, q: string): Promise<Candida
     where: {
       accountStatus: 'ACTIVE',
       deletedAt: null,
+      // ADR 0077: a Lead or Head adds only people who are in no team yet (one unit per person); Super Admin sees all.
+      ...(isSuperAdmin(actor) ? {} : { memberships: { none: { unit: { type: 'TEAM' } } } }),
       OR: [
         { fullName: { contains: q, mode: 'insensitive' } },
         { employeeId: { contains: q, mode: 'insensitive' } },

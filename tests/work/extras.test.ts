@@ -132,20 +132,20 @@ describe('raise issue', () => {
   it('only Sales raises, and Custom needs remarks', async () => {
     expect((await post(rakib, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL' })).status).toBe(403);
     expect((await post(admin, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL' })).status).toBe(403);
-    expect((await post(nadia, `/projects/${harbor}/issues`, { reason: 'CUSTOM' })).status).toBe(400);
+    expect((await post(lina, `/projects/${harbor}/issues`, { reason: 'CUSTOM' })).status).toBe(400);
   });
 
   it('creates the issue, a history note, the header chip and tells everyone on both sides', async () => {
-    const res = await post(nadia, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL', remarks: 'Threatened to cancel' });
+    const res = await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL', remarks: 'Threatened to cancel' });
     expect(res.status).toBe(200);
     const issueId = res.body.data.issueId;
     expect(res.body.data.project.issueOpen).toBe(true);
     const note = res.body.data.project.events.find((e: { type: string }) => e.type === 'ISSUE_RAISED');
-    expect(note).toMatchObject({ actor: { fullName: 'Nadia', side: 'SALES' }, meta: { reason: 'CLIENT_MAY_CANCEL', issueId } });
-    // T-281: Ops team members and Lead, the Sales holder and Head; never the actor, a Manager (no escalation) or another team.
+    expect(note).toMatchObject({ actor: { fullName: 'Lina', side: 'SALES' }, meta: { reason: 'CLIENT_MAY_CANCEL', issueId } });
+    // T-281: Ops team members and Lead, the Sales holder; ADR 0077: the Manager too. Never the actor, a member without the profile or another team.
     const told = (await notes('ISSUE_RAISED', 'issueId', issueId)).map((n) => n.recipientId);
-    for (const u of [imran, lina, tanvir, rakib, sumaiya]) expect(told).toContain(u.id);
-    for (const u of [nadia, mona, outsider]) expect(told).not.toContain(u.id);
+    for (const u of [imran, tanvir, rakib, sumaiya, mona]) expect(told).toContain(u.id);
+    for (const u of [lina, nadia, outsider]) expect(told).not.toContain(u.id);
     const row = await prisma.issueEntry.findUniqueOrThrow({ where: { id: issueId } });
     expect(row).toMatchObject({ reason: 'CLIENT_MAY_CANCEL', summary: 'Threatened to cancel', projectId: harbor });
     // It is not an item: nothing new in the Open queue.
@@ -156,17 +156,17 @@ describe('raise issue', () => {
 describe('issue status', () => {
   let id = '';
   it('an Operation member is refused, a leader with a note changes it and the history notes it', async () => {
-    id = (await post(nadia, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK' })).body.data.issueId;
+    id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK' })).body.data.issueId;
     expect((await issueStatus(rakib, id, 'WIP', 'looking', 0)).status).toBe(403);
     expect((await issueStatus(imran, id, 'WIP', '', 0)).status).toBe(400);
     expect((await issueStatus(imran, id, 'WIP', 'On it', 0)).status).toBe(200);
-    const ev = (await view(nadia)).events.filter((e: { type: string }) => e.type === 'ISSUE_STATUS').at(-1);
+    const ev = (await view(lina)).events.filter((e: { type: string }) => e.type === 'ISSUE_STATUS').at(-1);
     expect(ev).toMatchObject({ meta: { issueId: id, from: 'OPEN', to: 'WIP', note: 'On it' } });
   });
 
   it('the Sales leader may change it too, and the page shows who resolved it', async () => {
     expect((await issueStatus(lina, id, 'RESOLVED', 'Client calm', 1)).status).toBe(200);
-    const list = (await get(nadia, '/issues?filter=resolved')).body.data;
+    const list = (await get(lina, '/issues?filter=resolved')).body.data;
     const row = list.items.find((i: { id: string }) => i.id === id);
     expect(row).toMatchObject({ status: 'RESOLVED', resolvedBy: { fullName: 'Lina' }, reasonLabel: 'Deadline at risk' });
   });
@@ -190,10 +190,10 @@ describe('issue status', () => {
   });
 
   it('the Issues page can be limited to one project', async () => {
-    const mine = (await get(nadia, `/issues?filter=all&projectId=${harbor}`)).body.data;
+    const mine = (await get(lina, `/issues?filter=all&projectId=${harbor}`)).body.data;
     expect(mine.items.length).toBeGreaterThan(0);
     expect(mine.items.every((i: { project: { id: string } }) => i.project.id === harbor)).toBe(true);
-    expect((await get(nadia, `/issues?filter=all&projectId=${randomUUID()}`)).body.data.items).toHaveLength(0);
+    expect((await get(lina, `/issues?filter=all&projectId=${randomUUID()}`)).body.data.items).toHaveLength(0);
   });
 });
 
@@ -201,28 +201,28 @@ describe('meetings', () => {
   let meetingId = '';
   it('only Sales schedules; both sides are told and the history notes it', async () => {
     expect((await post(rakib, `/projects/${harbor}/meetings`, { scheduledAt: inMinutes(120) })).status).toBe(403);
-    expect((await post(nadia, `/projects/${harbor}/meetings`, { scheduledAt: inMinutes(-5) })).status).toBe(400);
-    const res = await post(nadia, `/projects/${harbor}/meetings`, { scheduledAt: inMinutes(120), note: 'https://meet.example/abc' });
+    expect((await post(lina, `/projects/${harbor}/meetings`, { scheduledAt: inMinutes(-5) })).status).toBe(400);
+    const res = await post(lina, `/projects/${harbor}/meetings`, { scheduledAt: inMinutes(120), note: 'https://meet.example/abc' });
     expect(res.status).toBe(200);
     meetingId = res.body.data.meetingId;
     expect(res.body.data.project.nextMeeting).toMatchObject({ id: meetingId });
     expect(res.body.data.project.events.at(-1)).toMatchObject({ type: 'MEETING_SCHEDULED', meta: { meetingId } });
-    // ADR 0037 / T-281: both sides hear it (Sales: holder and Head); not the scheduler, a Manager or another team.
+    // ADR 0037 / T-281: both sides hear it (Sales: the holder); ADR 0077: the Manager too. Not the scheduler or another team.
     const told = (await notes('MEETING_SCHEDULED', 'meetingId', meetingId)).map((n) => n.recipientId);
-    for (const u of [rakib, sumaiya, imran, tanvir, lina]) expect(told).toContain(u.id);
-    for (const u of [nadia, mona, outsider]) expect(told).not.toContain(u.id);
+    for (const u of [rakib, sumaiya, imran, tanvir, mona]) expect(told).toContain(u.id);
+    for (const u of [lina, nadia, outsider]) expect(told).not.toContain(u.id);
   });
 
-  it('lists it as upcoming for both teams, with Reschedule only for Sales', async () => {
+  it('lists it as upcoming for both teams, with Reschedule for both (ADR 0077)', async () => {
     const ops = (await get(rakib, '/meetings?when=upcoming')).body.data;
-    expect(ops.items.find((m: { id: string }) => m.id === meetingId)).toMatchObject({ canChange: false, scheduledBy: { fullName: 'Nadia' } });
+    expect(ops.items.find((m: { id: string }) => m.id === meetingId)).toMatchObject({ canChange: true, scheduledBy: { fullName: 'Lina' } });
     const sales = (await get(tanvir, '/meetings?when=upcoming')).body.data;
     expect(sales.items.find((m: { id: string }) => m.id === meetingId)).toMatchObject({ canChange: true, note: 'https://meet.example/abc' });
     expect((await get(outsider, '/meetings?when=upcoming')).body.data.items.find((m: { id: string }) => m.id === meetingId)).toBeUndefined();
   });
 
-  it('Sales reschedules; Operation cannot', async () => {
-    expect((await patch(rakib, `/meetings/${meetingId}`, { scheduledAt: inMinutes(200) })).status).toBe(403);
+  it('Sales and Operation both reschedule (ADR 0077)', async () => {
+    expect((await patch(rakib, `/meetings/${meetingId}`, { scheduledAt: inMinutes(200) })).status).toBe(200);
     expect((await patch(tanvir, `/meetings/${meetingId}`, { scheduledAt: inMinutes(20) })).status).toBe(200);
     expect((await notes('MEETING_CHANGED', 'meetingId', meetingId)).length).toBeGreaterThan(0);
   });
@@ -238,9 +238,9 @@ describe('meetings', () => {
   });
 
   it('cancel leaves a note and the meeting leaves the list', async () => {
-    expect((await patch(nadia, `/meetings/${meetingId}`, { cancel: true })).status).toBe(200);
-    expect((await view(nadia)).events.at(-1)).toMatchObject({ type: 'MEETING_CANCELLED' });
-    expect((await get(nadia, '/meetings?when=upcoming')).body.data.items.find((m: { id: string }) => m.id === meetingId)).toBeUndefined();
+    expect((await patch(lina, `/meetings/${meetingId}`, { cancel: true })).status).toBe(200);
+    expect((await view(lina)).events.at(-1)).toMatchObject({ type: 'MEETING_CANCELLED' });
+    expect((await get(lina, '/meetings?when=upcoming')).body.data.items.find((m: { id: string }) => m.id === meetingId)).toBeUndefined();
   });
 });
 
@@ -248,7 +248,7 @@ describe('meetings', () => {
 // Operation Manager. Operation members, Viewers and outsiders are refused.
 describe('who may change issues and meetings (ADR 0046)', () => {
   it('issue status: each Sales person, the Operation Lead and Manager may; Operation members, Viewer and outsider may not', async () => {
-    const id = (await post(nadia, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY' })).body.data.issueId;
+    const id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY' })).body.data.issueId;
     expect((await issueStatus(rakib, id, 'WIP', 'x', 0)).status).toBe(403);
     expect((await issueStatus(sumaiya, id, 'RESOLVED', 'x', 0)).status).toBe(403);
     expect((await issueStatus(viewer, id, 'WIP', 'x', 0)).status).toBe(403);
@@ -260,32 +260,32 @@ describe('who may change issues and meetings (ADR 0046)', () => {
   });
 
   it('issue flags on the Issues page follow the rule', async () => {
-    const id = (await post(nadia, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE' })).body.data.issueId;
+    const id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE' })).body.data.issueId;
     const flag = async (who: U) => (await get(who, `/issues?filter=open&projectId=${harbor}`)).body.data.items.find((i: { id: string }) => i.id === id)?.canChangeStatus;
-    for (const who of [nadia, tanvir, lina, salesMgr, imran, mona, admin]) expect(await flag(who)).toBe(true);
+    for (const who of [tanvir, lina, salesMgr, imran, mona, admin]) expect(await flag(who)).toBe(true);
     for (const who of [rakib, sumaiya, viewer]) expect(await flag(who)).toBe(false);
     expect(await flag(outsider)).toBeUndefined();
   });
 
-  it('meetings: flags and reschedule/cancel follow the same rule', async () => {
-    const meetingId = (await post(nadia, `/projects/${harbor}/meetings`, { scheduledAt: inMinutes(300) })).body.data.meetingId;
+  it('meetings: anyone who sees the project may reschedule or cancel, a Viewer may not (ADR 0077)', async () => {
+    const meetingId = (await post(lina, `/projects/${harbor}/meetings`, { scheduledAt: inMinutes(300) })).body.data.meetingId;
     const flag = async (who: U) => (await get(who, '/meetings?when=upcoming')).body.data.items.find((m: { id: string }) => m.id === meetingId)?.canChange;
-    for (const who of [nadia, tanvir, lina, salesMgr, imran, mona]) expect(await flag(who)).toBe(true);
-    for (const who of [rakib, sumaiya, viewer, admin]) expect(await flag(who)).toBe(false);
+    for (const who of [tanvir, lina, salesMgr, imran, mona, rakib, sumaiya, admin]) expect(await flag(who)).toBe(true);
+    expect(await flag(viewer)).toBe(false);
     expect(await flag(outsider)).toBeUndefined();
 
-    for (const who of [rakib, sumaiya, viewer, admin]) expect((await patch(who, `/meetings/${meetingId}`, { scheduledAt: inMinutes(310) })).status).toBe(403);
+    expect((await patch(viewer, `/meetings/${meetingId}`, { scheduledAt: inMinutes(310) })).status).toBe(403);
     expect((await patch(outsider, `/meetings/${meetingId}`, { scheduledAt: inMinutes(310) })).status).toBe(404);
-    for (const [i, who] of [tanvir, lina, salesMgr, imran, mona].entries()) {
+    for (const [i, who] of [tanvir, lina, salesMgr, imran, mona, rakib, sumaiya, admin].entries()) {
       expect((await patch(who, `/meetings/${meetingId}`, { scheduledAt: inMinutes(320 + i) })).status).toBe(200);
     }
     // The Operation Lead's change is filed under Operation.
     const ev = await prisma.workEvent.findFirst({ where: { projectId: harbor, type: 'MEETING_CHANGED', actorId: imran.id }, orderBy: { id: 'desc' } });
     expect(ev).toMatchObject({ meta: { side: 'OPERATION' } });
-    expect((await patch(rakib, `/meetings/${meetingId}`, { cancel: true })).status).toBe(403);
-    expect((await patch(mona, `/meetings/${meetingId}`, { cancel: true })).status).toBe(200);
+    expect((await patch(viewer, `/meetings/${meetingId}`, { cancel: true })).status).toBe(403);
+    expect((await patch(rakib, `/meetings/${meetingId}`, { cancel: true })).status).toBe(200);
 
-    const second = (await post(nadia, `/projects/${harbor}/meetings`, { scheduledAt: inMinutes(400) })).body.data.meetingId;
+    const second = (await post(lina, `/projects/${harbor}/meetings`, { scheduledAt: inMinutes(400) })).body.data.meetingId;
     expect((await patch(imran, `/meetings/${second}`, { cancel: true })).status).toBe(200);
   });
 });

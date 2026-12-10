@@ -202,10 +202,10 @@ ${'x'.repeat(200)}`;
     expect(preview.endsWith('…')).toBe(true);
   });
 
-  it('"Client wants update" goes to the same people', async () => {
+  it('"Client wants update" goes to the same people, and (ADR 0077, a ticket) to the Ops Manager', async () => {
     const res = await salesPost(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' });
     expect(res.status).toBe(200);
-    expect((await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId).sort()).toEqual(opsPeople().sort());
+    expect((await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId).sort()).toEqual([...opsPeople(), mona.id].sort());
   });
 });
 
@@ -357,13 +357,13 @@ describe('ADR 0043 recipients (T-206)', () => {
   const byKey = (type: string, key: string, value: string) =>
     prisma.notification.findMany({ where: { type, payload: { path: [key], equals: value } }, select: { recipientId: true, payload: true } });
 
-  it('an issue raised reaches both sides (T-281: Ops team, and the Sales Lead as nobody holds); never the actor, Managers, blocked, deleted or other teams', async () => {
+  it('an issue raised reaches both sides (T-281: Ops team, and the Sales Lead as nobody holds; ADR 0077: the Ops Manager); never the actor, blocked, deleted or other teams', async () => {
     const res = await salesPost(nadia, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK' });
     expect(res.status).toBe(200);
     const issueId = res.body.data.issueId;
     const ids = (await byKey('ISSUE_RAISED', 'issueId', issueId)).map((r) => r.recipientId);
-    for (const id of [...opsPeople(), lina.id]) expect(ids).toContain(id);
-    for (const u of [nadia, tanvir, mona, outsider, blocked, gone, salesBlocked]) expect(ids).not.toContain(u.id);
+    for (const id of [...opsPeople(), lina.id, mona.id]) expect(ids).toContain(id);
+    for (const u of [nadia, tanvir, outsider, blocked, gone, salesBlocked]) expect(ids).not.toContain(u.id);
     expect(pushed.calls.at(-1)).toMatchObject({ title: `Issue raised · Harbor ${tag}`, url: `/issues?projectId=${harbor}&issue=${issueId}` });
 
     pushed.calls = [];

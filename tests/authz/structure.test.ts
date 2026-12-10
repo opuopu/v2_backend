@@ -83,10 +83,11 @@ describe('what a Manager does with people', () => {
     expect(r.canRemoveMember(bdtMgr, tree, bdtDev, mem('BT', 'MEMBER'))).toBe(true);
     expect(r.canRemoveMember(fsdMgr, tree, fsdMgr, mem('FSD', 'HEAD'))).toBe(false);
   });
-  it('a department Head removes people anywhere below; a Leader, a member and a Viewer remove nobody', () => {
+  it('a department Head removes people anywhere below; a Leader only their own members (ADR 0077); a member and a Viewer nobody', () => {
     expect(r.canRemoveMember(opsHead, tree, dev3, mem('T3', 'MEMBER'))).toBe(true);
     expect(r.canRemoveMember(opsHead, tree, fsdMgr, mem('FSD', 'HEAD'))).toBe(true);
-    expect(r.canRemoveMember(tl1, tree, dev1, mem('T1', 'MEMBER'))).toBe(false);
+    expect(r.canRemoveMember(tl1, tree, dev1, mem('T1', 'MEMBER'))).toBe(true);
+    expect(r.canRemoveMember(tl1, tree, dev3, mem('T3', 'MEMBER'))).toBe(false);
     expect(r.canRemoveMember(dev1, tree, dev2, mem('T2', 'MEMBER'))).toBe(false);
     expect(r.canRemoveMember(viewer, tree, dev1, mem('T1', 'MEMBER'))).toBe(false);
   });

@@ -246,14 +246,15 @@ describe('Sales action (T-294: the order assignee and the Ops Lead)', () => {
 });
 
 describe('Managers and Super Admin', () => {
-  it('a Manager gets no ordinary notice from either side; Super Admin none at all', async () => {
+  it('a Manager gets no ordinary notice from either side, only the Ops Manager a ticket (ADR 0077); Super Admin none at all', async () => {
     await holdBy(nadia);
     const a = await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'One' });
     const b = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' });
-    for (const itemId of [a.body.data.itemId, b.body.data.itemId]) {
-      const to = ids(await rows('WORK_ITEM_NEW', itemId));
-      for (const u of [mona, sami, boss]) expect(to).not.toContain(u.id);
-    }
+    const plain = ids(await rows('WORK_ITEM_NEW', a.body.data.itemId));
+    for (const u of [mona, sami, boss]) expect(plain).not.toContain(u.id);
+    const ticket = ids(await rows('WORK_ITEM_NEW', b.body.data.itemId));
+    expect(ticket).toContain(mona.id);
+    for (const u of [sami, boss]) expect(ticket).not.toContain(u.id);
   });
 
   it('escalations reach Managers and the Lead loudly; Sales members without a hold still get nothing', async () => {
@@ -282,8 +283,9 @@ describe('system events addressed to both sides (new order)', () => {
     const p = await prisma.project.findUniqueOrThrow({ where: { id: harbor }, select: noticeProjectSelect });
     const tree = await getOrgTree();
     const { delivery } = await noticeAudience(prisma, tree, p, ['OPERATION', 'SALES'], null, nadia.id, { type: 'ORDER_ADDED' });
-    expect([...delivery.keys()].sort()).toEqual([rakib.id, imran.id, lina.id].sort());
+    // ADR 0077: the Ops Manager hears of a new order too.
+    expect([...delivery.keys()].sort()).toEqual([rakib.id, imran.id, lina.id, mona.id].sort());
     const other = await noticeAudience(prisma, tree, p, ['OPERATION', 'SALES'], null, rakib.id, { type: 'ORDER_ADDED' });
-    expect([...other.delivery.keys()].sort()).toEqual([nadia.id, imran.id, lina.id].sort());
+    expect([...other.delivery.keys()].sort()).toEqual([nadia.id, imran.id, lina.id, mona.id].sort());
   });
 });

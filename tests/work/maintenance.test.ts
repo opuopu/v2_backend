@@ -213,9 +213,10 @@ describe('create', () => {
     expect(events.filter((e) => e.type === 'REOPENED')).toHaveLength(0);
     const notes = await prisma.notification.findMany({ where: { payload: { path: ['projectId'], equals: projectId } }, select: { type: true, recipientId: true, payload: true } });
     expect(new Set(notes.map((n) => n.type))).toEqual(new Set(['MAINTENANCE_PROJECT_CREATED']));
-    // T-281: the Ops team's members and Lead; the line Head (a Manager) gets escalations only.
-    expect(notes.map((n) => n.recipientId)).toContain(imran.id); // T-294: no assignee yet, so the Lead (and the away backup)
-    for (const u of [rakib, sumaiya, mona, nadia, tanvir, lina, blocked, outsider]) expect(notes.map((n) => n.recipientId)).not.toContain(u.id);
+    // T-294: no assignee yet, so the Lead (and the away backup); ADR 0077: the line Head (Ops Manager) too.
+    expect(notes.map((n) => n.recipientId)).toContain(imran.id);
+    expect(notes.map((n) => n.recipientId)).toContain(mona.id);
+    for (const u of [rakib, sumaiya, nadia, tanvir, lina, blocked, outsider]) expect(notes.map((n) => n.recipientId)).not.toContain(u.id);
     expect((notes[0].payload as { text: string }).text).toBe(`New maintenance project · ${newClient(2)} | wm_${tag}_a | $1,500 · from Nadia`);
     expect((await get(rakib, '/projects?tab=MAINTENANCE')).body.data.some((r: { id: string }) => r.id === projectId)).toBe(true);
   });
