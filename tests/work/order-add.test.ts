@@ -319,7 +319,8 @@ describe('Sync from KAM', () => {
     const c = client(7);
     const p = await imported(c, { order: num(70), client: c, date: '15/11/2026' });
     tab = [HEADER, row({ order: num(70), client: c, date: '15/11/2026' }), row({ order: num(71), client: c, date: '21/12/2026' })];
-    const res = await request(app).post(`/api/v1/work/projects/${p.id}/kam-fill`).set(auth(salesA.id));
+    // T-334 / ADR 0071: Sync from KAM needs the profile held now; SalesA2 holds it.
+    const res = await request(app).post(`/api/v1/work/projects/${p.id}/kam-fill`).set(auth(salesA2.id));
     expect(res.status).toBe(200);
     expect(res.body.message).toBe(`Order #${num(71)} added from the KAM sheet.`);
     expect(res.body.data.orders.added).toEqual([expect.objectContaining({ orderNumber: num(71) })]);
@@ -328,7 +329,7 @@ describe('Sync from KAM', () => {
     expect(await prisma.workEvent.count({ where: { projectId: p.id, type: 'ORDER_ADDED', orderId: orders[1].id } })).toBe(1);
     expect(await prisma.auditLog.count({ where: { entity: 'ORDER', entityId: orders[1].id, meta: { path: ['trigger'], equals: 'KAM_FILL' } } })).toBe(1);
     // A second press adds nothing.
-    const again = await request(app).post(`/api/v1/work/projects/${p.id}/kam-fill`).set(auth(salesA.id));
+    const again = await request(app).post(`/api/v1/work/projects/${p.id}/kam-fill`).set(auth(salesA2.id));
     expect(again.body.message).toBe('Nothing new in the KAM sheet yet.');
     expect(await ordersOf(p.id)).toHaveLength(2);
   });
@@ -337,7 +338,7 @@ describe('Sync from KAM', () => {
     const c = client(8);
     const p = await imported(c, { order: num(80), client: c });
     tab = [HEADER, row({ order: num(80), client: c }), row({ order: num(81), client: c, sheet: '' })];
-    const res = await request(app).post(`/api/v1/work/projects/${p.id}/kam-fill`).set(auth(salesA.id));
+    const res = await request(app).post(`/api/v1/work/projects/${p.id}/kam-fill`).set(auth(salesA2.id));
     expect(res.status).toBe(200);
     expect(res.body.message).toBe(`New order #${num(81)} is waiting. Fill these in the KAM sheet first: Instruction Sheet`);
     expect(await ordersOf(p.id)).toHaveLength(1);
@@ -403,7 +404,8 @@ describe('new rows carry the current order', () => {
     tab = [HEADER, row({ order: num(110), client: c, date: '15/11/2026' }), row({ order: num(111), client: c, date: '21/12/2026' })];
     expect((await addOrder(salesA, c)).status).toBe(201);
     const current = (await projectOf(c)).currentOrderId!;
-    const post = await request(app).post(`/api/v1/work/projects/${p.id}/items`).set(auth(salesA.id)).send({ kind: 'CLIENT_MESSAGE', body: 'Client says hello', attachments: [] });
+    // T-334 / ADR 0071: posting needs the profile held now; SalesA2 holds it.
+    const post = await request(app).post(`/api/v1/work/projects/${p.id}/items`).set(auth(salesA2.id)).send({ kind: 'CLIENT_MESSAGE', body: 'Client says hello', attachments: [] });
     expect(post.status).toBeLessThan(300);
     const item = await prisma.workItem.findFirstOrThrow({ where: { projectId: p.id }, orderBy: { createdAt: 'desc' } });
     expect(item.orderId).toBe(current);
@@ -411,7 +413,7 @@ describe('new rows carry the current order', () => {
     expect(posted.orderId).toBe(current);
     const meeting = await request(app)
       .post(`/api/v1/work/projects/${p.id}/meetings`)
-      .set(auth(salesA.id))
+      .set(auth(salesA2.id))
       .send({ scheduledAt: new Date(Date.now() + 86_400_000).toISOString() });
     expect(meeting.status).toBeLessThan(300);
     const m = await prisma.updateMeeting.findFirstOrThrow({ where: { projectId: p.id } });

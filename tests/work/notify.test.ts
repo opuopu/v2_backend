@@ -387,6 +387,8 @@ describe('ADR 0043 recipients (T-206)', () => {
       expect(pushed.calls.at(-1)).toMatchObject({ title: `New project assigned · Harbor ${tag}`, url: `/projects/${harbor}` });
     } finally {
       expect((await request(app).patch(`/api/v1/work/projects/${harbor}/team`).set(auth(mona.id)).send({ teamId: crafters })).status).toBe(200);
+      // ADR 0075: a team change unassigns the open orders and ends the assignments. Put the fixture back as it was.
+      await prisma.order.updateMany({ where: { projectId: harbor }, data: { assigneeId: rakib.id, assignedAt: new Date() } });
     }
   });
 });

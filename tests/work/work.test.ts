@@ -124,7 +124,8 @@ afterAll(async () => {
 
 describe('who sees what', () => {
   it('shows the project to both teams, their leaders and managers, and not to another team', async () => {
-    for (const u of [rakib, sumaiya, imran, mona, nadia, tanvir, lina]) expect((await get(u, `/projects/${harbor}?peek=1`)).status).toBe(200);
+    for (const u of [rakib, sumaiya, imran, mona, nadia, lina]) expect((await get(u, `/projects/${harbor}?peek=1`)).status).toBe(200);
+    // T-334 / ADR 0071: Tanvir does not hold the profile, so a plain Sales member cannot open the project.
     expect((await get(outsider, `/projects/${harbor}?peek=1`)).status).toBe(404);
     const list = (await get(rakib, '/projects?tab=WIP')).body.data as { id: string }[];
     expect(list.map((p) => p.id)).toContain(harbor);
@@ -226,25 +227,25 @@ describe('2. Operation delivers an update', () => {
     expect(await queueIds(nadia)).toContain(item);
     expect(await queueIds(tanvir)).not.toContain(item);
     expect(await queueIds(lina)).toContain(item);
-    expect((await itemOf(tanvir, item)).readyToShare).toBe(true);
+    expect((await itemOf(nadia, item)).readyToShare).toBe(true);
   });
 
   it('Copy for client marks it Done, and Undo brings it back', async () => {
-    const res = await post(tanvir, `/items/${item}/status`, { status: 'DONE', copied: true });
+    const res = await post(nadia, `/items/${item}/status`, { status: 'DONE', copied: true });
     expect(res.status).toBe(200);
     expect(res.body.message).toBe('Copied for client · marked Done');
     expect(await queueIds(nadia)).not.toContain(item);
-    const u = await post(tanvir, `/items/${item}/undo`);
+    const u = await post(nadia, `/items/${item}/undo`);
     expect(u.status).toBe(200);
-    expect((await itemOf(tanvir, item))).toMatchObject({ status: 'NEW', owner: null });
+    expect((await itemOf(nadia, item))).toMatchObject({ status: 'NEW', owner: null });
     expect(await queueIds(nadia)).toContain(item);
   });
 
   it('refuses Undo after the window and by someone else', async () => {
-    await post(tanvir, `/items/${item}/status`, { status: 'DONE', copied: true });
-    expect((await post(nadia, `/items/${item}/undo`)).status).toBe(409);
+    await post(nadia, `/items/${item}/status`, { status: 'DONE', copied: true });
+    expect((await post(lina, `/items/${item}/undo`)).status).toBe(409);
     const tree = (await import('../../src/authz/orgTree')).getOrgTree;
-    const actorRow = { id: tanvir.id, systemRole: 'USER' as const, accountStatus: 'ACTIVE' as const, deleted: false, memberships: [], toolPermissions: [], isComplaintManager: false };
+    const actorRow = { id: nadia.id, systemRole: 'USER' as const, accountStatus: 'ACTIVE' as const, deleted: false, memberships: [], toolPermissions: [], isComplaintManager: false };
     await expect(undo(actorRow, await tree(), item, new Date(Date.now() + 60_000))).rejects.toThrow();
   });
 

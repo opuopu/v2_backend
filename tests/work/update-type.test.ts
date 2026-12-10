@@ -137,13 +137,19 @@ describe('ADR 0059 · work update type', () => {
     await prisma.project.update({ where: { id: harbor }, data: { name: `Harbor Bites ${tag}` } });
   });
 
-  it('saves a plain update; Operation gets 403 on Draft and Delivery (T-325 / ADR 0068 §5)', async () => {
+  // T-338 / ADR 0072 (amends T-325 / ADR 0068 §5): Operation sends Draft and Delivery again. A member's is held for the
+  // Lead's QC; the Team Lead's own goes straight through. Only the Lead's is sent here, so the order stays out of QC.
+  it('saves a plain update; the Team Lead sends Draft and Delivery straight through (T-338 / ADR 0072)', async () => {
     const res = await send('UPDATE');
     expect(res.status).toBe(200);
     const id = res.body.data.itemId as string;
     expect((res.body.data.items as Item[]).find((i) => i.id === id)?.updateType).toBe('UPDATE');
     expect(((await view(nadia)).items as Item[]).find((i) => i.id === id)?.updateType).toBe('UPDATE');
-    for (const t of ['DRAFT', 'DELIVERY']) expect((await send(t)).status, t).toBe(403);
+    for (const t of ['DRAFT', 'DELIVERY']) {
+      const r = await post(imran, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: `Homepage ${t} ready`, updateType: t });
+      expect(r.status, t + JSON.stringify(r.body)).toBe(200);
+      expect(((r.body.data.items as Item[]).find((i) => i.id === r.body.data.itemId))?.updateType).toBe(t);
+    }
   });
 
   it('shows old Draft and Delivery rows with their type', async () => {

@@ -39,7 +39,8 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
     project: i.projectId
       ? (() => {
           const p = db.projects.find((x) => x.id === i.projectId)!;
-          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile, assignees: p.assignees };
+          // T-334: a Sales member sees the project while holding its profile.
+          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, assignees: p.assignees };
         })()
       : null,
   });
@@ -88,7 +89,7 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
         const p = db.projects.find((x) => (where.id ? x.id === where.id : x.orderNumber === where.orderNumber));
         // T-294: the current order's assignee (the first assignee in the fixture).
         return p
-          ? { ...p, name: p.orderNumber, team: null, serviceLine: { name: `Line ${p.serviceLineId}` }, currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId } : null }
+          ? { ...p, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, name: p.orderNumber, team: null, serviceLine: { name: `Line ${p.serviceLineId}` }, currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId } : null }
           : null;
       },
       // ADR 0033: a status change bumps the project's My Work activity time.
@@ -208,7 +209,7 @@ const DEV_B1 = u(8);
 const VIEWER = u(9);
 const ADMIN = u(10);
 const OUTSIDER = u(11);
-const SALES_MATE = u(12); // another member of the sales team that holds the project's profile
+const SALES_MATE = u(12); // another member of the project's sales team, not holding the profile (T-334: sees nothing)
 const SALES_OTHER = u(13); // a member of a different sales team
 const BDT_HEAD = u(14); // Head of another department
 const SALES_MGR = u(15); // ADR 0046: a Manager of the Sales department above the project's Sales team
@@ -389,7 +390,6 @@ describe('changing status (ISS-05, ISS-06)', () => {
     ['Super Admin', ADMIN],
     // ADR 0046: the whole assigned Sales team, and the Operation Manager above the team.
     ['sales person of the project (the raiser, moving it to WIP)', SALES_PERSON],
-    ['member of the sales team that holds the profile', SALES_MATE],
     ['Sales department Manager', SALES_MGR],
     ['Operation department Manager', OPS_MGR],
   ])('%s can change the status', async (_n, who) => {
@@ -557,9 +557,10 @@ describe('editing a row', () => {
 describe('who sees an issue', () => {
   it('shows a linked issue to the team, its Manager and its sales team, and hides it from others with a 404', async () => {
     const { id } = (await api(SALES_PERSON).post('/', raise)).body.data;
-    const seen = [DEV_ASSIGNED, DEV_OTHER, TL_A1, MGR_A, SALES_PERSON, SALES_MATE, SALES_LEAD, VIEWER, ADMIN];
+    const seen = [DEV_ASSIGNED, DEV_OTHER, TL_A1, MGR_A, SALES_PERSON, SALES_LEAD, VIEWER, ADMIN];
     for (const who of seen) expect((await api(who).get(`/${id}`)).status).toBe(200);
-    for (const who of [DEV_B1, OUTSIDER, SALES_OTHER, BDT_HEAD]) expect((await api(who).get(`/${id}`)).status).toBe(404);
+    // T-334: a Sales member who does not hold the profile sees nothing either.
+    for (const who of [DEV_B1, OUTSIDER, SALES_OTHER, BDT_HEAD, SALES_MATE]) expect((await api(who).get(`/${id}`)).status).toBe(404);
     expect((await api(DEV_B1).get('/' + id + '/activities')).status).toBe(404);
   });
 
@@ -608,6 +609,5 @@ describe('what the row says the person may do', () => {
     // ADR 0024: without ISSUE_UPDATE the cells lock; ADR 0033: the status stays with leaders and managers.
     db.grants[TL_A1] = ['ISSUE_CREATE'];
     expect(await flags(TL_A1)).toEqual({ canEdit: false, canChangeStatus: true });
-    expect(await flags(SALES_MATE)).toEqual({ canEdit: false, canChangeStatus: true }); // ADR 0046: the whole Sales team
   });
 });

@@ -217,7 +217,8 @@ describe('T-326 · My tickets list: scope', () => {
     // thread, and the reminders on One (No daily log) count nothing of their own.
     expect(idsOf(d.rows).sort()).toEqual([projects.One, projects.Late].sort());
     // T-339 / ADR 0073: only what waits on me, plus the Clear tab's count.
-    expect(d.counts).toEqual({ waitingOnMe: 2, clear: 0 });
+    // T-339 follow-up (ADR 0073 §6): Waiting on them (Info waits on Sales) is a third chip, not in the badge.
+    expect(d.counts).toEqual({ waitingOnMe: 2, waitingOnThem: 1, clear: 0 });
     const badge = (await get(rakib, '/work/counts')).body.data;
     expect(badge).toMatchObject({ myTickets: d.counts.waitingOnMe });
     expect((d.rows as Row[]).every((r) => r.assignee?.id === rakib.id)).toBe(true);
@@ -291,7 +292,9 @@ describe('T-326 · My tickets list: filters and order', () => {
     expect(idsOf((await get(imran, '/work/my-tickets?filter=WAITING_ON_ME')).body.data.rows).sort()).toEqual([projects.One, projects.Late, projects.Sum, projects.Free].sort());
     expect((await get(imran, '/work/my-tickets?filter=CLEAR')).body.data.rows).toEqual([]);
     // ADR 0070 §9: Late and QC are no longer list filters; ADR 0073: nor Waiting on them and All.
-    for (const f of ['LATE', 'QC', 'EVERYTHING', 'ALL', 'WAITING_ON_THEM', 'WAITING_ON_SALES']) expect((await get(imran, `/work/my-tickets?filter=${f}`)).status).toBe(400);
+    // T-339 follow-up (ADR 0073): Waiting on them is a filter again (threads whose turn is on Sales).
+    expect(idsOf((await get(imran, '/work/my-tickets?filter=WAITING_ON_THEM')).body.data.rows)).toEqual([projects.Info]);
+    for (const f of ['LATE', 'QC', 'EVERYTHING', 'ALL', 'WAITING_ON_SALES']) expect((await get(imran, `/work/my-tickets?filter=${f}`)).status).toBe(400);
   });
 
   it('sorts Waiting on me latest activity first, with the row details', async () => {

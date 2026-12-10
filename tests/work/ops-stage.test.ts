@@ -113,6 +113,7 @@ afterAll(async () => {
   await prisma.auditLog.deleteMany({ where: { entity: 'TICKET', entityId: { in: ticketIds } } });
   await prisma.auditLog.deleteMany({ where: { entity: 'ORDER', entityId: { in: [order, otherOrder] } } });
   await prisma.ticket.deleteMany({ where: { projectId: harbor } });
+  await prisma.threadTurn.deleteMany({ where: { projectId: harbor } });
   await prisma.leadBackup.deleteMany({ where: { teamId: crafters } });
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.project.updateMany({ where: { id: harbor }, data: { currentOrderId: null } });
@@ -138,11 +139,14 @@ beforeEach(async () => {
   });
   await prisma.profileHold.updateMany({ where: { profileId: profile, endedAt: null }, data: { endedAt: new Date(), endedReason: 'TAKEN_OVER' } });
   holdShifts.push(await holdProfile(prisma, nadia.id, profile));
+  await prisma.threadTurn.deleteMany({ where: { projectId: harbor } }); // the turn of the thread starts clear in each test
   sent.length = 0;
 });
 
 const send = (as: U, body: object) => request(app).post(`/api/v1/work/projects/${harbor}/items`).set(auth(as.id)).send(body);
-const resolve = (as: U, id: string) => request(app).post(`/api/v1/tickets/${id}/resolve`).set(auth(as.id));
+// T-333 / ADR 0070 §8: Request info no longer opens a ticket. The order waits on Sales until the turn leaves Sales,
+// which a Sales reply does.
+const salesReply = (as: U) => send(as, { kind: 'CLIENT_MESSAGE', body: 'Here is the client answer' });
 const move = (as: U, orderId: string, stage: string) => request(app).post(`/api/v1/work/orders/${orderId}/stage`).set(auth(as.id)).send({ stage });
 const boardOf = (as: U, q = '') => request(app).get(`/api/v1/work/board${q}`).set(auth(as.id));
 const row = (id: string) => prisma.order.findUniqueOrThrow({ where: { id } });
@@ -153,7 +157,7 @@ const waitForStageEvent = (n = 1) => vi.waitFor(() => expect(stageEvents().lengt
 const askSales = async () => {
   const res = await send(rakib, { kind: 'ASK_FEEDBACK' });
   expect(res.status, JSON.stringify(res.body)).toBe(200);
-  return prisma.ticket.findFirstOrThrow({ where: { itemId: res.body.data.itemId as string } });
+  return res;
 };
 
 describe('T-295 · automatic changes', () => {
@@ -169,9 +173,9 @@ describe('T-295 · automatic changes', () => {
     expect(await prisma.$transaction((tx) => dailyLogPosted(tx, order))).toBeNull();
   });
 
-  it('a Request info moves the order to Waiting on Sales; closing it goes back to the stored stage', async () => {
+  it('a Request info moves the order to Waiting on Sales; a Sales reply sends it back to the stored stage', async () => {
     await prisma.order.update({ where: { id: order }, data: { opsStage: 'IN_PROGRESS' } });
-    const t = await askSales();
+    await askSales();
     expect(await row(order)).toMatchObject({ opsStage: 'WAITING_ON_SALES', stageBeforeWaiting: 'IN_PROGRESS' });
     expect((await lastStageLine(order)).meta).toMatchObject({ from: 'IN_PROGRESS', to: 'WAITING_ON_SALES', auto: true, line: 'Stage: In progress → Waiting on Sales' });
     await waitForStageEvent();
@@ -179,29 +183,28 @@ describe('T-295 · automatic changes', () => {
     expect(stageEvents()[0].ids).toContain(imran.id); // the team's Lead
 
     sent.length = 0;
-    expect((await resolve(nadia, t.id)).status).toBe(200);
+    expect((await salesReply(nadia)).status).toBe(200);
     expect(await row(order)).toMatchObject({ opsStage: 'IN_PROGRESS', stageBeforeWaiting: null });
     expect((await lastStageLine(order)).meta).toMatchObject({ from: 'WAITING_ON_SALES', to: 'IN_PROGRESS', auto: true });
     await waitForStageEvent();
   });
 
-  it('two open Request info tickets keep Waiting on Sales until both close', async () => {
+  it('two Request infos in a row keep one wait on Sales until a Sales reply', async () => {
     const t0 = new Date();
-    const a = await askSales();
-    const b = await askSales();
+    await askSales();
+    await askSales();
     expect(await row(order)).toMatchObject({ opsStage: 'WAITING_ON_SALES', stageBeforeWaiting: 'TODO' });
     expect(await prisma.workEvent.count({ where: { orderId: order, type: 'STAGE_CHANGED', createdAt: { gte: t0 }, meta: { path: ['to'], equals: 'WAITING_ON_SALES' } } })).toBe(1);
-    expect((await resolve(nadia, a.id)).status).toBe(200);
     expect((await row(order)).opsStage).toBe('WAITING_ON_SALES');
-    expect((await resolve(nadia, b.id)).status).toBe(200);
+    expect((await salesReply(nadia)).status).toBe(200);
     expect((await row(order)).opsStage).toBe('TODO');
   });
 
   it('a Daily log while waiting updates the stage to go back to', async () => {
-    const t = await askSales();
+    await askSales();
     expect(await prisma.$transaction((tx) => dailyLogPosted(tx, order))).toBeNull();
     expect(await row(order)).toMatchObject({ opsStage: 'WAITING_ON_SALES', stageBeforeWaiting: 'IN_PROGRESS' });
-    expect((await resolve(nadia, t.id)).status).toBe(200);
+    expect((await salesReply(nadia)).status).toBe(200);
     expect((await row(order)).opsStage).toBe('IN_PROGRESS');
   });
 

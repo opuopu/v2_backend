@@ -260,14 +260,17 @@ describe('T-325 · posts name their order', () => {
   });
 });
 
-describe('T-325 · no Draft or Delivery from Operation', () => {
-  it('answers 403 and writes nothing', async () => {
-    const before = await prisma.workItem.count({ where: { projectId: projects.One } });
+describe('T-338 · Draft and Delivery from Operation', () => {
+  // T-338 / ADR 0072 (amends T-325 / ADR 0068 §5): Operation sends Draft and Delivery again. A member's goes to QC;
+  // the Team Lead's own post goes straight through. Only the Lead's post is made here, so the order stages stay put.
+  it('lets the Team Lead post them straight through, with no QC hold', async () => {
     for (const updateType of ['DRAFT', 'DELIVERY']) {
-      const res = await post(rakib, `/work/projects/${projects.One}/items`, { kind: 'WORK_UPDATE', body: 'Here is the work', updateType });
-      expect(res.status, updateType).toBe(403);
+      const res = await post(imran, `/work/projects/${projects.One}/items`, { kind: 'WORK_UPDATE', body: 'Here is the work', updateType });
+      expect(res.status, updateType + JSON.stringify(res.body)).toBe(200);
+      const item = await prisma.workItem.findUniqueOrThrow({ where: { id: res.body.data.itemId }, select: { updateType: true, qcState: true } });
+      expect(item).toMatchObject({ updateType, qcState: null });
     }
-    expect(await prisma.workItem.count({ where: { projectId: projects.One } })).toBe(before);
+    expect(await stageOf('A')).toBe('IN_PROGRESS');
   });
 });
 

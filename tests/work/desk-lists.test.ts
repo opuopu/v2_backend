@@ -161,6 +161,9 @@ beforeAll(async () => {
     await prisma.project.update({ where: { id: projects[name] }, data: { workOpen: true } });
     await prisma.threadTurn.create({ data: { projectId: projects[name], side: 'SALES', since: new Date(Date.now() - 2 * HOUR) } });
   }
+  // T-337 / ADR 0070 §5-6: the Ops desk's Open tickets are the threads waiting on Operation, so Sumon's thread waits there.
+  await prisma.project.update({ where: { id: projects.Sumon }, data: { workOpen: true } });
+  await prisma.threadTurn.create({ data: { projectId: projects.Sumon, side: 'OPERATION', since: new Date(Date.now() - HOUR) } });
   const noon = new Date(today.getTime() - 6 * HOUR + 12 * HOUR);
   await prisma.updateMeeting.createMany({
     data: [

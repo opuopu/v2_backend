@@ -242,7 +242,8 @@ describe('ADR 0056: Close and reopen move the count for both sides, live', () =>
 
   it('a one-tap request reopens it', async () => {
     const closed = await closeAndCheck(rakib);
-    await reopenCheck(() => post(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' }), closed);
+    // T-334 / ADR 0071: a plain Sales member posts only while holding the profile, so Nadia (the holder) sends it.
+    await reopenCheck(() => post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' }), closed);
   });
 
   it('a label on a closed project does not reopen it or change the count', async () => {
