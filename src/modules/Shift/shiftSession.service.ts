@@ -10,7 +10,7 @@ import { sidePeopleIds } from '../Work/work.access';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
 import { FORBIDDEN, NOT_FOUND, currentShiftId, dhakaMinutes } from './shift.service';
-import { queueHandoverNote } from '../Ai/features/handoverNote';
+import { latestHandoverNote, queueHandoverNote } from '../Ai/features/handoverNote';
 
 // T-276 / ADR 0060 §5: Start shift, take and release profiles mid-shift, End shift, and the logout release.
 // Who may hold: a member (any position, so a Lead acting as a member too) of the profile's own Sales team.
@@ -305,6 +305,10 @@ export const myShift = async (actor: Actor) => {
     openRequests: holds.reduce((n, h) => n + h.openRequests, 0),
     // T-290: the shift card and the End shift confirm count open tickets on the held profiles.
     openTickets: holds.reduce((n, h) => n + h.openTickets, 0),
+    // T-331: the handover note of this shift (the newest one asked since it started) and its plain-count fallback,
+    // so the Sales dashboard shows it again after a reload.
+    handoverNote: await latestHandoverNote(actor.id, session.startedAt),
+    handoverText: handoverOf(session.holds.map((h) => counts.get(h.profileId)!).filter(Boolean)).text,
   };
 };
 

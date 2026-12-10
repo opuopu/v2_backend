@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Prisma } from '../../../generated/prisma/client';
 import { isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
+import { features } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -14,10 +15,12 @@ import { notify } from '../Notification/notification.service';
 import { durationText, TICKET_NAME } from '../Ticket/ticket.constant';
 import { readHours, TICKET_STEPS } from '../Ticket/ticket.hours';
 import { dhakaDay, opsTeamOf, salesLeadsOf } from '../Ticket/ticket.owner';
-import { SYSTEM_TICKET_TYPES } from '../Ticket/ticket.service';
+import { openEscalationTicket, SYSTEM_TICKET_TYPES } from '../Ticket/ticket.service';
 import { canLeadTeam } from './work.assign';
+import { dueDateOf, isLateOrder } from './work.late';
 import { currentHolderId } from './work.notify';
 import { BOARD_STAGES, boardTeamsOf } from './work.stage';
+import { moveTurn } from './work.turn';
 
 // T-298 / ADR 0060 §6.2, v4 UI wording 3.8: the Ops Lead's Needs attention list, and its two actions. The list reads
 // the orders on the board of the teams the caller leads, manages or stands in for today (the board's rule), with a
@@ -42,8 +45,32 @@ export const ORDER_CLOSED = 'This order is closed.';
 export const ESCALATE_EVERY_MINUTES = 30;
 export const escalatedRecently = (minutes: number) => `Already sent to the Sales Lead. Try again in ${durationText(minutes)}.`;
 
-export const REASON_LABEL = { LATE: 'Late', DEADLINE_TODAY: 'Deadline today', NO_LOG_48H: 'No log for 48 h', SALES_NOT_ANSWERING: 'Sales not answering' } as const;
+export const REASON_LABEL = {
+  LATE: 'Late',
+  DEADLINE_TODAY: 'Deadline today',
+  NO_LOG_48H: 'No log for 48 h',
+  SALES_NOT_ANSWERING: 'Sales not answering',
+  TICKET_UNANSWERED_12H: 'Ticket unanswered for 12 h',
+  UNASSIGNED_3H: 'Unassigned for 3 h',
+  QC_WAITING_8H: 'QC waiting for 8 h',
+} as const;
 export type Reason = keyof typeof REASON_LABEL;
+
+// T-327 / ADR 0068 §8: the three waits a Lead and a Manager both count. One rule each, so the Needs attention list,
+// the Lead's box and the Manager's team table agree.
+export const UNASSIGNED_HOURS = 3;
+export const QC_WAIT_HOURS = 8;
+export const TICKET_UNANSWERED_HOURS = 12;
+type Waiting = { opsStage: string; assigneeId: string | null; createdAt: Date; updatedAt: Date; tickets: { type: string; ownerSide: string; openedAt: Date }[] };
+const olderThan = (from: Date, hours: number, now: Date) => now.getTime() - from.getTime() > hours * HOUR;
+/** On the board with nobody assigned for more than 3 hours (counted from the order's creation). */
+export const unassignedTooLong = (o: Waiting, now: Date) => o.assigneeId === null && olderThan(o.createdAt, UNASSIGNED_HOURS, now);
+/** In QC for more than 8 hours: counted from the open QC waiting ticket, else from the order's last change. */
+export const qcTooLong = (o: Waiting, now: Date) =>
+  o.opsStage === 'QC' && olderThan(o.tickets.find((t) => t.type === 'QC_WAITING')?.openedAt ?? o.updatedAt, QC_WAIT_HOURS, now);
+/** An open Operation-side ticket a person opened (no system ticket, no escalation) nobody answered for more than 12 hours. */
+export const ticketUnanswered = (o: Waiting, now: Date) =>
+  o.tickets.some((t) => t.ownerSide === 'OPERATION' && !SYSTEM.has(t.type) && t.type !== 'ESCALATION' && olderThan(t.openedAt, TICKET_UNANSWERED_HOURS, now));
 
 const QUESTION_MAX = 2000;
 const FIRST_WORDS = 60;
@@ -74,9 +101,17 @@ export const needsAttention = async (actor: Actor, tree: OrgTree, teamId?: strin
       priority: true,
       lastLogAt: true,
       deliveredByTeamId: true,
+      assigneeId: true,
+      createdAt: true,
+      updatedAt: true,
       assignee: { select: { id: true, fullName: true } },
       project: { select: { teamId: true, name: true, clientUserId: true } },
-      tickets: { where: { status: 'OPEN' }, select: { id: true, type: true, ownerSide: true, openedAt: true, dueAt: true, steps: { select: { step: true } } }, orderBy: { openedAt: 'asc' } },
+      // T-337: Client update due rows are no reason and no row while FEATURE_CLIENT_UPDATES is off.
+      tickets: {
+        where: { status: 'OPEN', ...(features.clientUpdates ? {} : { type: { not: 'CLIENT_UPDATE_DUE' as const } }) },
+        select: { id: true, type: true, ownerSide: true, openedAt: true, dueAt: true, steps: { select: { step: true } } },
+        orderBy: { openedAt: 'asc' },
+      },
     },
   });
   const today = dhakaDay(now).getTime();
@@ -84,8 +119,10 @@ export const needsAttention = async (actor: Actor, tree: OrgTree, teamId?: strin
   const systemTickets = [];
   for (const r of rows) {
     const reasons: Reason[] = [];
-    if (r.deadlineAt && r.deadlineAt < now) reasons.push('LATE');
-    else if (r.deadlineAt && dhakaDay(r.deadlineAt).getTime() === today) reasons.push('DEADLINE_TODAY');
+    // Late is the one rule of ADR 0068 §2 (work.late.ts): the internal deadline, else the sheet deadline.
+    const due = dueDateOf(r);
+    if (isLateOrder(r, now)) reasons.push('LATE');
+    else if (due && dhakaDay(due).getTime() === today) reasons.push('DEADLINE_TODAY');
     const [logReminder, logLead] = TICKET_STEPS.NO_DAILY_LOG;
     if (r.tickets.some((t) => t.type === 'NO_DAILY_LOG' && now.getTime() >= t.openedAt.getTime() - h(logReminder.key) + h(logLead.key))) reasons.push('NO_LOG_48H');
     const salesLate = r.tickets.some((t) => {
@@ -95,6 +132,9 @@ export const needsAttention = async (actor: Actor, tree: OrgTree, teamId?: strin
       return t.steps.some((x) => x.step === 'REMINDER') || now.getTime() >= t.openedAt.getTime() + h(first.key);
     });
     if (salesLate) reasons.push('SALES_NOT_ANSWERING');
+    if (ticketUnanswered(r, now)) reasons.push('TICKET_UNANSWERED_12H');
+    if (unassignedTooLong(r, now)) reasons.push('UNASSIGNED_3H');
+    if (qcTooLong(r, now)) reasons.push('QC_WAITING_8H');
     const tickets = r.tickets.map((t) => ({ id: t.id, type: t.type, name: TICKET_NAME[t.type], ownerSide: t.ownerSide, system: SYSTEM.has(t.type), openedAt: t.openedAt, ageMinutes: age(t.openedAt, now), ageText: durationText(age(t.openedAt, now)) }));
     const base = {
       orderId: r.id,
@@ -114,7 +154,7 @@ export const needsAttention = async (actor: Actor, tree: OrgTree, teamId?: strin
     if (reasons.length) orders.push({ ...base, reasons: reasons.map((code) => ({ code, label: REASON_LABEL[code] })), tickets });
   }
   // Late first (most late first), then the nearest deadline.
-  orders.sort((a, b) => (a.deadlineAt?.getTime() ?? Infinity) - (b.deadlineAt?.getTime() ?? Infinity));
+  orders.sort((a, b) => (dueDateOf(a)?.getTime() ?? Infinity) - (dueDateOf(b)?.getTime() ?? Infinity));
   systemTickets.sort((a, b) => a.openedAt.getTime() - b.openedAt.getTime());
   return { teams, orders, systemTickets };
 };
@@ -205,6 +245,8 @@ export const askSalesAboutOrder = async (actor: Actor, tree: OrgTree, orderId: s
     });
     await tx.workEvent.create({ data: { projectId: o.projectId, itemId: item.id, orderId, type: 'POSTED', actorId: actor.id, meta: { side: 'OPERATION', askSales: true }, createdAt: now } });
     await tx.project.update({ where: { id: o.projectId }, data: { workActivityAt: now } });
+    // T-333 / ADR 0070 §2: a Lead posting as Operation moves the turn to Sales.
+    const moved = await moveTurn(tx, { projectId: o.projectId, side: 'OPERATION', itemId: item.id, kind: 'WORK_UPDATE', orderId, actorId: actor.id, at: now });
     await writeAudit(tx, { entity: 'ORDER', entityId: orderId, action: 'CREATE', actorId: actor.id, meta: { projectId: o.projectId, itemId: item.id, orderNumber: label(o), via: 'ASK_SALES' } });
     const [holder, lead] = await Promise.all([currentHolderId(tx, { ...o.project, orderNumber: null }), salesLeadOf(tx, o)]);
     const to = [...new Set([holder, lead?.id].filter((x): x is string => !!x && x !== actor.id))];
@@ -219,14 +261,35 @@ export const askSalesAboutOrder = async (actor: Actor, tree: OrgTree, orderId: s
       { projectId: o.projectId, itemId: item.id, orderId, orderNumber: label(o), kind: 'WORK_UPDATE', fromSide: 'OPERATION', text: line, title, projectName: o.project.name, clientName: client, byId: actor.id, actorName: byName, time: now.toISOString(), popup: true },
       { push: { userIds: to, notice: { title, body: line, tag: `ask-${orderId}`, url: `/my-work?project=${o.projectId}`, type: NOTIFICATION_TYPE.WORK_ITEM_NEW } } },
     );
-    return { sent, itemId: item.id, to };
+    return { sent, itemId: item.id, to, moved };
   });
+  for (const a of out.moved) await a.publish();
   try {
     await out.sent.publish();
   } catch (err) {
     console.error('Sending the Ask Sales notice failed', orderId, (err as Error).message);
   }
   return { orderId, itemId: out.itemId, sentTo: out.to, message: ASKED };
+};
+
+// ───────────────────────── Escalate to the Operation Manager (T-325) ─────────────────────────
+
+export const ESCALATED_TO_MANAGER = 'Escalated to the Operation Manager.';
+export const escalateBodySchema = z.object({ note: z.string().max(QUESTION_MAX * 2).optional() }).strict();
+
+/**
+ * T-325 / ADR 0068 §7: the order's Lead (the backup today, a Head or Manager above, Super Admin) opens an Escalation
+ * ticket. It waits on the Head of the service line above the team; only that Manager or the Super Admin closes it.
+ */
+export const escalateToManager = async (actor: Actor, tree: OrgTree, orderId: string, body: z.infer<typeof escalateBodySchema>, now: Date = new Date()) => {
+  await loadForLead(actor, tree, orderId, now);
+  const note = stripTags(body.note ?? '').trim().slice(0, QUESTION_MAX) || null;
+  const out = await prisma.$transaction(async (tx) => {
+    const o = await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: actSelect });
+    return openEscalationTicket(tx, { projectId: o.projectId, orderId, actorId: actor.id, at: now, note });
+  });
+  await out.publish();
+  return { orderId, ticketId: out.ticketId, managerId: out.owner.userId, message: ESCALATED_TO_MANAGER };
 };
 
 // ───────────────────────── Route handlers ─────────────────────────
@@ -256,6 +319,14 @@ export const escalateSalesHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = caller(req);
   const data = await escalateToSalesLead(actor, tree, orderIdOf(req.params.id));
   sendResponse(res, { statusCode: 200, success: true, message: data.message, data });
+});
+
+/** POST /work/orders/:id/escalate { note? } */
+export const escalateManagerHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = caller(req);
+  const orderId = orderIdOf(req.params.id);
+  const data = await escalateToManager(actor, tree, orderId, escalateBodySchema.parse(req.body ?? {}));
+  sendResponse(res, { statusCode: 201, success: true, message: data.message, data });
 });
 
 /** POST /work/orders/:id/ask-sales { text } */

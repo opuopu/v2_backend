@@ -6,12 +6,14 @@ import sendResponse from '../../utils/sendResponse';
 import * as ShiftService from './shift.service';
 import * as SessionService from './shiftSession.service';
 import * as HoldService from './shiftHold.service';
+import * as MemberService from './shiftMember.service';
 import {
   BAD_INPUT,
   addProfileBodySchema,
   allowBodySchema,
   liveQuerySchema,
   memberBodySchema,
+  startWithProfilesBodySchema,
   createShiftBodySchema,
   listShiftsQuerySchema,
   shiftIdSchema,
@@ -143,6 +145,15 @@ const live = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Live profiles retrieved', data });
 });
 
+const startWithProfiles = catchAsync(async (req, res) => {
+  const actor = actorOf(req);
+  const input = parseBody(startWithProfilesBodySchema, req.body);
+  const data = await MemberService.startWithProfiles(actor, input);
+  const n = data?.holds.length ?? 0;
+  const failedNote = data && data.failed.length > 0 ? ` Could not take ${data.failed.length}.` : '';
+  sendResponse(res, { statusCode: 201, success: true, message: `Shift started. You hold ${n} profile${n === 1 ? '' : 's'}.${failedNote}`, data });
+});
+
 const nobodyHolding = catchAsync(async (req, res) => {
   const data = await HoldService.nobodyHolding(actorOf(req));
   sendResponse(res, { statusCode: 200, success: true, message: 'Nobody holding retrieved', data });
@@ -184,6 +195,7 @@ export const ShiftController = {
   leadGive,
   leadTemporary,
   live,
+  startWithProfiles,
   nobodyHolding,
   listAllows,
   addAllow,

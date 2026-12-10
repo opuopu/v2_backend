@@ -4,6 +4,7 @@ import type { Actor } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
+import { TURN_TIMERS } from '../../config/turn';
 import { TICKET_NAME } from './ticket.constant';
 
 // T-291 / ADR 0060 §6.2: the ticket table. Each step's hours live in app_settings (`sla.*`) and are read on every
@@ -20,10 +21,10 @@ const s = (step: StepName, key: string, fallback: number, ...to: StepTarget[]): 
 /** The spec's ticket table (Part 5) and C5 (Client wants update uses the Client issue hours and people). */
 export const TICKET_STEPS: Record<string, StepDef[]> = {
   REQUEST_INFO: [s('REMINDER', 'sla.requestInfo.reminderHours', 3, 'OWNER'), s('ESCALATION_1', 'sla.requestInfo.escalation1Hours', 12, 'SALES_LEAD')],
+  // ADR 0070 §7: the Client issue hours come from the one turn config file (src/config/turn.ts), not app settings.
   CLIENT_ISSUE: [
-    s('REMINDER', 'sla.clientIssue.reminderHours', 4, 'OWNER'),
-    s('ESCALATION_1', 'sla.clientIssue.escalation1Hours', 8, 'OPS_LEAD'),
-    s('ESCALATION_2', 'sla.clientIssue.escalation2Hours', 24, 'OPS_MANAGER'),
+    s('REMINDER', 'sla.clientIssue.reminderHours', TURN_TIMERS.clientIssue.reminderHours, 'OWNER'),
+    s('ESCALATION_1', 'sla.clientIssue.escalation1Hours', TURN_TIMERS.clientIssue.escalationHours, 'OPS_LEAD'),
   ],
   REQUEST_DELIVERY: [s('REMINDER', 'sla.requestDelivery.reminderHours', 1, 'OWNER'), s('ESCALATION_1', 'sla.requestDelivery.escalation1Hours', 4, 'SALES_LEAD')],
   CLIENT_WANTS_UPDATE: [
@@ -50,7 +51,13 @@ export const ROLE_LABEL: Record<Exclude<StepTarget, 'OWNER'>, string> = {
 
 export const MIN_HOURS = 1;
 export const MAX_HOURS = 720;
-export const SLA_KEYS: string[] = Object.values(TICKET_STEPS).flatMap((steps) => steps.map((x) => x.key));
+/** Keys fixed by the turn config file: always that value, and not editable through the hours API. */
+const FIXED = new Map<string, number>([
+  ['sla.clientIssue.reminderHours', TURN_TIMERS.clientIssue.reminderHours],
+  ['sla.clientIssue.escalation1Hours', TURN_TIMERS.clientIssue.escalationHours],
+]);
+const ALL_KEYS: string[] = Object.values(TICKET_STEPS).flatMap((steps) => steps.map((x) => x.key));
+export const SLA_KEYS: string[] = ALL_KEYS.filter((k) => !FIXED.has(k));
 const FALLBACK = new Map(Object.values(TICKET_STEPS).flatMap((steps) => steps.map((x) => [x.key, x.fallback] as const)));
 
 const valid = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= MIN_HOURS && v <= MAX_HOURS;
@@ -59,7 +66,7 @@ const valid = (v: unknown): v is number => typeof v === 'number' && Number.isInt
 export const readHours = async (db: Pick<Prisma.TransactionClient, 'appSetting'> = prisma): Promise<Map<string, number>> => {
   const rows = await db.appSetting.findMany({ where: { key: { in: SLA_KEYS } }, select: { key: true, value: true } });
   const stored = new Map(rows.map((r) => [r.key, r.value as unknown]));
-  return new Map(SLA_KEYS.map((k) => [k, valid(stored.get(k)) ? (stored.get(k) as number) : FALLBACK.get(k)!]));
+  return new Map(ALL_KEYS.map((k) => [k, FIXED.get(k) ?? (valid(stored.get(k)) ? (stored.get(k) as number) : FALLBACK.get(k)!)]));
 };
 
 // ───────────────────────── Ticket hours API ─────────────────────────

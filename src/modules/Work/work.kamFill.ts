@@ -42,15 +42,21 @@ export type FillResult = {
   orders?: { added: { id: string; orderNumber: string }[]; blocked: OrderSyncResult['blocked']; changed: number };
 };
 
-export const kamFill = async (actor: Actor, tree: OrgTree, projectId: string): Promise<FillResult> => {
+type Sheet = { tab: Awaited<ReturnType<typeof readCurrentTab>>; lookups: Awaited<ReturnType<typeof loadLookups>> };
+
+/** One sheet read (it also refreshes the KAM mirror, ADR 0060 §3.2) and the lookups, shared by a run of fills. */
+const readSheet = async (): Promise<Sheet> => {
+  const tab = await readCurrentTab();
+  await refreshMirrorSafely(tab.source.id, tab.rows, tab.headers.columns);
+  return { tab, lookups: await loadLookups() };
+};
+
+export const kamFill = async (actor: Actor, tree: OrgTree, projectId: string, sheet?: Sheet): Promise<FillResult> => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId, { noTeam: true });
   if (!canKamFill(actor, scope, sidesOf(p))) throw new AppError(403, 'You are not allowed to sync this project from KAM');
 
-  const tab = await readCurrentTab();
-  // ADR 0060 §3.2: the one sheet read also refreshes the KAM mirror.
-  await refreshMirrorSafely(tab.source.id, tab.rows, tab.headers.columns);
-  const lookups = await loadLookups();
+  const { tab, lookups } = sheet ?? (await readSheet());
   const now = new Date();
 
   const out = await prisma.$transaction(
@@ -101,4 +107,31 @@ export const kamFill = async (actor: Actor, tree: OrgTree, projectId: string): P
   // The team first: it is what the button is mostly for.
   const labels = [...out.labels].sort((a, b) => Number(b.startsWith('Operation team')) - Number(a.startsWith('Operation team')));
   return { filled: out.filled, message: [`Filled from the KAM sheet: ${labels.join(', ')}.`, ...orderLines].join(' '), ...(orders ? { orders } : {}) };
+};
+
+export const NO_TEAM_ONLY = 'Only an Operation manager or a Super Admin can sync the projects with no team.';
+export type FillAllResult = { checked: number; teamsSet: number; message: string };
+
+/**
+ * E2E finding: "sync all" for the projects with no Operation team yet. The status job fills an order's team only;
+ * this runs the per-project "Sync from KAM" on every open current-month project with no team, with one sheet read,
+ * so each team found is set on the project and its Lead is notified exactly as with the per-project button.
+ */
+export const kamFillNoTeam = async (actor: Actor, tree: OrgTree): Promise<FillAllResult> => {
+  if (actor.systemRole !== 'SUPER_ADMIN' && !workScope(actor, tree).opsManager) throw new AppError(403, NO_TEAM_ONLY);
+  // The current tab as the sheet reader finds it; its projects are this month's.
+  const sheet = await readSheet();
+  const rows = await prisma.project.findMany({
+    where: { teamId: null, notInSheetAt: null, sourceId: sheet.tab.source.id, status: { notIn: ['DELIVERED', 'CANCELLED'] } },
+    select: { id: true },
+  });
+  if (rows.length === 0) return { checked: 0, teamsSet: 0, message: 'Every open project has an Operation team.' };
+  let teamsSet = 0;
+  for (const r of rows) {
+    const res = await kamFill(actor, tree, r.id, sheet).catch(() => null);
+    if (res?.filled.includes('teamId')) teamsSet += 1;
+  }
+  const left = rows.length - teamsSet;
+  const message = teamsSet === 0 ? `Checked ${rows.length}: Delivered By is still empty or unknown in the KAM sheet.` : `Team set on ${teamsSet} of ${rows.length}.${left ? ` ${left} still have no team in the KAM sheet.` : ''}`;
+  return { checked: rows.length, teamsSet, message };
 };

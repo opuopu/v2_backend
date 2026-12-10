@@ -9,9 +9,9 @@ import type { Prisma } from '../../../generated/prisma/client';
 // The order's team is its Delivered By team, else the project's Operation team. T-292 (assignment) and T-297 (the
 // Lead's backup while the Lead is away) extend `opsLeadsOf`; nothing else needs to change.
 
-type Db = Pick<Prisma.TransactionClient, 'profileHold' | 'membership' | 'leadBackup'>;
+type Db = Pick<Prisma.TransactionClient, 'profileHold' | 'membership' | 'leadBackup' | 'orgUnit'>;
 
-export type OwnerVia = 'HOLDER' | 'SALES_LEAD' | 'ASSIGNEE' | 'OPS_LEAD';
+export type OwnerVia = 'HOLDER' | 'SALES_LEAD' | 'ASSIGNEE' | 'OPS_LEAD' | 'OPS_MANAGER';
 export type TicketOwner = {
   userId: string | null;
   name: string | null;
@@ -47,7 +47,7 @@ export const opsTeamOf = (t: { order?: { deliveredByTeamId: string | null } | nu
 type Person = { id: string; fullName: string };
 
 /** The active Head of each team, by team id (one per team; the oldest membership wins when there are two). */
-const headsOf = async (db: Db, teamIds: string[]): Promise<Map<string, Person>> => {
+const headsOf = async (db: Pick<Db, 'membership'>, teamIds: string[]): Promise<Map<string, Person>> => {
   const ids = [...new Set(teamIds)];
   if (ids.length === 0) return new Map();
   const rows = await db.membership.findMany({
@@ -57,6 +57,34 @@ const headsOf = async (db: Db, teamIds: string[]): Promise<Map<string, Person>> 
   });
   const out = new Map<string, Person>();
   for (const r of rows) if (!out.has(r.unitId)) out.set(r.unitId, r.user);
+  return out;
+};
+
+/**
+ * T-325 / ADR 0068 §7: the Operation Manager of each team: the Head of the service line above it (the first service
+ * line on the way up). Teams with none are absent from the map.
+ */
+export const lineHeadsOf = async (db: Pick<Db, 'orgUnit' | 'membership'>, teamIds: string[]): Promise<Map<string, Person>> => {
+  const lineOf = new Map<string, string>();
+  let pending = [...new Set(teamIds)].map((t) => ({ team: t, at: t }));
+  for (let hop = 0; hop < 4 && pending.length; hop++) {
+    const rows = await db.orgUnit.findMany({ where: { id: { in: [...new Set(pending.map((p) => p.at))] } }, select: { id: true, parent: { select: { id: true, type: true } } } });
+    const parentOf = new Map(rows.map((r) => [r.id, r.parent]));
+    const next: typeof pending = [];
+    for (const p of pending) {
+      const parent = parentOf.get(p.at);
+      if (!parent) continue;
+      if (parent.type === 'SERVICE_LINE') lineOf.set(p.team, parent.id);
+      else next.push({ team: p.team, at: parent.id });
+    }
+    pending = next;
+  }
+  const heads = await headsOf(db, [...lineOf.values()]);
+  const out = new Map<string, Person>();
+  for (const [team, line] of lineOf) {
+    const h = heads.get(line);
+    if (h) out.set(team, h);
+  }
   return out;
 };
 
@@ -139,8 +167,13 @@ export const ownersOf = async (db: Db, tickets: OwnerInput[]): Promise<Map<strin
     : [];
   const holderOf = new Map(holds.map((h) => [h.profileId, h.user]));
   const salesTeams = sales.filter((t) => !(t.profileId && holderOf.has(t.profileId))).map((t) => t.profile?.salesTeamId).filter((x): x is string => !!x);
-  const opsTeams = ops.filter((t) => leadOwned(t) || !t.order?.assigneeId).map(opsTeamOf).filter((x): x is string => !!x);
-  const [salesLeads, opsLeads] = await Promise.all([salesLeadsOf(db, salesTeams), opsLeadsOf(db, opsTeams)]);
+  const escalations = ops.filter((t) => t.type === 'ESCALATION');
+  const opsTeams = ops.filter((t) => t.type !== 'ESCALATION' && (leadOwned(t) || !t.order?.assigneeId)).map(opsTeamOf).filter((x): x is string => !!x);
+  const [salesLeads, opsLeads, managers] = await Promise.all([
+    salesLeadsOf(db, salesTeams),
+    opsLeadsOf(db, opsTeams),
+    escalations.length ? lineHeadsOf(db, escalations.map(opsTeamOf).filter((x): x is string => !!x)) : Promise.resolve(new Map<string, Person>()),
+  ]);
 
   const out = new Map<string, TicketOwner>();
   for (const t of sales) {
@@ -156,6 +189,12 @@ export const ownersOf = async (db: Db, tickets: OwnerInput[]): Promise<Map<strin
   }
   for (const t of ops) {
     const teamId = opsTeamOf(t);
+    // T-325: an escalation waits on the Operation Manager of the order's team, whoever the assignee is.
+    if (t.type === 'ESCALATION') {
+      const m = teamId ? managers.get(teamId) : undefined;
+      out.set(t.id, { userId: m?.id ?? null, name: m?.fullName ?? null, via: 'OPS_MANAGER', teamId, line: `Owner: ${m?.fullName ?? 'Operation Manager'}` });
+      continue;
+    }
     if (leadOwned(t)) {
       const lead = teamId ? opsLeads.get(teamId) : undefined;
       out.set(t.id, { userId: lead?.id ?? null, name: lead?.fullName ?? null, via: 'OPS_LEAD', teamId, line: t.type === 'NEW_ORDER_UNASSIGNED' ? 'Owner: Ops Lead · not assigned' : `Owner: ${lead?.fullName ?? 'Ops Lead'}` });

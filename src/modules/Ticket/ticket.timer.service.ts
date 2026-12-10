@@ -2,6 +2,7 @@ import type { Prisma } from '../../../generated/prisma/client';
 import { getOrgTree } from '../../authz/orgTree';
 import { ancestorsOf } from '../../authz/rules';
 import type { OrgTree } from '../../authz/types';
+import { features } from '../../config/features';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
@@ -177,7 +178,13 @@ const fireStep = async (tree: OrgTree, ticketId: string, p: Pending, nextAt: Dat
 export const runTicketTimerJob = async (now: Date = new Date(), opts: { projectIds?: string[] } = {}): Promise<{ fired: number }> => {
   const hours = await readHours();
   const tickets = await prisma.ticket.findMany({
-    where: { status: 'OPEN', dueAt: { not: null }, ...(opts.projectIds ? { projectId: { in: opts.projectIds } } : {}) },
+    where: {
+      status: 'OPEN',
+      dueAt: { not: null },
+      // T-337: no reminder or escalation from a Client update due row while FEATURE_CLIENT_UPDATES is off.
+      ...(features.clientUpdates ? {} : { type: { not: 'CLIENT_UPDATE_DUE' as const } }),
+      ...(opts.projectIds ? { projectId: { in: opts.projectIds } } : {}),
+    },
     select: timerSelect,
     orderBy: { openedAt: 'asc' },
   });

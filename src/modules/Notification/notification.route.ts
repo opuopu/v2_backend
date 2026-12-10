@@ -6,6 +6,7 @@ const router = Router();
 
 router.get('/', requireActor(), NotificationController.list);
 router.get('/unread-count', requireActor(), NotificationController.count);
+router.get('/urgent-count', requireActor(), NotificationController.urgent);
 router.get('/system', requireActor(), NotificationController.system);
 router.post('/read-all', requireActor(), NotificationController.readAll);
 router.post('/read-item', requireActor(), NotificationController.readItem);

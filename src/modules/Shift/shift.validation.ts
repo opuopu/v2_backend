@@ -65,3 +65,14 @@ export const allowBodySchema = z
   .object({ profileId: uuid(NOTHING_TICKED) }, { required_error: NOTHING_TICKED, invalid_type_error: NOTHING_TICKED })
   .strict(BAD_INPUT);
 export const liveQuerySchema = z.object({ teamId: z.string().uuid().optional() });
+
+// T-331 / ADR 0069 §4: Start with profiles (none ticked is allowed: the shift still starts).
+export const startWithProfilesBodySchema = z
+  .object(
+    {
+      shiftId: uuid(PICK_SHIFT),
+      profileIds: z.array(uuid(BAD_INPUT), { required_error: BAD_INPUT, invalid_type_error: BAD_INPUT }).max(20, 'Pick at most 20 profiles.'),
+    },
+    { required_error: PICK_SHIFT, invalid_type_error: PICK_SHIFT },
+  )
+  .strict(BAD_INPUT);

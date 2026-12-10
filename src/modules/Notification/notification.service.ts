@@ -1,12 +1,13 @@
 import { randomUUID } from 'crypto';
 import type { Prisma } from '../../../generated/prisma/client';
+import { features } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { decodeCursor, encodeCursor } from '../../lib/cursor';
 import { prisma } from '../../lib/prisma';
 import type { NoticePush } from '../Push/push.deliver';
 import { defaultDelivery, DELIVERY, type Delivery } from './notification.delivery';
 import { queueFanout } from './notification.fanout';
-import { FILTER_TYPES, isSystemType, SYSTEM_TYPES, type ActivityFilter, type NotificationType } from './notification.constant';
+import { FILTER_TYPES, isSystemType, NOTIFICATION_TYPE, SYSTEM_TYPES, URGENT_TYPES, type ActivityFilter, type NotificationType } from './notification.constant';
 
 type Json = Prisma.InputJsonValue;
 type Created = { id: bigint; recipientId: string; type: string; payload: unknown; createdAt: Date };
@@ -111,6 +112,20 @@ const afterCursor = (cursor: string | undefined): Prisma.NotificationWhereInput 
 };
 
 /**
+ * T-337: while FEATURE_CLIENT_UPDATES is off, the caller's reminders and escalations of Client update due rows stay
+ * out of the Activity list and its counts. They are found with a positive match and left out by id, because a negated
+ * JSON path test would also drop every notice that has no ticket type.
+ */
+export const featureNoticeWhere = async (userId: string): Promise<Prisma.NotificationWhereInput> => {
+  if (features.clientUpdates) return {};
+  const hidden = await prisma.notification.findMany({
+    where: { recipientId: userId, type: { in: [NOTIFICATION_TYPE.TICKET_REMINDER, NOTIFICATION_TYPE.TICKET_ESCALATED] }, payload: { path: ['ticketType'], equals: 'CLIENT_UPDATE_DUE' } },
+    select: { id: true },
+  });
+  return hidden.length ? { id: { notIn: hidden.map((h) => h.id) } } : {};
+};
+
+/**
  * ADR 0043, 0047: the caller's notifications, newest first, keyset-paged on (createdAt, id) with an Activity filter.
  * Each row says whether the caller muted its project. Only the caller's own rows are ever read. The unread count
  * has its own route (unreadCount below), so a page never counts.
@@ -121,7 +136,9 @@ export const listMyNotifications = async (userId: string, query: { cursor?: stri
     recipientId: userId,
     ...(filter === 'unread' ? { readAt: null } : {}),
     ...(filter === 'updates' || filter === 'meetings' || filter === 'issues' ? { type: { in: FILTER_TYPES[filter] } } : {}),
-    AND: [afterCursor(query.cursor), { type: { notIn: SYSTEM_TYPES } }],
+    // T-327: the urgent notices, read or not; the badge counts the unread ones (urgentCount below).
+    ...(filter === 'urgent' ? { type: { in: URGENT_TYPES } } : {}),
+    AND: [afterCursor(query.cursor), { type: { notIn: SYSTEM_TYPES } }, await featureNoticeWhere(userId)],
   };
   const rows = await prisma.notification.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: query.limit + 1, select });
   const page = rows.slice(0, query.limit);
@@ -139,7 +156,11 @@ export const listMyNotifications = async (userId: string, query: { cursor?: stri
 
 /** ADR 0047: one count on the (recipientId, readAt) index; never loads rows. */
 export const unreadCount = async (userId: string): Promise<number> =>
-  prisma.notification.count({ where: { recipientId: userId, readAt: null, type: { notIn: SYSTEM_TYPES } } });
+  prisma.notification.count({ where: { recipientId: userId, readAt: null, type: { notIn: SYSTEM_TYPES }, ...(await featureNoticeWhere(userId)) } });
+
+/** T-327: the Activity badge: the caller's unread urgent notices only (URGENT_TYPES). Same index, never loads rows. */
+export const urgentCount = async (userId: string): Promise<number> =>
+  prisma.notification.count({ where: { recipientId: userId, readAt: null, type: { in: URGENT_TYPES }, ...(await featureNoticeWhere(userId)) } });
 
 /** ADR 0047 (T-218): the System log, the caller's (a Super Admin's) technical notices, newest first, 20 a page. */
 export const listSystemNotices = async (userId: string, query: { cursor?: string; limit: number }) => {

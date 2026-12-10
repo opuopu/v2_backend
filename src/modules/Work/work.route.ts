@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { turnActionHandler } from './work.turn';
 import { requireActor } from '../../middlewares/requireActor';
 import { WorkController as C } from './work.controller';
 import { markClientUpdatedHandler } from './work.clientUpdate';
@@ -9,13 +10,21 @@ import { boardHandler, moveStageHandler } from './work.stage';
 import { qcListHandler, qcPassHandler, sendBackHandler, submitQcHandler } from './work.qc';
 import { projectOrdersHandler } from './work.orderView';
 import { askSalesHandler, searchGroupsHandler } from './work.search';
-import { askSalesOrderHandler, escalateSalesHandler, needsAttentionHandler } from './work.attention';
+import { askSalesOrderHandler, escalateManagerHandler, escalateSalesHandler, needsAttentionHandler } from './work.attention';
+import { dashboardHandler } from './work.dashboard';
 import { myTasksHandler, opsDeskHandler, salesDeskHandler, workStageHandler } from './work.desk';
+import { myDeskHandler } from './work.mydesk';
+import { myProjectsHandler } from './work.myprojects';
+import { myTicketsHandler } from './work.tickets';
+import { salesLeadDeskHandler } from './work.salesLead';
+import { editItemHandler } from './work.edit';
 
 // ADR 0033: My Work v2.
 const router = Router();
 
 router.get('/counts', requireActor(), C.counts);
+// T-322: the team dashboard for Team Leads, Managers and Super Admin.
+router.get('/dashboard', requireActor(), dashboardHandler);
 router.get('/tab-counts', requireActor(), C.tabCounts);
 router.get('/me', requireActor(), C.me);
 router.get('/quick-phrases', requireActor(), C.phrases);
@@ -30,6 +39,7 @@ router.post('/kam-import', requireActor(), C.kamImport);
 // T-270 / ADR 0060: "Add order to project" on the import card.
 router.post('/kam-import/order', requireActor(), addOrderHandler);
 router.post('/projects/:id/kam-fill', requireActor(), C.kamFill);
+router.post('/kam-fill-no-team', requireActor(), C.kamFillNoTeam);
 router.get('/projects', requireActor(), C.projects);
 router.get('/search', requireActor(), C.search);
 // T-280 / ADR 0060: search in four groups, and Ask Sales to add (Ops).
@@ -50,17 +60,30 @@ router.post('/orders/:id/stage', requireActor(), moveStageHandler);
 // T-296 / ADR 0060 §6: Submit for QC, QC pass, Send back, and the Lead's QC list.
 router.get('/qc', requireActor(), qcListHandler);
 router.post('/orders/:id/submit-qc', requireActor(), submitQcHandler);
+router.post('/orders/:id/start', requireActor(), C.startWork);
 router.post('/orders/:id/qc-pass', requireActor(), qcPassHandler);
 router.post('/orders/:id/send-back', requireActor(), sendBackHandler);
 // T-298 / ADR 0060 §6.2: Needs attention, Escalate to Sales Lead, Ask Sales on an order.
 router.get('/needs-attention', requireActor(), needsAttentionHandler);
 router.post('/orders/:id/escalate-sales', requireActor(), escalateSalesHandler);
 router.post('/orders/:id/ask-sales', requireActor(), askSalesOrderHandler);
+// T-325 / ADR 0068 §7: a Lead escalates an order to the Operation Manager (an ESCALATION ticket).
+router.post('/orders/:id/escalate', requireActor(), escalateManagerHandler);
 // T-299 / ADR 0060 §6, C8: Ops desk, My tasks, Sales desk Home and the Project panel's Work stage (read-only).
 router.get('/ops-desk', requireActor(), opsDeskHandler);
 router.get('/my-tasks', requireActor(), myTasksHandler);
+// T-323: My dashboard of an Operation member: their own orders, tickets and counts.
+router.get('/my-desk', requireActor(), myDeskHandler);
+// T-335: the My projects section of the Operation dashboards (Running, Maintenance, Delivered).
+router.get('/my-projects', requireActor(), myProjectsHandler);
+// T-326: the My tickets list of an Operation Member, Lead or Manager (the rows behind the one ticket count).
+router.get('/my-tickets', requireActor(), myTicketsHandler);
 router.get('/sales-desk', requireActor(), salesDeskHandler);
+// T-332 / ADR 0069 §5: the Sales Lead's team dashboard.
+router.get('/sales-lead-desk', requireActor(), salesLeadDeskHandler);
 router.get('/projects/:id/work-stage', requireActor(), workStageHandler);
+// T-333 / ADR 0070 §3: On it, Noted, Sent to client
+router.post('/projects/:id/turn', requireActor(), turnActionHandler);
 // T-293 / ADR 0060 §6.4: project helpers.
 router.get('/projects/:id/helpers', requireActor(), listHelpersHandler);
 router.post('/projects/:id/helpers', requireActor(), addHelperHandler);
@@ -85,5 +108,7 @@ router.post('/items/:id/status', requireActor(), C.status);
 router.post('/items/:id/take-over', requireActor(), C.takeOver);
 router.post('/items/:id/undo', requireActor(), C.undo);
 router.post('/items/:id/cancel', requireActor(), C.cancel);
+// T-326: the author edits a Daily log for 15 minutes after sending it.
+router.post('/items/:id/edit', requireActor(), editItemHandler);
 
 export const WorkRoutes = router;

@@ -1,27 +1,47 @@
 import type { Side } from './work.access';
 
+import type { OpsStage } from '../../../generated/prisma/client';
+
 // ADR 0033: the fixed quick-update phrases, in the brief's order. Editing them is a later task.
-export const QUICK_PHRASES: Record<Side, readonly string[]> = {
+// T-325 / ADR 0068 §6: each phrase carries an action and the order stages where it shows (null: every stage). The
+// index stays the phrase's id (POST /work/projects/:id/quick { phrase }), so the lists keep their order. DAILY_LOG is
+// supported by the quick route (the phrase as the note, the order's progress as it stands) for a later phrase list.
+export type QuickAction = 'MESSAGE' | 'REQUEST_INFO' | 'DAILY_LOG' | 'SUBMIT_QC';
+export type QuickPhrase = { text: string; action: QuickAction; stages: readonly OpsStage[] | null };
+
+/** Stages where the member is still building: a Daily log or Submit for QC fits. */
+const WORKING: readonly OpsStage[] = ['TODO', 'IN_PROGRESS', 'QC_FAILED', 'REVISION'];
+/** Stages where asking Sales for something fits (not yet delivered). */
+const ASKING: readonly OpsStage[] = ['TODO', 'IN_PROGRESS', 'WAITING_ON_SALES', 'QC', 'QC_FAILED', 'DELIVERY_REQUESTED', 'REVISION'];
+
+export const QUICK_PHRASE_ACTIONS: Record<Side, readonly QuickPhrase[]> = {
   SALES: [
-    'Any update for the client?',
-    'Timeline is short, need an update today',
-    'Client is waiting for an update',
-    'Client approved, please continue',
-    'Client wants changes, details coming',
-    'Client asked for an ETA',
-    'Client wants a call',
-    'Client is unhappy, please check',
+    { text: 'Any update for the client?', action: 'MESSAGE', stages: null },
+    { text: 'Timeline is short, need an update today', action: 'MESSAGE', stages: null },
+    { text: 'Client is waiting for an update', action: 'MESSAGE', stages: null },
+    { text: 'Client approved, please continue', action: 'MESSAGE', stages: null },
+    { text: 'Client wants changes, details coming', action: 'MESSAGE', stages: null },
+    { text: 'Client asked for an ETA', action: 'MESSAGE', stages: null },
+    { text: 'Client wants a call', action: 'MESSAGE', stages: null },
+    { text: 'Client is unhappy, please check', action: 'MESSAGE', stages: null },
   ],
   OPERATION: [
-    'Working on it, update soon',
-    'Update will be ready today',
-    'Done, please check and share with client',
-    'Need more info from the client',
-    "Waiting for the client's files or access",
-    'Running late, new ETA coming',
-    'Any feedback from the client?',
-    'Please confirm with the client before we continue',
+    { text: 'Working on it, update soon', action: 'MESSAGE', stages: null },
+    { text: 'Update will be ready today', action: 'MESSAGE', stages: null },
+    // ADR 0068 §6: "Done, please check and share with client" is replaced by Submit for QC.
+    { text: 'Done, submitting for QC', action: 'SUBMIT_QC', stages: WORKING },
+    { text: 'Need more info from the client', action: 'REQUEST_INFO', stages: ASKING },
+    { text: "Waiting for the client's files or access", action: 'REQUEST_INFO', stages: ASKING },
+    { text: 'Running late, new ETA coming', action: 'MESSAGE', stages: null },
+    { text: 'Any feedback from the client?', action: 'MESSAGE', stages: null },
+    { text: 'Please confirm with the client before we continue', action: 'REQUEST_INFO', stages: ASKING },
   ],
+};
+
+/** The phrase texts alone, by side (the old answer of GET /work/quick-phrases). */
+export const QUICK_PHRASES: Record<Side, readonly string[]> = {
+  SALES: QUICK_PHRASE_ACTIONS.SALES.map((p) => p.text),
+  OPERATION: QUICK_PHRASE_ACTIONS.OPERATION.map((p) => p.text),
 };
 
 /**
@@ -46,8 +66,9 @@ export const REQUEST_KINDS: readonly PostKind[] = ['CLIENT_WANTS_UPDATE', 'ASK_F
 /** T-308: one-tap kinds that keep no text or files. Request info (ASK_FEEDBACK) carries text and files again. */
 export const NO_TEXT_KINDS: readonly PostKind[] = ['CLIENT_WANTS_UPDATE'];
 /** T-308: Sales may send a plain work update (UPDATE) as its "Message"; Draft and Delivery stay Operation only. */
+/** T-326 / ADR 0068 §5: a Meeting may be sent from either side. */
 export const sendsKind = (kind: PostKind, updateType: UpdateType, side: Side): boolean =>
-  KIND_SIDE[kind] === side || (kind === 'WORK_UPDATE' && updateType === 'UPDATE' && side === 'SALES');
+  KIND_SIDE[kind] === side || kind === 'MEETING' || (kind === 'WORK_UPDATE' && updateType === 'UPDATE' && side === 'SALES');
 /** T-308 / ADR 0061: a Meeting's link is https:// only, at most this long; at most this many people join. */
 export const MEETING_LINK_MAX = 500;
 export const MEETING_JOIN_MAX = 50;
@@ -77,6 +98,8 @@ export const MAX_TEXT = 10_000;
 export const MAX_FILES = 10;
 /** How long the person who changed a status may undo it. The screen offers Undo for five seconds. */
 export const UNDO_WINDOW_MS = 30_000;
+/** T-326: a Daily log can be edited by its author this long after sending. */
+export const EDIT_WINDOW_MS = 15 * 60 * 1000;
 /** A New item waiting longer than this is late (red). */
 export const LATE_MS = 8 * 60 * 60 * 1000;
 

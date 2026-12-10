@@ -11,5 +11,7 @@ router.patch('/hours', requireActor(), TicketController.updateHours);
 router.get('/mine', requireActor(), TicketController.mine);
 router.get('/projects/:projectId', requireActor(), TicketController.forProject);
 router.post('/:id/resolve', requireActor(), TicketController.resolve);
+// T-333 / ADR 0070 §4
+router.post('/:id/reopen', requireActor(), TicketController.reopen);
 
 export const TicketRoutes = router;

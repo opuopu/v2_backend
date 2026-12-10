@@ -63,7 +63,7 @@ export const NOTIFICATION_TYPE = {
 export type NotificationType = (typeof NOTIFICATION_TYPE)[keyof typeof NOTIFICATION_TYPE];
 
 /** ADR 0043: the Activity filters. "updates" is everything about a project's work, meetings and issues their own. */
-export const ACTIVITY_FILTERS = ['all', 'unread', 'updates', 'meetings', 'issues'] as const;
+export const ACTIVITY_FILTERS = ['all', 'unread', 'urgent', 'updates', 'meetings', 'issues'] as const;
 export type ActivityFilter = (typeof ACTIVITY_FILTERS)[number];
 
 export const FILTER_TYPES: Record<'updates' | 'meetings' | 'issues', NotificationType[]> = {
@@ -92,6 +92,25 @@ export const FILTER_TYPES: Record<'updates' | 'meetings' | 'issues', Notificatio
   meetings: [NOTIFICATION_TYPE.MEETING_SCHEDULED, NOTIFICATION_TYPE.MEETING_CHANGED, NOTIFICATION_TYPE.MEETING_CANCELLED, NOTIFICATION_TYPE.MEETING_REMINDER, NOTIFICATION_TYPE.MEETING_RECORDING_MISSING],
   issues: [NOTIFICATION_TYPE.ISSUE_RAISED, NOTIFICATION_TYPE.ISSUE_STATUS_CHANGED, NOTIFICATION_TYPE.ISSUE_LINKED],
 };
+
+/**
+ * T-327 / ADR 0068: the urgent notices: something is late, waiting on the person, or escalated to them. The Activity
+ * badge in the menu counts only the unread ones of these; every other notice is a normal update, listed apart.
+ */
+export const URGENT_TYPES: NotificationType[] = [
+  NOTIFICATION_TYPE.TICKET_REMINDER,
+  NOTIFICATION_TYPE.TICKET_ESCALATED,
+  NOTIFICATION_TYPE.DEADLINE_24H,
+  NOTIFICATION_TYPE.DEADLINE_2H,
+  NOTIFICATION_TYPE.WORK_WAITING,
+  NOTIFICATION_TYPE.UPDATE_WAITING,
+  NOTIFICATION_TYPE.ISSUE_RAISED,
+  NOTIFICATION_TYPE.QC_WAITING,
+  NOTIFICATION_TYPE.QC_SENT_BACK,
+  NOTIFICATION_TYPE.NOBODY_HOLDING,
+  NOTIFICATION_TYPE.MEETING_REMINDER,
+  NOTIFICATION_TYPE.COMPLAINT_CREATED,
+];
 
 /**
  * ADR 0047 (amendment, T-218): technical notices about the system, not about a project, meeting, issue or a person's

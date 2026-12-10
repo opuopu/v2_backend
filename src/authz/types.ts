@@ -52,6 +52,11 @@ export type ProjectRef = {
   assigneeIds: string[];
   /** ADR 0048: set by the Project module when the project has no profile or its profile has no sales team. */
   noSalesTeam?: boolean;
+  /**
+   * T-334 / ADR 0071 §6: who holds the project's profile now (open ProfileHold), read from the database on this
+   * request. A plain member of the profile's Sales team sees the project only when listed; left out, it fails closed.
+   */
+  holderIds?: string[];
 };
 
 export type IssueRef = {

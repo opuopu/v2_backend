@@ -70,20 +70,11 @@ export const groupTextWhere = (q: string): Prisma.ProjectWhereInput => ({
 });
 
 /**
- * My team: open projects of the Sales teams the person reaches only as a member, on profiles they do not hold, and
- * not already in their list through an Operation team. Leads, Managers and Ops people get none (their list has them).
+ * My team: T-334 / ADR 0071 §6 removed it. It listed a member's team projects on profiles they do not hold, and a
+ * member now opens and finds only the profiles they hold (`projectWhere`); the Live profiles board shows the rest
+ * with safe fields only. Kept as a group key so older clients asking for it get nothing.
  */
-const teamWhere = (scope: WorkScope): Prisma.ProjectWhereInput | null => {
-  if (scope.all || scope.salesMemberTeams.size === 0) return null;
-  return {
-    AND: [
-      projectWhere(scope),
-      { profile: { salesTeamId: { in: [...scope.salesMemberTeams] } } },
-      { NOT: { profileId: { in: scope.held ?? [] } } },
-      scope.opsTeams.size ? { OR: [{ teamId: null }, { NOT: { teamId: { in: [...scope.opsTeams] } } }] } : {},
-    ],
-  };
-};
+const teamWhere = (_scope: WorkScope): Prisma.ProjectWhereInput | null => null;
 
 const groupWhere = (scope: WorkScope, key: Exclude<GroupKey, 'kam'>, q: string): Prisma.ProjectWhereInput | null => {
   const text = groupTextWhere(q);

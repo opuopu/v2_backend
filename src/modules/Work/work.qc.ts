@@ -12,14 +12,17 @@ import sendResponse from '../../utils/sendResponse';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
 import { opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
-import { closeOrderTickets, openOrderTicket } from '../Ticket/ticket.service';
+import { closeOrderTickets, closeTicketsOnReply, openOrderTicket } from '../Ticket/ticket.service';
 import { canLeadTeam } from './work.assign';
-import { afterCommit, boardTeamsOf, setOpsStage, STAGE_LABEL } from './work.stage';
+import { afterCommit, boardTeamsOf, canMoveStage, setOpsStage, STAGE_LABEL } from './work.stage';
+import { moveTurn } from './work.turn';
+import { noticeProjectSelect, projectNotice, announceWorkChange } from './work.notify';
+import { postToGroup } from './work.group';
 
 // T-296 / ADR 0060 §6: Submit for QC, QC pass, Send back. The assignee submits (stage QC, a QC_WAITING ticket for the
 // Ops Lead, or the backup standing in today). The Lead of the order's team, a Head or Manager above it (the Operation
 // Manager), Super Admin or the away backup passes it with all three checklist items ticked (stage Delivery requested,
-// a REQUEST_DELIVERY ticket for the profile holder) or sends it back with notes (stage In progress). The assignee can
+// a REQUEST_DELIVERY ticket for the profile holder) or sends it back with notes (stage QC failed, T-325). The assignee can
 // never pass their own order, so a member never asks Sales to deliver. Delivered still comes only from KAM.
 
 type Tx = Prisma.TransactionClient;
@@ -35,6 +38,7 @@ export const CHANGED = 'This order changed. Reload and check it again.';
 export const TICK_ALL = 'Tick every item, or send it back.';
 export const WRITE_NOTES = 'Write what needs fixing.';
 export const PASSED = 'Passed. Sales has been asked to deliver.';
+export const PASSED_DRAFT = 'Passed. Sales can see the draft now.';
 export const SUBMITTED = 'Sent to your Lead for QC.';
 export const QC_LIST_NOT_ALLOWED = 'Only an Ops Lead can see the QC list.';
 export const cannotSubmitFrom = (s: OpsStage) => `This order is in ${STAGE_LABEL[s]} and cannot go to QC now.`;
@@ -50,7 +54,8 @@ export const CHECKLIST_LABEL: Record<(typeof CHECKLIST)[number], string> = {
   filesAttached: 'Files attached',
 };
 
-const SUBMIT_FROM: readonly OpsStage[] = ['TODO', 'IN_PROGRESS'];
+/** T-325: QC failed and Revision go back to QC through a new Submit for QC. */
+export const SUBMIT_FROM: readonly OpsStage[] = ['TODO', 'IN_PROGRESS', 'QC_FAILED', 'REVISION'];
 
 const orderSelect = {
   id: true,
@@ -77,10 +82,11 @@ const loadOrder = async (db: Tx | typeof prisma, id: string): Promise<OrderRow> 
 const nameOf = async (tx: Tx, id: string) => (await tx.user.findUnique({ where: { id }, select: { fullName: true } }))?.fullName ?? 'Someone';
 
 /** The QC_PASSED / QC_SENT_BACK log line (v4 UI wording 3.3). */
-const logQc = (tx: Tx, o: OrderRow, type: 'QC_PASSED' | 'QC_SENT_BACK', actorId: string, meta: Record<string, unknown>, at: Date) =>
+const logQc = (tx: Tx, o: OrderRow, type: 'QC_PASSED' | 'QC_SENT_BACK', actorId: string, meta: Record<string, unknown>, at: Date, itemId?: string) =>
   Promise.all([
     tx.workEvent.create({
-      data: { projectId: o.projectId, orderId: o.id, type, actorId, meta: { side: 'OPERATION', orderId: o.id, orderNumber: label(o), ...meta } as Prisma.InputJsonValue, createdAt: at },
+      // T-338: on a held message the line sits on that item (QC passed shows with it; a send-back stays hidden with it).
+      data: { projectId: o.projectId, orderId: o.id, itemId: itemId ?? null, type, actorId, meta: { side: 'OPERATION', orderId: o.id, orderNumber: label(o), ...meta } as Prisma.InputJsonValue, createdAt: at },
     }),
     tx.project.update({ where: { id: o.projectId }, data: { workActivityAt: at } }),
   ]);
@@ -97,6 +103,91 @@ const sendAll = async (list: { publish: () => Promise<void> }[], what: string, i
 
 // ───────────────────────── Submit for QC ─────────────────────────
 
+type Later = ReturnType<typeof afterCommit>;
+type Notice = { publish: () => Promise<void> };
+
+/** T-338 / ADR 0072: the stages a held Draft or Delivery may put an order in QC from (any stage with a QC move). */
+export const canEnterQc = (s: OpsStage) => s !== 'QC' && s !== 'DONE' && canMoveStage(s, 'QC');
+
+/**
+ * Moves the order to QC with the grey line "Submitted for QC by <name>" (no item, so Sales sees the line and never
+ * the message), opens the Lead's QC_WAITING ticket and queues the "QC waiting" notice. Runs in the caller's
+ * transaction; the order must be in a stage `canEnterQc` allows. Shared by Submit for QC and a held post (T-338).
+ */
+export const enterQc = async (tx: Tx, o: OrderRow, actorId: string, now: Date, later: Later, notices: Notice[], via: 'SUBMIT_QC' | 'HELD_POST') => {
+  const orderId = o.id;
+  const byName = await nameOf(tx, actorId);
+  const changed = later.add(await setOpsStage(tx, { orderId, to: 'QC', actorId, byName, at: now, onlyFrom: [o.opsStage], line: `Submitted for QC by ${byName}` }));
+  if (!changed) throw new AppError(409, CHANGED);
+  const teamId = teamOf(o);
+  // QC waiting is always the Ops Lead's, or the backup's while the Lead is away (opsLeadsOf, T-297).
+  const lead = teamId ? ((await opsLeadsOf(tx, [teamId], now)).get(teamId) ?? null) : null;
+  const ticket = later.add(await openOrderTicket(tx, { projectId: o.projectId, orderId, type: 'QC_WAITING', actorId, at: now, ownerName: lead?.fullName ?? 'Ops Lead', extra: [lead?.id ?? null] }));
+  await writeAudit(tx, {
+    entity: 'ORDER',
+    entityId: o.id,
+    action: 'STAGE_CHANGE',
+    actorId,
+    changes: { opsStage: [changed.from, 'QC'] },
+    meta: { projectId: o.projectId, orderNumber: label(o), via, ticketId: ticket.ticketId },
+  });
+  // v4 UI wording, Notifications: "QC waiting" to the Ops Lead (or backup).
+  if (lead && lead.id !== actorId) {
+    const client = o.project.clientUserId;
+    const text = `${byName} submitted ${client} #${label(o)} for QC`;
+    notices.push(
+      await notify(
+        tx,
+        [lead.id],
+        NOTIFICATION_TYPE.QC_WAITING,
+        { projectId: o.projectId, orderId, orderNumber: label(o), ticketId: ticket.ticketId, text, projectName: o.project.name, clientName: client, byId: actorId, actorName: byName, time: now.toISOString(), popup: true },
+        { push: { userIds: [lead.id], notice: { title: 'QC waiting', body: text, tag: `qc-${orderId}`, url: urlOf(o.projectId), type: NOTIFICATION_TYPE.QC_WAITING } } },
+      ),
+    );
+  }
+  return { ticketId: ticket.ticketId };
+};
+
+/** Loads an order for a held post inside its transaction (T-338). */
+export const loadQcOrder = (db: Tx | typeof prisma, id: string) => loadOrder(db, id);
+
+/** T-338: the order's message held for QC (PENDING), newest first; null when it has none. */
+const pendingItemOf = (tx: Tx, orderId: string) =>
+  tx.workItem.findFirst({
+    where: { orderId, qcState: 'PENDING', cancelledAt: null },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { id: true, projectId: true, kind: true, body: true, updateType: true, createdById: true },
+  });
+
+/**
+ * T-338 / ADR 0072: QC pass on a held message. It becomes visible to Sales as written (status New), with the grey
+ * line "QC passed" on it, the turn moves to Sales and Sales hears of it. Returns what to send after commit.
+ */
+const releaseHeld = async (tx: Tx, tree: OrgTree, held: NonNullable<Awaited<ReturnType<typeof pendingItemOf>>>, actorId: string, now: Date, later: Later) => {
+  const { count } = await tx.workItem.updateMany({ where: { id: held.id, qcState: 'PENDING' }, data: { qcState: 'PASSED', qcById: actorId, qcAt: now, status: 'NEW' } });
+  if (count !== 1) throw new AppError(409, CHANGED);
+  const orderId = (await tx.workItem.findUniqueOrThrow({ where: { id: held.id }, select: { orderId: true } })).orderId;
+  // The post now reaches Sales: it moves the turn and answers the poster's tickets, as a direct post does.
+  for (const a of await moveTurn(tx, { projectId: held.projectId, side: 'OPERATION', itemId: held.id, kind: held.kind, orderId, actorId: held.createdById, at: now })) later.add(a);
+  const answered = await closeTicketsOnReply(tx, { projectId: held.projectId, orderId, itemId: held.id, kind: held.kind, side: 'OPERATION', actorId: held.createdById, at: now });
+  for (const p of answered.publish) later.add({ publish: p });
+  const n = await projectNotice(tx, tree, held.projectId, {
+    type: NOTIFICATION_TYPE.WORK_ITEM_NEW,
+    to: ['SALES'],
+    fromSide: 'OPERATION',
+    actorId: held.createdById,
+    itemId: held.id,
+    popup: true,
+    kind: held.kind,
+    updateType: held.updateType,
+    preview: held.body,
+  }, now);
+  later.add(n);
+  const project = await tx.project.findUniqueOrThrow({ where: { id: held.projectId }, select: noticeProjectSelect });
+  later.add({ publish: () => announceWorkChange(tree, project, actorId) });
+  if (held.kind === 'WORK_UPDATE') later.add({ publish: () => postToGroup(held.projectId, held.createdById, held.id, held.body) });
+};
+
 /** The order's assignee only (not a helper, not the Lead for them). Stage QC and a QC_WAITING ticket for the Lead. */
 export const submitForQc = async (actor: Actor, orderId: string, now: Date = new Date()) => {
   if (!isWriter(actor)) throw new AppError(403, VIEW_ONLY);
@@ -110,35 +201,9 @@ export const submitForQc = async (actor: Actor, orderId: string, now: Date = new
     if (o.opsStage === 'QC') throw new AppError(409, ALREADY_IN_QC);
     if (o.opsStage === 'DONE') throw new AppError(409, ORDER_CLOSED);
     if (!SUBMIT_FROM.includes(o.opsStage)) throw new AppError(409, cannotSubmitFrom(o.opsStage));
-    const byName = await nameOf(tx, actor.id);
-    const changed = later.add(await setOpsStage(tx, { orderId, to: 'QC', actorId: actor.id, byName, at: now, onlyFrom: [o.opsStage], line: `Submitted for QC by ${byName}` }));
-    if (!changed) throw new AppError(409, CHANGED);
-    const teamId = teamOf(o);
-    // QC waiting is always the Ops Lead's, or the backup's while the Lead is away (opsLeadsOf, T-297).
-    const lead = teamId ? ((await opsLeadsOf(tx, [teamId], now)).get(teamId) ?? null) : null;
-    const ticket = later.add(await openOrderTicket(tx, { projectId: o.projectId, orderId, type: 'QC_WAITING', actorId: actor.id, at: now, ownerName: lead?.fullName ?? 'Ops Lead', extra: [lead?.id ?? null] }));
-    await writeAudit(tx, {
-      entity: 'ORDER',
-      entityId: o.id,
-      action: 'STAGE_CHANGE',
-      actorId: actor.id,
-      changes: { opsStage: [changed.from, 'QC'] },
-      meta: { projectId: o.projectId, orderNumber: label(o), via: 'SUBMIT_QC', ticketId: ticket.ticketId },
-    });
-    // v4 UI wording, Notifications: "QC waiting" to the Ops Lead (or backup).
-    if (lead && lead.id !== actor.id) {
-      const client = o.project.clientUserId;
-      const text = `${byName} submitted ${client} #${label(o)} for QC`;
-      notices.push(
-        await notify(
-          tx,
-          [lead.id],
-          NOTIFICATION_TYPE.QC_WAITING,
-          { projectId: o.projectId, orderId, orderNumber: label(o), ticketId: ticket.ticketId, text, projectName: o.project.name, clientName: client, byId: actor.id, actorName: byName, time: now.toISOString(), popup: true },
-          { push: { userIds: [lead.id], notice: { title: 'QC waiting', body: text, tag: `qc-${orderId}`, url: urlOf(o.projectId), type: NOTIFICATION_TYPE.QC_WAITING } } },
-        ),
-      );
-    }
+    await enterQc(tx, o, actor.id, now, later, notices, 'SUBMIT_QC');
+    // T-333 / ADR 0070 §2: Submit for QC is an Operation post; the thread waits on Sales.
+    for (const a of await moveTurn(tx, { projectId: o.projectId, side: 'OPERATION', itemId: null, kind: 'SUBMIT_QC', orderId, actorId: actor.id, at: now })) later.add(a);
   });
   await later.send();
   await sendAll(notices, 'QC waiting', orderId);
@@ -172,10 +237,20 @@ export const qcPass = async (actor: Actor, tree: OrgTree, orderId: string, body:
     await requireChecker(actor, tree, o, now);
     if (o.opsStage !== 'QC') throw new AppError(409, CHANGED);
     const byName = await nameOf(tx, actor.id);
-    const changed = later.add(await setOpsStage(tx, { orderId, to: 'DELIVERY_REQUESTED', actorId: actor.id, byName, at: now, onlyFrom: ['QC'] }));
+    // T-338 / ADR 0072: QC pass releases the message held for QC. A held Draft sends the order back to In progress; a
+    // Delivery, or a Submit for QC with no held message, asks Sales to deliver.
+    const held = await pendingItemOf(tx, orderId);
+    const draft = held?.updateType === 'DRAFT';
+    const to: OpsStage = draft ? 'IN_PROGRESS' : 'DELIVERY_REQUESTED';
+    const changed = later.add(await setOpsStage(tx, { orderId, to, actorId: actor.id, byName, at: now, onlyFrom: ['QC'] }));
     if (!changed) throw new AppError(409, CHANGED);
-    await logQc(tx, o, 'QC_PASSED', actor.id, { checklist, byName, line: `QC passed by ${byName}` }, now);
+    await logQc(tx, o, 'QC_PASSED', actor.id, { checklist, byName, line: `QC passed by ${byName}`, ...(held ? { updateType: held.updateType } : {}) }, now, held?.id);
     for (const p of await closeOrderTickets(tx, orderId, ['QC_WAITING'], actor.id, now)) later.add({ publish: p });
+    if (held) await releaseHeld(tx, tree, held, actor.id, now, later);
+    if (draft) {
+      await writeAudit(tx, { entity: 'ORDER', entityId: o.id, action: 'QC_PASS', actorId: actor.id, changes: { opsStage: ['QC', to] }, meta: { projectId: o.projectId, orderNumber: label(o), checklist, itemId: held.id } });
+      return { ticketId: null, ownerId: null, itemId: held.id, stage: to };
+    }
     // T-298 / v4 UI wording 3.1: the "Request delivery" bubble on the Ops side, and the ticket carries it. Its state is
     // the ticket's, so the item keeps no status (it never counts as an open request).
     const bubble = await tx.workItem.create({
@@ -194,25 +269,25 @@ export const qcPass = async (actor: Actor, tree: OrgTree, orderId: string, body:
       meta: { projectId: o.projectId, orderNumber: label(o), checklist, ticketId: ticket.ticketId },
     });
     // v4 UI wording, Notifications: "Request delivery" to the holder; push title "Ready to deliver".
-    const to = ticket.owner.userId;
-    if (ticket.created && to && to !== actor.id) {
+    const owner = ticket.owner.userId;
+    if (ticket.created && owner && owner !== actor.id) {
       const client = o.project.clientUserId;
       const text = `${client} #${label(o)} passed QC. Deliver it to the client.`;
       notices.push(
         await notify(
           tx,
-          [to],
+          [owner],
           NOTIFICATION_TYPE.REQUEST_DELIVERY,
           { projectId: o.projectId, orderId, orderNumber: label(o), ticketId: ticket.ticketId, itemId: bubble.id, text, projectName: o.project.name, clientName: client, byId: actor.id, actorName: byName, time: now.toISOString(), popup: true },
-          { push: { userIds: [to], notice: { title: 'Ready to deliver', body: text, tag: `deliver-${orderId}`, url: urlOf(o.projectId), type: NOTIFICATION_TYPE.REQUEST_DELIVERY } } },
+          { push: { userIds: [owner], notice: { title: 'Ready to deliver', body: text, tag: `deliver-${orderId}`, url: urlOf(o.projectId), type: NOTIFICATION_TYPE.REQUEST_DELIVERY } } },
         ),
       );
     }
-    return { ticketId: ticket.ticketId, ownerId: to, itemId: bubble.id };
+    return { ticketId: ticket.ticketId, ownerId: owner, itemId: bubble.id, stage: 'DELIVERY_REQUESTED' as OpsStage };
   });
   await later.send();
   await sendAll(notices, 'Request delivery', orderId);
-  return { orderId, stage: 'DELIVERY_REQUESTED' as const, ticketId: out.ticketId, ownerId: out.ownerId, itemId: out.itemId, checklist, message: PASSED };
+  return { orderId, stage: out.stage, ticketId: out.ticketId, ownerId: out.ownerId, itemId: out.itemId, checklist, message: out.stage === 'DELIVERY_REQUESTED' ? PASSED : PASSED_DRAFT };
 };
 
 export const sendBackBodySchema = z.object({ notes: z.string().max(NOTES_MAX * 2).optional() }).strict();
@@ -231,30 +306,38 @@ export const sendBack = async (actor: Actor, tree: OrgTree, orderId: string, bod
     await requireChecker(actor, tree, o, now);
     if (o.opsStage !== 'QC') throw new AppError(409, CHANGED);
     const byName = await nameOf(tx, actor.id);
-    const changed = later.add(await setOpsStage(tx, { orderId, to: 'IN_PROGRESS', actorId: actor.id, byName, at: now, onlyFrom: ['QC'] }));
+    const changed = later.add(await setOpsStage(tx, { orderId, to: 'QC_FAILED', actorId: actor.id, byName, at: now, onlyFrom: ['QC'] }));
     if (!changed) throw new AppError(409, CHANGED);
+    // T-338 / ADR 0072: the held message is rejected with the note; Sales never sees it, nor the note.
+    const held = await pendingItemOf(tx, orderId);
+    if (held) {
+      const { count } = await tx.workItem.updateMany({ where: { id: held.id, qcState: 'PENDING' }, data: { qcState: 'FAILED', qcById: actor.id, qcAt: now, qcNote: notes } });
+      if (count !== 1) throw new AppError(409, CHANGED);
+    }
     // The notes are the message to the assignee: a thread line on the order, and the "Sent back" notice.
-    await logQc(tx, o, 'QC_SENT_BACK', actor.id, { notes, byName, toUserId: o.assigneeId, toName: o.assignee?.fullName ?? null, line: `Sent back by ${byName}` }, now);
+    await logQc(tx, o, 'QC_SENT_BACK', actor.id, { notes, byName, toUserId: o.assigneeId, toName: o.assignee?.fullName ?? null, line: `Sent back by ${byName}` }, now, held?.id);
     for (const p of await closeOrderTickets(tx, orderId, ['QC_WAITING'], actor.id, now)) later.add({ publish: p });
     await writeAudit(tx, {
       entity: 'ORDER',
       entityId: o.id,
       action: 'QC_SEND_BACK',
       actorId: actor.id,
-      changes: { opsStage: ['QC', 'IN_PROGRESS'] },
+      changes: { opsStage: ['QC', 'QC_FAILED'] },
       meta: { projectId: o.projectId, orderNumber: label(o), notes },
     });
-    if (o.assigneeId && o.assigneeId !== actor.id) {
+    // T-338: the member who wrote the held message hears too, when it is not the assignee (a helper).
+    const toIds = [...new Set([o.assigneeId, held?.createdById ?? null])].filter((x): x is string => !!x && x !== actor.id);
+    if (toIds.length) {
       const client = o.project.clientUserId;
       const words = notes.length > FIRST_WORDS ? `${notes.slice(0, FIRST_WORDS).trimEnd()}…` : notes;
       const text = `${byName} sent ${client} back: ${words}`;
       notices.push(
         await notify(
           tx,
-          [o.assigneeId],
+          toIds,
           NOTIFICATION_TYPE.QC_SENT_BACK,
-          { projectId: o.projectId, orderId, orderNumber: label(o), notes, text, projectName: o.project.name, clientName: client, byId: actor.id, actorName: byName, time: now.toISOString(), popup: true },
-          { push: { userIds: [o.assigneeId], notice: { title: `Sent back · ${client}`, body: text, tag: `qc-${orderId}`, url: urlOf(o.projectId), type: NOTIFICATION_TYPE.QC_SENT_BACK } } },
+          { projectId: o.projectId, orderId, orderNumber: label(o), ...(held ? { itemId: held.id } : {}), notes, text, projectName: o.project.name, clientName: client, byId: actor.id, actorName: byName, time: now.toISOString(), popup: true },
+          { push: { userIds: toIds, notice: { title: `Sent back · ${client}`, body: text, tag: `qc-${orderId}`, url: urlOf(o.projectId), type: NOTIFICATION_TYPE.QC_SENT_BACK } } },
         ),
       );
     }
@@ -262,7 +345,7 @@ export const sendBack = async (actor: Actor, tree: OrgTree, orderId: string, bod
   });
   await later.send();
   await sendAll(notices, 'Sent back', orderId);
-  return { orderId, stage: 'IN_PROGRESS' as const, notes, message: out.assigneeName ? sentBackTo(out.assigneeName) : 'Sent back.' };
+  return { orderId, stage: 'QC_FAILED' as const, notes, message: out.assigneeName ? sentBackTo(out.assigneeName) : 'Sent back.' };
 };
 
 // ───────────────────────── QC list ─────────────────────────

@@ -18,6 +18,8 @@ router.post('/holds/:profileId/release', requireActor(), ShiftController.leadRel
 router.post('/holds/:profileId/give', requireActor(), ShiftController.leadGive);
 router.post('/holds/:profileId/temporary', requireActor(), ShiftController.leadTemporary);
 router.get('/live', requireActor(), ShiftController.live);
+// T-331
+router.post('/session/start-with-profiles', requireActor(), ShiftController.startWithProfiles);
 // T-278
 router.get('/nobody-holding', requireActor(), ShiftController.nobodyHolding);
 router.get('/allows/:userId', requireActor(), ShiftController.listAllows);

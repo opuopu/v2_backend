@@ -2,6 +2,7 @@ import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import { invalidateOrgTree } from '../../authz/orgTree';
 import {
+  ancestorsOf,
   canAddMember,
   canChangePosition,
   canMoveMember,
@@ -17,12 +18,15 @@ import { onMemberMoved } from './membership.hooks';
 import type { AddMemberInput, MoveMemberInput } from './membership.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
+/** One unit per person: where the person is now and what to do instead. */
+export const alreadyInUnit = (name: string, unit: string) => `${name} is already in ${unit}. Use "Move to another team" there, or remove them from it first.`;
 
 const personSelect = {
   id: true,
   systemRole: true,
   accountStatus: true,
   deletedAt: true,
+  fullName: true,
   memberships: { select: { unitId: true, position: true } },
 } as const;
 
@@ -110,10 +114,27 @@ export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInp
     select: { id: true },
   });
   if (!designation) throw new AppError(400, 'Choose an active designation');
+  // One unit per person: a person whose only membership is plain Member of a department or service line above the
+  // team (where an invite places them) moves into the team instead of being refused or being in both.
+  const person = toPerson(user);
+  const above = new Set(ancestorsOf(tree, input.unitId).map((n) => n.id));
+  const upper =
+    tree.get(input.unitId)?.type === 'TEAM' && person.memberships.length === 1 && person.memberships[0].position === 'MEMBER' &&
+    person.memberships[0].unitId !== input.unitId && above.has(person.memberships[0].unitId) && tree.get(person.memberships[0].unitId)?.type !== 'TEAM'
+      ? person.memberships[0]
+      : null;
+  const allowedIfFree = canAddMember(actor, tree, { unitId: input.unitId, target: { ...person, memberships: [] }, position: input.position, designationValid: true });
+  if (!upper && person.memberships.length > 0 && allowedIfFree) {
+    // E2E finding: the one-unit rule, not a missing permission, refuses this; say where the person is and what to do.
+    const here = person.memberships.find((m) => m.unitId === input.unitId);
+    if (here) throw new AppError(409, `${user.fullName} is already in this unit.`);
+    const unit = await prisma.orgUnit.findUnique({ where: { id: person.memberships[0].unitId }, select: { name: true } });
+    throw new AppError(409, alreadyInUnit(user.fullName, unit?.name ?? 'another unit'));
+  }
   if (
     !canAddMember(actor, tree, {
       unitId: input.unitId,
-      target: toPerson(user),
+      target: upper ? { ...person, memberships: [] } : person,
       position: input.position,
       designationValid: true,
     })
@@ -122,6 +143,18 @@ export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInp
   }
 
   const created = await prisma.$transaction(async (tx) => {
+    if (upper) {
+      const row = await tx.membership.findUniqueOrThrow({ where: { userId_unitId: { userId: input.userId, unitId: upper.unitId } }, select: { id: true } });
+      await tx.membership.delete({ where: { id: row.id } });
+      await writeAudit(tx, {
+        entity: 'MEMBERSHIP',
+        entityId: row.id,
+        action: 'DELETE',
+        actorId: actor.id,
+        changes: { before: { unitId: upper.unitId, position: upper.position }, after: null },
+        meta: { userId: input.userId, reason: 'MOVED_TO_TEAM', teamId: input.unitId },
+      });
+    }
     if (input.position === 'HEAD') await demoteCurrentHead(tx, actor, input.unitId, null);
     const row = await tx.membership.create({
       data: { userId: input.userId, unitId: input.unitId, position: input.position, addedById: actor.id },

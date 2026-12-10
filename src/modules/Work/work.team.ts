@@ -10,6 +10,7 @@ import { actingSide, canChangeTeam, workScope } from './work.access';
 import { projectNotice } from './work.notify';
 import { logEvent } from './work.actions';
 import { getProject, loadProject, sidesOf } from './work.service';
+import { CLOSED_STAGES } from './work.stage';
 
 // ADR 0035: change team in the portal, manual refresh with a per-user limit, and the sync status.
 
@@ -74,6 +75,20 @@ export const changeTeam = async (actor: Actor, tree: OrgTree, projectId: string,
           meta: { reason: 'team changed in the portal', fromTeamId, toTeamId: teamId },
         });
       }
+    }
+    // ADR 0075: the open orders (the Operation work) move with the project. The old team's assignee leaves, so the
+    // order waits in the new team's New / Unassigned list for its Lead. Delivered or Done orders keep their team.
+    const moving = await tx.order.findMany({ where: { projectId, opsStage: { notIn: [...CLOSED_STAGES] } }, select: { id: true, assigneeId: true, deliveredByTeamId: true } });
+    for (const o of moving) {
+      await tx.order.update({ where: { id: o.id }, data: { deliveredByTeamId: teamId, deliveredBy: team.name, assigneeId: null, assignedAt: null } });
+      await writeAudit(tx, {
+        entity: 'ORDER',
+        entityId: o.id,
+        action: 'UPDATE',
+        actorId: actor.id,
+        changes: { deliveredByTeamId: { from: o.deliveredByTeamId, to: teamId }, assigneeId: { from: o.assigneeId, to: null } },
+        meta: { projectId, reason: 'team changed in the portal' },
+      });
     }
     await logEvent(tx, {
       projectId,

@@ -1,0 +1,267 @@
+import type { Request } from 'express';
+import { z } from 'zod';
+import type { Prisma } from '../../../generated/prisma/client';
+import type { Actor, OrgTree } from '../../authz/types';
+import { TURN_TIMERS } from '../../config/turn';
+import { requireFeature } from '../../config/features';
+import AppError from '../../errors/AppError';
+import { writeAudit } from '../../lib/audit';
+import { prisma } from '../../lib/prisma';
+import catchAsync from '../../utils/catchAsync';
+import sendResponse from '../../utils/sendResponse';
+import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
+import { notify } from '../Notification/notification.service';
+import { opsLeadsOf, opsTeamOf, salesLeadsOf } from '../Ticket/ticket.owner';
+import { actingSide, otherSide, workScope, type Side } from './work.access';
+import { announceWorkChange } from './work.notify';
+import { loadProject, NOT_FOUND, sidesOf } from './work.service';
+import { requestInfoClosed, requestInfoOpened, type Announce } from './work.stage';
+import { turnView } from './work.threads';
+
+// T-333 / ADR 0070: whose turn it is in each project thread. One `thread_turns` row per project.
+//
+//   moveTurn     every post moves it: a post from one side makes the thread wait on the other side. Several posts in a
+//                row from the same side keep one waiting period (`since` stays at the first one). Runs in the posting
+//                transaction. An Operation Request info also puts the order in Waiting on Sales until the turn leaves
+//                Sales (ADR 0070 §8).
+//   turnAction   the buttons (ADR 0073): the receiver's Acknowledged and Done mark the thread (no waiting side, so in
+//                nobody's My tickets until the next message), Sent to client (Sales only, FEATURE_CLIENT_UPDATES) does
+//                the same; Clear (either side) clears it into both sides' Clear tab for 24 h. Each writes one grey
+//                line; the thread history is never deleted. On it and Noted are gone (ADR 0070 §3 amended).
+//   runTurnTimers  the minute job: the reminder and the escalation of each waiting period, once each, to the person
+//                the thread waits on at that moment (worked out now, never stored: ADR 0070 §10).
+
+type Tx = Prisma.TransactionClient;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+export const NOTHING_WAITING = 'Nothing is waiting on you in this thread.';
+export const NOTHING_TO_CLEAR = 'There is nothing to clear in this thread.';
+export const ONLY_SALES_SENDS = 'Only Sales can mark a message sent to the client.';
+const VIEW_ONLY = 'You have view-only access.';
+const READ_ONLY = 'You can only view this project';
+
+/**
+ * Moves the turn after a post by `side`. `itemId` is the post (null for an action with no bubble, such as Submit for
+ * QC). Returns the stage changes to publish after commit.
+ */
+export const moveTurn = async (
+  tx: Tx,
+  post: { projectId: string; side: Side; itemId: string | null; kind?: string | null; orderId?: string | null; actorId?: string | null; at: Date },
+): Promise<Announce[]> => {
+  const waitOn = otherSide(post.side);
+  const at = post.at;
+  // Lock the row, so two posts at once cannot both start a waiting period.
+  await tx.threadTurn.upsert({ where: { projectId: post.projectId }, create: { projectId: post.projectId, activityAt: at }, update: {} });
+  await tx.$executeRaw`SELECT 1 FROM "thread_turns" WHERE "projectId" = ${post.projectId}::uuid FOR UPDATE`;
+  const cur = await tx.threadTurn.findUniqueOrThrow({ where: { projectId: post.projectId } });
+  const out: Announce[] = [];
+  const asksSales = post.side === 'OPERATION' && post.kind === 'ASK_FEEDBACK' && !!post.orderId;
+  if (cur.side === waitOn) {
+    await tx.threadTurn.update({
+      where: { projectId: post.projectId },
+      data: { latestItemId: post.itemId ?? cur.latestItemId, activityAt: at, ...(asksSales ? { holdOrderId: post.orderId } : {}) },
+    });
+  } else {
+    // A new waiting period: the receiver answered, or the thread was All clear.
+    const answered = cur.side === post.side;
+    await tx.threadTurn.update({
+      where: { projectId: post.projectId },
+      data: {
+        side: waitOn,
+        since: at,
+        latestItemId: post.itemId ?? cur.latestItemId,
+        activityAt: at,
+        remindedAt: null,
+        escalatedAt: null,
+        holdOrderId: asksSales ? post.orderId : null,
+        ...(answered ? { clearedAt: at, clearedById: post.actorId ?? null, clearedHow: 'REPLY' as const } : {}),
+      },
+    });
+    // The turn left Sales: an order held in Waiting on Sales goes back to its stage.
+    if (cur.side === 'SALES' && cur.holdOrderId) {
+      const back = await requestInfoClosed(tx, cur.holdOrderId, at);
+      if (back) out.push(back);
+    }
+  }
+  if (asksSales) {
+    const moved = await requestInfoOpened(tx, post.orderId!, at);
+    if (moved) out.push(moved);
+  }
+  return out;
+};
+
+// ───────────────────────── The receiver's buttons ─────────────────────────
+
+export const TURN_ACTIONS = ['ACKNOWLEDGED', 'DONE', 'CLEAR', 'SENT_TO_CLIENT'] as const;
+export type TurnAction = (typeof TURN_ACTIONS)[number];
+type ClearHow = 'ACKNOWLEDGED' | 'DONE' | 'CLEARED' | 'SENT_TO_CLIENT';
+const HOW_OF: Record<TurnAction, ClearHow> = { ACKNOWLEDGED: 'ACKNOWLEDGED', DONE: 'DONE', CLEAR: 'CLEARED', SENT_TO_CLIENT: 'SENT_TO_CLIENT' };
+/** Marked by the receiver: no waiting side, not in the Clear tab. Clear may still move it there. */
+export const MARKED_HOWS: readonly string[] = ['ACKNOWLEDGED', 'DONE', 'SENT_TO_CLIENT'];
+
+/** "3:40 PM", Asia/Dhaka. */
+const dhakaTime = (d: Date) => {
+  const t = new Date(d.getTime() + 6 * HOUR);
+  const h = t.getUTCHours();
+  return `${h % 12 || 12}:${String(t.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+};
+
+export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string, action: TurnAction, now: Date = new Date()) => {
+  const scope = workScope(actor, tree);
+  const p = await loadProject(scope, projectId);
+  if (actor.systemRole === 'VIEWER') throw new AppError(403, VIEW_ONLY);
+  const side = actingSide(actor, scope, sidesOf(p));
+  if (!side) throw new AppError(403, READ_ONLY);
+  // T-337: Sent to client is part of the client updates feature.
+  if (action === 'SENT_TO_CLIENT') requireFeature('clientUpdates');
+  if (action === 'SENT_TO_CLIENT' && side !== 'SALES') throw new AppError(403, ONLY_SALES_SENDS);
+  const later: Announce[] = [];
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT 1 FROM "thread_turns" WHERE "projectId" = ${projectId}::uuid FOR UPDATE`;
+    const cur = await tx.threadTurn.findUnique({ where: { projectId } });
+    if (action === 'CLEAR') {
+      // Either side: a waiting thread, or one the receiver marked. A cleared or never-used thread has nothing to clear.
+      if (!cur || !(cur.side || (cur.clearedHow && MARKED_HOWS.includes(cur.clearedHow)))) throw new AppError(409, NOTHING_TO_CLEAR);
+    } else if (!cur || cur.side !== side) throw new AppError(409, NOTHING_WAITING);
+    const how = HOW_OF[action];
+    await tx.threadTurn.update({
+      where: { projectId },
+      data: { side: null, since: null, onItById: null, onItUntil: null, remindedAt: null, escalatedAt: null, holdOrderId: null, clearedAt: now, clearedById: actor.id, clearedHow: how },
+    });
+    if (cur!.side === 'SALES' && cur!.holdOrderId) {
+      const back = await requestInfoClosed(tx, cur!.holdOrderId, now);
+      if (back) later.push(back);
+    }
+    const by = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
+    const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `✓ ${how === 'ACKNOWLEDGED' ? 'Acknowledged' : how === 'DONE' ? 'Done' : 'Cleared'} by ${by}`;
+    await tx.workEvent.create({
+      data: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line }, createdAt: now },
+    });
+    await tx.project.update({ where: { id: projectId }, data: { workActivityAt: now } });
+    await writeAudit(tx, { entity: 'PROJECT', entityId: projectId, action: 'STATUS_CHANGE', actorId: actor.id, meta: { turn: how, side } });
+  });
+  for (const a of later) await a.publish();
+  await announceWorkChange(tree, p, actor.id);
+  return { turn: await turnView(actor, tree, p, now) };
+};
+
+const turnBodySchema = z.object({ action: z.enum(TURN_ACTIONS) }).strict();
+const idSchema = z.string().uuid();
+
+/** POST /work/projects/:id/turn { action } */
+export const turnActionHandler = catchAsync(async (req: Request, res) => {
+  if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
+  const id = idSchema.safeParse(req.params.id);
+  if (!id.success) throw new AppError(404, NOT_FOUND);
+  const body = turnBodySchema.safeParse(req.body);
+  if (!body.success) throw new AppError(400, 'Pick Acknowledged, Done, Clear or Sent to client');
+  sendResponse(res, { statusCode: 200, success: true, message: 'Turn updated', data: await turnAction(req.actor, req.orgTree, id.data, body.data.action) });
+});
+
+// ───────────────────────── Reminders and escalations (ADR 0070 §7, §10) ─────────────────────────
+
+const timerSelect = {
+  projectId: true,
+  side: true,
+  since: true,
+  remindedAt: true,
+  escalatedAt: true,
+  project: {
+    select: {
+      name: true,
+      clientUserId: true,
+      teamId: true,
+      profileId: true,
+      profile: { select: { salesTeamId: true } },
+      currentOrder: { select: { assigneeId: true, deliveredByTeamId: true } },
+    },
+  },
+} as const satisfies Prisma.ThreadTurnSelect;
+type TimerTurn = Prisma.ThreadTurnGetPayload<{ select: typeof timerSelect }>;
+
+/**
+ * The person a waiting thread belongs to now, and their Lead. Operation: the current order's assignee, else the Ops
+ * Lead of the order's team. Sales: whoever holds the profile now, else the Sales Lead of the profile's team.
+ */
+export const turnOwnersOf = async (db: Tx | typeof prisma, turns: TimerTurn[], now: Date): Promise<Map<string, { ownerId: string | null; leadId: string | null }>> => {
+  const salesProfiles = turns.filter((t) => t.side === 'SALES' && t.project.profileId).map((t) => t.project.profileId!);
+  const holds = salesProfiles.length ? await db.profileHold.findMany({ where: { profileId: { in: salesProfiles }, endedAt: null }, select: { profileId: true, userId: true } }) : [];
+  const holderOf = new Map(holds.map((h) => [h.profileId, h.userId]));
+  const salesTeams = turns.filter((t) => t.side === 'SALES').map((t) => t.project.profile?.salesTeamId).filter((x): x is string => !!x);
+  const opsTeams = turns.filter((t) => t.side === 'OPERATION').map((t) => opsTeamOf({ order: t.project.currentOrder, project: t.project })).filter((x): x is string => !!x);
+  const [sl, ol] = await Promise.all([salesLeadsOf(db, salesTeams), opsLeadsOf(db, opsTeams, now)]);
+  const out = new Map<string, { ownerId: string | null; leadId: string | null }>();
+  for (const t of turns) {
+    if (t.side === 'SALES') {
+      const team = t.project.profile?.salesTeamId ?? null;
+      const lead = team ? (sl.get(team)?.id ?? null) : null;
+      out.set(t.projectId, { ownerId: (t.project.profileId ? holderOf.get(t.project.profileId) : undefined) ?? lead, leadId: lead });
+    } else {
+      const team = opsTeamOf({ order: t.project.currentOrder, project: t.project });
+      const lead = team ? (ol.get(team)?.id ?? null) : null;
+      out.set(t.projectId, { ownerId: t.project.currentOrder?.assigneeId ?? lead, leadId: lead });
+    }
+  }
+  return out;
+};
+
+/**
+ * One run of the turn timers. A step is due when the waiting period is that old (On it is gone, ADR 0073); each
+ * fires once per waiting period (claimed on the row). `projectIds` limits the run (tests). Returns the steps fired.
+ */
+export const runTurnTimers = async (now: Date = new Date(), opts: { projectIds?: string[] } = {}): Promise<{ fired: number }> => {
+  const remindBefore = new Date(now.getTime() - TURN_TIMERS.waiting.reminderHours * HOUR);
+  const turns = await prisma.threadTurn.findMany({
+    where: {
+      side: { not: null },
+      since: { lte: remindBefore },
+      OR: [{ remindedAt: null }, { escalatedAt: null }],
+      project: { workOpen: true },
+      ...(opts.projectIds ? { projectId: { in: opts.projectIds } } : {}),
+    },
+    select: timerSelect,
+  });
+  if (turns.length === 0) return { fired: 0 };
+  const owners = await turnOwnersOf(prisma, turns, now);
+  let fired = 0;
+  for (const t of turns) {
+    const age = now.getTime() - t.since!.getTime();
+    const who = owners.get(t.projectId) ?? { ownerId: null, leadId: null };
+    const steps: ('REMINDER' | 'ESCALATION')[] = [];
+    if (!t.remindedAt) steps.push('REMINDER');
+    if (!t.escalatedAt && age >= TURN_TIMERS.waiting.escalationHours * HOUR) steps.push('ESCALATION');
+    for (const step of steps) {
+      const reminder = step === 'REMINDER';
+      const to = reminder ? who.ownerId : (who.leadId ?? who.ownerId);
+      const sent = await prisma.$transaction(async (tx) => {
+        const { count } = await tx.threadTurn.updateMany({
+          where: { projectId: t.projectId, side: t.side, since: t.since, ...(reminder ? { remindedAt: null } : { escalatedAt: null }) },
+          data: reminder ? { remindedAt: now } : { escalatedAt: now },
+        });
+        if (count !== 1 || !to) return null;
+        const client = t.project.clientUserId;
+        const hours = reminder ? TURN_TIMERS.waiting.reminderHours : TURN_TIMERS.waiting.escalationHours;
+        const sideWord = t.side === 'SALES' ? 'Sales' : 'Ops';
+        const text = reminder ? `${client} has waited on ${sideWord} for ${hours} h. Reply now.` : `${client} has had no answer from ${sideWord} for ${hours} h`;
+        const title = reminder ? `Reminder · ${client}` : `Escalated · ${client}`;
+        const type = reminder ? NOTIFICATION_TYPE.TICKET_REMINDER : NOTIFICATION_TYPE.TICKET_ESCALATED;
+        return notify(
+          tx,
+          [to],
+          type,
+          { projectId: t.projectId, turn: true, step, hours, text, title, projectName: t.project.name, clientName: client, time: now.toISOString() },
+          { push: { userIds: [to], notice: { title, body: text, tag: `turn-${t.projectId}-${step}`, url: `/my-work?project=${t.projectId}`, type } }, eventType: 'sla.alert' },
+        );
+      });
+      if (!sent) continue;
+      fired += 1;
+      try {
+        await sent.publish();
+      } catch (err) {
+        console.error('Sending the turn notice failed', t.projectId, (err as Error).message);
+      }
+    }
+  }
+  return { fired };
+};

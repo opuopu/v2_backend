@@ -3,24 +3,32 @@ import type { Prisma, TicketType } from '../../../generated/prisma/client';
 import { getOrgTree } from '../../authz/orgTree';
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
+import { TURN_TIMERS } from '../../config/turn';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { queueFanout, REALTIME_EVENT } from '../Notification/notification.fanout';
 import { notify } from '../Notification/notification.service';
-import { workScope, type Side } from '../Work/work.access';
+import { actingSide, workScope, type Side } from '../Work/work.access';
 import { noticeProjectSelect, projectEventPeople } from '../Work/work.notify';
-import { loadProject } from '../Work/work.service';
+import { keepNotHeld } from '../Work/work.holding';
+import { canLeadTeam } from '../Work/work.assign';
+import { loadProject, sidesOf } from '../Work/work.service';
+import { moveTurn } from '../Work/work.turn';
 import { requestInfoClosed, requestInfoOpened, type Announce } from '../Work/work.stage';
 import {
   durationText,
   FIRST_STEP_HOURS,
+  ONLY_MANAGER,
   ONLY_OWNER,
   TICKET_CLOSED_ALREADY,
   TICKET_NAME,
   TICKET_NOT_FOUND,
   TICKET_OF_KIND,
   VIEW_ONLY,
+  REOPEN_ONLY_ISSUE,
+  REOPEN_ONLY_SALES,
+  REOPEN_TOO_LATE,
   type PersonTicketType,
 } from './ticket.constant';
 import { readHours } from './ticket.hours';
@@ -86,18 +94,23 @@ const logTicketEvent = async (
 
 /** Hours to the first step from `sla.*`; a missing or broken value falls back to the spec's starting value. */
 export const firstStepHours = async (db: Pick<Tx, 'appSetting'>, type: PersonTicketType): Promise<number> => {
+  // ADR 0070 §7: the Client issue timers live in the turn config file.
+  if (type === 'CLIENT_ISSUE') return TURN_TIMERS.clientIssue.reminderHours;
   const { key, fallback } = FIRST_STEP_HOURS[type];
   const row = await db.appSetting.findUnique({ where: { key }, select: { value: true } });
   const n = typeof row?.value === 'number' ? row.value : NaN;
   return Number.isFinite(n) && n > 0 && n <= MAX_HOURS ? n : fallback;
 };
 
-/** ticket.opened / ticket.closed: ids only, to the project's people on both sides plus the owner and the opener. */
-const queueTicketEvent = (type: string, ticketId: string, projectId: string, extra: (string | null | undefined)[]): AfterCommit => async () => {
+/**
+ * ticket.opened / ticket.closed: ids only, to the project's people on both sides plus the owner and the opener.
+ * `sides` narrows the project's people (QC waiting is Operation's only: Sales never hears of a held item, ADR 0072).
+ */
+const queueTicketEvent = (type: string, ticketId: string, projectId: string, extra: (string | null | undefined)[], sides?: Side[]): AfterCommit => async () => {
   try {
     const [tree, p] = await Promise.all([getOrgTree(), prisma.project.findUnique({ where: { id: projectId }, select: noticeProjectSelect })]);
     if (!p) return;
-    const ids = new Set<string>([...(await projectEventPeople(prisma, tree, p)), ...extra.filter((x): x is string => !!x)]);
+    const ids = new Set<string>([...(await projectEventPeople(prisma, tree, p, sides)), ...extra.filter((x): x is string => !!x)]);
     await queueFanout({ userIds: [...ids], event: { type, ticketId, projectId } });
   } catch (err) {
     console.error('Queueing the ticket event failed', ticketId, (err as Error).message);
@@ -183,7 +196,8 @@ const closeTicket = async (tx: Tx, t: TicketRow, actorId: string | null, side: S
     type: 'TICKET_CLOSED',
     actorId,
     side,
-    meta: { ticketId: t.id, type: t.type, afterMinutes, by: byName, how, replyItemId, line: `Ticket closed by ${byName} · ${durationText(afterMinutes)}` },
+    // ADR 0070 §9: a resolved Client issue is one of the three grey lines of the thread body.
+    meta: { ticketId: t.id, type: t.type, afterMinutes, by: byName, how, replyItemId, line: how === 'RESOLVE' && t.type === 'CLIENT_ISSUE' ? `Resolved by ${byName}` : `Ticket closed by ${byName} · ${durationText(afterMinutes)}` },
   }, at);
   await writeAudit(tx, {
     entity: 'TICKET',
@@ -242,7 +256,9 @@ export const closeTicketsOnReply = async (
       projectId: post.projectId,
       status: 'OPEN',
       ownerSide: post.side,
-      type: { notIn: [...SYSTEM_TICKET_TYPES] },
+      // ADR 0070 §4: a Client issue stays open until Resolve and Request delivery until the proof, whatever the turn;
+      // only the old per-message tickets still close on a reply (none open after the T-333 migration).
+      type: { in: ['REQUEST_INFO', 'CLIENT_WANTS_UPDATE'] },
       ...(post.side === 'OPERATION' && post.orderId ? { OR: [{ orderId: post.orderId }, { orderId: null }] } : {}),
     },
     select: ticketSelect,
@@ -325,7 +341,7 @@ export const openOrderTicket = async (
     actorId: o.actorId,
     meta: { projectId: o.projectId, orderId: o.orderId, type: o.type, ownerSide, profileId: ticket.profileId, dueAt: due?.toISOString() ?? null },
   });
-  return { ticketId: ticket.id, created: true, owner, publish: queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, ticket.id, o.projectId, [owner.userId, o.actorId, ...(o.extra ?? [])]) };
+  return { ticketId: ticket.id, created: true, owner, publish: queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, ticket.id, o.projectId, [owner.userId, o.actorId, ...(o.extra ?? [])], o.type === 'QC_WAITING' ? ['OPERATION'] : undefined) };
 };
 
 /**
@@ -340,6 +356,49 @@ export const closeOrderTickets = async (tx: Tx, orderId: string, types: TicketTy
     if (done) out.push(done);
   }
   return out;
+};
+
+// ───────────────────────── Escalation (T-325) ─────────────────────────
+
+export const ESCALATION_OPEN = 'This order is already escalated.';
+export const NO_MANAGER = "This team's service line has no Operation Manager yet.";
+
+/**
+ * T-325 / ADR 0068 §7: a Lead escalates an order to the Operation Manager (the Head of the service line above the
+ * team). Operation side, no timers; one open escalation per order (checked under the order row lock). Only that
+ * Manager or the Super Admin closes it (resolve). The caller checks who may open it.
+ */
+export const openEscalationTicket = async (
+  tx: Tx,
+  o: { projectId: string; orderId: string; actorId: string; at: Date; note: string | null },
+): Promise<{ ticketId: string; owner: TicketOwner; publish: AfterCommit }> => {
+  await tx.$executeRaw`SELECT 1 FROM "orders" WHERE "id" = ${o.orderId}::uuid FOR UPDATE`;
+  const open = await tx.ticket.findFirst({ where: { orderId: o.orderId, type: 'ESCALATION', status: 'OPEN' }, select: { id: true } });
+  if (open) throw new AppError(409, ESCALATION_OPEN);
+  const ticket = await tx.ticket.create({
+    data: { projectId: o.projectId, orderId: o.orderId, type: 'ESCALATION', ownerSide: 'OPERATION', openedAt: o.at, openedById: o.actorId, dueAt: null },
+    select: ownerSelect,
+  });
+  const owner = await ownerOf(tx, ticket);
+  if (!owner.userId) throw new AppError(409, NO_MANAGER);
+  const byName = await nameOf(tx, o.actorId);
+  await logTicketEvent(tx, {
+    projectId: o.projectId,
+    itemId: null,
+    orderId: o.orderId,
+    type: 'TICKET_OPENED',
+    actorId: o.actorId,
+    side: 'OPERATION',
+    meta: { ticketId: ticket.id, orderId: o.orderId, type: 'ESCALATION', ownerSide: 'OPERATION', ownerId: owner.userId, ownerName: owner.name, note: o.note, line: `Escalated to ${ownerLabel(owner)} by ${byName}` },
+  }, o.at);
+  await writeAudit(tx, {
+    entity: 'TICKET',
+    entityId: ticket.id,
+    action: 'CREATE',
+    actorId: o.actorId,
+    meta: { projectId: o.projectId, orderId: o.orderId, type: 'ESCALATION', ownerSide: 'OPERATION', ownerId: owner.userId },
+  });
+  return { ticketId: ticket.id, owner, publish: queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, ticket.id, o.projectId, [owner.userId, o.actorId]) };
 };
 
 // ───────────────────────── System tickets the minute job opens (T-298) ─────────────────────────
@@ -450,6 +509,8 @@ export const listMine = async (actor: Actor) => {
   const or: Prisma.TicketWhereInput[] = [{ ownerSide: 'OPERATION', order: { assigneeId: actor.id } }];
   if (held.length) or.push({ ownerSide: 'SALES', profileId: { in: held } });
   if (heads.length) {
+    // T-325: escalations wait on the Head of the service line; the owner filter below keeps only the caller's.
+    or.push({ ownerSide: 'OPERATION', type: 'ESCALATION' });
     or.push(
       { ownerSide: 'SALES', profile: { salesTeamId: { in: heads } } },
       { ownerSide: 'OPERATION', order: { deliveredByTeamId: { in: heads } } },
@@ -476,9 +537,7 @@ export const resolve = async (actor: Actor, tree: OrgTree, ticketId: string) => 
   const t = await prisma.ticket.findUnique({ where: { id: ticketId }, select: ticketSelect });
   if (!t) throw new AppError(404, TICKET_NOT_FOUND);
   // Someone who may not see the project learns nothing about the ticket.
-  await loadProject(workScope(actor, tree), t.projectId, { noTeam: true }).catch(() => {
-    throw new AppError(404, TICKET_NOT_FOUND);
-  });
+  await loadProject(workScope(actor, tree), t.projectId, { noTeam: true }).catch(keepNotHeld(TICKET_NOT_FOUND));
   if (actor.systemRole === 'VIEWER') throw new AppError(403, VIEW_ONLY);
   if (t.status !== 'OPEN') throw new AppError(409, TICKET_CLOSED_ALREADY);
   // A system ticket closes when its cause ends (QC pass or Send back for QC waiting), not by Resolve.
@@ -486,10 +545,59 @@ export const resolve = async (actor: Actor, tree: OrgTree, ticketId: string) => 
   const now = new Date();
   const publish = await prisma.$transaction(async (tx) => {
     const owner = await ownerOf(tx, t);
-    if (!owner.userId || owner.userId !== actor.id) throw new AppError(403, ONLY_OWNER);
+    // T-325 / ADR 0068 §7: an escalation is closed by the Operation Manager it waits on, or the Super Admin.
+    if (t.type === 'ESCALATION') {
+      if (actor.systemRole !== 'SUPER_ADMIN' && (!owner.userId || owner.userId !== actor.id)) throw new AppError(403, ONLY_MANAGER);
+    } else if (!owner.userId || owner.userId !== actor.id) {
+      // ADR 0070 §4: the Lead of the order's team may also resolve a Client issue.
+      if (t.type !== 'CLIENT_ISSUE' || !(await canLeadTeam(actor, tree, opsTeamOf(t), now))) throw new AppError(403, ONLY_OWNER);
+    }
     const done = await closeTicket(tx, t, actor.id, t.ownerSide as Side, 'RESOLVE', now, null);
     if (!done) throw new AppError(409, TICKET_CLOSED_ALREADY);
     return done;
+  });
+  await publish();
+  const fresh = await prisma.ticket.findUniqueOrThrow({ where: { id: ticketId }, select: ticketSelect });
+  return (await views([fresh], now))[0];
+};
+
+// ───────────────────────── Reopen (ADR 0070 §4) ─────────────────────────
+
+/**
+ * Sales reopens a resolved Client issue within the reopen window (src/config/turn.ts), with a reason. The ticket opens
+ * again with fresh timers counted from now; the thread's turn moves to Operation like any Sales post.
+ */
+export const reopen = async (actor: Actor, tree: OrgTree, ticketId: string, reason: string, now: Date = new Date()) => {
+  const t = await prisma.ticket.findUnique({ where: { id: ticketId }, select: ticketSelect });
+  if (!t) throw new AppError(404, TICKET_NOT_FOUND);
+  const p = await loadProject(workScope(actor, tree), t.projectId, { noTeam: true }).catch(keepNotHeld(TICKET_NOT_FOUND));
+  if (actor.systemRole === 'VIEWER') throw new AppError(403, VIEW_ONLY);
+  const scope = workScope(actor, tree);
+  const side = actingSide(actor, scope, sidesOf(p));
+  if (side !== 'SALES') throw new AppError(403, REOPEN_ONLY_SALES);
+  if (t.type !== 'CLIENT_ISSUE' || t.status !== 'CLOSED' || !t.closedAt) throw new AppError(409, REOPEN_ONLY_ISSUE);
+  if (now.getTime() - t.closedAt.getTime() > TURN_TIMERS.reopen.windowHours * 60 * MINUTE) throw new AppError(409, REOPEN_TOO_LATE);
+  const text = reason.trim();
+  const publish = await prisma.$transaction(async (tx) => {
+    const { count } = await tx.ticket.updateMany({
+      where: { id: t.id, status: 'CLOSED' },
+      data: { status: 'OPEN', closedAt: null, closedById: null, openedAt: now, dueAt: new Date(now.getTime() + TURN_TIMERS.clientIssue.reminderHours * 60 * MINUTE) },
+    });
+    if (count !== 1) throw new AppError(409, TICKET_CLOSED_ALREADY);
+    await tx.ticketStep.deleteMany({ where: { ticketId: t.id } });
+    const byName = await nameOf(tx, actor.id);
+    await logTicketEvent(tx, {
+      projectId: t.projectId,
+      itemId: t.itemId,
+      orderId: t.orderId,
+      type: 'TICKET_OPENED',
+      actorId: actor.id,
+      side: 'SALES',
+      meta: { ticketId: t.id, type: t.type, ownerSide: t.ownerSide, reopened: true, reason: text, by: byName, line: `Client issue reopened by ${byName}: ${text}` },
+    }, now);
+    await writeAudit(tx, { entity: 'TICKET', entityId: t.id, action: 'STATUS_CHANGE', actorId: actor.id, meta: { projectId: t.projectId, type: t.type, reopened: true, reason: text } });
+    await moveTurn(tx, { projectId: t.projectId, side: 'SALES', itemId: t.itemId, kind: 'CLIENT_ISSUE', orderId: t.orderId, at: now });
+    return queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, t.id, t.projectId, [actor.id]);
   });
   await publish();
   const fresh = await prisma.ticket.findUniqueOrThrow({ where: { id: ticketId }, select: ticketSelect });

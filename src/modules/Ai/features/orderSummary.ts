@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Prisma } from '../../../../generated/prisma/client';
 import { ancestorsOf, isWriter } from '../../../authz/rules';
 import type { Actor, OrgTree } from '../../../authz/types';
+import { features } from '../../../config/features';
 import { enqueueWithData } from '../../../lib/jobQueue';
 import { prisma } from '../../../lib/prisma';
 import { isAwayBackupToday } from '../../OpsTeam/opsTeam.service';
@@ -139,7 +140,8 @@ registerAiFeature({
  */
 export const queueOrderSummaries = async (orderIds: readonly string[], now: Date = new Date()): Promise<void> => {
   try {
-    if (orderIds.length === 0) return;
+    // T-337: no background summaries while FEATURE_AI is off.
+    if (orderIds.length === 0 || !features.ai) return;
     if (!(await checkAiGate(prisma, now)).ok) return;
     const orders = await prisma.order.findMany({ where: { id: { in: [...orderIds] }, opsStage: { not: 'DONE' } }, select: orderTeamSelect });
     const teamOf = new Map(orders.map((o) => [o.id, opsTeamOf({ order: o, project: o.project })]));
@@ -176,7 +178,7 @@ export const orderSummariesFor = async (
   standInTeams: readonly string[],
 ): Promise<Map<string, OrderSummaryView>> => {
   const out = new Map<string, OrderSummaryView>();
-  if (!getAiProvider()) return out;
+  if (!features.ai || !getAiProvider()) return out;
   const standIn = new Set(standInTeams);
   const visible = rows.filter((r) => canSeeOrderSummary(actor, tree, r.teamId, standIn));
   if (visible.length === 0) return out;

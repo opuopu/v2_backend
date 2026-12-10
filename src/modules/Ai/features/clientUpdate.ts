@@ -6,6 +6,7 @@ import { TICKET_NAME } from '../../Ticket/ticket.constant';
 import { CLIENT_UPDATE_KINDS } from '../../Ticket/ticket.service';
 import { clientUpdateAccess } from '../../Work/work.clientUpdate';
 import type { AiBuildContext } from '../ai.registry';
+import { notHeldWhere } from '../../Work/work.qcgate';
 import { registerAiFeature } from '../ai.registry';
 
 // T-310 / ADR 0063 §9 item 1, spec Part 8 item 1: the client update draft, for Sales of the project's profile only
@@ -150,7 +151,8 @@ export const gatherClientUpdate = async (ctx: AiBuildContext, now: Date = new Da
   const p = await ctx.db.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } });
   const orderId = p?.currentOrderId;
   if (!orderId) return { stale: true, sources: [] };
-  const live = { projectId, orderId, cancelledAt: null };
+  // T-338 / ADR 0072: a message held for QC is never AI context.
+  const live = { projectId, orderId, cancelledAt: null, ...notHeldWhere };
   const [logs, meetings, last, tickets] = await Promise.all([
     ctx.db.workItem.findMany({ where: { ...live, kind: 'DAILY_LOG' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: LOGS, select: { id: true, body: true, progress: true, createdAt: true } }),
     ctx.db.workItem.findMany({

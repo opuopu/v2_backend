@@ -1,6 +1,6 @@
 import type { Request } from 'express';
 import { z } from 'zod';
-import type { Prisma } from '../../../generated/prisma/client';
+import type { OpsStage, Prisma } from '../../../generated/prisma/client';
 import { getOrgTree } from '../../authz/orgTree';
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
@@ -14,7 +14,7 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { queueFanout } from '../Notification/notification.fanout';
 import { queueOrderSummaries } from '../Ai/features/orderSummary';
 import { closeOrderTickets } from '../Ticket/ticket.service';
-import { recordKamStage } from './work.stage';
+import { isClosedStage, kamStageChanged } from './work.stage';
 import { loadLookups, loadProfiles } from '../Sync/kam.create';
 import type { KeyRow } from '../Sync/kam.plan';
 import { mirrorTabOf, refreshMirrorSafely } from '../Sync/kam.mirror';
@@ -124,6 +124,17 @@ export type OrderPlan = {
 };
 
 /**
+ * T-325 / ADR 0068: the stage a KAM status change asks for. Delivered → Delivered, Revision → Revision, Cancelled →
+ * Done; any other status reopens a closed order to To do. Undefined when the stage stays.
+ */
+export const kamStageFor = (status: string, current: OpsStage): OpsStage | undefined => {
+  if (status === 'CANCELLED') return 'DONE';
+  if (status === 'DELIVERED') return 'DELIVERED';
+  if (status === 'REVISION') return 'REVISION';
+  return isClosedStage(current) ? 'TODO' : undefined;
+};
+
+/**
  * What the sheet asks of a project's orders. No database and no clock. T-271: status, start date and deadline follow
  * KAM (a blank or unreadable date changes nothing); value, sheet and Delivered By are filled only when empty.
  */
@@ -143,8 +154,8 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
     const m = g.merged;
     if (m.status && m.status !== o.kamStatus) {
       data.kamStatus = m.status;
-      if (isClosedStatus(m.status)) data.opsStage = 'DONE';
-      else if (o.opsStage === 'DONE') data.opsStage = 'TODO';
+      const stage = kamStageFor(m.status, o.opsStage as OpsStage);
+      if (stage) data.opsStage = stage;
       u.status = { from: o.kamStatus, to: m.status };
     }
     if (m.startDate && dayOf(m.startDate) !== dayOf(o.startDate)) {
@@ -239,12 +250,13 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
 
   for (const u of plan.updates) {
     const label = orderLabel(u.order);
-    await tx.order.update({ where: { id: u.order.id }, data: { ...u.data, lastSyncedAt: now } });
-    // T-295: KAM Delivered/Cancelled set Done (off the board): the STAGE_CHANGED line, and stage.changed after commit.
-    const stage = await recordKamStage(tx, u.order.id, u.order.opsStage, u.data.opsStage, now);
+    const { opsStage: wantedStage, ...rest } = u.data;
+    await tx.order.update({ where: { id: u.order.id }, data: { ...rest, lastSyncedAt: now } });
+    // T-325: the stage goes through setOpsStage (the STAGE_CHANGED line, and stage.changed after commit).
+    const stage = await kamStageChanged(tx, u.order.id, wantedStage as OpsStage | undefined, now);
     if (stage) afterCommit.push(stage.publish);
-    // T-296: Done ends what Request delivery and QC waiting waited for; Portal Bot closes them.
-    if (stage && u.data.opsStage === 'DONE') afterCommit.push(...(await closeOrderTickets(tx, u.order.id, ['REQUEST_DELIVERY', 'QC_WAITING'], null, now)));
+    // T-296: Delivered or Done ends what Request delivery and QC waiting waited for; Portal Bot closes them.
+    if (stage && isClosedStage(stage.to)) afterCommit.push(...(await closeOrderTickets(tx, u.order.id, ['REQUEST_DELIVERY', 'QC_WAITING'], null, now)));
     if (u.status) {
       // data model: an order's KAM status change keeps the KAM_STATUS type, now with orderId. The job's project
       // status step may have written the same change a moment ago (same clock): that line gets the order instead.

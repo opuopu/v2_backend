@@ -3,13 +3,15 @@ import type { Prisma } from '../../../generated/prisma/client';
 import { canAskAi } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import config from '../../config';
+import { requireFeature } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { enqueueWithData } from '../../lib/jobQueue';
 import { prisma } from '../../lib/prisma';
 import type { RateLimiter } from '../../lib/rateLimiter';
 import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
 import { queueFanout, REALTIME_EVENT } from '../Notification/notification.fanout';
-import { refOf } from '../Project/project.service';
+import { REF_PROFILE_SELECT, refOf } from '../Project/project.service';
+import { deniedProject } from '../Work/work.holding';
 import { composePrompt, type AiPromptSpec } from './ai.privacy';
 import { AiProviderError, costUsd, getAiProvider } from './ai.provider';
 import { getAiFeature } from './ai.registry';
@@ -40,7 +42,7 @@ export type StartRunInput = z.infer<typeof startRunSchema>;
 const projectRefSelect = {
   teamId: true,
   salesPersonId: true,
-  profile: { select: { salesTeamId: true } },
+  profile: REF_PROFILE_SELECT,
   assignees: { select: { userId: true } },
 } satisfies Prisma.ProjectSelect;
 
@@ -52,6 +54,8 @@ const recordBlocked = (db: Pick<Prisma.TransactionClient, 'aiCall'>, base: { use
 
 /** POST /ai/runs: checks, then queues one job. Returns the result id the `ai.result` event will name. */
 export const startAiRun = async (actor: Actor, tree: OrgTree, body: StartRunInput) => {
+  // T-337: no AI run of any kind while FEATURE_AI is off (buttons, meeting recordings, handover notes).
+  requireFeature('ai');
   const feature = getAiFeature(body.feature);
   if (!feature) throw new AppError(404, 'This AI feature does not exist.');
   const input = feature.inputSchema.safeParse(body.input ?? {});
@@ -60,7 +64,7 @@ export const startAiRun = async (actor: Actor, tree: OrgTree, body: StartRunInpu
   if (feature.needsProject) {
     if (!body.projectId) throw new AppError(400, BAD_REQUEST);
     const project = await prisma.project.findUnique({ where: { id: body.projectId }, select: projectRefSelect });
-    if (!project || !canAskAi(actor, tree, refOf(project))) throw new AppError(404, 'Project not found');
+    if (!project || !canAskAi(actor, tree, refOf(project))) throw await deniedProject(actor, tree, project ? body.projectId : null, 'Project not found');
     projectId = body.projectId;
   }
   if (feature.canRun && !(await feature.canRun(actor, tree, input.data, projectId))) throw new AppError(404, NOT_FOUND);

@@ -1,0 +1,221 @@
+import type { Request } from 'express';
+import { z } from 'zod';
+import type { OpsStage, OrderPriority, Prisma } from '../../../generated/prisma/client';
+import type { Actor, OrgTree } from '../../authz/types';
+import AppError from '../../errors/AppError';
+import { prisma } from '../../lib/prisma';
+import catchAsync from '../../utils/catchAsync';
+import sendResponse from '../../utils/sendResponse';
+import { dhakaDay, opsTeamOf } from '../Ticket/ticket.owner';
+import { opsLinkWhere, projectWhere, workScope } from './work.access';
+import { isOpsMember, teamOrderWhere } from './work.desk';
+import { dueDateOf, orderLate } from './work.late';
+import { boardTeamsOf, CLOSED_STAGES, isClosedStage, STAGE_LABEL } from './work.stage';
+
+// T-335: the "My projects" section of the three Operation dashboards (GET /work/my-projects). Read-only.
+//
+//  Who and what (worked out from the caller alone; `teamId` can only narrow a Lead or Manager to one of their teams):
+//    MEMBER   their own: orders assigned to them, the open current order of projects they help on, and Maintenance
+//             projects they are linked to (an order's assignee or a helper), inside the project access rule.
+//    LEAD     every order and Maintenance project of the teams they lead or stand in for (the board rule).
+//    MANAGER  the same for every team under their line (Super Admin: every Operation team).
+//    Anyone outside Operation gets 403.
+//
+//  running      orders that are not Delivered or Done, on projects that are not Maintenance.
+//  maintenance  projects with status Maintenance. Assigned people are the helpers a Lead added and the assignees of
+//               the project's orders: the same link that lets a member open the project. No link: unassigned.
+//  delivered    orders that moved to Delivered in the last 30 days and are still closed, newest first. A revision
+//               reopens the order, so it leaves this list and is back in running.
+//
+//  Late is the one rule of work.late.ts. Every count is the length of its list; a team's counts are its rows.
+
+const DAY = 24 * 60 * 60 * 1000;
+export const DELIVERED_WINDOW_DAYS = 30;
+export const PROJECTS_NOT_ALLOWED = 'My projects is for the Operation team.';
+export const PROJECTS_TEAM_NOT_YOURS = 'You can only see the projects of your own teams.';
+
+export type MyProjectsRole = 'MEMBER' | 'LEAD' | 'MANAGER';
+type Person = { id: string; name: string };
+
+const PRIORITY_RANK: Record<OrderPriority, number> = { HIGH: 0, MEDIUM: 1, LOW: 2 };
+
+const orderSelect = {
+  id: true,
+  projectId: true,
+  opsStage: true,
+  priority: true,
+  deadlineAt: true,
+  internalDeadlineAt: true,
+  progress: true,
+  lastLogAt: true,
+  deliveredByTeamId: true,
+  assignee: { select: { id: true, fullName: true } },
+  project: { select: { teamId: true, name: true, clientUserId: true, profileName: true, status: true } },
+} as const satisfies Prisma.OrderSelect;
+type OrderRow = Prisma.OrderGetPayload<{ select: typeof orderSelect }>;
+
+const maintenanceSelect = {
+  id: true,
+  name: true,
+  clientUserId: true,
+  profileName: true,
+  teamId: true,
+  helpers: { orderBy: { createdAt: 'asc' }, select: { user: { select: { id: true, fullName: true } } } },
+  orders: { select: { id: true, lastLogAt: true, assignee: { select: { id: true, fullName: true } } } },
+  currentOrder: { select: { id: true, opsStage: true, progress: true, deliveredByTeamId: true } },
+} as const satisfies Prisma.ProjectSelect;
+
+/** A project's Operation team is in `teams`: its current order's Delivered By team, else the project's own team. */
+const projectTeamWhere = (teams: string[]): Prisma.ProjectWhereInput => ({
+  OR: [
+    { currentOrder: { deliveredByTeamId: { in: teams } } },
+    { teamId: { in: teams }, OR: [{ currentOrderId: null }, { currentOrder: { deliveredByTeamId: null } }] },
+  ],
+});
+
+const NOT_MAINTENANCE: Prisma.ProjectWhereInput = { status: { not: 'MAINTENANCE' } };
+
+export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: string; now?: Date } = {}) => {
+  const now = opts.now ?? new Date();
+  const scope = workScope(actor, tree);
+  let teams = await boardTeamsOf(actor, tree, now);
+  const role: MyProjectsRole = teams.length === 0 ? 'MEMBER' : actor.systemRole === 'SUPER_ADMIN' || scope.opsManagedTeams.size > 0 ? 'MANAGER' : 'LEAD';
+  if (role === 'MEMBER' && !isOpsMember(actor, tree)) throw new AppError(403, PROJECTS_NOT_ALLOWED);
+  if (opts.teamId) {
+    teams = teams.filter((t) => t === opts.teamId);
+    if (teams.length === 0) throw new AppError(403, PROJECTS_TEAM_NOT_YOURS);
+  }
+  const me = scope.userId ?? actor.id;
+  const visible = projectWhere(scope);
+
+  // The orders and Maintenance projects of the caller's scope. A member's are matched on the person, never on a team.
+  const ownOrders: Prisma.OrderWhereInput = role === 'MEMBER' ? { assigneeId: me, project: visible } : teamOrderWhere(teams);
+  const maintenanceWhere: Prisma.ProjectWhereInput =
+    role === 'MEMBER' ? { AND: [visible, { status: 'MAINTENANCE' }, opsLinkWhere(me)] } : { AND: [{ status: 'MAINTENANCE' }, projectTeamWhere(teams)] };
+
+  const [open, helping, maintenanceRows, deliveredEvents, teamRows] = await Promise.all([
+    prisma.order.findMany({ where: { AND: [ownOrders, { opsStage: { notIn: [...CLOSED_STAGES] }, project: NOT_MAINTENANCE }] }, select: orderSelect }),
+    role === 'MEMBER'
+      ? prisma.projectHelper.findMany({
+          where: { userId: me, project: { AND: [visible, NOT_MAINTENANCE, { currentOrder: { opsStage: { notIn: [...CLOSED_STAGES] }, NOT: { assigneeId: me } } }] } },
+          select: { project: { select: { currentOrder: { select: orderSelect } } } },
+        })
+      : Promise.resolve([]),
+    prisma.project.findMany({ where: maintenanceWhere, select: maintenanceSelect }),
+    prisma.workEvent.findMany({
+      where: {
+        type: 'STAGE_CHANGED',
+        createdAt: { gte: new Date(now.getTime() - DELIVERED_WINDOW_DAYS * DAY), lte: now },
+        meta: { path: ['to'], equals: 'DELIVERED' },
+        order: { AND: [ownOrders, { opsStage: { in: [...CLOSED_STAGES] }, kamStatus: { not: 'CANCELLED' } }] },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true, order: { select: orderSelect } },
+    }),
+    role === 'MEMBER' ? Promise.resolve([]) : prisma.orgUnit.findMany({ where: { id: { in: teams } }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
+  ]);
+
+  // Last Operation work on a Maintenance project: its newest Daily log or work update, else an order's last log.
+  const maintenanceIds = maintenanceRows.map((p) => p.id);
+  const lastPosts = maintenanceIds.length
+    ? await prisma.workItem.groupBy({
+        by: ['projectId'],
+        where: { projectId: { in: maintenanceIds }, fromSide: 'OPERATION', kind: { in: ['DAILY_LOG', 'WORK_UPDATE'] }, cancelledAt: null },
+        _max: { createdAt: true },
+      })
+    : [];
+  const lastPostOf = new Map(lastPosts.map((r) => [r.projectId, r._max.createdAt]));
+
+  const today = dhakaDay(now).getTime();
+  const person = (u: { id: string; fullName: string } | null): Person | null => (u ? { id: u.id, name: u.fullName } : null);
+  const base = (o: OrderRow) => ({
+    orderId: o.id,
+    projectId: o.projectId,
+    client: o.project.clientUserId,
+    profileName: o.project.profileName,
+    projectName: o.project.name,
+    teamId: opsTeamOf({ order: o, project: o.project }),
+    assignee: person(o.assignee),
+    mine: o.assignee?.id === actor.id,
+  });
+
+  const runningRow = (o: OrderRow, helper: boolean) => {
+    const due = orderLate(o, now);
+    return {
+      ...base(o),
+      stage: o.opsStage as OpsStage,
+      stageLabel: STAGE_LABEL[o.opsStage],
+      priority: o.priority,
+      dueAt: o.deadlineAt ?? dueDateOf(o),
+      late: due.late,
+      lateMinutes: due.late ? Math.max(1, Math.round(due.lateMs / 60_000)) : null,
+      progress: o.progress,
+      noLogToday: o.opsStage === 'IN_PROGRESS' && (!o.lastLogAt || dhakaDay(o.lastLogAt).getTime() !== today),
+      helper,
+    };
+  };
+  const running = [
+    ...open.map((o) => runningRow(o, false)),
+    ...helping.flatMap((h) => (h.project.currentOrder ? [runningRow(h.project.currentOrder, true)] : [])),
+  ].sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || (a.dueAt?.getTime() ?? Infinity) - (b.dueAt?.getTime() ?? Infinity) || a.client.localeCompare(b.client));
+
+  const mayAssign = role !== 'MEMBER' && actor.systemRole !== 'VIEWER';
+  const maintenance = maintenanceRows
+    .map((p) => {
+      const people = new Map<string, Person>();
+      for (const o of p.orders) if (o.assignee) people.set(o.assignee.id, { id: o.assignee.id, name: o.assignee.fullName });
+      for (const h of p.helpers) people.set(h.user.id, { id: h.user.id, name: h.user.fullName });
+      const times = [lastPostOf.get(p.id) ?? null, ...p.orders.map((o) => o.lastLogAt)].filter((d): d is Date => !!d).map((d) => d.getTime());
+      const current = p.currentOrder && !isClosedStage(p.currentOrder.opsStage) ? p.currentOrder : null;
+      return {
+        projectId: p.id,
+        client: p.clientUserId,
+        profileName: p.profileName,
+        projectName: p.name,
+        teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId,
+        assignees: [...people.values()],
+        unassigned: people.size === 0,
+        lastWorkAt: times.length ? new Date(Math.max(...times)) : null,
+        // The open order a Daily log from this row is written on; none for a project made by hand.
+        orderId: current?.id ?? null,
+        progress: current?.progress ?? null,
+        canAssign: mayAssign,
+      };
+    })
+    // Unassigned first, then the one nobody has worked on for the longest.
+    .sort((a, b) => Number(b.unassigned) - Number(a.unassigned) || (a.lastWorkAt?.getTime() ?? 0) - (b.lastWorkAt?.getTime() ?? 0) || a.client.localeCompare(b.client));
+
+  // Newest delivery of each order (the events come newest first).
+  const seen = new Set<string>();
+  const delivered = deliveredEvents.flatMap((e) => {
+    if (!e.order || seen.has(e.order.id)) return [];
+    seen.add(e.order.id);
+    return [{ ...base(e.order), deliveredAt: e.createdAt }];
+  });
+
+  const count = (teamId?: string) => {
+    const of = <T extends { teamId: string | null }>(rows: T[]) => (teamId ? rows.filter((r) => r.teamId === teamId) : rows);
+    const run = of(running);
+    return { running: run.length, late: run.filter((r) => r.late).length, maintenance: of(maintenance).length, delivered: of(delivered).length };
+  };
+
+  return {
+    role,
+    deliveredDays: DELIVERED_WINDOW_DAYS,
+    counts: count(),
+    teams: teamRows.map((t) => ({ teamId: t.id, teamName: t.name, ...count(t.id) })),
+    running,
+    maintenance,
+    delivered,
+  };
+};
+
+const idSchema = z.string().uuid();
+
+/** GET /work/my-projects?teamId= */
+export const myProjectsHandler = catchAsync(async (req: Request, res) => {
+  if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
+  const team = typeof req.query.teamId === 'string' ? idSchema.safeParse(req.query.teamId) : null;
+  if (team && !team.success) throw new AppError(403, PROJECTS_TEAM_NOT_YOURS);
+  sendResponse(res, { statusCode: 200, success: true, message: 'My projects', data: await myProjects(req.actor, req.orgTree, { teamId: team?.data }) });
+});

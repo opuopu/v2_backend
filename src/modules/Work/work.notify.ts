@@ -173,7 +173,9 @@ export const previewOf = (body: string | null | undefined): string | null => {
 };
 
 /** ADR 0043: the page a notice opens. Meetings and issues have their own pages; everything else is the My Work item. */
-export const noticeUrl = (projectId: string, itemId?: string, extra?: Record<string, unknown>): string => {
+export const noticeUrl = (projectId: string, itemId?: string, extra?: Record<string, unknown>, type?: NotificationType): string => {
+  // A new project for the team opens the Projects page: there is no thread on My tickets yet.
+  if (type === NOTIFICATION_TYPE.PROJECT_TEAM_CHANGED) return `/projects/${projectId}`;
   const meetingId = typeof extra?.meetingId === 'string' ? extra.meetingId : null;
   const issueId = typeof extra?.issueId === 'string' ? extra.issueId : null;
   if (meetingId) return `/meetings?meeting=${meetingId}`;
@@ -479,7 +481,7 @@ export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: Wor
           title: typed ? text : noticeTitle(n.type, p.name, n.kind, p.clientUserId),
           body: preview && actorName ? `${actorName}: ${preview}` : text,
           tag: `work-${p.id}`,
-          url: noticeUrl(p.id, n.itemId, n.extra),
+          url: noticeUrl(p.id, n.itemId, n.extra, n.type),
           projectName: p.name,
           type: n.type,
         },
@@ -521,7 +523,7 @@ export const teamSummaryNotice = async (tx: Tx, tree: OrgTree, team: { id: strin
   const payload = { projectId: null, teamId: team.id, teamName: team.name, count, time: at.toISOString(), popup: true, text, actorName: '', fromSide: null, byId: null };
   const sent = await notify(tx, ids, type, payload as Prisma.InputJsonValue, {
     delivery,
-    push: { userIds: loud, notice: { title: text, body: 'Open My Work to see them', tag: `team-${team.id}`, url: '/my-work', type } },
+    push: { userIds: loud, notice: { title: text, body: 'Open Projects to see them', tag: `team-${team.id}`, url: '/projects', type } },
   });
   return { recipients: ids, publish: sent.publish };
 };

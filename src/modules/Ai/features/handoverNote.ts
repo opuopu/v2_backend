@@ -1,10 +1,13 @@
 import { z } from 'zod';
 import { getOrgTree } from '../../../authz/orgTree';
+import { features } from '../../../config/features';
 import type { Actor } from '../../../authz/types';
 import { TICKET_NAME } from '../../Ticket/ticket.constant';
 import type { AiData } from '../ai.privacy';
 import { registerAiFeature } from '../ai.registry';
-import { startAiRun } from '../ai.service';
+import { prisma } from '../../../lib/prisma';
+import { notHeldWhere } from '../../Work/work.qcgate';
+import { AI_DRAFT_LABEL, startAiRun } from '../ai.service';
 
 // T-312 / ADR 0063 §5, §9 item 2: the handover note at Start shift and Take over. Only the profiles the person is
 // taking go in, and only what a holder of them sees: open Sales tickets, updates due, and the next 24 hours of
@@ -57,7 +60,7 @@ registerAiFeature({
         orderBy: { openedAt: 'asc' },
       }),
       ctx.db.workItem.findMany({
-        where: { fromSide: 'OPERATION', status: { in: ['NEW', 'ACKNOWLEDGED'] }, cancelledAt: null, project: { profileId: { in: ids } } },
+        where: { fromSide: 'OPERATION', status: { in: ['NEW', 'ACKNOWLEDGED'] }, cancelledAt: null, ...notHeldWhere, project: { profileId: { in: ids } } },
         select: { body: true, createdAt: true, project: projectSelect },
         orderBy: { createdAt: 'asc' },
       }),
@@ -98,10 +101,25 @@ export type HandoverNoteRef = { resultId: string; status: string; label: string 
  * queue is down it returns null and the Start shift screen keeps the plain count. Only checks and one insert run here.
  */
 export const queueHandoverNote = async (actor: Actor, profileIds: string[]): Promise<HandoverNoteRef> => {
-  if (profileIds.length === 0) return null;
+  // T-337: nothing is queued while FEATURE_AI is off.
+  if (profileIds.length === 0 || !features.ai) return null;
   try {
     return await startAiRun(actor, await getOrgTree(), { feature: HANDOVER_FEATURE, input: { profileIds: profileIds.slice(0, MAX_PROFILES) } });
   } catch {
     return null;
   }
+};
+
+/**
+ * T-331: the newest handover note this person asked for since `since` (the start of their open shift), so the Sales
+ * dashboard can show it again after a reload. Only the person's own rows are read; null when there is none.
+ */
+export const latestHandoverNote = async (userId: string, since: Date): Promise<HandoverNoteRef> => {
+  if (!features.ai) return null;
+  const row = await prisma.aiResult.findFirst({
+    where: { userId, feature: HANDOVER_FEATURE, createdAt: { gte: since } },
+    orderBy: { createdAt: 'desc' },
+    select: { id: true, status: true },
+  });
+  return row ? { resultId: row.id, status: row.status, label: AI_DRAFT_LABEL } : null;
 };

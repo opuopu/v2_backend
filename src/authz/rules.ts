@@ -162,13 +162,16 @@ export const unitParentProblem = (tree: OrgTree, type: UnitType, parentId: strin
 };
 
 /** Why a position may not be held in this unit, or null. MANAGER only on Sales or BDT; no Head or Deputy on a department. */
+/** ADR 0075 */
+export const SALES_NO_MANAGER = 'Sales has no Manager. The Super Admin manages Sales; give the person a team as Lead or member.';
+
 export const positionProblem = (tree: OrgTree, unitId: string, position: Position): string | null => {
   const unit = tree.get(unitId);
   if (!unit) return 'Unit not found';
   if (position === 'MANAGER') {
-    return unit.type === 'DEPARTMENT' && (unit.departmentKind === 'SALES' || unit.departmentKind === 'BDT')
-      ? null
-      : 'A Manager can only be set on the Sales or BDT department';
+    // ADR 0075: Sales has no Manager; the Super Admin manages Sales. BDT keeps its Managers (ADR 0036).
+    if (unit.departmentKind === 'SALES') return SALES_NO_MANAGER;
+    return unit.type === 'DEPARTMENT' && unit.departmentKind === 'BDT' ? null : 'A Manager can only be set on the BDT department';
   }
   if (unit.type === 'DEPARTMENT' && position !== 'MEMBER') return 'A department has Managers, not a Head or Deputy';
   return null;
@@ -730,6 +733,13 @@ export const canPlaceProfile = (actor: Actor, tree: OrgTree, fromTeamId: string 
 };
 
 /**
+ * T-334 / ADR 0071 §6: the person leads the Sales team or a unit above it (Head, Deputy or Manager), so they are not
+ * a plain member of it. The same split as the Work module's `salesMemberTeams`.
+ */
+export const leadsSalesTeam = (actor: Actor, tree: OrgTree, teamId: string): boolean =>
+  isLive(actor) && actor.memberships.some((m) => m.position !== 'MEMBER' && isAtOrBelow(tree, teamId, m.unitId));
+
+/**
  * ADR 0025: Sales sees a project only through its profile's sales team. Operation sees it by the delivering
  * team, its Manager and Head (ADR 0024). Holding a Head position elsewhere no longer opens every project.
  */
@@ -737,7 +747,10 @@ export const canSeeProject = (actor: Actor, tree: OrgTree, project: ProjectRef):
   if (!isLive(actor)) return false;
   const sales = salesTeamScope(actor, tree);
   if (sales.all) return true;
-  if (project.salesTeamId && sales.teamIds.includes(project.salesTeamId)) return true;
+  // T-334 / ADR 0071 §6: a plain member of the Sales team sees it only while holding the profile.
+  if (project.salesTeamId && sales.teamIds.includes(project.salesTeamId)) {
+    if (leadsSalesTeam(actor, tree, project.salesTeamId) || (project.holderIds ?? []).includes(actor.id)) return true;
+  }
   if (project.noSalesTeam === true && canSeeNoTeamProjects(actor, tree)) return true;
   const teamId = project.teamId;
   if (!teamId) return false;

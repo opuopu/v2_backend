@@ -11,6 +11,7 @@ import { notify } from '../Notification/notification.service';
 import { FORBIDDEN } from './shift.service';
 import { queueHandoverNote } from '../Ai/features/handoverNote';
 import { nobodyHoldingProfiles } from './shiftAuto.service';
+import { leadCover } from './shiftCover.service';
 import {
   NOT_ON_SHIFT,
   SOMETHING_CHANGED,
@@ -22,6 +23,7 @@ import {
   friendlyConflict,
   heldBy,
   isUniqueConflict,
+  memberSalesTeams,
   myShift,
   openHolds,
   openSession,
@@ -159,7 +161,7 @@ const runHoldTx = <T>(profile: ProfileRow, fn: (tx: Tx) => Promise<T>): Promise<
  * (2026-12-08): someone not on shift yet may pass `shiftId`; the shift opens in the same transaction, so the incoming
  * person never waits for the outgoing one to release.
  */
-export const takeOver = async (actor: Actor, profileId: string, shiftId: string | null = null) => {
+export const takeOver = async (actor: Actor, profileId: string, shiftId: string | null = null, opts: { quiet?: boolean } = {}) => {
   const teams = await requireHolder(actor);
   await limitTakeOver(actor.id);
   const open = await openSession(actor.id);
@@ -195,6 +197,8 @@ export const takeOver = async (actor: Actor, profileId: string, shiftId: string 
   });
   await publish?.publish();
   await publishHolderChanges(actor.id, [{ profileId, teamId: profile.salesTeamId, holderId: actor.id, oldHolderId: old?.userId ?? null }]);
+  // T-331: Start with profiles queues one note for all of them itself.
+  if (opts.quiet) return null;
   // T-312: the AI handover note for the taken profile only; null keeps the plain count.
   const handoverNote = await queueHandoverNote(actor, [profileId]);
   const mine = await myShift(actor);
@@ -425,34 +429,100 @@ const liveProfileRow = async (profileId: string): Promise<LiveRow> => {
 };
 
 /**
- * Live profiles for the teams the caller leads (one team with `teamId`): each active profile with holder, since and
- * counts, and each team's members with whether they are on shift (for Give to and Temporary access).
+ * The Sales teams whose board the person may read (ADR 0067): the teams they lead, and the Sales teams they are a
+ * direct member of. Reading only; every action keeps its own check.
+ */
+const boardTeams = (actor: Actor, tree: OrgTree): string[] =>
+  isWriter(actor) ? [...new Set([...ledTeams(actor, tree), ...memberSalesTeams(actor, tree)])] : [];
+
+/** ADR 0067 flag: may open the Profiles board (a Sales team member, its Lead, a Sales Manager above it, Super Admin). */
+export const canSeeProfilesBoard = (actor: Actor, tree: OrgTree): boolean => boardTeams(actor, tree).length > 0;
+
+/**
+ * The Profiles board (ADR 0067): for the caller's Sales teams (one team with `teamId`), each active profile with
+ * holder, since, counts and station, and each team's members with their open shift. `can` on a profile says which
+ * actions the caller may use now; it mirrors the checks of the action routes, which still decide.
  */
 export const liveProfiles = async (actor: Actor, teamId?: string) => {
   if (actor.systemRole === 'VIEWER') throw new AppError(403, VIEW_ONLY);
   const tree = await getOrgTree();
-  const led = ledTeams(actor, tree);
-  if (teamId && !led.includes(teamId)) throw new AppError(403, FORBIDDEN);
-  const teams = teamId ? [teamId] : led;
+  const visible = boardTeams(actor, tree);
+  if (teamId && !visible.includes(teamId)) throw new AppError(403, FORBIDDEN);
+  const teams = teamId ? [teamId] : visible;
   if (teams.length === 0) throw new AppError(403, FORBIDDEN);
-  const profiles = await prisma.profile.findMany({
-    where: { isActive: true, salesTeamId: { in: teams } },
-    select: { id: true, name: true, salesTeamId: true },
-    orderBy: { name: 'asc' },
-  });
-  const members = await prisma.membership.findMany({
-    where: { unitId: { in: teams }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
-    select: { unitId: true, user: { select: { id: true, fullName: true, shiftSessions: { where: { endedAt: null }, select: { id: true }, take: 1 } } } },
-    orderBy: { user: { fullName: 'asc' } },
-  });
+  const holdTeams = isWriter(actor) ? memberSalesTeams(actor, tree) : [];
+  const [profiles, members, units, allows, session] = await Promise.all([
+    prisma.profile.findMany({
+      where: { isActive: true, salesTeamId: { in: teams } },
+      select: { id: true, name: true, salesTeamId: true, station: { select: { id: true, name: true } } },
+      orderBy: { name: 'asc' },
+    }),
+    prisma.membership.findMany({
+      where: { unitId: { in: teams }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
+      select: {
+        unitId: true,
+        position: true,
+        user: {
+          select: {
+            id: true,
+            fullName: true,
+            shiftSessions: { where: { endedAt: null }, select: { startedAt: true, plannedEndAt: true, shift: { select: { name: true } } }, take: 1 },
+          },
+        },
+      },
+      orderBy: { user: { fullName: 'asc' } },
+    }),
+    prisma.orgUnit.findMany({ where: { id: { in: teams } }, select: { id: true, name: true } }),
+    holdTeams.length > 0 ? prisma.profileAllow.findMany({ where: { userId: actor.id }, select: { profileId: true } }) : [],
+    holdTeams.length > 0 ? openSession(actor.id) : null,
+  ]);
+  const teamName = new Map(units.map((u) => [u.id, u.name]));
+  const stationOf = new Map(profiles.map((p) => [p.id, p.station]));
+  const allowed = new Set(allows.map((a) => a.profileId));
+  const rows = await liveRows(profiles);
+  // T-332: waiting on Sales for every row; the Lead's extra fields only on the teams the caller leads.
+  const cover = await leadCover(teams.filter((t) => leadsSalesTeam(actor, tree, t)), profiles);
   return {
+    viewer: { userId: actor.id, canHold: holdTeams.length > 0, onShift: !!session },
     teams: teams.map((t) => ({
       teamId: t,
+      name: teamName.get(t) ?? '',
+      leads: leadsSalesTeam(actor, tree, t),
       members: members
         .filter((m) => m.unitId === t)
-        .map((m) => ({ userId: m.user.id, name: m.user.fullName, onShift: m.user.shiftSessions.length > 0 })),
+        .map((m) => {
+          const s = m.user.shiftSessions[0];
+          return {
+            userId: m.user.id,
+            name: m.user.fullName,
+            position: m.position,
+            onShift: !!s,
+            shift: s ? { name: s.shift.name, startedAt: s.startedAt, plannedEndAt: s.plannedEndAt } : null,
+            ...cover.member(t, m.user.id),
+          };
+        }),
     })),
-    profiles: await liveRows(profiles),
+    profiles: rows.map((r) => {
+      const lead = leadsSalesTeam(actor, tree, r.teamId);
+      const mine = r.holder?.userId === actor.id;
+      const mayHold = !!r.teamId && holdTeams.includes(r.teamId) && (allowed.size === 0 || allowed.has(r.profileId));
+      const station = stationOf.get(r.profileId) ?? null;
+      return {
+        ...r,
+        // T-332: a member reads the work counts only of a profile they hold; for the rest, waiting on Sales is enough.
+        ...(lead || mine ? {} : { openProjects: 0, openRequests: 0, openTickets: 0 }),
+        ...cover.profile(r),
+        stationId: station?.id ?? null,
+        stationName: station?.name ?? null,
+        can: {
+          // Take and Take over need an open shift; off shift the person starts from Start shift (ADR 0064).
+          take: mayHold && !mine && !!session,
+          release: !!r.holder && (lead || (mine && holdTeams.length > 0)),
+          give: lead,
+          temporary: lead && !r.holder,
+        },
+      };
+    }),
   };
 };
 

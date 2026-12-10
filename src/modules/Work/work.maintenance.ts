@@ -12,12 +12,16 @@ import { projectKeyOf, projectName } from '../Sync/project.name';
 import { checkFiles, logEvent, post } from './work.actions';
 import { projectWhere, workScope } from './work.access';
 import { MIN_TEXT, tabOf } from './work.constant';
+import { recomputeCurrentOrder } from './work.orderSync';
 import { postBodySchema } from './work.validation';
 
 // ADR 0040: Sales creates maintenance projects by hand. Identity is the KAM rule (Client User ID + Profile,
 // trimmed, case-insensitive), checked again under the KAM sync's advisory lock so nobody creates it twice.
 
 const SALES_ONLY = 'Only Sales can add a maintenance project';
+
+/** The order key of a hand-made maintenance order (no Order Number): unique per project and day. */
+export const maintenanceOrderKey = (at: Date) => `maintenance|${at.toISOString().slice(0, 10)}`;
 
 export const maintenanceBodySchema = z
   .object({
@@ -131,6 +135,23 @@ export const create = async (actor: Actor, tree: OrgTree, body: MaintenanceBody)
       },
       select: { id: true },
     });
+    // ADR 0040 "afterwards behaves like any other" under ADR 0060: Operation work is per order, so the project gets one
+    // To do order for the chosen team. The team's Lead sees it as new and unassigned and assigns it like a KAM order.
+    await tx.order.create({
+      data: {
+        projectId: p.id,
+        orderKey: maintenanceOrderKey(now),
+        orderNumber: null,
+        startDate: now,
+        valueCents: cents,
+        deliveredBy: teamName,
+        deliveredByTeamId: team.id,
+        kamStatus: 'MAINTENANCE',
+        opsStage: 'TODO',
+      },
+      select: { id: true },
+    });
+    await recomputeCurrentOrder(tx, p.id);
     await logEvent(tx, { projectId: p.id, type: 'PROJECT_CREATED', actorId: actor.id, side: 'SALES' }, now);
     return p.id;
   });

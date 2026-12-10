@@ -8,6 +8,7 @@ import { sideOn, workScope } from './work.access';
 import { waitingOrders } from './work.orderSync';
 import { loadProject, NOT_FOUND, sidesOf } from './work.service';
 import { idSchema } from './work.validation';
+import { itemGate, seesHeld } from './work.qcgate';
 
 // ADR 0060 §2.6 (T-272): the read side of a project's orders, for the chips above the thread and the Orders
 // list in the Project panel. Access is the project's own: a project the caller may not open is "not found".
@@ -43,7 +44,7 @@ export const projectOrders = async (actor: Actor, tree: OrgTree, id: string) => 
         createdAt: true,
       },
     }),
-    prisma.workItem.groupBy({ by: ['orderId'], where: { projectId: id, cancelledAt: null, orderId: { not: null } }, _count: { _all: true } }),
+    prisma.workItem.groupBy({ by: ['orderId'], where: { projectId: id, cancelledAt: null, orderId: { not: null }, ...itemGate(seesHeld(actor, scope, sidesOf(p))) }, _count: { _all: true } }),
     prisma.workEvent.findMany({
       where: { projectId: id, type: 'KAM_STATUS', orderId: { not: null } },
       orderBy: { id: 'asc' },

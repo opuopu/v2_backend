@@ -6,6 +6,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { headObject, presignUpload, UPLOAD_URL_TTL_SECONDS } from '../../lib/storage';
+import { features } from '../../config/features';
 import { AI_DRAFT_LABEL, startAiRun } from '../Ai/ai.service';
 import { dhakaDayStart } from '../Ai/ai.settings';
 import {
@@ -18,7 +19,8 @@ import {
 } from '../Ai/features/meetingRecording';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
-import { refOf } from '../Project/project.service';
+import { REF_PROFILE_SELECT, refOf } from '../Project/project.service';
+import { deniedProject } from '../Work/work.holding';
 
 // T-316 / ADR 0063: a recording for a project meeting. Presigned PUT (audio only, 14 MB), then "attach" checks the
 // stored object and queues the AI run; the result (transcript, 5-line summary, action items) is read back here by
@@ -51,7 +53,7 @@ export const isRecordingKeyFor = (key: string, projectId: string, meetingId: str
 const projectRefSelect = {
   teamId: true,
   salesPersonId: true,
-  profile: { select: { salesTeamId: true } },
+  profile: REF_PROFILE_SELECT,
   assignees: { select: { userId: true } },
 } satisfies Prisma.ProjectSelect;
 
@@ -62,7 +64,7 @@ const visibleMeeting = async (actor: Actor, tree: OrgTree, meetingId: string) =>
     where: { id: meetingId },
     select: { id: true, projectId: true, scheduledAt: true, cancelledAt: true, project: { select: projectRefSelect } },
   });
-  if (!m || !m.projectId || !m.project || !canSeeProject(actor, tree, refOf(m.project))) throw new AppError(404, MEETING_NOT_FOUND);
+  if (!m || !m.projectId || !m.project || !canSeeProject(actor, tree, refOf(m.project))) throw await deniedProject(actor, tree, m?.projectId, MEETING_NOT_FOUND);
   return { ...m, projectId: m.projectId };
 };
 
@@ -103,12 +105,15 @@ export const attachRecording = async (actor: Actor, tree: OrgTree, meetingId: st
   const data = { key: body.key, contentType, size: stored.size, uploadedById: actor.id };
   await prisma.meetingRecording.upsert({ where: { meetingId: m.id }, create: { meetingId: m.id, ...data }, update: data });
   let run: { resultId: string | null; message: string | null } = { resultId: null, message: null };
-  try {
-    const started = await startAiRun(actor, tree, { feature: MEETING_RECORDING, projectId: m.projectId, input: { meetingId: m.id } });
-    run = { resultId: started.resultId, message: null };
-  } catch (err) {
-    if (!(err instanceof AppError)) throw err;
-    run = { resultId: null, message: err.message };
+  // T-337: while FEATURE_AI is off the recording is kept and no AI run is started.
+  if (features.ai) {
+    try {
+      const started = await startAiRun(actor, tree, { feature: MEETING_RECORDING, projectId: m.projectId, input: { meetingId: m.id } });
+      run = { resultId: started.resultId, message: null };
+    } catch (err) {
+      if (!(err instanceof AppError)) throw err;
+      run = { resultId: null, message: err.message };
+    }
   }
   return { meetingId: m.id, ...run, recording: await recordingView(m.id) };
 };

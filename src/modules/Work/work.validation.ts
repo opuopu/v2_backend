@@ -27,10 +27,12 @@ export const postBodySchema = z.object({
       joinIds: z.array(z.string().uuid()).max(MEETING_JOIN_MAX, 'Pick up to 50 people').optional(),
     })
     .optional(),
+  /** T-325 / ADR 0068 §4: the order the post is about; the server checks the caller may act on it. Default: the current order. */
+  orderId: z.string().uuid('Pick one of the project orders').optional(),
 });
 export type PostBody = z.infer<typeof postBodySchema>;
 
-export const quickBodySchema = z.object({ phrase: z.number().int().min(0).max(50) });
+export const quickBodySchema = z.object({ phrase: z.number().int().min(0).max(50), orderId: z.string().uuid('Pick one of the project orders').optional() });
 
 export const statusBodySchema = z.object({
   status: z.enum(['ACKNOWLEDGED', 'DONE']),
@@ -89,7 +91,16 @@ export const tabCountQuerySchema = listQuerySchema.omit({ tab: true, limit: true
 export type TabCountQuery = z.infer<typeof tabCountQuerySchema>;
 
 export const sidePageSchema = z.object({ limit: paging(SIDE_PAGE).limit, cursor: paging(SIDE_PAGE).cursor });
-export type SidePage = z.infer<typeof sidePageSchema>;
+/** T-323: numbered pages for the Issues and Meetings pages, asked for with `page`. 20 rows by default, 100 at most. */
+export const NUMBERED_MAX = 100;
+export const numberedPageSchema = z.object({
+  page: z.coerce.number().int().min(1).max(1_000_000),
+  limit: z.coerce.number().int().min(1).max(NUMBERED_MAX).default(SIDE_PAGE),
+});
+/** With `page` the list answers that numbered page; without it the ADR 0041 cursor pages. */
+export type SidePage = { limit: number; cursor?: string; page?: number };
+export const sidePageOf = (query: Record<string, unknown>): SidePage =>
+  query.page !== undefined ? numberedPageSchema.parse(query) : sidePageSchema.parse(query);
 
 export const viewQuerySchema = z.object({ peek: z.enum(['1', 'true']).optional() });
 
@@ -104,6 +115,8 @@ export type IssueRaiseBody = z.infer<typeof issueRaiseSchema>;
 export const issueListQuerySchema = z.object({
   filter: z.enum(['open', 'resolved', 'all']).default('open'),
   projectId: z.string().uuid().optional(),
+  // T-322: only issues on projects of this Sales team. Never dropped, so an id outside the caller's scope gives nothing.
+  salesTeamId: z.string().uuid().optional(),
 });
 
 export const meetingCreateSchema = z.object({

@@ -24,6 +24,7 @@ import {
   type ItemRow,
 } from './work.service';
 import type { ChangesQuery, HistoryQuery, LogQuery, SearchQuery } from './work.validation';
+import { eventGate, itemGate, seesHeld } from './work.qcgate';
 
 // ADR 0041: the project history in pages of items, "changes since", the full log in pages and server search.
 //
@@ -56,14 +57,17 @@ const itemCursor = (s: string): Cursor & { t: string } => {
 const DESC: Prisma.WorkItemOrderByWithRelationInput[] = [{ createdAt: 'desc' }, { id: 'desc' }];
 const ASC: Prisma.WorkItemOrderByWithRelationInput[] = [{ createdAt: 'asc' }, { id: 'asc' }];
 
-const itemsOf = (projectId: string, orderId: string | undefined, where: Record<string, unknown>, orderBy: Prisma.WorkItemOrderByWithRelationInput[], take: number) =>
-  prisma.workItem.findMany({ where: { AND: [{ projectId, cancelledAt: null, ...(orderId ? { orderId } : {}) }, where as Prisma.WorkItemWhereInput] }, orderBy, take, select: itemSelect });
+const itemsOf = (projectId: string, orderId: string | undefined, where: Record<string, unknown>, orderBy: Prisma.WorkItemOrderByWithRelationInput[], take: number, sees: boolean) =>
+  prisma.workItem.findMany({ where: { AND: [{ projectId, cancelledAt: null, ...(orderId ? { orderId } : {}) }, itemGate(sees), where as Prisma.WorkItemWhereInput] }, orderBy, take, select: itemSelect });
 const olderThan = (c: Cursor | null) => afterKey('createdAt', 'desc', c);
 const newerThan = (c: Cursor | null) => afterKey('createdAt', 'asc', c);
 
-/** `orderId` (T-272): only that order's items and events. */
-export const historyWindow = async (projectId: string, mode: WindowMode, orderId?: string): Promise<HistoryWindow> => {
-  const items = (pid: string, where: Record<string, unknown>, orderBy: Prisma.WorkItemOrderByWithRelationInput[], take: number) => itemsOf(pid, orderId, where, orderBy, take);
+/**
+ * `orderId` (T-272): only that order's items and events. `sees` (T-338 / ADR 0072): the reader sees items held for QC;
+ * left out, they are left out (fails closed).
+ */
+export const historyWindow = async (projectId: string, mode: WindowMode, orderId?: string, sees = false): Promise<HistoryWindow> => {
+  const items = (pid: string, where: Record<string, unknown>, orderBy: Prisma.WorkItemOrderByWithRelationInput[], take: number) => itemsOf(pid, orderId, where, orderBy, take, sees);
   let page: ItemRow[];
   let hasOlder: boolean;
   let hasNewer: boolean;
@@ -90,7 +94,7 @@ export const historyWindow = async (projectId: string, mode: WindowMode, orderId
     hasOlder = true;
     upper = hasNewer ? got[HISTORY_PAGE].createdAt : null;
   } else {
-    const target = await prisma.workItem.findFirst({ where: { id: mode.around, projectId, cancelledAt: null, ...(orderId ? { orderId } : {}) }, select: itemSelect });
+    const target = await prisma.workItem.findFirst({ where: { AND: [{ id: mode.around, projectId, cancelledAt: null, ...(orderId ? { orderId } : {}) }, itemGate(sees)] }, select: itemSelect });
     if (!target) throw new AppError(404, 'Item not found');
     const at: Cursor = { p: 0, t: target.createdAt.toISOString(), id: target.id };
     const [older, newer] = await Promise.all([items(projectId, olderThan(at), DESC, AROUND + 1), items(projectId, newerThan(at), ASC, AROUND + 1)]);
@@ -106,7 +110,7 @@ export const historyWindow = async (projectId: string, mode: WindowMode, orderId
     AND: [{ OR: [{ itemId: null }, { item: { cancelledAt: { not: null } } }] }, ...(orderId ? [{ orderId }] : []), ...(lower || upper ? [{ createdAt: range }] : [])],
   };
   const events = await prisma.workEvent.findMany({
-    where: { projectId, OR: [...(page.length ? [{ itemId: { in: page.map((i) => i.id) } }] : []), loose] },
+    where: { projectId, OR: [...(page.length ? [{ itemId: { in: page.map((i) => i.id) } }] : []), loose], AND: [eventGate(sees)] },
     orderBy: { id: 'asc' },
     take: 5000,
     select: eventSelect,
@@ -124,14 +128,14 @@ export const historyWindow = async (projectId: string, mode: WindowMode, orderId
 const open = async (actor: Actor, tree: OrgTree, id: string) => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, id, { noTeam: true });
-  return { scope, p, side: actingSide(actor, scope, sidesOf(p)) };
+  return { scope, p, side: actingSide(actor, scope, sidesOf(p)), sees: seesHeld(actor, scope, sidesOf(p)) };
 };
 
 /** GET /work/projects/:id/history: one page `before` or `after` a cursor, or `around` an item. */
 export const history = async (actor: Actor, tree: OrgTree, id: string, q: HistoryQuery) => {
-  const { scope, p, side } = await open(actor, tree, id);
+  const { scope, p, side, sees } = await open(actor, tree, id);
   const mode: WindowMode = q.around ? { around: q.around } : q.before ? { before: q.before } : q.after ? { after: q.after } : { latest: true };
-  return windowView(actor, scope, p, side, await historyWindow(id, mode, q.orderId));
+  return windowView(actor, scope, p, side, await historyWindow(id, mode, q.orderId, sees));
 };
 
 /**
@@ -139,11 +143,11 @@ export const history = async (actor: Actor, tree: OrgTree, id: string, q: Histor
  * Only `read=1` (the person pressed Show) marks the project read, as opening it does.
  */
 export const changes = async (actor: Actor, tree: OrgTree, id: string, q: ChangesQuery) => {
-  const { scope, p, side } = await open(actor, tree, id);
+  const { scope, p, side, sees } = await open(actor, tree, id);
   const now = new Date();
   if (q.read) await markRead(actor, id, side, now);
   const found = await prisma.workEvent.findMany({
-    where: { projectId: id, id: { gt: BigInt(q.sinceEventId) } },
+    where: { AND: [{ projectId: id, id: { gt: BigInt(q.sinceEventId) } }, eventGate(sees)] },
     orderBy: { id: 'asc' },
     take: MAX_CHANGES + 1,
     select: eventSelect,
@@ -151,7 +155,7 @@ export const changes = async (actor: Actor, tree: OrgTree, id: string, q: Change
   const events = found.slice(0, MAX_CHANGES);
   const ids = [...new Set(events.map((e) => e.itemId).filter((x): x is string => !!x))];
   const [touched, header] = await Promise.all([
-    ids.length ? prisma.workItem.findMany({ where: { id: { in: ids } }, orderBy: ASC, select: { ...itemSelect, cancelledAt: true } }) : Promise.resolve([]),
+    ids.length ? prisma.workItem.findMany({ where: { AND: [{ id: { in: ids } }, itemGate(sees)] }, orderBy: ASC, select: { ...itemSelect, cancelledAt: true } }) : Promise.resolve([]),
     projectHeader(actor, scope, p, side, now),
   ]);
   const view = itemFor(actor, scope, p, side);
@@ -168,18 +172,18 @@ export const changes = async (actor: Actor, tree: OrgTree, id: string, q: Change
 
 /** GET /work/projects/:id/log: events newest first, 50 a page, with the items they quote. */
 export const log = async (actor: Actor, tree: OrgTree, id: string, q: LogQuery) => {
-  await open(actor, tree, id);
+  const { sees } = await open(actor, tree, id);
   const c = decodeCursor(q.cursor);
   if (c && !/^\d{1,19}$/.test(c.id)) throw new AppError(400, 'Invalid cursor');
   const found = await prisma.workEvent.findMany({
-    where: { projectId: id, ...(c ? { id: { lt: BigInt(c.id) } } : {}) },
+    where: { AND: [{ projectId: id, ...(c ? { id: { lt: BigInt(c.id) } } : {}) }, eventGate(sees)] },
     orderBy: { id: 'desc' },
     take: q.limit + 1,
     select: eventSelect,
   });
   const events = found.slice(0, q.limit);
   const ids = [...new Set(events.map((e) => e.itemId).filter((x): x is string => !!x))];
-  const quoted = ids.length ? await prisma.workItem.findMany({ where: { id: { in: ids } }, select: itemSelect }) : [];
+  const quoted = ids.length ? await prisma.workItem.findMany({ where: { AND: [{ id: { in: ids } }, itemGate(sees)] }, select: itemSelect }) : [];
   const last = events[events.length - 1];
   return {
     events: events.map(eventView),

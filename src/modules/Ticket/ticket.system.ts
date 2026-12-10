@@ -1,4 +1,5 @@
 import type { Prisma } from '../../../generated/prisma/client';
+import { features } from '../../config/features';
 import { prisma } from '../../lib/prisma';
 import { readHours, TICKET_STEPS } from './ticket.hours';
 import { CLIENT_UPDATE_KINDS, closeTicketsByCause, openSystemTicket, type JobTicketType } from './ticket.service';
@@ -94,7 +95,7 @@ export const runSystemTickets = async (now: Date = new Date(), opts: Opts = {}):
   const toClose: string[] = [];
   for (const t of openTickets) {
     const o = t.order;
-    if (!o || o.opsStage === 'DONE') toClose.push(t.id);
+    if (!o || o.opsStage === 'DONE' || o.opsStage === 'DELIVERED') toClose.push(t.id);
     else if (t.type === 'NEW_ORDER_UNASSIGNED' && o.assigneeId) toClose.push(t.id);
     else if (t.type === 'NO_DAILY_LOG' && (o.opsStage !== 'IN_PROGRESS' || (o.lastLogAt && o.lastLogAt >= t.openedAt))) toClose.push(t.id);
     else if (t.type === 'CLIENT_UPDATE_DUE' && (await updatesAfter(t.projectId, t.openedAt))) toClose.push(t.id);
@@ -103,7 +104,7 @@ export const runSystemTickets = async (now: Date = new Date(), opts: Opts = {}):
 
   // ── New order not assigned: an order made since the job started, never assigned, with no such ticket yet ──
   const fresh = await prisma.order.findMany({
-    where: { ...inProjects, assigneeId: null, opsStage: { not: 'DONE' }, createdAt: { gte: since }, tickets: { none: { type: 'NEW_ORDER_UNASSIGNED' } } },
+    where: { ...inProjects, assigneeId: null, opsStage: { notIn: ['DELIVERED', 'DONE'] }, createdAt: { gte: since }, tickets: { none: { type: 'NEW_ORDER_UNASSIGNED' } } },
     select: { id: true, projectId: true, createdAt: true },
   });
   for (const o of fresh) if (await open({ projectId: o.projectId, orderId: o.id, type: 'NEW_ORDER_UNASSIGNED', openedAt: o.createdAt }, now)) opened += 1;
@@ -132,9 +133,11 @@ export const runSystemTickets = async (now: Date = new Date(), opts: Opts = {}):
   }
 
   // ── Client update due: the project's current order is open; 2 days after the last client update ──
+  // T-337: none are opened while FEATURE_CLIENT_UPDATES is off.
+  if (!features.clientUpdates) return { opened, closed };
   const updH = firstHours(hours, 'CLIENT_UPDATE_DUE');
   const current = await prisma.order.findMany({
-    where: { ...inProjects, opsStage: { not: 'DONE' }, currentFor: { some: { profileId: { not: null } } }, tickets: { none: { type: 'CLIENT_UPDATE_DUE', status: 'OPEN' } } },
+    where: { ...inProjects, opsStage: { notIn: ['DELIVERED', 'DONE'] }, currentFor: { some: { profileId: { not: null } } }, tickets: { none: { type: 'CLIENT_UPDATE_DUE', status: 'OPEN' } } },
     select: { id: true, projectId: true, createdAt: true },
   });
   if (current.length) {

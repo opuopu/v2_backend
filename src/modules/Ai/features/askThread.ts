@@ -4,6 +4,7 @@ import type { Actor } from '../../../authz/types';
 import { workScope } from '../../Work/work.access';
 import { loadProject } from '../../Work/work.service';
 import type { AiBuildContext } from '../ai.registry';
+import { notHeldWhere } from '../../Work/work.qcgate';
 import { registerAiFeature } from '../ai.registry';
 
 // T-314 / ADR 0063 §9 item 4: "Ask about this thread". The prompt holds only the asked project's thread items that
@@ -65,7 +66,8 @@ registerAiFeature({
     // The thread's own visibility rule (My Work): throws when the asker can no longer open this project.
     await loadProject(workScope(actor, await getOrgTree()), ctx.projectId, { noTeam: true });
     const items = await ctx.db.workItem.findMany({
-      where: { projectId: ctx.projectId, cancelledAt: null },
+      // T-338 / ADR 0072: a message held for QC is never AI context.
+      where: { projectId: ctx.projectId, cancelledAt: null, ...notHeldWhere },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: ASK_MAX_ITEMS,
       select: { id: true, kind: true, fromSide: true, body: true, createdAt: true },
@@ -97,7 +99,7 @@ registerAiFeature({
     if (!ctx.projectId) throw new Error('no project');
     const found = [...new Set((text.match(UUID_G) ?? []).map((s) => s.toLowerCase()))];
     const live = found.length
-      ? await ctx.db.workItem.findMany({ where: { id: { in: found }, projectId: ctx.projectId, cancelledAt: null }, select: { id: true } })
+      ? await ctx.db.workItem.findMany({ where: { id: { in: found }, projectId: ctx.projectId, cancelledAt: null, ...notHeldWhere }, select: { id: true } })
       : [];
     const keep = new Set(live.map((r) => r.id.toLowerCase()));
     const answer = text

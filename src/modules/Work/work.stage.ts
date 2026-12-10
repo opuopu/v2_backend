@@ -20,11 +20,17 @@ import { canAssignInTeam, canLeadTeam } from './work.assign';
 //
 //   Order created            → To do (column default)
 //   First Daily log          → In progress            (dailyLogPosted)
+//   Daily log after QC failed or Revision → In progress (dailyLogPosted, T-325)
 //   Request info open        → Waiting on Sales       (requestInfoOpened; stores the stage before)
 //   Last Request info closed → the stored stage       (requestInfoClosed)
 //   Submit for QC / QC pass  → QC / Delivery requested (T-296 calls setOpsStage)
-//   KAM Delivered/Cancelled  → Done, off the board    (work.orderSync.ts → recordKamStage)
-//   The Lead moves a card    → any column but Delivery requested (moveStage)
+//   QC send-back             → QC failed              (work.qc.ts, T-325)
+//   Delivery proof           → Delivered              (deliveryRecorded, T-325)
+//   KAM Delivered            → Delivered; KAM Revision → Revision; KAM Cancelled → Done (kamStageChanged, T-325)
+//   The Lead moves a card    → any board column but Delivery requested (moveStage)
+//
+// T-325 / ADR 0068: every change is checked against one transition table (STAGE_NEXT). Resolving an Issue or closing a
+// ticket never changes the stage, except the Request info rule above.
 
 type Tx = Prisma.TransactionClient;
 type AfterCommit = () => Promise<void>;
@@ -34,19 +40,44 @@ export const STAGE_LABEL: Record<OpsStage, string> = {
   IN_PROGRESS: 'In progress',
   WAITING_ON_SALES: 'Waiting on Sales',
   QC: 'QC',
+  QC_FAILED: 'QC failed',
   DELIVERY_REQUESTED: 'Delivery requested',
+  DELIVERED: 'Delivered',
+  REVISION: 'Revision',
   DONE: 'Done',
 };
-export const BOARD_STAGES = ['TODO', 'IN_PROGRESS', 'WAITING_ON_SALES', 'QC', 'DELIVERY_REQUESTED'] as const;
+export const BOARD_STAGES = ['TODO', 'IN_PROGRESS', 'WAITING_ON_SALES', 'QC', 'QC_FAILED', 'DELIVERY_REQUESTED', 'REVISION'] as const;
+/** T-325: stages where the order's work is finished: never late, off My tasks, no system reminders. */
+export const CLOSED_STAGES = ['DELIVERED', 'DONE'] as const satisfies readonly OpsStage[];
+export const isClosedStage = (s: OpsStage) => (CLOSED_STAGES as readonly OpsStage[]).includes(s);
+
+/**
+ * T-325 / ADR 0068: the one transition table. A change not listed here is refused by setOpsStage. Done is reached and
+ * left only through the KAM copy (`kam: true`).
+ */
+export const STAGE_NEXT: Record<OpsStage, readonly OpsStage[]> = {
+  TODO: ['IN_PROGRESS', 'WAITING_ON_SALES', 'QC', 'DELIVERED', 'REVISION', 'DONE'],
+  IN_PROGRESS: ['TODO', 'WAITING_ON_SALES', 'QC', 'DELIVERED', 'REVISION', 'DONE'],
+  WAITING_ON_SALES: ['TODO', 'IN_PROGRESS', 'QC', 'QC_FAILED', 'DELIVERY_REQUESTED', 'DELIVERED', 'REVISION', 'DONE'],
+  QC: ['TODO', 'IN_PROGRESS', 'WAITING_ON_SALES', 'QC_FAILED', 'DELIVERY_REQUESTED', 'DELIVERED', 'REVISION', 'DONE'],
+  QC_FAILED: ['TODO', 'IN_PROGRESS', 'WAITING_ON_SALES', 'QC', 'DELIVERED', 'REVISION', 'DONE'],
+  DELIVERY_REQUESTED: ['TODO', 'IN_PROGRESS', 'WAITING_ON_SALES', 'QC', 'DELIVERED', 'REVISION', 'DONE'],
+  DELIVERED: ['REVISION', 'DONE', 'TODO'],
+  REVISION: ['TODO', 'IN_PROGRESS', 'WAITING_ON_SALES', 'QC', 'DELIVERED', 'DONE'],
+  DONE: ['TODO', 'REVISION'],
+};
+export const canMoveStage = (from: OpsStage, to: OpsStage) => STAGE_NEXT[from].includes(to);
 
 export const ORDER_NOT_FOUND = 'Order not found';
 export const MOVE_NOT_ALLOWED = "Only the Ops Lead of this order's team can move it.";
 export const BOARD_NOT_ALLOWED = 'Only an Ops Lead can see the board.';
 export const USE_QC_PASS = 'Use QC pass to request delivery.';
 export const DONE_FROM_KAM = 'Delivered comes only from the KAM sheet.';
+export const DELIVERED_FROM_PROOF = 'Delivered comes only from delivery proof or the KAM sheet.';
 export const ORDER_CLOSED = 'This order is closed.';
 export const CHANGED_MEANWHILE = 'This card was moved meanwhile. Reload and try again.';
 export const alreadyIn = (stage: OpsStage) => `Already in ${STAGE_LABEL[stage]}.`;
+export const cannotMove = (from: OpsStage, to: OpsStage) => `An order in ${STAGE_LABEL[from]} cannot move to ${STAGE_LABEL[to]}.`;
 
 const stageSelect = {
   id: true,
@@ -129,6 +160,8 @@ export type StageChange = {
   onlyFrom?: readonly OpsStage[];
   /** T-296: the log line in place of "Stage: a → b by name" (v4 UI wording 3.3, "Submitted for QC by <name>"). */
   line?: string;
+  /** T-325: the KAM copy may move an order into or out of Done; nobody else may. */
+  kam?: boolean;
 };
 export type StageChanged = Announce & { orderId: string; projectId: string; from: OpsStage; to: OpsStage };
 
@@ -141,11 +174,13 @@ export const setOpsStage = async (tx: Tx, c: StageChange): Promise<StageChanged 
   const o = await tx.order.findUnique({ where: { id: c.orderId }, select: stageSelect });
   if (!o) return null;
   const from = o.opsStage;
-  if (from === c.to || from === 'DONE' || c.to === 'DONE') return null;
+  if (from === c.to) return null;
+  if (!c.kam && (from === 'DONE' || c.to === 'DONE')) return null;
+  if (!canMoveStage(from, c.to)) return null;
   if (c.onlyFrom && !c.onlyFrom.includes(from)) return null;
   const data: Prisma.OrderUncheckedUpdateManyInput = { opsStage: c.to };
   if (c.to === 'WAITING_ON_SALES') data.stageBeforeWaiting = from;
-  else if (from === 'WAITING_ON_SALES') data.stageBeforeWaiting = null;
+  else if (from === 'WAITING_ON_SALES' || c.kam) data.stageBeforeWaiting = null;
   // Guarded on the stage read above, so two changes at once cannot both win.
   const { count } = await tx.order.updateMany({ where: { id: o.id, opsStage: from }, data });
   if (count !== 1) return null;
@@ -155,16 +190,28 @@ export const setOpsStage = async (tx: Tx, c: StageChange): Promise<StageChanged 
 
 // ───────────────────────── Automatic changes ─────────────────────────
 
-/** A Daily log on an order in To do moves it to In progress (one waiting on Sales goes back to In progress later). */
+/** T-325: the stages a Daily log moves on to In progress. */
+export const LOG_MOVES_FROM: readonly OpsStage[] = ['TODO', 'QC_FAILED', 'REVISION'];
+
+/**
+ * A Daily log on an order in To do, QC failed or Revision moves it to In progress (one waiting on Sales goes back to
+ * In progress later).
+ */
 export const dailyLogPosted = async (tx: Tx, orderId: string | null, at: Date = new Date()): Promise<Announce | null> => {
   if (!orderId) return null;
   const o = await tx.order.findUnique({ where: { id: orderId }, select: { opsStage: true, stageBeforeWaiting: true } });
   if (!o) return null;
-  if (o.opsStage === 'WAITING_ON_SALES' && o.stageBeforeWaiting === 'TODO') {
-    await tx.order.updateMany({ where: { id: orderId, opsStage: 'WAITING_ON_SALES', stageBeforeWaiting: 'TODO' }, data: { stageBeforeWaiting: 'IN_PROGRESS' } });
+  if (o.opsStage === 'WAITING_ON_SALES' && o.stageBeforeWaiting && LOG_MOVES_FROM.includes(o.stageBeforeWaiting)) {
+    await tx.order.updateMany({ where: { id: orderId, opsStage: 'WAITING_ON_SALES', stageBeforeWaiting: o.stageBeforeWaiting }, data: { stageBeforeWaiting: 'IN_PROGRESS' } });
     return null;
   }
-  return setOpsStage(tx, { orderId, to: 'IN_PROGRESS', actorId: null, at, onlyFrom: ['TODO'] });
+  return setOpsStage(tx, { orderId, to: 'IN_PROGRESS', actorId: null, at, onlyFrom: LOG_MOVES_FROM });
+};
+
+/** T-325: delivery proof recorded on the order moves it to Delivered. */
+export const deliveryRecorded = async (tx: Tx, orderId: string | null, actorId: string | null, at: Date = new Date()): Promise<Announce | null> => {
+  if (!orderId) return null;
+  return setOpsStage(tx, { orderId, to: 'DELIVERED', actorId, at });
 };
 
 /** An open Request info moves the order to Waiting on Sales and keeps the stage before (a second one keeps it). */
@@ -185,20 +232,20 @@ export const requestInfoClosed = async (tx: Tx, orderId: string | null, at: Date
 };
 
 /**
- * The KAM copy changed an order's status and with it opsStage (Delivered/Cancelled → Done, reopened → To do).
- * Called right after that update, inside the same transaction: logs the change and clears the stored stage.
+ * T-325: the KAM copy changed an order's status, and with it the stage (Delivered → Delivered, Revision → Revision,
+ * Cancelled → Done, reopened → To do). Runs inside the sync transaction through setOpsStage, which logs the change and
+ * clears the stored stage.
  */
-export const recordKamStage = async (tx: Tx, orderId: string, from: string, to: unknown, at: Date): Promise<Announce | null> => {
-  if (typeof to !== 'string' || to === from) return null;
-  const o = await tx.order.findUnique({ where: { id: orderId }, select: stageSelect });
-  if (!o || o.opsStage !== to) return null;
-  if (o.stageBeforeWaiting) await tx.order.update({ where: { id: orderId }, data: { stageBeforeWaiting: null } });
-  return logAndAnnounce(tx, o, from as OpsStage, to as OpsStage, null, null, at);
+export const kamStageChanged = async (tx: Tx, orderId: string, to: OpsStage | undefined, at: Date): Promise<StageChanged | null> => {
+  if (!to) return null;
+  return setOpsStage(tx, { orderId, to, actorId: null, at, kam: true });
 };
 
 // ───────────────────────── The Lead moves a card ─────────────────────────
 
-export const moveBodySchema = z.object({ stage: z.enum(['TODO', 'IN_PROGRESS', 'WAITING_ON_SALES', 'QC', 'DELIVERY_REQUESTED', 'DONE']) }).strict();
+export const moveBodySchema = z
+  .object({ stage: z.enum(['TODO', 'IN_PROGRESS', 'WAITING_ON_SALES', 'QC', 'QC_FAILED', 'DELIVERY_REQUESTED', 'DELIVERED', 'REVISION', 'DONE']) })
+  .strict();
 
 /** The Lead of the team, a Head or Manager above it, Super Admin, or the Lead's backup standing in today (T-297). */
 export const canMoveInTeam = (actor: Actor, tree: OrgTree, teamId: string | null, now: Date = new Date()): Promise<boolean> => canLeadTeam(actor, tree, teamId, now);
@@ -212,12 +259,14 @@ export const moveStage = async (actor: Actor, tree: OrgTree, orderId: string, to
   await check(before);
   if (to === 'DELIVERY_REQUESTED') throw new AppError(422, USE_QC_PASS);
   if (to === 'DONE') throw new AppError(422, DONE_FROM_KAM);
+  if (to === 'DELIVERED') throw new AppError(422, DELIVERED_FROM_PROOF);
 
   const out = await prisma.$transaction(async (tx) => {
     const o = await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: stageSelect });
     await check(o);
     if (o.opsStage === 'DONE') throw new AppError(409, ORDER_CLOSED);
     if (o.opsStage === to) throw new AppError(409, alreadyIn(to));
+    if (!canMoveStage(o.opsStage, to)) throw new AppError(409, cannotMove(o.opsStage, to));
     const byName = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
     const changed = await setOpsStage(tx, { orderId, to, actorId: actor.id, byName, at: now, onlyFrom: [o.opsStage] });
     if (!changed) throw new AppError(409, CHANGED_MEANWHILE);

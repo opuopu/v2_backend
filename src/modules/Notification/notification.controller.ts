@@ -24,6 +24,11 @@ const count = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Unread count', data: { count: await Service.unreadCount(me(req)) } });
 });
 
+/** T-327: the Activity badge in the menu reads this: unread urgent notices only. */
+const urgent = catchAsync(async (req, res) => {
+  sendResponse(res, { statusCode: 200, success: true, message: 'Urgent count', data: { count: await Service.urgentCount(me(req)) } });
+});
+
 const read = catchAsync(async (req, res) => {
   const parsed = notificationIdSchema.safeParse(req.params.id);
   if (!parsed.success) throw new AppError(404, 'Notification not found');
@@ -92,4 +97,4 @@ const setWaiting = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Setting saved', data: { hours: await setWaitingHours(body.hours, actor.id) } });
 });
 
-export const NotificationController = { list, count, system, read, readEvent, readAll, readItem, seen, mutes, mute: muteWith(true), unmute: muteWith(false), getWaiting, setWaiting };
+export const NotificationController = { list, count, urgent, system, read, readEvent, readAll, readItem, seen, mutes, mute: muteWith(true), unmute: muteWith(false), getWaiting, setWaiting };

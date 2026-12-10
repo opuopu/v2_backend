@@ -5,7 +5,8 @@ import type { Actor, OrgTree } from '../../../authz/types';
 import AppError from '../../../errors/AppError';
 import { prisma } from '../../../lib/prisma';
 import { getObjectBytes, headObject, presignUpload, UPLOAD_URL_TTL_SECONDS } from '../../../lib/storage';
-import { refOf } from '../../Project/project.service';
+import { REF_PROFILE_SELECT, refOf } from '../../Project/project.service';
+import { deniedProject } from '../../Work/work.holding';
 import { registerAiFeature } from '../ai.registry';
 
 // T-315 / ADR 0063 §9 item 5: the delivery proof check. Sales uploads the Fiverr "Delivered" screenshot of an order
@@ -46,14 +47,14 @@ export const canCheckDeliveryProof = (actor: Actor, tree: OrgTree, project: Para
 const projectRefSelect = {
   teamId: true,
   salesPersonId: true,
-  profile: { select: { salesTeamId: true } },
+  profile: REF_PROFILE_SELECT,
   assignees: { select: { userId: true } },
 } as const;
 
 /** POST /ai/delivery-proof/upload-url: a presigned PUT for one screenshot of this project. */
 export const createDeliveryProofUpload = async (actor: Actor, tree: OrgTree, body: ProofUploadBody) => {
   const project = await prisma.project.findUnique({ where: { id: body.projectId }, select: projectRefSelect });
-  if (!project || !canCheckDeliveryProof(actor, tree, project)) throw new AppError(404, NOT_FOUND);
+  if (!project || !canCheckDeliveryProof(actor, tree, project)) throw await deniedProject(actor, tree, project ? body.projectId : null, NOT_FOUND);
   if (!(body.contentType in PROOF_TYPES)) throw new AppError(400, 'Only PNG, JPEG or WebP images are allowed');
   if (body.size > PROOF_MAX_BYTES) throw new AppError(400, 'The screenshot must be 5 MB or smaller');
   const contentType = body.contentType as ProofType;

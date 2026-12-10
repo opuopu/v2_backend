@@ -282,7 +282,10 @@ enum OpsStage {
   IN_PROGRESS
   WAITING_ON_SALES
   QC
+  QC_FAILED
   DELIVERY_REQUESTED
+  DELIVERED
+  REVISION
   DONE
 }
 
@@ -302,6 +305,7 @@ enum TicketType {
   QC_WAITING
   NO_DAILY_LOG
   CLIENT_UPDATE_DUE
+  ESCALATION
 }
 
 enum TicketStatus {
@@ -398,6 +402,7 @@ model User {
   workItemsCreated       WorkItem[]             @relation("WorkItemCreatedBy")
   workItemsOwned         WorkItem[]             @relation("WorkItemOwner")
   workItemsOpened        WorkItem[]             @relation("WorkItemFirstOpenedBy")
+  workItemsQcChecked     WorkItem[]             @relation("WorkItemQcBy")
   workEvents             WorkEvent[]
   workReads              WorkProjectRead[]
 
@@ -721,6 +726,7 @@ model Project {
 
   // ADR 0060 Phase 3
   tickets Ticket[]
+  threadTurn ThreadTurn? // ADR 0070
   helpers ProjectHelper[]
 
   // ADR 0063
@@ -1390,6 +1396,13 @@ enum WorkUpdateType {
   DELIVERY
 }
 
+/// ADR 0072: the QC state of a held Draft or Delivery. Null for every item that was never held.
+enum WorkQcState {
+  PENDING
+  PASSED
+  FAILED
+}
+
 enum WorkItemStatus {
   NEW
   ACKNOWLEDGED
@@ -1429,6 +1442,7 @@ enum WorkEventType {
   QC_PASSED // meta { orderId, checklist }
   QC_SENT_BACK // meta { orderId, notes }
   CLIENT_UPDATED // T-310 / ADR 0063: Sales marked the client updated; meta { orderId, byName, line }
+  TURN_CLEARED // ADR 0070: Noted or Sent to client; meta { how, by, line }
 }
 
 /// One thing one side sent the other on a project. Quick updates have no status.
@@ -1457,6 +1471,12 @@ model WorkItem {
   progress        Int? // ADR 0060 Phase 3: 0-100, only for DAILY_LOG
   meetingId       String?         @db.Uuid // ADR 0061: a Meeting item's meeting row
   meeting         UpdateMeeting?  @relation(fields: [meetingId], references: [id], onDelete: SetNull)
+  // ADR 0072: an Ops member's Draft or Delivery is held for QC. PENDING and FAILED never reach Sales.
+  qcState         WorkQcState?
+  qcById          String?         @db.Uuid
+  qcBy            User?           @relation("WorkItemQcBy", fields: [qcById], references: [id], onDelete: Restrict)
+  qcAt            DateTime?       @db.Timestamptz(3)
+  qcNote          String?
   createdAt       DateTime        @default(now()) @db.Timestamptz(3)
 
   attachments WorkItemAttachment[]
@@ -1466,6 +1486,7 @@ model WorkItem {
   @@index([projectId, createdAt, id])
   @@index([orderId, createdAt, id])
   @@index([status, fromSide, createdAt, id])
+  @@index([orderId, qcState])
   @@map("work_items")
 }
 
@@ -1861,4 +1882,36 @@ model AiResult {
 
   @@index([userId, createdAt])
   @@map("ai_results")
+}
+
+// ───────────────────── Whose turn (ADR 0070, T-333) ─────────────────────
+
+enum TurnClearHow {
+  REPLY
+  SENT_TO_CLIENT
+  ACKNOWLEDGED // ADR 0073: marked by the receiver, off every list until the next message
+  DONE
+  CLEARED // ADR 0073: in both sides' Clear tab for 24 h
+}
+
+/// One row per project thread: whose turn it is. The owner person is never stored (ADR 0070 §10).
+model ThreadTurn {
+  projectId    String        @id @db.Uuid
+  project      Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  side         UpdateSide? // the side the thread waits on; null = All clear
+  since        DateTime?     @db.Timestamptz(3) // the first unanswered message
+  latestItemId String?       @db.Uuid // the latest unanswered message (preview and buttons)
+  onItById     String?       @db.Uuid // ADR 0073: On it is no longer offered; kept for history
+  onItUntil    DateTime?     @db.Timestamptz(3)
+  clearedAt    DateTime?     @db.Timestamptz(3)
+  clearedById  String?       @db.Uuid
+  clearedHow   TurnClearHow?
+  holdOrderId  String?       @db.Uuid // an Operation Request info put this order in Waiting on Sales (ADR 0070 §8)
+  remindedAt   DateTime?     @db.Timestamptz(3) // the 2 h reminder of this waiting period fired
+  escalatedAt  DateTime?     @db.Timestamptz(3) // the 12 h escalation of this waiting period fired
+  activityAt   DateTime      @default(now()) @db.Timestamptz(3) // the latest post
+  updatedAt    DateTime      @updatedAt @db.Timestamptz(3)
+
+  @@index([side, since])
+  @@map("thread_turns")
 }

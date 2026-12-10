@@ -4,14 +4,20 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
 import { parseKey } from '../File/file.service';
-import { postSystemMessage } from '../Message/systemMessage';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { closeTicketsOnReply, openTicketForItem } from '../Ticket/ticket.service';
 import { actingSide, canTakeOver, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
-import { KIND_SIDE, MEETING_LINK_MAX, MIN_TEXT, NO_TEXT_KINDS, PROGRESS_STEP, QUICK_PHRASES, REAL_KINDS, REQUEST_KINDS, sendsKind, TICKET_KINDS, UNDO_WINDOW_MS, type PostKind, type UpdateType } from './work.constant';
+import { KIND_SIDE, MEETING_LINK_MAX, MIN_TEXT, NO_TEXT_KINDS, PROGRESS_STEP, QUICK_PHRASE_ACTIONS, REAL_KINDS, REQUEST_KINDS, sendsKind, TICKET_KINDS, UNDO_WINDOW_MS, type PostKind, type UpdateType } from './work.constant';
 import { eventSelect, eventView, getProject, itemFor, itemSelect, loadProject, NOT_FOUND, sidesOf, withJoinNames, type ProjectRow } from './work.service';
+import { keepNotHeld } from './work.holding';
 import { announceWorkChange, projectEventPeople, sideTeamId, workNotice } from './work.notify';
-import { dailyLogPosted } from './work.stage';
+import { opsTeamOf } from '../Ticket/ticket.owner';
+import { canLeadTeam } from './work.assign';
+import { ALREADY_IN_QC, canEnterQc, cannotSubmitFrom, enterQc, loadQcOrder, submitForQc } from './work.qc';
+import { postToGroup } from './work.group';
+import { features, requireFeature } from '../../config/features';
+import { afterCommit, dailyLogPosted, setOpsStage, STAGE_LABEL } from './work.stage';
+import { moveTurn } from './work.turn';
 import type { PostBody, StatusBody } from './work.validation';
 
 // ADR 0033: posting and the status moves. Every change writes one WorkEvent carrying the actor's side, and
@@ -21,19 +27,20 @@ import type { PostBody, StatusBody } from './work.validation';
 const READ_ONLY = 'You can only view this project';
 const VIEW_ONLY = 'You have view-only access.';
 const RACED = 'Someone else just changed this. Refresh the project.';
-const CHAT_MAX = 4000;
 const ALLOWED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf']);
 
 type Tx = Prisma.TransactionClient;
 /** ADR 0059: internal callers (maintenance create) may leave the type out; it then reads UPDATE. */
 type PostInput = Omit<PostBody, 'updateType' | 'progress' | 'meeting'> & { updateType?: UpdateType; progress?: PostBody['progress']; meeting?: PostBody['meeting'] };
-type EventInput = { projectId: string; itemId?: string; type: Prisma.WorkEventCreateInput['type']; actorId: string; side: Side | null; meta?: Record<string, unknown> };
+type EventInput = { projectId: string; itemId?: string; orderId?: string | null; type: Prisma.WorkEventCreateInput['type']; actorId: string; side: Side | null; meta?: Record<string, unknown> };
 
 export const logEvent = async (tx: Tx, e: EventInput, at: Date = new Date()) => {
   await tx.workEvent.create({
     data: {
       projectId: e.projectId,
       itemId: e.itemId ?? null,
+      // Left out, the database trigger stamps the project's current order (ADR 0060).
+      ...(e.orderId ? { orderId: e.orderId } : {}),
       type: e.type,
       actorId: e.actorId,
       meta: { side: e.side, ...(e.meta ?? {}) } as Prisma.InputJsonValue,
@@ -41,6 +48,31 @@ export const logEvent = async (tx: Tx, e: EventInput, at: Date = new Date()) => 
     },
   });
   await tx.project.update({ where: { id: e.projectId }, data: { workActivityAt: at } });
+};
+
+export const ORDER_NOT_ON_PROJECT = 'Pick one of the project orders';
+export const NOT_YOUR_ORDER = 'You can only post on your own orders.';
+export const ORDER_IS_CLOSED = 'This order is closed.';
+export const HELD_FOR_QC = 'Sent to your Lead for QC. Sales sees it once QC passes.';
+
+/**
+ * T-325 / ADR 0068 §4: the order a post names. It must belong to the project and not be Done. On the Operation side
+ * the poster must be its assignee, a helper on the project, the Lead of the order's team (or a Head or Manager above
+ * it, Super Admin, the backup standing in today), or the order has nobody assigned yet. Returns the order id.
+ */
+export const orderForPost = async (actor: Actor, tree: OrgTree, projectId: string, side: Side, orderId: string): Promise<string> => {
+  const o = await prisma.order.findUnique({
+    where: { id: orderId },
+    select: { id: true, projectId: true, opsStage: true, assigneeId: true, deliveredByTeamId: true, project: { select: { teamId: true } } },
+  });
+  // Another project's order is reported as not found, so its id tells nothing.
+  if (!o || o.projectId !== projectId) throw new AppError(404, ORDER_NOT_ON_PROJECT);
+  if (o.opsStage === 'DONE') throw new AppError(409, ORDER_IS_CLOSED);
+  if (side === 'OPERATION' && o.assigneeId && o.assigneeId !== actor.id) {
+    const helper = await prisma.projectHelper.findFirst({ where: { projectId, userId: actor.id }, select: { projectId: true } });
+    if (!helper && !(await canLeadTeam(actor, tree, opsTeamOf({ order: o, project: o.project })))) throw new AppError(403, NOT_YOUR_ORDER);
+  }
+  return o.id;
 };
 
 const requireSide = (actor: Actor, tree: OrgTree, p: ProjectRow): Side => {
@@ -60,16 +92,21 @@ export const checkFiles = (actor: Actor, files: PostBody['attachments']) => {
   }
 };
 
-/** Work updates still go to the project chat group as plain messages (ADR 0031, kept). Never throws. */
-const postToGroup = async (projectId: string, authorId: string, itemId: string, text: string) => {
-  try {
-    const group = await prisma.conversation.findFirst({ where: { type: 'PROJECT', projectId }, select: { id: true } });
-    const body = text.trim().slice(0, CHAT_MAX);
-    if (!group || !body) return;
-    await postSystemMessage({ conversationId: group.id, senderId: authorId, clientId: `work-${itemId}`, body, type: 'TEXT' });
-  } catch (err) {
-    console.error('Posting the work update in the group failed', itemId, (err as Error).message);
-  }
+/**
+ * T-338 / ADR 0072: an Operation Draft or Delivery is held for QC unless the poster may check QC on the order's team
+ * (its Lead, the backup standing in today, a Head or Manager above it, Super Admin), who posts straight to Sales.
+ */
+const holdsForQc = async (actor: Actor, tree: OrgTree, side: Side, updateType: UpdateType, orderId: string | null): Promise<boolean> => {
+  if (side !== 'OPERATION' || updateType === 'UPDATE') return false;
+  if (!orderId) throw new AppError(409, NO_ORDER_YET);
+  const o = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, select: { deliveredByTeamId: true, project: { select: { teamId: true } } } });
+  return !(await canLeadTeam(actor, tree, opsTeamOf({ order: o, project: o.project })));
+};
+
+/** T-338 / ADR 0072: with Daily log off, an Operation post on an order in To do moves it to In progress. */
+const firstPostMoves = async (tx: Tx, orderId: string | null, at: Date) => {
+  if (features.dailyLog || !orderId) return null;
+  return setOpsStage(tx, { orderId, to: 'IN_PROGRESS', actorId: null, at, onlyFrom: ['TODO'] });
 };
 
 // ───────────────────────── Open and closed (ADR 0038) ─────────────────────────
@@ -159,7 +196,19 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   const updateType = body.updateType ?? 'UPDATE';
   if (updateType !== 'UPDATE' && body.kind !== 'WORK_UPDATE') throw new AppError(400, 'Only a work update can be a Draft or a Delivery');
   // T-308: Sales sends a plain work update as its "Message"; Draft and Delivery stay Operation only.
+  // T-338 / ADR 0072 (amends ADR 0068 §5): Operation sends Draft and Delivery again; a member's goes through QC.
   if (!sendsKind(body.kind, updateType, side)) throw new AppError(403, `Only ${SIDE_LABEL[KIND_SIDE[body.kind]]} can send this`);
+  // T-338: with Daily log turned off, the server refuses Daily log posts.
+  if (body.kind === 'DAILY_LOG') requireFeature('dailyLog');
+  // T-325: the order the post is about, checked against the caller; none named means the project's current order.
+  const chosenOrder = body.orderId ? await orderForPost(actor, tree, projectId, side, body.orderId) : null;
+  const holdOrderId = side === 'OPERATION' && updateType !== 'UPDATE' ? (chosenOrder ?? (await prisma.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } }))?.currentOrderId ?? null) : null;
+  const held = await holdsForQc(actor, tree, side, updateType, holdOrderId);
+  if (held) {
+    const o = await loadQcOrder(prisma, holdOrderId!);
+    if (o.opsStage === 'QC') throw new AppError(409, ALREADY_IN_QC);
+    if (!canEnterQc(o.opsStage)) throw new AppError(409, cannotSubmitFrom(o.opsStage));
+  }
 
   const now = new Date();
   const progress = checkProgress(body.kind, body.progress);
@@ -202,17 +251,42 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
         readyToShare: body.kind === 'WORK_UPDATE' && side === 'OPERATION' && body.readyToShare,
         meetingId: meetingRow?.id ?? null,
         updateType,
-        status: 'NEW',
+        // T-338 / ADR 0072: a held message has no status (it waits on nobody) until QC passes.
+        status: held ? null : 'NEW',
+        qcState: held ? 'PENDING' : null,
         createdById: actor.id,
         createdAt: now,
         progress,
+        // T-325: the chosen order; left out, the database trigger stamps the project's current order (ADR 0060).
+        ...(held ? { orderId: holdOrderId } : chosenOrder ? { orderId: chosenOrder } : {}),
         attachments: { create: files.map((f) => ({ key: f.key, name: stripTags(f.name), contentType: f.contentType, size: f.size })) },
       },
-      // orderId is stamped by the database trigger from the project's current order (ADR 0060).
       select: { id: true, orderId: true },
     });
     itemId = item.id;
-    await logEvent(tx, { projectId, itemId, type: 'POSTED', actorId: actor.id, side }, now);
+    await logEvent(tx, { projectId, itemId, orderId: item.orderId, type: 'POSTED', actorId: actor.id, side }, now);
+
+    // T-338 / ADR 0072: a held message goes to QC only. The order moves to QC with the grey line Sales sees, the Lead
+    // gets QC waiting; no turn move, no ticket answered, no notice to Sales and no group message until QC passes.
+    if (held) {
+      const qcLater = afterCommit();
+      const qcNotices: { publish: () => Promise<void> }[] = [];
+      const o = await loadQcOrder(tx, holdOrderId!);
+      if (o.opsStage === 'QC') throw new AppError(409, ALREADY_IN_QC);
+      if (!canEnterQc(o.opsStage)) throw new AppError(409, cannotSubmitFrom(o.opsStage));
+      await enterQc(tx, o, actor.id, now, qcLater, qcNotices, 'HELD_POST');
+      ticketEvents += 2; // the stage line and the QC waiting ticket line
+      return async () => {
+        await qcLater.send();
+        for (const n of qcNotices) await n.publish();
+      };
+    }
+
+    // T-338: with Daily log off, the first Operation post moves the order from To do to In progress.
+    if (side === 'OPERATION') {
+      const started = await firstPostMoves(tx, item.orderId, now);
+      if (started) ticketPublish.push(started.publish);
+    }
 
     // T-289: a Daily log sets the progress and the last log time of the item's own order (the 24 h log timer).
     if (progress !== null && item.orderId) {
@@ -231,6 +305,8 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
         meta: { meetingId: meetingRow.id, scheduledAt: meeting.when.toISOString(), note, link: meeting.link, joinIds: meeting.joinIds },
       }, now);
     }
+    // T-333 / ADR 0070: every post moves the thread's turn to the other side.
+    for (const a of await moveTurn(tx, { projectId, side, itemId, kind: body.kind, orderId: item.orderId, actorId: actor.id, at: now })) ticketPublish.push(a.publish);
     // T-290: the poster's post answers the open tickets of their side that they own now; a ticket kind opens its own.
     const answered = await closeTicketsOnReply(tx, { projectId, orderId: item.orderId, itemId, kind: body.kind, side, actorId: actor.id, at: now });
     ticketPublish.push(...answered.publish);
@@ -275,8 +351,9 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   await publish();
   for (const send of ticketPublish) await send();
   // ADR 0056: a reopen changes the Open count for both sides; otherwise only the actor's own side needs the list update.
-  await announceWorkChange(tree, p, actor.id, reopened ? undefined : [side]);
-  if (body.kind === 'WORK_UPDATE') await postToGroup(projectId, actor.id, itemId, text);
+  // T-338: a held message is announced to Operation only, and reaches the group only when QC passes.
+  await announceWorkChange(tree, p, actor.id, held ? ['OPERATION'] : reopened ? undefined : [side]);
+  if (body.kind === 'WORK_UPDATE' && !held) await postToGroup(projectId, actor.id, itemId, text);
   // ADR 0054: answer with what this post wrote (the item, the requests it closed, their events), not the project.
   const [rows, written] = await Promise.all([
     prisma.workItem.findMany({ where: { id: { in: [itemId, ...closedIds] } }, select: itemSelect }),
@@ -288,7 +365,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
       select: eventSelect,
     }),
   ]);
-  return { itemId, side, reopened, items: await withJoinNames(rows.map(itemFor(actor, scope, p, side))), events: written.reverse().map(eventView) };
+  return { itemId, side, reopened, held, ...(held ? { message: HELD_FOR_QC } : {}), items: await withJoinNames(rows.map(itemFor(actor, scope, p, side))), events: written.reverse().map(eventView) };
 };
 
 /**
@@ -303,28 +380,72 @@ export const meetingPeople = async (actor: Actor, tree: OrgTree, projectId: stri
   return rows.map((r) => ({ ...r, side: (opsSet.has(r.id) ? 'OPERATION' : 'SALES') as Side }));
 };
 
-/** One fixed phrase to the other team. No status and no badge; an in-app notification only (ADR 0037). */
-export const quick = async (actor: Actor, tree: OrgTree, projectId: string, phrase: number) => {
+export const NO_ORDER_YET = 'This project has no order yet.';
+
+/**
+ * One fixed phrase to the other team. T-325 / ADR 0068 §6: the phrase's action decides what happens:
+ *   MESSAGE       a QUICK_UPDATE line. No status and no badge; an in-app notification only (ADR 0037).
+ *   REQUEST_INFO  a Request info post with the phrase as its text (opens the ticket, the order waits on Sales).
+ *   DAILY_LOG     a Daily log with the phrase as its note and the order's progress as it stands.
+ *   SUBMIT_QC     Submit for QC (the assignee only).
+ * A phrase with stages is refused (409) on an order in another stage. `orderId` names the order; default the current one.
+ */
+export const quick = async (actor: Actor, tree: OrgTree, projectId: string, phrase: number, orderId?: string) => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId);
   const side = requireSide(actor, tree, p);
-  const text = QUICK_PHRASES[side][phrase];
-  if (!text) throw new AppError(400, 'Pick one of the quick updates');
+  const def = QUICK_PHRASE_ACTIONS[side][phrase];
+  if (!def) throw new AppError(400, 'Pick one of the quick updates');
+  const chosen = orderId
+    ? await orderForPost(actor, tree, projectId, side, orderId)
+    : ((await prisma.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } }))?.currentOrderId ?? null);
+  let progress = 0;
+  if (def.action !== 'MESSAGE' || def.stages) {
+    if (!chosen) throw new AppError(409, NO_ORDER_YET);
+    const o = await prisma.order.findUniqueOrThrow({ where: { id: chosen }, select: { opsStage: true, progress: true } });
+    if (def.stages && !def.stages.includes(o.opsStage)) throw new AppError(409, `This quick reply does not fit an order in ${STAGE_LABEL[o.opsStage]}.`);
+    progress = Math.floor((o.progress ?? 0) / PROGRESS_STEP) * PROGRESS_STEP;
+  }
+  const base = { readyToShare: false, attachments: [], ...(chosen ? { orderId: chosen } : {}) };
+  if (def.action === 'REQUEST_INFO') {
+    const r = await post(actor, tree, projectId, { ...base, kind: 'ASK_FEEDBACK', body: def.text });
+    return { itemId: r.itemId, action: def.action, project: await getProject(actor, tree, projectId, { peek: true }) };
+  }
+  if (def.action === 'DAILY_LOG') {
+    const r = await post(actor, tree, projectId, { ...base, kind: 'DAILY_LOG', body: def.text, progress });
+    return { itemId: r.itemId, action: def.action, project: await getProject(actor, tree, projectId, { peek: true }) };
+  }
+  if (def.action === 'SUBMIT_QC') {
+    await submitForQc(actor, chosen!);
+    return { itemId: null, action: def.action, project: await getProject(actor, tree, projectId, { peek: true }) };
+  }
+  const text = def.text;
   const now = new Date();
   const { itemId, publish, reopened } = await prisma.$transaction(async (tx) => {
     const reopened = await reopenIfClosed(tx, projectId, actor.id, side, now);
     const item = await tx.workItem.create({
-      data: { projectId, kind: 'QUICK_UPDATE', fromSide: side, body: text, createdById: actor.id, createdAt: now },
-      select: { id: true },
+      data: { projectId, kind: 'QUICK_UPDATE', fromSide: side, body: text, createdById: actor.id, createdAt: now, ...(chosen && orderId ? { orderId: chosen } : {}) },
+      select: { id: true, orderId: true },
     });
-    await logEvent(tx, { projectId, itemId: item.id, type: 'POSTED', actorId: actor.id, side }, now);
+    await logEvent(tx, { projectId, itemId: item.id, orderId: item.orderId, type: 'POSTED', actorId: actor.id, side }, now);
+    // T-338: with Daily log off, the first Operation post moves the order from To do to In progress.
+    const started = side === 'OPERATION' ? await firstPostMoves(tx, item.orderId, now) : null;
+    const moved = await moveTurn(tx, { projectId, side, itemId: item.id, kind: 'QUICK_UPDATE', orderId: item.orderId, actorId: actor.id, at: now });
     const n = await workNotice(tx, tree, p, { type: NOTIFICATION_TYPE.WORK_QUICK_UPDATE, to: [otherSide(side)], fromSide: side, actorId: actor.id, itemId: item.id, popup: false, kind: 'QUICK_UPDATE', phrase: text }, now);
-    return { itemId: item.id, publish: n.publish, reopened };
+    return {
+      itemId: item.id,
+      publish: async () => {
+        if (started) await started.publish();
+        for (const a of moved) await a.publish();
+        await n.publish();
+      },
+      reopened,
+    };
   });
   await publish();
   // ADR 0056: a reopen changes the Open count for both sides; otherwise only the actor's own side needs the list update.
   await announceWorkChange(tree, p, actor.id, reopened ? undefined : [side]);
-  return { itemId, project: await getProject(actor, tree, projectId, { peek: true }) };
+  return { itemId, action: def.action, project: await getProject(actor, tree, projectId, { peek: true }) };
 };
 
 // ───────────────────────── Status moves ─────────────────────────
@@ -335,9 +456,7 @@ const loadItem = async (actor: Actor, tree: OrgTree, id: string) => {
   const item = await prisma.workItem.findUnique({ where: { id }, select: itemRef });
   if (!item) throw new AppError(404, 'Item not found');
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, item.projectId).catch(() => {
-    throw new AppError(404, 'Item not found');
-  });
+  const p = await loadProject(scope, item.projectId).catch(keepNotHeld('Item not found'));
   return { item, p, scope };
 };
 
@@ -441,6 +560,8 @@ export const cancel = async (actor: Actor, tree: OrgTree, id: string) => {
   const { item, p } = await loadItem(actor, tree, id);
   const side = requireSide(actor, tree, p);
   if (item.createdById !== actor.id) throw new AppError(403, 'Only the person who sent it can cancel it');
+  // T-326: a Daily log already moved the order's progress; it is edited (15 minutes), never cancelled.
+  if (item.kind === 'DAILY_LOG') throw new AppError(409, 'A Daily log cannot be cancelled. You can edit it for 15 minutes.');
   if (item.status !== 'NEW' || item.cancelledAt) throw new AppError(409, 'Only a New item can be cancelled');
   const now = new Date();
   await prisma.$transaction(async (tx) => {
@@ -449,6 +570,27 @@ export const cancel = async (actor: Actor, tree: OrgTree, id: string) => {
     await logEvent(tx, { projectId: p.id, itemId: id, type: 'CANCELLED', actorId: actor.id, side }, now);
   });
   return getProject(actor, tree, p.id, { peek: true });
+};
+
+export const NOT_IN_TODO = 'This order has already started.';
+
+/**
+ * T-338 / ADR 0072: Start work moves an order from To do to In progress (with Daily log off it is the only way besides
+ * the first post). The order's assignee, a helper on the project, or the Lead of its team (as for posting).
+ */
+export const startWork = async (actor: Actor, tree: OrgTree, orderId: string, now: Date = new Date()) => {
+  const o = await prisma.order.findUnique({ where: { id: orderId }, select: { projectId: true } });
+  if (!o) throw new AppError(404, 'Order not found');
+  const p = await loadProject(workScope(actor, tree), o.projectId);
+  const side = requireSide(actor, tree, p);
+  if (side !== 'OPERATION') throw new AppError(403, 'Only Operation can start work on an order.');
+  await orderForPost(actor, tree, p.id, side, orderId);
+  const byName = (await prisma.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
+  const changed = await prisma.$transaction((tx) => setOpsStage(tx, { orderId, to: 'IN_PROGRESS', actorId: actor.id, byName, at: now, onlyFrom: ['TODO'] }));
+  if (!changed) throw new AppError(409, NOT_IN_TODO);
+  await changed.publish();
+  await announceWorkChange(tree, p, actor.id, ['OPERATION']);
+  return { orderId, stage: 'IN_PROGRESS' as const, message: 'Work started.' };
 };
 
 export { NOT_FOUND };

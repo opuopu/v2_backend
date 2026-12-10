@@ -2,6 +2,7 @@ import type { Request } from 'express';
 import type { Prisma } from '../../../generated/prisma/client';
 import { isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
+import { requireFeature } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -43,6 +44,8 @@ export const clientUpdateAccess = async (db: Db, actor: Actor, tree: OrgTree, pr
 
 /** POST /work/projects/:id/client-updated */
 export const markClientUpdated = async (actor: Actor, tree: OrgTree, projectId: string, now: Date = new Date()) => {
+  // T-337: off with FEATURE_CLIENT_UPDATES.
+  requireFeature('clientUpdates');
   // Not visible: 404 (loadProject); visible but not Sales of this profile: 403.
   await loadProject(workScope(actor, tree), projectId, { noTeam: true });
   if (!(await clientUpdateAccess(prisma, actor, tree, projectId))) throw new AppError(403, CLIENT_UPDATE_NOT_ALLOWED);
