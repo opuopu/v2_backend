@@ -160,8 +160,8 @@ const TASKS: Record<ThreadBotTask, (side: string) => { system: string; task: str
         : 'You draft the next work update an Operation person posts to the Sales team in this thread.'),
     task:
       side === 'SALES'
-        ? 'Write a short, polite message (2 to 5 sentences) to the Operation team: answer what they asked last if it can be answered from the blocks, pass on what the client wants, and ask for anything missing. No greeting line longer than 3 words.'
-        : 'Write a short work update (2 to 5 sentences) for the Sales team: what was done, what is next, the progress, and any question for the client. No greeting line longer than 3 words.',
+        ? 'Write a short, polite message (2 to 5 sentences) to the Operation team, as the Sales side ("we"): answer what they asked last if it can be answered from the blocks, pass on what the client wants, and ask for anything missing. Anything waiting on Sales is your own next step; never say you are waiting on yourselves. No greeting line longer than 3 words.'
+        : 'Write a short work update (2 to 5 sentences) for the Sales team, as the Operation side ("we"): what was done, what is next, the progress, and any question for the client. Anything waiting on Operation is your own next step; never say you are waiting on yourselves. No greeting line longer than 3 words.',
     tokens: 500,
   }),
   HANDOVER: () => ({

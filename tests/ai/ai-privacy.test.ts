@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config';
 import { composePrompt, DATA_CLOSE, DATA_RULE, redact, wrapData } from '../../src/modules/Ai/ai.privacy';
-import { costUsd, createGeminiProvider } from '../../src/modules/Ai/ai.provider';
+import { RETRY_429_MS, costUsd, createGeminiProvider, thinkingOff } from '../../src/modules/Ai/ai.provider';
 import { aiGate, dhakaDayStart } from '../../src/modules/Ai/ai.settings';
 
 // T-309 / ADR 0063 §2, §5: redaction, the data wrapper, the gate and the config. No network, no database.
@@ -20,8 +20,23 @@ describe('redact', () => {
     ].join('\n');
     const out = redact(text);
     for (const secret of [
-      'sara.k@harborbites.com', 'ops@example.org', 'staging.example.com', 'www.example.net', 'Hunter2', 's3cret', 'letmein', 'open123',
-      'zz-111-222', 'q w e', 'tok_998877', 'AIzaSyD', 'sk-abcdefghijklmnop1234', 'AKIAABCDEFGHIJKLMNOP', 'abc.def-ghi_123', 'eyJhbGci', '9f8e7d6c5b4a',
+      'sara.k@harborbites.com',
+      'ops@example.org',
+      'staging.example.com',
+      'www.example.net',
+      'Hunter2',
+      's3cret',
+      'letmein',
+      'open123',
+      'zz-111-222',
+      'q w e',
+      'tok_998877',
+      'AIzaSyD',
+      'sk-abcdefghijklmnop1234',
+      'AKIAABCDEFGHIJKLMNOP',
+      'abc.def-ghi_123',
+      'eyJhbGci',
+      '9f8e7d6c5b4a',
     ]) {
       expect(out).not.toContain(secret);
     }
@@ -90,9 +105,18 @@ describe('aiGate', () => {
 
 describe('config and cost', () => {
   const env = {
-    DATABASE_URL: 'postgresql://x', JWT_ACCESS_SECRET: 'a', JWT_ACCESS_EXPIRES_IN: '1d', JWT_REFRESH_SECRET: 'b', JWT_REFRESH_EXPIRES_IN: '1d',
-    CORS_ORIGINS: 'http://localhost:3000', S3_REGION: 'r', S3_BUCKET: 'b', S3_ACCESS_KEY_ID: 'k', S3_SECRET_ACCESS_KEY: 's',
-    CENTRIFUGO_TOKEN_SECRET: 't', CENTRIFUGO_API_KEY: 'k',
+    DATABASE_URL: 'postgresql://x',
+    JWT_ACCESS_SECRET: 'a',
+    JWT_ACCESS_EXPIRES_IN: '1d',
+    JWT_REFRESH_SECRET: 'b',
+    JWT_REFRESH_EXPIRES_IN: '1d',
+    CORS_ORIGINS: 'http://localhost:3000',
+    S3_REGION: 'r',
+    S3_BUCKET: 'b',
+    S3_ACCESS_KEY_ID: 'k',
+    S3_SECRET_ACCESS_KEY: 's',
+    CENTRIFUGO_TOKEN_SECRET: 't',
+    CENTRIFUGO_API_KEY: 'k',
   };
   it('starts without any AI key, with a Flash model and the free tier', () => {
     const c = loadConfig({ ...env });
@@ -102,7 +126,9 @@ describe('config and cost', () => {
   it('rejects a bad tier, an unknown provider and the fake provider in production', () => {
     expect(() => loadConfig({ ...env, AI_KEY_TIER: 'gold' })).toThrow(/AI_KEY_TIER/);
     expect(() => loadConfig({ ...env, AI_PROVIDER: 'openai' })).toThrow(/AI_PROVIDER/);
-    expect(() => loadConfig({ ...env, NODE_ENV: 'production', RESEND_API_KEY: 'r', MAIL_FROM: 'm', CENTRIFUGO_ALLOWED_ORIGINS: 'https://a.example', AI_PROVIDER: 'fake' })).toThrow(/fake/);
+    expect(() =>
+      loadConfig({ ...env, NODE_ENV: 'production', RESEND_API_KEY: 'r', MAIL_FROM: 'm', CENTRIFUGO_ALLOWED_ORIGINS: 'https://a.example', AI_PROVIDER: 'fake' }),
+    ).toThrow(/fake/);
   });
   it('prices tokens, and unknown models high', () => {
     expect(costUsd('gemini-2.5-flash', 1_000_000, 0)).toBeCloseTo(0.3);
@@ -119,7 +145,13 @@ describe('Gemini adapter', () => {
     const calls: { url: string; init: RequestInit }[] = [];
     const ok = (async (url: string, init: RequestInit) => {
       calls.push({ url, init });
-      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Draft' }] } }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, thoughtsTokenCount: 2 } }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Draft' }] } }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, thoughtsTokenCount: 2 },
+        }),
+        { status: 200 },
+      );
     }) as unknown as typeof fetch;
     const reply = await createGeminiProvider('KEY-123', ok).generate({ model: 'gemini-2.5-flash', system: 's', prompt: 'p', maxOutputTokens: 10 });
     expect(reply).toEqual({ text: 'Draft', tokensIn: 10, tokensOut: 5 });
@@ -127,7 +159,38 @@ describe('Gemini adapter', () => {
     expect((calls[0].init.headers as Record<string, string>)['x-goog-api-key']).toBe('KEY-123');
 
     const bad = (async () => new Response('your prompt was: SECRET-PROMPT', { status: 400 })) as unknown as typeof fetch;
-    const err = await createGeminiProvider('KEY-123', bad).generate({ model: 'm', system: 's', prompt: 'p', maxOutputTokens: 10 }).catch((e: Error) => e);
+    const err = await createGeminiProvider('KEY-123', bad)
+      .generate({ model: 'm', system: 's', prompt: 'p', maxOutputTokens: 10 })
+      .catch((e: Error) => e);
     expect((err as Error).message).toBe('Gemini answered 400');
+  });
+
+  it('turns thinking off, and tries a 429 again twice before giving up', async () => {
+    const saved = [...RETRY_429_MS];
+    RETRY_429_MS.splice(0, 2, 1, 1);
+    try {
+      const bodies: string[] = [];
+      let n = 0;
+      const flaky = (async (_u: string, init: RequestInit) => {
+        bodies.push(String(init.body));
+        n += 1;
+        return n < 3
+          ? new Response('', { status: 429 })
+          : new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Late draft' }] } }] }), { status: 200 });
+      }) as unknown as typeof fetch;
+      const reply = await createGeminiProvider('K', flaky).generate({ model: 'gemini-2.5-flash', system: 's', prompt: 'p', maxOutputTokens: 10 });
+      expect(reply.text).toBe('Late draft');
+      expect(n).toBe(3);
+      expect(JSON.parse(bodies[0]).generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+      expect(thinkingOff('gemini-3.5-flash')).toEqual({ thinkingLevel: 'minimal' });
+      n = -10;
+      const err = await createGeminiProvider('K', flaky)
+        .generate({ model: 'm', system: 's', prompt: 'p', maxOutputTokens: 10 })
+        .catch((e: Error) => e);
+      expect((err as Error).message).toBe('Gemini answered 429');
+      expect(n).toBe(-7);
+    } finally {
+      RETRY_429_MS.splice(0, 2, ...saved);
+    }
   });
 });

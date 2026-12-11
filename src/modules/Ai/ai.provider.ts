@@ -5,6 +5,12 @@ import config from '../../config';
 // HTTP status only: a provider's error body can echo the prompt, so it is never read into a message or a log.
 
 /** An image or audio file sent with the prompt as inline data (T-315 proof screenshot, T-316 recording). */
+/** Thinking as low as each model family allows: Gemini 2.x takes a zero budget, Gemini 3 a level. */
+export const thinkingOff = (model: string) => (/^gemini-2\./.test(model) ? { thinkingBudget: 0 } : { thinkingLevel: 'minimal' });
+
+/** Waits before trying a 429 again; overridable in tests. */
+export const RETRY_429_MS = [5_000, 15_000];
+
 export type AiFile = { mimeType: string; dataBase64: string };
 export type AiRequest = { model: string; system: string; prompt: string; maxOutputTokens: number; files?: AiFile[] };
 export type AiReply = { text: string; tokensIn: number; tokensOut: number };
@@ -35,33 +41,39 @@ type GeminiReply = {
 export const createGeminiProvider = (apiKey: string, fetchImpl: typeof fetch = fetch): AiProvider => ({
   name: 'gemini',
   async generate(req) {
-    let res: Response;
-    try {
-      res = await fetchImpl(`${GEMINI_URL}/${encodeURIComponent(req.model)}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: req.system }] },
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                ...(req.files ?? []).map((f) => ({ inlineData: { mimeType: f.mimeType, data: f.dataBase64 } })),
-                { text: req.prompt },
-              ],
-            },
-          ],
-          generationConfig: { maxOutputTokens: req.maxOutputTokens, temperature: 0.3 },
-        }),
-        signal: AbortSignal.timeout(AI_TIMEOUT_MS),
-      });
-    } catch (err) {
-      throw new AiProviderError(null, (err as Error).name === 'TimeoutError' ? 'Gemini timed out' : 'Gemini not reachable');
+    let res: Response | undefined;
+    // A 429 (Gemini's per-minute limit) spends nothing, so it is tried again after a short wait, twice at most.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await fetchImpl(`${GEMINI_URL}/${encodeURIComponent(req.model)}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: req.system }] },
+            contents: [
+              {
+                role: 'user',
+                parts: [...(req.files ?? []).map((f) => ({ inlineData: { mimeType: f.mimeType, data: f.dataBase64 } })), { text: req.prompt }],
+              },
+            ],
+            // Thinking off: on 2.5 models it spends the output budget and cut short drafts mid-sentence.
+            generationConfig: { maxOutputTokens: req.maxOutputTokens, temperature: 0.3, thinkingConfig: thinkingOff(req.model) },
+          }),
+          signal: AbortSignal.timeout(AI_TIMEOUT_MS),
+        });
+      } catch (err) {
+        throw new AiProviderError(null, (err as Error).name === 'TimeoutError' ? 'Gemini timed out' : 'Gemini not reachable');
+      }
+      if (res.status !== 429 || attempt >= RETRY_429_MS.length) break;
+      await new Promise((r) => setTimeout(r, RETRY_429_MS[attempt]));
     }
     if (!res.ok) throw new AiProviderError(res.status, `Gemini answered ${res.status}`);
     const json = (await res.json().catch(() => ({}))) as GeminiReply;
     const candidate = json.candidates?.[0];
-    const text = (candidate?.content?.parts ?? []).map((p) => p.text ?? '').join('').trim();
+    const text = (candidate?.content?.parts ?? [])
+      .map((p) => p.text ?? '')
+      .join('')
+      .trim();
     if (!text) throw new AiProviderError(res.status, `Gemini gave no text (${candidate?.finishReason ?? 'no candidate'})`);
     const u = json.usageMetadata ?? {};
     return { text, tokensIn: u.promptTokenCount ?? 0, tokensOut: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0) };
