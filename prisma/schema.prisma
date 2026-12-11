@@ -1453,6 +1453,7 @@ model WorkItem {
   kind            WorkItemKind
   fromSide        UpdateSide
   body            String          @default("") // plain text
+  editedAt        DateTime?       @db.Timestamptz(3) // ADR 0079: last edit by its author
   readyToShare    Boolean         @default(false)
   updateType      WorkUpdateType  @default(UPDATE) // ADR 0059
   status          WorkItemStatus? // null for QUICK_UPDATE

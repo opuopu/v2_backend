@@ -320,10 +320,14 @@ describe('cancel', () => {
     expect(await queueIds(rakib)).not.toContain(id);
   });
 
-  it('cannot cancel once someone acted', async () => {
+  it('ADR 0079: once someone acted, the sender deletes it only within 24 hours', async () => {
     const m = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Keep this one' });
     await post(rakib, `/items/${m.body.data.itemId}/status`, { status: 'ACKNOWLEDGED' });
+    await prisma.workItem.update({ where: { id: m.body.data.itemId }, data: { createdAt: new Date(Date.now() - 25 * 3_600_000) } });
     expect((await post(nadia, `/items/${m.body.data.itemId}/cancel`)).status).toBe(409);
+    const n = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Delete me after the reply' });
+    await post(rakib, `/items/${n.body.data.itemId}/status`, { status: 'ACKNOWLEDGED' });
+    expect((await post(nadia, `/items/${n.body.data.itemId}/cancel`)).status).toBe(200);
   });
 });
 

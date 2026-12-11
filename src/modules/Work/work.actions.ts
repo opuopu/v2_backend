@@ -5,7 +5,7 @@ import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
 import { parseKey } from '../File/file.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
-import { closeTicketsOnReply, openTicketForItem } from '../Ticket/ticket.service';
+import { closeTicketsByCause, closeTicketsOnReply, openTicketForItem } from '../Ticket/ticket.service';
 import { actingSide, canTakeOver, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
 import { KIND_SIDE, MEETING_LINK_MAX, MIN_TEXT, NO_TEXT_KINDS, PROGRESS_STEP, QUICK_PHRASE_ACTIONS, REAL_KINDS, REQUEST_KINDS, sendsKind, TICKET_KINDS, UNDO_WINDOW_MS, type PostKind, type UpdateType } from './work.constant';
 import { eventSelect, eventView, getProject, itemFor, itemSelect, loadProject, NOT_FOUND, sidesOf, withJoinNames, type ProjectRow } from './work.service';
@@ -19,6 +19,8 @@ import { features, requireFeature } from '../../config/features';
 import { afterCommit, dailyLogPosted, setOpsStage, STAGE_LABEL } from './work.stage';
 import { moveTurn } from './work.turn';
 import { requireThreadOpen } from './work.archive';
+import { canDeleteItem, inQc } from './work.itemRules';
+import { notHeldWhere } from './work.qcgate';
 import type { PostBody, StatusBody } from './work.validation';
 
 // ADR 0033: posting and the status moves. Every change writes one WorkEvent carrying the actor's side, and
@@ -454,7 +456,7 @@ export const quick = async (actor: Actor, tree: OrgTree, projectId: string, phra
 
 // ───────────────────────── Status moves ─────────────────────────
 
-const itemRef = { id: true, projectId: true, kind: true, fromSide: true, status: true, ownerId: true, createdById: true, cancelledAt: true, owner: { select: { fullName: true } } } as const;
+const itemRef = { id: true, projectId: true, kind: true, fromSide: true, status: true, ownerId: true, createdById: true, createdAt: true, cancelledAt: true, qcState: true, owner: { select: { fullName: true } } } as const;
 
 const loadItem = async (actor: Actor, tree: OrgTree, id: string) => {
   const item = await prisma.workItem.findUnique({ where: { id }, select: itemRef });
@@ -563,16 +565,40 @@ export const undo = async (actor: Actor, tree: OrgTree, id: string, now: Date = 
 export const cancel = async (actor: Actor, tree: OrgTree, id: string) => {
   const { item, p } = await loadItem(actor, tree, id);
   const side = requireSide(actor, tree, p);
-  if (item.createdById !== actor.id) throw new AppError(403, 'Only the person who sent it can cancel it');
-  // T-326: a Daily log already moved the order's progress; it is edited (15 minutes), never cancelled.
-  if (item.kind === 'DAILY_LOG') throw new AppError(409, 'A Daily log cannot be cancelled. You can edit it for 15 minutes.');
-  if (item.status !== 'NEW' || item.cancelledAt) throw new AppError(409, 'Only a New item can be cancelled');
+  if (item.createdById !== actor.id) throw new AppError(403, 'Only the person who sent it can delete it');
+  // T-326: a Daily log already moved the order's progress; it is edited (15 minutes), never deleted.
+  if (item.kind === 'DAILY_LOG') throw new AppError(409, 'A Daily log cannot be deleted. You can edit it for 15 minutes.');
+  if (item.kind === 'MEETING') throw new AppError(409, 'Cancel the meeting instead.');
+  // ADR 0079: the author deletes any of their messages for 24 hours (a New one at any time), except one in QC.
   const now = new Date();
+  if (!canDeleteItem(actor.id, { ...item, createdBy: { id: item.createdById } }, now.getTime())) {
+    if (item.cancelledAt) throw new AppError(409, 'This message was already deleted');
+    if (inQc(item.qcState)) throw new AppError(409, 'This is waiting for QC. Ask your Lead to send it back first.');
+    throw new AppError(409, 'A message can be deleted for 24 hours after sending.');
+  }
+  await requireThreadOpen(p, now);
+  const after: (() => Promise<void>)[] = [];
   await prisma.$transaction(async (tx) => {
-    const { count } = await tx.workItem.updateMany({ where: { id, status: 'NEW', cancelledAt: null }, data: { cancelledAt: now } });
+    const { count } = await tx.workItem.updateMany({ where: { id, cancelledAt: null }, data: { cancelledAt: now } });
     if (count !== 1) throw new AppError(409, RACED);
     await logEvent(tx, { projectId: p.id, itemId: id, type: 'CANCELLED', actorId: actor.id, side }, now);
+    // ADR 0079: the tickets this message opened close with it.
+    const tickets = await tx.ticket.findMany({ where: { itemId: id, status: 'OPEN' }, select: { id: true } });
+    after.push(...(await closeTicketsByCause(tx, tickets.map((t) => t.id), actor.id, side, now)));
+    // The thread no longer waits on a deleted message: point at the sender's previous unanswered one, or clear it.
+    const turn = await tx.threadTurn.findUnique({ where: { projectId: p.id }, select: { latestItemId: true, since: true } });
+    if (turn?.latestItemId === id) {
+      const prev = turn.since
+        ? await tx.workItem.findFirst({
+            where: { projectId: p.id, fromSide: item.fromSide, cancelledAt: null, createdAt: { gte: turn.since }, ...notHeldWhere },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: { id: true },
+          })
+        : null;
+      await tx.threadTurn.update({ where: { projectId: p.id }, data: prev ? { latestItemId: prev.id } : { side: null, since: null, latestItemId: null } });
+    }
   });
+  for (const a of after) await a();
   return getProject(actor, tree, p.id, { peek: true });
 };
 

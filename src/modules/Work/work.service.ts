@@ -30,6 +30,7 @@ import type { ListQuery, QueueQuery, TabCountQuery } from './work.validation';
 import { salesHomeWhere, salesTicketScope, ticketScope } from './work.tickets';
 import { itemGateFor, notHeldWhere, seesHeld } from './work.qcgate';
 import { lockAtOf } from './work.archive';
+import { canDeleteItem, canEditItem, editUntilOf } from './work.itemRules';
 
 // ADR 0033: the read side of My Work: the Open queue, the project list by KAM tab, one project's history and
 // the menu counts. Scope is applied in the query, so a project outside it is simply not found.
@@ -96,6 +97,7 @@ export const itemSelect = {
   kind: true,
   fromSide: true,
   body: true,
+  editedAt: true,
   readyToShare: true,
   updateType: true,
   status: true,
@@ -150,6 +152,7 @@ export const itemView = (i: ItemRow) => ({
   kind: i.kind,
   fromSide: i.fromSide,
   body: i.body,
+  editedAt: i.editedAt,
   readyToShare: i.readyToShare,
   updateType: i.updateType,
   status: i.status,
@@ -542,10 +545,10 @@ export const itemFor = (actor: Actor, scope: WorkScope, p: ProjectRow, side: Sid
     mine: i.createdBy.id === actor.id,
     canSetStatus: !!side && i.status !== null && side !== i.fromSide && (!i.owner || i.owner.id === actor.id),
     canTakeOver: !!side && i.status !== null && side !== i.fromSide && !!i.owner && i.owner.id !== actor.id && canTakeOver(scope, receivingTeam(i.fromSide)),
-    // T-326: a Daily log has no Cancel; its author edits it for 15 minutes instead (work.edit.ts).
-    canCancel: i.createdBy.id === actor.id && i.status === 'NEW' && i.kind !== 'DAILY_LOG',
-    canEdit: !!side && i.kind === 'DAILY_LOG' && i.createdBy.id === actor.id && Date.now() - i.createdAt.getTime() <= EDIT_WINDOW_MS,
-    editUntil: i.kind === 'DAILY_LOG' && i.createdBy.id === actor.id ? new Date(i.createdAt.getTime() + EDIT_WINDOW_MS) : null,
+    // ADR 0079 (amends T-326): the author edits and deletes their own message; a Daily log is edited for 15 minutes only.
+    canCancel: !!side && canDeleteItem(actor.id, i),
+    canEdit: !!side && canEditItem(actor.id, i),
+    editUntil: i.createdBy.id === actor.id ? editUntilOf(i) : null,
   });
 };
 

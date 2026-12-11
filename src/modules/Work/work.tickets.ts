@@ -274,11 +274,13 @@ const KIND_WORDS: Record<string, string> = {
   DAILY_LOG: 'Daily log',
 };
 const PREVIEW_MAX = 140;
+const TICKETS_PAGE = 30;
+const TICKETS_PAGE_MAX = 100;
 
 export const myTickets = async (
   actor: Actor,
   tree: OrgTree,
-  opts: { filter?: TicketFilter; teamId?: string; mine?: boolean; team?: boolean; q?: string; now?: Date } = {},
+  opts: { filter?: TicketFilter; teamId?: string; mine?: boolean; team?: boolean; q?: string; page?: number; limit?: number; now?: Date } = {},
 ) => {
   const now = opts.now ?? new Date();
   const filter: TicketFilter = opts.filter ?? 'WAITING_ON_ME';
@@ -301,7 +303,11 @@ export const myTickets = async (
   const q = (opts.q ?? '').trim().toLowerCase();
   const matches = (t: Thread) => !q || [t.clientUserId, t.name, t.profileName].some((x) => (x ?? '').toLowerCase().includes(q));
   const them = threads.filter((t) => t.group === 'WAITING_ON_THEM').sort((a, b) => (a.waitingSince ?? a.lastActivityAt).getTime() - (b.waitingSince ?? b.lastActivityAt).getTime());
-  const shown = (filter === 'CLEAR' ? cleared : filter === 'WAITING_ON_THEM' ? them : threads.filter((t) => t.group === 'WAITING_ON_ME')).filter(matches);
+  const all = (filter === 'CLEAR' ? cleared : filter === 'WAITING_ON_THEM' ? them : threads.filter((t) => t.group === 'WAITING_ON_ME')).filter(matches);
+  // ADR 0079: one page of rows; only this page pays for its last line, team names and cleared-by names.
+  const limit = Math.min(Math.max(opts.limit ?? TICKETS_PAGE, 1), TICKETS_PAGE_MAX);
+  const page = Math.max(opts.page ?? 1, 1);
+  const shown = all.slice((page - 1) * limit, page * limit);
 
   const projectIds = shown.map((t) => t.id);
   const lastRows = projectIds.length
@@ -372,6 +378,9 @@ export const myTickets = async (
     // The team filter of a Lead or Manager with more than one team.
     teams: s.teams.map((id) => ({ id, name: teamName(id) ?? 'Team' })).sort((a, b) => a.name.localeCompare(b.name)),
     remindersToday,
+    page,
+    total: all.length,
+    hasMore: page * limit < all.length,
     rows: rows.map((r) => ({ ...r, cleared: r.cleared ? { ...r.cleared, byName: r.cleared.byId ? (byNames.get(r.cleared.byId) ?? 'Someone') : 'Someone' } : null })),
   };
 };
@@ -382,9 +391,11 @@ const myTicketsQuerySchema = z.object({
   mine: z.enum(['1']).optional(),
   team: z.enum(['1']).optional(),
   q: z.string().max(100).optional(),
+  page: z.coerce.number().int().min(1).max(10_000).optional(),
+  limit: z.coerce.number().int().min(1).max(TICKETS_PAGE_MAX).optional(),
 });
 
-/** GET /work/my-tickets?filter=&teamId=&mine=1&team=1&q= */
+/** GET /work/my-tickets?filter=&teamId=&mine=1&team=1&q=&page=&limit= */
 export const myTicketsHandler = catchAsync(async (req: Request, res) => {
   if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
   const q = myTicketsQuerySchema.safeParse(req.query);
@@ -394,6 +405,6 @@ export const myTicketsHandler = catchAsync(async (req: Request, res) => {
     statusCode: 200,
     success: true,
     message: 'My tickets',
-    data: await myTickets(req.actor, req.orgTree, { filter: q.data.filter, teamId: q.data.teamId, mine: q.data.mine === '1', team: q.data.team === '1', q: q.data.q }),
+    data: await myTickets(req.actor, req.orgTree, { filter: q.data.filter, teamId: q.data.teamId, mine: q.data.mine === '1', team: q.data.team === '1', q: q.data.q, page: q.data.page, limit: q.data.limit }),
   });
 });

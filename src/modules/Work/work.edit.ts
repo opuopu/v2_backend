@@ -8,21 +8,25 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { actingSide, workScope } from './work.access';
 import { logEvent } from './work.actions';
-import { EDIT_WINDOW_MS, MAX_TEXT, MIN_TEXT, PROGRESS_STEP } from './work.constant';
+import { MAX_TEXT, MIN_TEXT, PROGRESS_STEP } from './work.constant';
+import { NO_EDIT_KINDS, windowOf } from './work.itemRules';
+import { requireThreadOpen } from './work.archive';
 import { getProject, loadProject, sidesOf } from './work.service';
 import { keepNotHeld } from './work.holding';
 
-// T-326: a Daily log has no Cancel; its author may edit the note and the progress for 15 minutes after sending.
+// T-326, ADR 0079: the author edits their own message. A Daily log: the note and the progress, for 15 minutes (the
+// order's progress follows only while it is still the order's latest Daily log). Any other message: its text, for
+// 24 hours. Client wants update has no text and the Portal Bot's Request delivery is not a person's.
 //
 //   Who     the person who sent it, still acting on the project (not a Viewer). Anyone else gets 403; a project
 //           the caller cannot see answers 404, so the item id tells nothing.
-//   What    DAILY_LOG only (409 for any other kind or a cancelled item), inside EDIT_WINDOW_MS of createdAt (409).
-//   Effect  the item's text and progress. The order's progress follows only while this is still the order's
-//           latest Daily log. One POSTED event with meta { edited: true } carries the change to open threads.
+//   Effect  the text (and a Daily log's progress) and editedAt. One POSTED event with meta { edited: true } carries
+//           the change to open threads.
 
 export const ONLY_AUTHOR = 'Only the person who sent it can edit it';
-export const ONLY_DAILY_LOG = 'Only a Daily log can be edited';
+export const ONLY_DAILY_LOG = 'This message cannot be edited';
 export const EDIT_CLOSED = 'A Daily log can be edited for 15 minutes after sending.';
+export const MESSAGE_EDIT_CLOSED = 'A message can be edited for 24 hours after sending.';
 
 export const editBodySchema = z.object({
   body: z.string().max(MAX_TEXT),
@@ -41,22 +45,29 @@ export const editDailyLog = async (actor: Actor, tree: OrgTree, id: string, body
   if (actor.systemRole === 'VIEWER') throw new AppError(403, 'You have view-only access.');
   const side = actingSide(actor, scope, sidesOf(p));
   if (!side || item.createdById !== actor.id) throw new AppError(403, ONLY_AUTHOR);
-  if (item.kind !== 'DAILY_LOG' || item.cancelledAt) throw new AppError(409, ONLY_DAILY_LOG);
-  if (now.getTime() - item.createdAt.getTime() > EDIT_WINDOW_MS) throw new AppError(409, EDIT_CLOSED);
+  if (NO_EDIT_KINDS.includes(item.kind) || item.cancelledAt) throw new AppError(409, ONLY_DAILY_LOG);
+  const daily = item.kind === 'DAILY_LOG';
+  if (now.getTime() - item.createdAt.getTime() > windowOf(item.kind)) throw new AppError(409, daily ? EDIT_CLOSED : MESSAGE_EDIT_CLOSED);
+  // ADR 0078: no edits once the thread is read-only.
+  await requireThreadOpen(p, now);
 
   const text = stripTags(body.body).trim();
-  if (text.length < MIN_TEXT) throw new AppError(400, "Write a short note about today's work.");
-  const progress = body.progress ?? item.progress ?? 0;
-  if (!Number.isInteger(progress) || progress < 0 || progress > 100 || progress % PROGRESS_STEP !== 0) {
+  if (daily && text.length < MIN_TEXT) throw new AppError(400, "Write a short note about today's work.");
+  if (!daily && text.length < 1) throw new AppError(400, 'Write the message, or delete it.');
+  const progress = daily ? (body.progress ?? item.progress ?? 0) : item.progress;
+  if (daily && (typeof progress !== 'number' || !Number.isInteger(progress) || progress < 0 || progress > 100 || progress % PROGRESS_STEP !== 0)) {
     throw new AppError(400, 'Pick a progress from 0 to 100%, in steps of 10');
   }
 
   await prisma.$transaction(async (tx) => {
-    const { count } = await tx.workItem.updateMany({ where: { id, createdById: actor.id, kind: 'DAILY_LOG', cancelledAt: null }, data: { body: text, progress } });
+    const { count } = await tx.workItem.updateMany({
+      where: { id, createdById: actor.id, kind: item.kind, cancelledAt: null },
+      data: { body: text, editedAt: now, ...(daily ? { progress } : {}) },
+    });
     if (count !== 1) throw new AppError(409, 'Someone else just changed this. Refresh the project.');
-    if (item.orderId) {
+    if (daily && item.orderId) {
       const newer = await tx.workItem.count({ where: { orderId: item.orderId, kind: 'DAILY_LOG', cancelledAt: null, createdAt: { gt: item.createdAt } } });
-      if (newer === 0) await tx.order.update({ where: { id: item.orderId }, data: { progress } });
+      if (newer === 0) await tx.order.update({ where: { id: item.orderId }, data: { progress: progress as number } });
     }
     await logEvent(tx, { projectId: item.projectId, itemId: id, orderId: item.orderId, type: 'POSTED', actorId: actor.id, side, meta: { edited: true } }, now);
   });
@@ -69,5 +80,5 @@ export const editItemHandler = catchAsync(async (req: Request, res) => {
   const id = z.string().uuid().safeParse(req.params.id);
   if (!id.success) throw new AppError(404, 'Item not found');
   const data = await editDailyLog(req.actor, req.orgTree, id.data, editBodySchema.parse(req.body));
-  sendResponse(res, { statusCode: 200, success: true, message: 'Daily log updated', data });
+  sendResponse(res, { statusCode: 200, success: true, message: 'Message updated', data });
 });

@@ -287,6 +287,24 @@ describe('T-326 · My tickets list: scope', () => {
   });
 });
 
+describe('ADR 0079 · My tickets list: pages', () => {
+  it('gives the rows a page at a time, the counts for the whole list', async () => {
+    const all = (await get(imran, '/work/my-tickets')).body.data;
+    expect(all).toMatchObject({ page: 1, total: 4, hasMore: false });
+    const p1 = (await get(imran, '/work/my-tickets?limit=3')).body.data;
+    const p2 = (await get(imran, '/work/my-tickets?limit=3&page=2')).body.data;
+    expect(p1).toMatchObject({ page: 1, total: 4, hasMore: true });
+    expect(p2).toMatchObject({ page: 2, total: 4, hasMore: false });
+    expect(p1.rows).toHaveLength(3);
+    expect(p2.rows).toHaveLength(1);
+    // Same order as one page, nothing twice, and the counts do not shrink with the page.
+    expect([...idsOf(p1.rows), ...idsOf(p2.rows)]).toEqual(idsOf(all.rows));
+    expect(p2.counts).toEqual(all.counts);
+    expect((await get(imran, '/work/my-tickets?limit=101')).status).toBe(400);
+    expect((await get(imran, '/work/my-tickets?page=0')).status).toBe(400);
+  });
+});
+
 describe('T-326 · My tickets list: filters and order', () => {
   it('filters Waiting on me and Clear only, and rejects any other filter (T-339 / ADR 0073)', async () => {
     expect(idsOf((await get(imran, '/work/my-tickets?filter=WAITING_ON_ME')).body.data.rows).sort()).toEqual([projects.One, projects.Late, projects.Sum, projects.Free].sort());
@@ -347,8 +365,8 @@ describe('T-326 · Daily log edit and Meeting from Operation', () => {
     expect((await prisma.order.findUniqueOrThrow({ where: { id: orders.A } })).progress).toBe(40);
 
     expect((await post(rakib, `/work/items/${itemId}/cancel`)).status).toBe(409);
-    // Only a Daily log can be edited.
-    expect((await post(nadia, `/work/items/${issueItem}/edit`, { body: 'Changed my mind', progress: 0 })).status).not.toBe(200);
+    // ADR 0079: other messages are edited by their author for 24 hours (tests/work/message-edit-delete.test.ts); never by someone else.
+    expect((await post(rakib, `/work/items/${issueItem}/edit`, { body: 'Changed my mind', progress: 0 })).status).not.toBe(200);
 
     await prisma.workItem.update({ where: { id: itemId }, data: { createdAt: new Date(Date.now() - 16 * 60_000) } });
     const late = await post(rakib, `/work/items/${itemId}/edit`, { body: 'Too late now', progress: 60 });
@@ -365,5 +383,50 @@ describe('T-326 · Daily log edit and Meeting from Operation', () => {
     const delivery = await post(rakib, `/work/projects/${projects.One}/items`, { kind: 'WORK_UPDATE', body: 'Final files', updateType: 'DELIVERY' });
     expect(delivery.status, JSON.stringify(delivery.body)).toBe(200);
     expect(delivery.body.data.held).toBe(true);
+  });
+});
+
+describe('ADR 0079: edit and delete a message', () => {
+  it('the author edits a Request info for 24 hours; it shows Edited; nobody else may', async () => {
+    const res = await post(rakib, `/work/projects/${projects.One}/items`, { kind: 'ASK_FEEDBACK', body: 'Which logo should we use?', orderId: orders.A });
+    expect(res.status).toBe(200);
+    const id = res.body.data.itemId as string;
+    expect((await post(sumon, `/work/items/${id}/edit`, { body: 'Hijacked' })).status).not.toBe(200);
+    const ok = await post(rakib, `/work/items/${id}/edit`, { body: 'Which <b>logo</b> and colour should we use?' });
+    expect(ok.status).toBe(200);
+    const row = await prisma.workItem.findUniqueOrThrow({ where: { id } });
+    expect(row.body).toBe('Which logo and colour should we use?');
+    expect(row.editedAt).not.toBeNull();
+    const item = (ok.body.data.items as { id: string; canEdit: boolean; canCancel: boolean; editedAt: string | null }[]).find((i) => i.id === id)!;
+    expect(item).toMatchObject({ canEdit: true, canCancel: true });
+    expect(item.editedAt).not.toBeNull();
+    expect((await post(rakib, `/work/items/${id}/edit`, { body: '   ' })).status).toBe(400);
+    await prisma.workItem.update({ where: { id }, data: { createdAt: new Date(Date.now() - 25 * HOUR) } });
+    expect((await post(rakib, `/work/items/${id}/edit`, { body: 'Too late' })).status).toBe(409);
+  });
+
+  it('the author deletes it after the other side acted; its ticket closes and it leaves the thread', async () => {
+    const res = await post(rakib, `/work/projects/${projects.One}/items`, { kind: 'ASK_FEEDBACK', body: 'Need the hosting login', orderId: orders.A });
+    const id = res.body.data.itemId as string;
+    await prisma.workItem.update({ where: { id }, data: { status: 'ACKNOWLEDGED' } });
+    const opened = await prisma.ticket.findMany({ where: { itemId: id, status: 'OPEN' }, select: { id: true } });
+    expect((await post(sumon, `/work/items/${id}/cancel`)).status).not.toBe(200);
+    const del = await post(rakib, `/work/items/${id}/cancel`);
+    expect(del.status).toBe(200);
+    expect((del.body.data.items as { id: string }[]).some((i) => i.id === id)).toBe(false);
+    if (opened.length) expect(await prisma.ticket.count({ where: { itemId: id, status: 'OPEN' } })).toBe(0);
+    expect((await post(rakib, `/work/items/${id}/cancel`)).status).toBe(409);
+  });
+
+  it('never deletes a Draft or Delivery waiting in QC', async () => {
+    const id = (
+      await prisma.workItem.create({
+        data: { projectId: projects.One, orderId: orders.A, kind: 'WORK_UPDATE', updateType: 'DRAFT', fromSide: 'OPERATION', body: 'Draft for QC', qcState: 'PENDING', createdById: rakib.id },
+        select: { id: true },
+      })
+    ).id;
+    const r = await post(rakib, `/work/items/${id}/cancel`);
+    expect([403, 404, 409]).toContain(r.status);
+    expect((await prisma.workItem.findUniqueOrThrow({ where: { id } })).cancelledAt).toBeNull();
   });
 });
