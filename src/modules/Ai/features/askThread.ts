@@ -27,7 +27,7 @@ const UUID_G = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b
 export const askThreadInput = z.object({ question: z.string().trim().min(1).max(ASK_MAX_QUESTION) }).strict();
 
 /** The asker as the rules see them, read fresh in the worker (a block, a delete or a role change since asking counts). */
-const loadAsker = async (ctx: AiBuildContext): Promise<Actor> => {
+export const loadAsker = async (ctx: AiBuildContext): Promise<Actor> => {
   const u = await ctx.db.user.findUnique({
     where: { id: ctx.userId },
     select: {
@@ -55,6 +55,39 @@ const loadAsker = async (ctx: AiBuildContext): Promise<Actor> => {
 
 const SIDE: Record<string, string> = { SALES: 'Sales', OPERATION: 'Operation' };
 
+/** The thread items the asker may open, newest first, one line each with its id (capped). Throws when the asker may not open the project. */
+export const threadLinesFor = async (ctx: AiBuildContext): Promise<string[]> => {
+  if (!ctx.projectId) throw new Error('no project');
+  const actor = await loadAsker(ctx);
+  // The thread's own visibility rule (My Work): throws when the asker can no longer open this project.
+  await loadProject(workScope(actor, await getOrgTree()), ctx.projectId, {
+    noTeam: true,
+  });
+  const items = await ctx.db.workItem.findMany({
+    // T-338 / ADR 0072: a message held for QC is never AI context.
+    where: { projectId: ctx.projectId, cancelledAt: null, ...notHeldWhere },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: ASK_MAX_ITEMS,
+    select: {
+      id: true,
+      kind: true,
+      fromSide: true,
+      body: true,
+      createdAt: true,
+    },
+  });
+  const lines: string[] = [];
+  let size = 0;
+  for (const i of items) {
+    const body = i.body.length > ITEM_MAX_CHARS ? `${i.body.slice(0, ITEM_MAX_CHARS)}…` : i.body;
+    const line = `[item ${i.id}] ${i.createdAt.toISOString().slice(0, 16).replace('T', ' ')} UTC, ${SIDE[i.fromSide] ?? i.fromSide}, ${i.kind}: ${body}`;
+    if (size + line.length > ASK_MAX_CHARS) break;
+    lines.push(line);
+    size += line.length;
+  }
+  return lines;
+};
+
 registerAiFeature({
   name: ASK_THREAD,
   needsProject: true,
@@ -62,34 +95,19 @@ registerAiFeature({
   async build(ctx) {
     if (!ctx.projectId) throw new Error('no project');
     const { question } = askThreadInput.parse(ctx.input);
-    const actor = await loadAsker(ctx);
-    // The thread's own visibility rule (My Work): throws when the asker can no longer open this project.
-    await loadProject(workScope(actor, await getOrgTree()), ctx.projectId, { noTeam: true });
-    const items = await ctx.db.workItem.findMany({
-      // T-338 / ADR 0072: a message held for QC is never AI context.
-      where: { projectId: ctx.projectId, cancelledAt: null, ...notHeldWhere },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      take: ASK_MAX_ITEMS,
-      select: { id: true, kind: true, fromSide: true, body: true, createdAt: true },
-    });
-    const lines: string[] = [];
-    let size = 0;
-    for (const i of items) {
-      const body = i.body.length > ITEM_MAX_CHARS ? `${i.body.slice(0, ITEM_MAX_CHARS)}…` : i.body;
-      const line = `[item ${i.id}] ${i.createdAt.toISOString().slice(0, 16).replace('T', ' ')} UTC, ${SIDE[i.fromSide] ?? i.fromSide}, ${i.kind}: ${body}`;
-      if (size + line.length > ASK_MAX_CHARS) break;
-      lines.push(line);
-      size += line.length;
-    }
+    const lines = await threadLinesFor(ctx);
     return {
       system:
-        'You answer a colleague\'s question about one project\'s work thread. Use only the thread items given; never use outside knowledge and never guess. ' +
+        "You answer a colleague's question about one project's work thread. Use only the thread items given; never use outside knowledge and never guess. " +
         'Items are listed newest first; each starts with [item <id>]. Answer in 1 to 4 short sentences. ' +
         `The last line must be "${SOURCES} " followed by the ids of the items you used, comma separated, copied exactly. ` +
         `If the items do not answer the question, reply only "${NO_ANSWER}" and then "${SOURCES} none".`,
       task: 'Answer the question in the Question block from the Thread block only, then give the Sources line.',
       data: [
-        { label: 'Thread', text: lines.length ? lines.join('\n') : '(no items)' },
+        {
+          label: 'Thread',
+          text: lines.length ? lines.join('\n') : '(no items)',
+        },
         { label: 'Question', text: question },
       ],
       maxOutputTokens: 600,
@@ -99,7 +117,15 @@ registerAiFeature({
     if (!ctx.projectId) throw new Error('no project');
     const found = [...new Set((text.match(UUID_G) ?? []).map((s) => s.toLowerCase()))];
     const live = found.length
-      ? await ctx.db.workItem.findMany({ where: { id: { in: found }, projectId: ctx.projectId, cancelledAt: null, ...notHeldWhere }, select: { id: true } })
+      ? await ctx.db.workItem.findMany({
+          where: {
+            id: { in: found },
+            projectId: ctx.projectId,
+            cancelledAt: null,
+            ...notHeldWhere,
+          },
+          select: { id: true },
+        })
       : [];
     const keep = new Set(live.map((r) => r.id.toLowerCase()));
     const answer = text

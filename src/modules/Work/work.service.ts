@@ -29,6 +29,7 @@ import {
 import type { ListQuery, QueueQuery, TabCountQuery } from './work.validation';
 import { salesHomeWhere, salesTicketScope, ticketScope } from './work.tickets';
 import { itemGateFor, notHeldWhere, seesHeld } from './work.qcgate';
+import { lockAtOf } from './work.archive';
 
 // ADR 0033: the read side of My Work: the Open queue, the project list by KAM tab, one project's history and
 // the menu counts. Scope is applied in the query, so a project outside it is simply not found.
@@ -492,18 +493,23 @@ export const lastEventIdOf = async (projectId: string): Promise<string> =>
 
 /** Everything on the project screen except the history. */
 export const projectHeader = async (actor: Actor, scope: WorkScope, p: ProjectRow, side: Side | null, now: Date) => {
-  const [issueOpen, meeting] = await Promise.all([
+  const [issueOpen, meeting, lockAt] = await Promise.all([
     prisma.issueEntry.count({ where: { projectId: p.id, status: { in: [...OPEN_ISSUE] } } }),
     prisma.updateMeeting.findFirst({
       where: { projectId: p.id, cancelledAt: null, scheduledAt: { gte: now } },
       orderBy: { scheduledAt: 'asc' },
       select: { id: true, scheduledAt: true },
     }),
+    lockAtOf(p),
   ]);
+  // ADR 0078: read-only 14 days after delivery; `lockAt` is when that happens (or happened).
+  const locked = lockAt !== null && lockAt.getTime() <= now.getTime();
   return {
     project: projectHead(p),
     mySide: side,
-    readOnly: side === null,
+    readOnly: side === null || locked,
+    archived: locked,
+    lockAt,
     canChangeTeam: canChangeTeam(actor, scope, sidesOf(p)),
     // ADR 0058: the "Sync from KAM" button.
     canKamFill: canKamFill(actor, scope, sidesOf(p)),

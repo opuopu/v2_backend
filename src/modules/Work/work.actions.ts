@@ -18,6 +18,7 @@ import { postToGroup } from './work.group';
 import { features, requireFeature } from '../../config/features';
 import { afterCommit, dailyLogPosted, setOpsStage, STAGE_LABEL } from './work.stage';
 import { moveTurn } from './work.turn';
+import { requireThreadOpen } from './work.archive';
 import type { PostBody, StatusBody } from './work.validation';
 
 // ADR 0033: posting and the status moves. Every change writes one WorkEvent carrying the actor's side, and
@@ -192,6 +193,8 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId);
   const side = requireSide(actor, tree, p);
+  // ADR 0078: no posts 14 days after delivery.
+  await requireThreadOpen(p);
   // ADR 0059: only a work update can be a Draft or a Delivery.
   const updateType = body.updateType ?? 'UPDATE';
   if (updateType !== 'UPDATE' && body.kind !== 'WORK_UPDATE') throw new AppError(400, 'Only a work update can be a Draft or a Delivery');
@@ -394,6 +397,7 @@ export const quick = async (actor: Actor, tree: OrgTree, projectId: string, phra
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId);
   const side = requireSide(actor, tree, p);
+  await requireThreadOpen(p);
   const def = QUICK_PHRASE_ACTIONS[side][phrase];
   if (!def) throw new AppError(400, 'Pick one of the quick updates');
   const chosen = orderId
