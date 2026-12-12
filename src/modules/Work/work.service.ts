@@ -55,11 +55,16 @@ export const projectSelect = {
   team: { select: { name: true } },
   profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } },
   // T-272: the current order's value, for the title in list rows.
-  currentOrder: { select: { valueCents: true } },
+  // The Delivered By team: the project's Operation team for opening and acting (as the My tickets board rule).
+  currentOrder: { select: { valueCents: true, deliveredByTeamId: true } },
 } as const;
 export type ProjectRow = Prisma.ProjectGetPayload<{ select: typeof projectSelect }>;
 
-export const sidesOf = (p: ProjectRow) => ({ teamId: p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
+/**
+ * The project's sides. The Operation side is the current order's Delivered By team, else the project's team: the
+ * same rule My tickets and the board use, so a ticket listed for a team also opens for it.
+ */
+export const sidesOf = (p: ProjectRow) => ({ teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
 
 export const projectHead = (p: ProjectRow) => ({
   id: p.id,
@@ -453,7 +458,9 @@ export const loadProject = async (scope: WorkScope, id: string, opts: { noTeam?:
   const p = await prisma.project.findFirst({ where: { AND: [{ id }, projectWhere(scope, opts)] }, select: projectSelect });
   // T-294 / T-334: the query above already applied the Operation assignee/helper link and the Sales member's hold
   // (projectWhere), so the row carries both.
-  if (!p || !canSeeWorkProject(scope, { ...sidesOf(p), opsLinked: true, salesHeld: true }, opts)) {
+  // Either Operation team counts: the project's own and its current order's Delivered By team (projectWhere).
+  const seen = (s: ReturnType<typeof sidesOf>) => canSeeWorkProject(scope, { ...s, opsLinked: true, salesHeld: true }, opts);
+  if (!p || !(seen(sidesOf(p)) || seen({ ...sidesOf(p), teamId: p.teamId }))) {
     throw (await notHeldError(scope, id)) ?? new AppError(404, NOT_FOUND);
   }
   return p;

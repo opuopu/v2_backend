@@ -322,7 +322,7 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
     turn?.latestItemId ? prisma.workItem.findFirst({ where: { id: turn.latestItemId, ...notHeldWhere }, select: { body: true } }) : Promise.resolve(null),
   ]);
   const nameOf = new Map(names.map((n) => [n.id, n.fullName]));
-  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
+  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
   const waitingOn = turn?.side ?? null;
   const preview = firstLine(latest?.body);
   const since = waitingOn ? (turn?.since ?? null) : null;

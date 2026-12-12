@@ -86,10 +86,10 @@ export const opsLinkWhere = (userId: string | null): Prisma.ProjectWhereInput =>
 const opsWhere = (scope: WorkScope): Prisma.ProjectWhereInput[] => {
   const led = [...scope.opsTeams].filter((t) => !scope.opsMemberTeams.has(t));
   const member = [...scope.opsMemberTeams];
-  return [
-    { teamId: { in: led } },
-    ...(member.length ? [{ AND: [{ teamId: { in: member } }, opsLinkWhere(scope.userId)] }] : []),
-  ];
+  // The project's own team or its current order's Delivered By team (the My tickets board rule), so a ticket
+  // listed for the team also opens for it.
+  const team = (ids: string[]): Prisma.ProjectWhereInput => ({ OR: [{ teamId: { in: ids } }, { currentOrder: { deliveredByTeamId: { in: ids } } }] });
+  return [team(led), ...(member.length ? [{ AND: [team(member), opsLinkWhere(scope.userId)] }] : [])];
 };
 
 /**
