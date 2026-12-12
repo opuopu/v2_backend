@@ -16,7 +16,7 @@ const envSchema = z.object({
   // Number of reverse proxies in front of the API, so req.ip is the client's address (ADR 0011).
   TRUST_PROXY: z.coerce.number().int().min(0).default(0),
   // Frontend base URL for links in emails, such as invites.
-  APP_URL: z.string().url().default('http://localhost:3000'),
+  APP_URL: z.string().url().default('http://localhost:3001'),
   // Resend is required in production; without it, development prints mail to the console.
   RESEND_API_KEY: z.string().optional(),
   MAIL_FROM: z.string().optional(),
