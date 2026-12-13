@@ -40,6 +40,8 @@ const where = (actor: Actor, tree: OrgTree, f: IssueFilters): Prisma.IssueEntryW
     f.riskLevel ? { riskLevel: f.riskLevel } : {},
     f.serviceLineId ? { serviceLineId: f.serviceLineId } : {},
     f.teamId ? { teamId: f.teamId } : {},
+    // Only narrows: it sits beside `visible`, so another Sales team's id gives an empty list.
+    f.salesTeamId ? { project: { profile: { salesTeamId: f.salesTeamId } } } : {},
     f.projectId ? { projectId: f.projectId } : {},
     f.search
       ? {

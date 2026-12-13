@@ -7,10 +7,12 @@ import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
 import { statusChoices } from '../Issue/issue.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
-import { actingSide, changesProjectItems, projectWhere, workFilterWhere, workScope } from './work.access';
+import { isWriter } from '../../authz/rules';
+import { actingSide, projectWhere, workFilterWhere, workScope } from './work.access';
 import { logEvent } from './work.actions';
 import { noticeProjectSelect, workNotice } from './work.notify';
 import { getProject, loadProject, sidesOf, type ProjectRow } from './work.service';
+import { keepNotHeld } from './work.holding';
 import { SIDE_PAGE, type FilterQuery, type IssueRaiseBody, type MeetingChangeBody, type MeetingCreateBody, type SidePage } from './work.validation';
 
 // ADR 0033: Sales raises issues and schedules client meetings from the project; both leave a note in the
@@ -25,7 +27,7 @@ export const REASON_LABEL = {
 } as const;
 
 const SALES_ONLY = 'Only Sales can do this';
-const CHANGE_MEETING = 'Only the Sales team, the Operation Lead or the Operation Manager can change this meeting';
+const CHANGE_MEETING = 'A viewer cannot change a meeting';
 const OPEN = ['OPEN', 'WIP', 'DISPUTE'] as const;
 export const REMINDER_MS = 30 * 60 * 1000;
 const person = { select: { id: true, fullName: true } } as const;
@@ -99,7 +101,7 @@ const issueListSelect = {
       teamId: true,
       salesPersonId: true,
       team: { select: { name: true } },
-      profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } },
+      profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } }, holds: { where: { endedAt: null }, select: { userId: true } } } },
       assignees: { select: { userId: true } },
     },
   },
@@ -131,36 +133,59 @@ const projectCard = (p: CardSource) => ({
 });
 
 /** The Issues page: issues on projects the caller sees. Open first, oldest first. */
-export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | 'resolved' | 'all', projectId?: string, f: FilterQuery = {}, pg: SidePage = { limit: SIDE_PAGE }) => {
+export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | 'resolved' | 'all', projectId?: string, f: FilterQuery = {}, pg: SidePage = { limit: SIDE_PAGE }, salesTeamId?: string) => {
   const scope = workScope(actor, tree);
   const narrow = await workFilterWhere(prisma, scope, f);
-  const base: Prisma.IssueEntryWhereInput = { project: { AND: [projectWhere(scope), narrow, ...(projectId ? [{ id: projectId }] : [])] } };
+  const ofSales: Prisma.ProjectWhereInput[] = salesTeamId ? [{ profile: { salesTeamId } }] : [];
+  const base: Prisma.IssueEntryWhereInput = { project: { AND: [projectWhere(scope), narrow, ...ofSales, ...(projectId ? [{ id: projectId }] : [])] } };
   const statusWhere: Prisma.IssueEntryWhereInput =
     filter === 'open' ? { status: { in: [...OPEN] } } : filter === 'resolved' ? { status: 'RESOLVED' } : {};
   // ADR 0041: open issues oldest first, then the rest newest first; each group is one phase of the cursor.
   const phases: { where: Prisma.IssueEntryWhereInput; dir: 'asc' | 'desc' }[] = [];
   if (filter !== 'resolved') phases.push({ where: { status: { in: [...OPEN] } }, dir: 'asc' });
   if (filter !== 'open') phases.push({ where: filter === 'resolved' ? { status: 'RESOLVED' } : { status: { notIn: [...OPEN] } }, dir: 'desc' });
-  const [page, open, resolved] = await Promise.all([
-    phasedPage(
-      phases.length,
-      decodeCursor(pg.cursor),
-      pg.limit,
-      (p, c, take) =>
-        prisma.issueEntry.findMany({
-          where: { AND: [base, statusWhere, phases[p].where, afterKey('createdAt', phases[p].dir, c) as Prisma.IssueEntryWhereInput] },
-          orderBy: [{ createdAt: phases[p].dir }, { id: phases[p].dir }],
-          take,
-          select: issueListSelect,
-        }),
-      (r) => ({ t: r.createdAt, id: r.id }),
-    ),
+  const fetchPhase = (p: number, extra: Prisma.IssueEntryWhereInput, take: number, skip = 0) =>
+    prisma.issueEntry.findMany({
+      where: { AND: [base, statusWhere, phases[p].where, extra] },
+      orderBy: [{ createdAt: phases[p].dir }, { id: phases[p].dir }],
+      take,
+      skip,
+      select: issueListSelect,
+    });
+  // T-323: a numbered page walks the same phases in the same order, skipping the rows of the pages before it.
+  const numbered = async (pageNo: number) => {
+    let skip = (pageNo - 1) * pg.limit;
+    const rows: Awaited<ReturnType<typeof fetchPhase>> = [];
+    for (let p = 0; p < phases.length && rows.length < pg.limit; p++) {
+      const inPhase = await prisma.issueEntry.count({ where: { AND: [base, statusWhere, phases[p].where] } });
+      if (skip >= inPhase) {
+        skip -= inPhase;
+        continue;
+      }
+      rows.push(...(await fetchPhase(p, {}, pg.limit - rows.length, skip)));
+      skip = 0;
+    }
+    return { rows, nextCursor: null };
+  };
+  const [page, open, resolved, total] = await Promise.all([
+    pg.page
+      ? numbered(pg.page)
+      : phasedPage(
+          phases.length,
+          decodeCursor(pg.cursor),
+          pg.limit,
+          (p, c, take) => fetchPhase(p, afterKey('createdAt', phases[p].dir, c) as Prisma.IssueEntryWhereInput, take),
+          (r) => ({ t: r.createdAt, id: r.id }),
+        ),
     prisma.issueEntry.count({ where: { AND: [base, { status: { in: [...OPEN] } }] } }),
     prisma.issueEntry.count({ where: { AND: [base, { status: 'RESOLVED' }] } }),
+    // The rows of the chosen filter, for the page count; the pill counts above stay the whole set.
+    pg.page ? prisma.issueEntry.count({ where: { AND: [base, statusWhere] } }) : null,
   ]);
   return {
     counts: { open, resolved },
     nextCursor: page.nextCursor,
+    total,
     items: page.rows.map((r) => ({
       id: r.id,
       reason: r.reason,
@@ -207,16 +232,15 @@ export const scheduleMeeting = async (actor: Actor, tree: OrgTree, projectId: st
   return { meetingId, project: await getProject(actor, tree, projectId, { peek: true }) };
 };
 
-/** ADR 0046: reschedule or cancel (Sales team, Operation Lead or Manager). Both leave a note and tell both sides. */
+/** ADR 0046, 0077: reschedule or cancel (anyone who sees the project, not a Viewer). Both leave a note and tell both sides. */
 export const changeMeeting = async (actor: Actor, tree: OrgTree, meetingId: string, body: MeetingChangeBody, now: Date = new Date()) => {
   const m = await prisma.updateMeeting.findUnique({ where: { id: meetingId }, select: { id: true, projectId: true, cancelledAt: true, scheduledAt: true } });
   if (!m || !m.projectId) throw new AppError(404, 'Meeting not found');
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, m.projectId).catch(() => {
-    throw new AppError(404, 'Meeting not found');
-  });
+  const p = await loadProject(scope, m.projectId).catch(keepNotHeld('Meeting not found'));
   const sides = sidesOf(p);
-  if (!changesProjectItems(actor, scope, sides)) throw new AppError(403, CHANGE_MEETING);
+  // ADR 0077: anyone who sees the project (either side) may reschedule or cancel its meetings.
+  if (!isWriter(actor)) throw new AppError(403, CHANGE_MEETING);
   // The note is filed under the side the person acts for; an Operation Lead or Manager acts for Operation.
   const side: 'SALES' | 'OPERATION' = sides.salesTeamId && scope.salesTeams.has(sides.salesTeamId) ? 'SALES' : 'OPERATION';
   if (m.cancelledAt) throw new AppError(409, 'This meeting is already cancelled');
@@ -248,16 +272,20 @@ export const listMeetings = async (actor: Actor, tree: OrgTree, when: 'upcoming'
   const upcomingWhere = { ...base, scheduledAt: { gte: now } };
   const pastWhere = { ...base, scheduledAt: { lt: now } };
   const dir = when === 'upcoming' ? 'asc' : 'desc';
-  const cursor = decodeCursor(pg.cursor);
+  // T-323: a numbered page skips the rows before it; the cursor pages (ADR 0041) continue after the last row sent.
+  const cursor = pg.page ? null : decodeCursor(pg.cursor);
   const [found, upcoming, past] = await Promise.all([
     prisma.updateMeeting.findMany({
       where: { AND: [when === 'upcoming' ? upcomingWhere : pastWhere, afterKey('scheduledAt', dir, cursor) as Prisma.UpdateMeetingWhereInput] },
       orderBy: [{ scheduledAt: dir }, { id: dir }],
+      skip: pg.page ? (pg.page - 1) * pg.limit : 0,
       take: pg.limit + 1,
       select: {
         id: true,
         scheduledAt: true,
         note: true,
+        link: true,
+        joinIds: true,
         createdBy: person,
         project: { select: { id: true, orderNumber: true, name: true, totalValueCents: true, clientUserId: true, profileName: true, teamId: true, team: { select: { name: true } }, profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } } } },
       },
@@ -267,16 +295,24 @@ export const listMeetings = async (actor: Actor, tree: OrgTree, when: 'upcoming'
   ]);
   const rows = found.slice(0, pg.limit);
   const last = rows[rows.length - 1];
+  // T-308 / ADR 0061: who joins, by name, with one query for the page.
+  const joinIds = [...new Set(rows.flatMap((m) => m.joinIds))];
+  const names = new Map(
+    (joinIds.length ? await prisma.user.findMany({ where: { id: { in: joinIds } }, select: { id: true, fullName: true } }) : []).map((u) => [u.id, u]),
+  );
   return {
     counts: { upcoming, past },
-    nextCursor: found.length > pg.limit && last ? encodeCursor({ p: 0, t: last.scheduledAt.toISOString(), id: last.id }) : null,
+    nextCursor: !pg.page && found.length > pg.limit && last ? encodeCursor({ p: 0, t: last.scheduledAt.toISOString(), id: last.id }) : null,
+    total: pg.page ? (when === 'upcoming' ? upcoming : past) : null,
     items: rows.map((m) => ({
       id: m.id,
       scheduledAt: m.scheduledAt,
       note: m.note,
+      link: m.link,
+      joins: m.joinIds.map((id) => names.get(id)).filter((u): u is { id: string; fullName: string } => !!u),
       scheduledBy: m.createdBy,
       project: m.project ? projectCard(m.project) : null,
-      canChange: !!m.project && changesProjectItems(actor, scope, { teamId: m.project.teamId, salesTeamId: m.project.profile?.salesTeamId ?? null }),
+      canChange: !!m.project && isWriter(actor),
     })),
   };
 };

@@ -20,3 +20,13 @@ process.env.CHAT_ENABLED = 'true';
 process.env.VAPID_PUBLIC_KEY = '';
 process.env.VAPID_PRIVATE_KEY = '';
 process.env.VAPID_SUBJECT = '';
+// ADR 0063: tests never reach Gemini. The fake provider is selected and any developer key is blanked.
+process.env.AI_PROVIDER = 'fake';
+process.env.AI_API_KEY = '';
+process.env.AI_KEY_TIER = 'free';
+// T-337: both features are off by default; the suite runs with them on and tests/config/features.test.ts and the
+// feature-off tests flip them (src/config/features.ts) to cover the off state.
+process.env.FEATURE_CLIENT_UPDATES = 'true';
+process.env.FEATURE_AI = 'true';
+// T-338: Daily log too; tests/work/qc-hold.test.ts flips it off.
+process.env.FEATURE_DAILY_LOG = 'true';

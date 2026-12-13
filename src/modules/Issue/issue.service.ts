@@ -17,7 +17,7 @@ import { safeUserSelect, toSafeUser } from '../../lib/safeUser';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
 import { projectNotice } from '../Work/work.notify';
-import { refOf } from '../Project/project.service';
+import { REF_PROFILE_SELECT, refOf } from '../Project/project.service';
 import { postIssueLine, postStatusLine } from './issue.chat';
 import type { ChangeStatusInput, CreateIssueInput, UpdateIssueInput } from './issue.validation';
 
@@ -40,7 +40,7 @@ const projectSelect = {
   teamId: true,
   serviceLineId: true,
   salesPersonId: true,
-  profile: { select: { salesTeamId: true } },
+  profile: REF_PROFILE_SELECT,
   serviceLine: { select: { name: true } },
   assignees: { select: { userId: true } },
 } satisfies Prisma.ProjectSelect;
@@ -74,7 +74,7 @@ export const issueSelect = {
   createdBy: { select: safeUserSelect },
   statusChangedBy: { select: safeUserSelect },
   project: {
-    select: { teamId: true, salesPersonId: true, profile: { select: { salesTeamId: true } }, assignees: { select: { userId: true } } },
+    select: { teamId: true, salesPersonId: true, profile: REF_PROFILE_SELECT, assignees: { select: { userId: true } } },
   },
 } satisfies Prisma.IssueEntrySelect;
 

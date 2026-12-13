@@ -19,6 +19,9 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
     Object.entries(where).every(([k, v]) => {
       if (k === 'NOT') return !matches(row, v);
       if (k === 'OR') return (v as Row[]).some((w) => matches(row, w));
+      // ADR 0077 candidate search: `memberships: { none: { unit: { type } } }`.
+      if (k === 'memberships' && v?.none?.unit?.type)
+        return !db.memberships.some((m) => m.userId === row.id && db.units.find((u) => u.id === m.unitId)?.type === v.none.unit.type);
       if (v && typeof v === 'object' && 'contains' in v)
         return String(row[k]).toLowerCase().includes(v.contains.toLowerCase());
       return (row[k] ?? null) === v;
@@ -66,6 +69,10 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
           parentId: u.parentId,
           isActive: u.isActive,
         })),
+      findUnique: async ({ where }: Row) => {
+        const u = db.units.find((x) => x.id === (where as { id: string }).id);
+        return u ? { name: u.id } : null;
+      },
     },
     designation: { findFirst: async ({ where }: Row) => db.designations.find((d) => matches(d, where)) ?? null },
     membership: {
@@ -122,7 +129,7 @@ vi.mock('../../src/authz/rules', async (orig) => ({
   ...(await orig<typeof import('../../src/authz/rules')>()),
   canMoveMember: () => moveAllowed.value,
 }));
-vi.mock('../../src/modules/Membership/membership.hooks', () => ({ onMemberMoved: hook }));
+vi.mock('../../src/modules/Membership/membership.hooks', () => ({ onMemberMoved: hook, onMemberRemoved: async () => undefined }));
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
@@ -297,8 +304,8 @@ describe('adding a member', () => {
     expect((await add(STL, body(SALES_TEAM, 'HEAD'))).status).toBe(403);
   });
 
-  it('P-070 (U-06): a user who already holds a membership is refused', async () => {
-    expect((await add(SA, body(TEAM_B1, 'MEMBER', MEMBER))).status).toBe(403);
+  it('P-070 (U-06): a user who already holds a membership is refused, saying where they are (409)', async () => {
+    expect((await add(SA, body(TEAM_B1, 'MEMBER', MEMBER))).status).toBe(409);
   });
 
   it('refuses a closed unit and a malformed body', async () => {
@@ -439,11 +446,14 @@ describe('removing a member', () => {
     expect((await remove(OPS_HEAD, mid(TL, TEAM_A1))).status).toBe(200);
   });
 
-  it('P-074: a Team Leader or Co-leader removes nobody; a Sales Team Lead removes nobody', async () => {
-    for (const as of [TL, CO, STL]) {
+  it('ADR 0077: a Team Lead removes a plain member of their own team only; a Co-leader removes nobody', async () => {
+    for (const as of [CO, STL]) {
       expect((await remove(as, mid(MEMBER, TEAM_A1))).status).toBe(403);
     }
-    expect((await remove(STL, mid(SMEMBER, SALES_TEAM))).status).toBe(403);
+    expect((await remove(TL, mid(B1_MEMBER, TEAM_B1))).status).toBe(403);
+    expect((await remove(TL, mid(CO, TEAM_A1))).status).toBe(403);
+    expect((await remove(TL, mid(MEMBER, TEAM_A1))).status).toBe(200);
+    expect((await remove(STL, mid(SMEMBER, SALES_TEAM))).status).toBe(200);
   });
 
   it('P-075: members and Viewers are refused', async () => {

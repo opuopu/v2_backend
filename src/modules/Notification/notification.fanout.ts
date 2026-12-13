@@ -10,6 +10,27 @@ import { pushNotice, type NoticePush } from '../Push/push.deliver';
 
 export const REALTIME_FANOUT_QUEUE = 'realtimeFanout';
 
+/**
+ * The live event types on a personal channel (ADR 0051, ADR 0060 §5, v4 spec Part 7). Every event carries ids only;
+ * the browser refetches what it shows. The ticket, assignment and stage names are reserved now and sent in Phase 3.
+ */
+export const REALTIME_EVENT = {
+  NOTIFICATION: 'notification',
+  WORK_CHANGED: 'work_changed',
+  PROJECTS_CHANGED: 'projects_changed',
+  ORDER_CREATED: 'order.created',
+  HOLDER_CHANGED: 'holder.changed',
+  SLA_ALERT: 'sla.alert',
+  TICKET_OPENED: 'ticket.opened',
+  TICKET_CLOSED: 'ticket.closed',
+  ASSIGNMENT_CHANGED: 'assignment.changed',
+  STAGE_CHANGED: 'stage.changed',
+  // ADR 0063: an AI draft finished (or was refused); the browser reads it through GET /ai/results/:id.
+  AI_RESULT: 'ai.result',
+} as const;
+export type RealtimeEventType = (typeof REALTIME_EVENT)[keyof typeof REALTIME_EVENT];
+export const HOLDER_CHANGED = REALTIME_EVENT.HOLDER_CHANGED;
+
 export type FanoutJob = {
   /** Every person whose personal channel gets the event. */
   userIds: string[];

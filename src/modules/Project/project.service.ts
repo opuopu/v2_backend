@@ -1,6 +1,6 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
-import { canAssign, canSeeNoTeamProjects, canSeeProject, salesTeamScope } from '../../authz/rules';
+import { canAssign, canSeeNoTeamProjects, canSeeProject, leadsSalesTeam, salesTeamScope } from '../../authz/rules';
 import type { Actor, OrgTree, Person, ProjectRef } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -9,11 +9,16 @@ import { buildMeta, getPagination } from '../../utils/pagination';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { syncProjectGroupSafely } from '../Conversation/projectGroup';
 import { notify } from '../Notification/notification.service';
+import { workScope } from '../Work/work.access';
+import { deniedProject } from '../Work/work.holding';
 import type { CountProjectsInput, ListProjectsInput } from './project.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
 const NOT_FOUND = 'Project not found';
 const OPEN_ISSUE = ['OPEN', 'WIP', 'DISPUTE'] as const;
+
+/** T-334 / ADR 0071 §6: the profile fields `refOf` needs, with who holds the profile now. */
+export const REF_PROFILE_SELECT = { select: { salesTeamId: true, holds: { where: { endedAt: null }, select: { userId: true } } } } as const;
 
 const select = {
   id: true,
@@ -31,7 +36,7 @@ const select = {
   notInSheetAt: true,
   teamId: true,
   salesPersonId: true,
-  profile: { select: { salesTeamId: true } },
+  profile: REF_PROFILE_SELECT,
   team: { select: { id: true, name: true } },
   serviceLine: { select: { id: true, name: true } },
   salesPerson: { select: safeUserSelect },
@@ -66,9 +71,10 @@ const view = (r: Row, actorId: string) => ({
 type RefSource = {
   teamId: string | null;
   salesPersonId: string | null;
-  profile: { salesTeamId: string | null } | null;
+  profile: { salesTeamId: string | null; holds?: { userId: string }[] } | null;
   assignees: { userId: string }[];
 };
+
 
 export const refOf = (r: RefSource): ProjectRef => ({
   teamId: r.teamId,
@@ -76,6 +82,7 @@ export const refOf = (r: RefSource): ProjectRef => ({
   salesPersonId: r.salesPersonId,
   assigneeIds: r.assignees.map((a) => a.userId),
   noSalesTeam: !r.profile?.salesTeamId,
+  holderIds: r.profile?.holds?.map((h) => h.userId) ?? [],
 });
 
 /**
@@ -89,11 +96,19 @@ export const visibleWhere = (actor: Actor, tree: OrgTree): Prisma.ProjectWhereIn
   const teamIds = [...tree.values()]
     .filter((n) => n.type === 'TEAM' && canSeeProject(actor, tree, { ...none, teamId: n.id }))
     .map((n) => n.id);
+  // T-334 / ADR 0071 §6: on a Sales team the person reaches only as a plain member, only profiles they hold now.
   const salesTeamIds = salesTeamScope(actor, tree).teamIds;
+  const led = salesTeamIds.filter((t) => leadsSalesTeam(actor, tree, t));
+  const member = salesTeamIds.filter((t) => !leadsSalesTeam(actor, tree, t));
+  // ADR 0035: an Operation manager also sees the projects with no Operation team (blank Delivered By), so every
+  // manager sees the same "not assigned to a team yet" list and can sync it from the sheet (E2E finding).
+  const noTeam = workScope(actor, tree).opsManager;
   return {
     OR: [
       { teamId: { in: teamIds } },
-      ...(salesTeamIds.length > 0 ? [{ profile: { salesTeamId: { in: salesTeamIds } } }] : []),
+      ...(noTeam ? [{ teamId: null }] : []),
+      ...(led.length > 0 ? [{ profile: { salesTeamId: { in: led } } }] : []),
+      ...(member.length > 0 ? [{ profile: { salesTeamId: { in: member }, holds: { some: { userId: actor.id, endedAt: null } } } }] : []),
     ],
   };
 };
@@ -111,12 +126,26 @@ const scopeWhere = (actor: Actor, tree: OrgTree, f: CountProjectsInput): Prisma.
       : NOTHING
     : visibleWhere(actor, tree);
 
+/**
+ * T-322: what every projects list applies before its own filters: the current sheet tab only, and no row the sheet
+ * dropped (unless asked for). The dashboard counts inside the same set, so a box equals the list it opens.
+ */
+// ADR 0040: a maintenance project made in the portal has no sheet tab and behaves like any other project, so it
+// is listed and counted too.
+export const listBaseWhere = (includeGone = false): Prisma.ProjectWhereInput => ({
+  AND: [{ OR: [{ source: { isCurrent: true } }, { sourceId: null }] }, includeGone ? {} : { notInSheetAt: null }],
+});
+
+/** T-322: the `status=open` filter of the list: every KAM status that is not Delivered or Cancelled. */
+export const OPEN_PROJECT_WHERE: Prisma.ProjectWhereInput = { status: { notIn: ['DELIVERED', 'CANCELLED'] } };
+
 const listWhere = (actor: Actor, tree: OrgTree, f: CountProjectsInput): Prisma.ProjectWhereInput => ({
   AND: [
     scopeWhere(actor, tree, f),
-    { source: { isCurrent: true } },
-    f.includeGone ? {} : { notInSheetAt: null },
-    f.teamId ? { teamId: f.teamId } : {},
+    listBaseWhere(f.includeGone),
+    // T-322: a team is the project's Operation team or the Sales team of its profile. Both filters only narrow the scope above.
+    f.teamId ? { OR: [{ teamId: f.teamId }, { profile: { salesTeamId: { in: [f.teamId] } } }] } : {},
+    f.operationTeam === 'none' ? { teamId: null } : {},
     f.mine ? { assignees: { some: { userId: actor.id } } } : {},
     f.search
       ? {
@@ -130,9 +159,13 @@ const listWhere = (actor: Actor, tree: OrgTree, f: CountProjectsInput): Prisma.P
   ],
 });
 
+/** T-322: `open` is every KAM status that is not Delivered or Cancelled (the dashboard's Open projects). */
+const statusWhere = (status: ListProjectsInput['status']): Prisma.ProjectWhereInput =>
+  !status ? {} : status === 'open' ? OPEN_PROJECT_WHERE : { status };
+
 export const listProjects = async (actor: Actor, tree: OrgTree, input: ListProjectsInput) => {
   const { page, limit, skip, take } = getPagination(input);
-  const where: Prisma.ProjectWhereInput = { AND: [listWhere(actor, tree, input), input.status ? { status: input.status } : {}] };
+  const where: Prisma.ProjectWhereInput = { AND: [listWhere(actor, tree, input), statusWhere(input.status)] };
   const [rows, total] = await Promise.all([
     prisma.project.findMany({
       where,
@@ -165,7 +198,7 @@ const loadRef = async (id: string) =>
       id: true,
       teamId: true,
       salesPersonId: true,
-      profile: { select: { salesTeamId: true } },
+      profile: REF_PROFILE_SELECT,
       assignees: { select: { userId: true } },
     },
   });
@@ -173,8 +206,9 @@ const loadRef = async (id: string) =>
 export const getProject = async (actor: Actor, tree: OrgTree, id: string) => {
   const row = await prisma.project.findUnique({ where: { id }, select });
   // A project the person cannot see looks the same as one that does not exist.
-  if (!row || !canSeeProject(actor, tree, refOf({ ...row, assignees: row.assignees.map((a) => ({ userId: a.user.id })) }))) {
-    throw new AppError(404, NOT_FOUND);
+  const noTeamForManager = !!row && !row.teamId && workScope(actor, tree).opsManager;
+  if (!row || (!noTeamForManager && !canSeeProject(actor, tree, refOf({ ...row, assignees: row.assignees.map((a) => ({ userId: a.user.id })) })))) {
+    throw await deniedProject(actor, tree, row ? id : null, NOT_FOUND);
   }
   return view(row, actor.id);
 };
@@ -195,7 +229,7 @@ const personOf = async (userId: string): Promise<Person | null> => {
 
 export const assignMember = async (actor: Actor, tree: OrgTree, projectId: string, userId: string) => {
   const project = await loadRef(projectId);
-  if (!project || !canSeeProject(actor, tree, refOf(project))) throw new AppError(404, NOT_FOUND);
+  if (!project || !canSeeProject(actor, tree, refOf(project))) throw await deniedProject(actor, tree, project ? projectId : null, NOT_FOUND);
   const assignee = await personOf(userId);
   if (!assignee) throw new AppError(404, 'Person not found');
   if (!canAssign(actor, tree, refOf(project), assignee)) throw new AppError(403, FORBIDDEN);
@@ -226,7 +260,7 @@ export const assignMember = async (actor: Actor, tree: OrgTree, projectId: strin
 
 export const unassignMember = async (actor: Actor, tree: OrgTree, projectId: string, userId: string) => {
   const project = await loadRef(projectId);
-  if (!project || !canSeeProject(actor, tree, refOf(project))) throw new AppError(404, NOT_FOUND);
+  if (!project || !canSeeProject(actor, tree, refOf(project))) throw await deniedProject(actor, tree, project ? projectId : null, NOT_FOUND);
   if (!canAssign(actor, tree, refOf(project))) throw new AppError(403, FORBIDDEN);
 
   await prisma.$transaction(async (tx) => {

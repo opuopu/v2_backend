@@ -125,7 +125,7 @@ vi.mock('../../src/authz/rules', async (orig) => ({ ...(await orig<object>()), c
 
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { runKamSync, runOlderSync } from '../../src/modules/Sync/kam.sync';
-import { registerOlderSheetSource, syncOlderSheetSource } from '../../src/modules/SheetSource/sheetSource.service';
+import { registerOlderSheetSource } from '../../src/modules/SheetSource/sheetSource.service';
 import type { Actor, OrgTree } from '../../src/authz/types';
 
 const HEADER = ['Order Number', 'E. ID', 'Employee Name', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID', 'Delivered Amount', 'Deli_Last_Time'];
@@ -201,18 +201,5 @@ describe('older sheet tabs', () => {
     await runOlderSync('src-oct', deps);
     expect(db.projects.find((p) => p.orderNumber === 'NOV-1')!.notInSheetAt).toBeNull();
     expect(db.projects.find((p) => p.orderNumber === 'OCT-1')!.notInSheetAt).toEqual(NOW);
-  });
-
-  it('syncs through the service, refuses the current tab and reports a read failure', async () => {
-    expect(await syncOlderSheetSource(actor, tree, 'src-oct', deps)).toEqual({ written: 2, unchanged: 0, issues: 0 });
-    await expect(syncOlderSheetSource(actor, tree, 'src-nov', deps)).rejects.toMatchObject({ statusCode: 409 });
-    await expect(syncOlderSheetSource(actor, tree, 'missing', deps)).rejects.toMatchObject({ statusCode: 404 });
-    await expect(
-      syncOlderSheetSource(actor, tree, 'src-oct', {
-        readTab: async () => {
-          throw new Error('Tab not found');
-        },
-      }),
-    ).rejects.toMatchObject({ statusCode: 502, message: 'Tab not found' });
   });
 });

@@ -1,0 +1,20 @@
+-- ADR 0060 / T-274: Phase 2 enum values. Own migration, so later migrations can use them.
+
+-- AlterEnum
+ALTER TYPE "AuditAction" ADD VALUE 'SHIFT_START';
+ALTER TYPE "AuditAction" ADD VALUE 'SHIFT_END';
+ALTER TYPE "AuditAction" ADD VALUE 'HOLD_TAKE';
+ALTER TYPE "AuditAction" ADD VALUE 'HOLD_RELEASE';
+ALTER TYPE "AuditAction" ADD VALUE 'HOLD_TAKE_OVER';
+ALTER TYPE "AuditAction" ADD VALUE 'HOLD_GIVE';
+ALTER TYPE "AuditAction" ADD VALUE 'TEMP_ACCESS';
+
+-- AlterEnum
+ALTER TYPE "AuditEntity" ADD VALUE 'SHIFT';
+ALTER TYPE "AuditEntity" ADD VALUE 'SHIFT_SESSION';
+ALTER TYPE "AuditEntity" ADD VALUE 'PROFILE_HOLD';
+ALTER TYPE "AuditEntity" ADD VALUE 'PROFILE_ALLOW';
+
+-- AlterEnum
+ALTER TYPE "WorkEventType" ADD VALUE 'HOLD_STARTED';
+ALTER TYPE "WorkEventType" ADD VALUE 'HOLD_ENDED';

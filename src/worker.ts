@@ -9,9 +9,13 @@ import './modules/Sync/kam.job';
 import './modules/Project/project.job';
 import './modules/Auth/auth.job';
 import './modules/Work/work.job';
+import './modules/Shift/shift.job';
+import './modules/Ticket/ticket.job';
+import './modules/MeetingRecording/meetingRecording.job';
 import { startRealtimeFanoutWorker } from './modules/Notification/notification.job';
 import { startChatPublishWorker } from './modules/Message/message.job';
 import { startChatPushWorker } from './modules/Push/push.job';
+import { startAiWorker } from './modules/Ai/ai.job';
 
 async function main() {
   // ADR 0051 (T-236): an explicit pool, counted in the connection budget (runbook).
@@ -24,9 +28,13 @@ async function main() {
     schedule: (name, cron, data, options) => boss.schedule(name, cron, data, options),
     work: (name, handler) => boss.work(name, async () => handler()),
   };
+  // ADR 0058: the 2-minute full KAM sync is gone; drop its stored schedule so nothing queues it again.
+  await boss.unschedule('kamSync').catch(() => undefined);
   await startJobs(queue, getJobs(), notifyAlertHook);
   // ADR 0051: notification and My Work events, one broadcast each.
   await startRealtimeFanoutWorker(boss);
+  // ADR 0063: AI runs happen only here, never inside an API request.
+  await startAiWorker(boss);
   // ADR 0052: no chat queues while chat is hidden.
   if (config.chat_enabled) {
     await startChatPublishWorker(boss);

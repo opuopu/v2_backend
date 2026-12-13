@@ -20,6 +20,22 @@ export type WorkScope = {
   leads: Set<string>;
   /** Head or Deputy of an Operation service line or department (ADR 0035: sees projects with no team, read-only). */
   opsManager: boolean;
+  /** T-279 / ADR 0060 §5.3: Sales teams the person reaches only as a plain member (no Head, Deputy or Manager role over them). */
+  salesMemberTeams: Set<string>;
+  /** Profiles the person holds now (open ProfileHold), read from the database on this request by `listScope`. */
+  held?: string[];
+  /** The person (null for a scope with no live actor). T-294: the assignee and helper links are matched on it. */
+  userId: string | null;
+  /**
+   * T-294 / ADR 0060 §6.3: Operation teams the person reaches only as a plain member (no Head, Deputy or Manager role
+   * over them). On these teams they reach only projects where they are the assignee of an order or a helper.
+   */
+  opsMemberTeams: Set<string>;
+  /**
+   * ADR 0065: Operation teams the person manages from above (Head or Deputy of the Operation service line or
+   * department the team sits in). A team's own Head or Deputy is not in it.
+   */
+  opsManagedTeams: Set<string>;
 };
 
 export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
@@ -29,6 +45,10 @@ export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
     salesTeams: new Set(),
     leads: new Set(),
     opsManager: false,
+    salesMemberTeams: new Set(),
+    userId: isLive(actor) ? actor.id : null,
+    opsMemberTeams: new Set(),
+    opsManagedTeams: new Set(),
   };
   if (!isLive(actor)) return scope;
   for (const m of actor.memberships) {
@@ -38,21 +58,98 @@ export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
     if (kind !== 'OPERATION' && kind !== 'SALES') continue;
     const target = kind === 'OPERATION' ? scope.opsTeams : scope.salesTeams;
     const lead = m.position !== 'MEMBER';
-    if (lead && kind === 'OPERATION' && (u.type === 'SERVICE_LINE' || u.type === 'DEPARTMENT')) scope.opsManager = true;
+    const manager = lead && kind === 'OPERATION' && (u.type === 'SERVICE_LINE' || u.type === 'DEPARTMENT');
+    if (manager) scope.opsManager = true;
     for (const n of tree.values()) {
       if (n.type !== 'TEAM') continue;
       const inside = n.id === u.id || (lead && isAtOrBelow(tree, n.id, u.id));
       if (!inside) continue;
       target.add(n.id);
       if (lead) scope.leads.add(n.id);
+      if (manager) scope.opsManagedTeams.add(n.id);
     }
   }
+  for (const t of scope.salesTeams) if (!scope.leads.has(t)) scope.salesMemberTeams.add(t);
+  for (const t of scope.opsTeams) if (!scope.leads.has(t)) scope.opsMemberTeams.add(t);
   return scope;
 };
 
-export type ProjectSides = { teamId: string | null; salesTeamId: string | null };
+/**
+ * T-294 / ADR 0060 §6.3: "the person is linked to this project on the Operation side": the assignee of any of its
+ * orders, or a helper a Lead added. A Prisma filter, so it is read from the database on every request; a reassign or
+ * a helper removal takes the project away on the next call.
+ */
+export const opsLinkWhere = (userId: string | null): Prisma.ProjectWhereInput =>
+  userId ? { OR: [{ orders: { some: { assigneeId: userId } } }, { helpers: { some: { userId } } }] } : { id: { in: [] } };
 
-/** The side the person acts for on this project, or null (read-only or not in scope). */
+/** The Operation part of the rule: every project of a team the person leads or manages; on a member-only team, linked ones. */
+const opsWhere = (scope: WorkScope): Prisma.ProjectWhereInput[] => {
+  const led = [...scope.opsTeams].filter((t) => !scope.opsMemberTeams.has(t));
+  const member = [...scope.opsMemberTeams];
+  // The project's own team or its current order's Delivered By team (the My tickets board rule), so a ticket
+  // listed for the team also opens for it.
+  const team = (ids: string[]): Prisma.ProjectWhereInput => ({ OR: [{ teamId: { in: ids } }, { currentOrder: { deliveredByTeamId: { in: ids } } }] });
+  return [team(led), ...(member.length ? [{ AND: [team(member), opsLinkWhere(scope.userId)] }] : [])];
+};
+
+/**
+ * T-334 / ADR 0071 §6 (replaces ADR 0060 §5.3 for opening): the Sales part of the rule. Every project of a Sales team
+ * the person leads or manages; on a member-only Sales team, only projects of profiles they hold now. The hold is a
+ * database filter, so a release, a take-over or a shift change takes the projects away on the next request.
+ */
+const salesWhere = (scope: WorkScope): Prisma.ProjectWhereInput[] => {
+  const led = [...scope.salesTeams].filter((t) => !scope.salesMemberTeams.has(t));
+  const member = [...scope.salesMemberTeams];
+  return [
+    { profile: { salesTeamId: { in: led } } },
+    ...(member.length && scope.userId
+      ? [{ profile: { salesTeamId: { in: member }, holds: { some: { userId: scope.userId, endedAt: null } } } }]
+      : []),
+  ];
+};
+
+/**
+ * T-279 / ADR 0060 §5.3: the scope for project lists and counts. Adds the profiles the person holds now, read on
+ * every call (never cached), so a released profile leaves the list on the next request. Only Sales members need it.
+ */
+export const listScope = async (db: Pick<Prisma.TransactionClient, 'profileHold'>, actor: Actor, tree: OrgTree): Promise<WorkScope> => {
+  const scope = workScope(actor, tree);
+  if (scope.all || scope.salesMemberTeams.size === 0) return scope;
+  const rows = await db.profileHold.findMany({
+    where: { userId: actor.id, endedAt: null, profile: { salesTeamId: { in: [...scope.salesMemberTeams] } } },
+    select: { profileId: true },
+  });
+  return { ...scope, held: rows.map((r) => r.profileId) };
+};
+
+export type ProjectSides = {
+  teamId: string | null;
+  salesTeamId: string | null;
+  /**
+   * T-294: the person is the assignee of an order or a helper on this project, as read from the database on this
+   * request. Needed to see a project of a member-only Operation team; left out, the check fails closed.
+   */
+  opsLinked?: boolean;
+  /**
+   * T-334 / ADR 0071 §6: the person holds the project's profile now, as read from the database on this request.
+   * Needed on a Sales team the person reaches only as a member; left out, the check fails closed.
+   */
+  salesHeld?: boolean;
+};
+
+/** T-294: the project's Operation team counts for this person (led team, or member-only team with a link). */
+const reachesOps = (scope: WorkScope, p: ProjectSides): boolean =>
+  !!p.teamId && scope.opsTeams.has(p.teamId) && (!scope.opsMemberTeams.has(p.teamId) || p.opsLinked === true);
+
+/** T-334 / ADR 0071 §6: the project's Sales team counts for this person (led team, or member-only team with a hold). */
+const reachesSales = (scope: WorkScope, p: ProjectSides): boolean =>
+  !!p.salesTeamId && scope.salesTeams.has(p.salesTeamId) && (!scope.salesMemberTeams.has(p.salesTeamId) || p.salesHeld === true);
+
+/**
+ * The side the person acts for on this project, or null (read-only or not in scope). Callers pass rows they read
+ * through `projectWhere` / `projectListWhere` (which check the Operation link in the database), so the Operation
+ * side here is the team test only.
+ */
 export const sideOn = (scope: WorkScope, p: ProjectSides): Side | null => {
   const ops = !!p.teamId && scope.opsTeams.has(p.teamId);
   const sales = !!p.salesTeamId && scope.salesTeams.has(p.salesTeamId);
@@ -61,11 +158,14 @@ export const sideOn = (scope: WorkScope, p: ProjectSides): Side | null => {
   return null;
 };
 
-/** `noTeam`: also let an Operation manager see projects with no team (ADR 0035, read-only). */
+/**
+ * `noTeam`: also let an Operation manager see projects with no team (ADR 0035, read-only). T-294: on a member-only
+ * Operation team only with `opsLinked` (fails closed without it).
+ */
 export const canSeeWorkProject = (scope: WorkScope, p: ProjectSides, opts: { noTeam?: boolean } = {}): boolean =>
   scope.all ||
-  (!!p.teamId && scope.opsTeams.has(p.teamId)) ||
-  (!!p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) ||
+  reachesOps(scope, p) ||
+  reachesSales(scope, p) ||
   (!!opts.noTeam && scope.opsManager && !p.teamId);
 
 /** The person can act (post, tap a status) for a side on this project. Viewers never act. */
@@ -94,28 +194,56 @@ export const changesProjectItems = (actor: Actor, scope: WorkScope, p: ProjectSi
  * manager of the current Operation team; any Sales user of the project's Sales team; an Operation manager while
  * the project has no team.
  */
+/**
+ * ADR 0065: who may change a project's Operation team. Super Admin; anyone on the project's Sales team; on the
+ * Operation side only an Operation Manager above the team (any Operation Manager while there is no team yet).
+ * Operation members and Team Leads never.
+ */
 export const canChangeTeam = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => {
   if (!isWriter(actor)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
-  if (p.teamId && scope.leads.has(p.teamId)) return true;
   if (p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) return true;
-  return !p.teamId && scope.opsManager;
+  if (p.teamId) return scope.opsManagedTeams.has(p.teamId);
+  return scope.opsManager;
+};
+
+/**
+ * ADR 0058 §3.4: who may press "Sync from KAM". Viewers never; Super Admin; the project's Sales team (members,
+ * Lead, Managers above it); the Lead and Operation Managers of the assigned Operation team. With no Operation
+ * team yet, every Operation Manager. Operation team members never.
+ */
+export const canKamFill = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => {
+  if (!isWriter(actor)) return false;
+  if (actor.systemRole === 'SUPER_ADMIN') return true;
+  if (p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) return true;
+  if (p.teamId) return scope.leads.has(p.teamId);
+  return scope.opsManager;
 };
 
 /**
  * Projects the person sees, as a Prisma filter. A project with no team reaches Operation people only when
- * `noTeam` is asked for, and then only Operation managers (ADR 0035).
+ * `noTeam` is asked for, and then only Operation managers (ADR 0035). T-294 / ADR 0060 §6.3: an Operation member
+ * reaches only the projects of their team where they are an order's assignee or a helper (`opsLinkWhere`), for
+ * lists, search, open, items, files, orders, tickets and counts alike; Leads and Managers keep every project of the
+ * teams under them. T-334 / ADR 0071 §6: the same for a Sales member and the profiles they hold now (`salesWhere`).
  */
 export const projectWhere = (scope: WorkScope, opts: { noTeam?: boolean } = {}): Prisma.ProjectWhereInput =>
   scope.all
     ? {}
     : {
         OR: [
-          { teamId: { in: [...scope.opsTeams] } },
-          { profile: { salesTeamId: { in: [...scope.salesTeams] } } },
+          ...opsWhere(scope),
+          ...salesWhere(scope),
           ...(opts.noTeam && scope.opsManager ? [{ teamId: null }] : []),
         ],
       };
+
+/**
+ * T-279: "is this project in my list?". Since T-334 / ADR 0071 §6 this is the same rule as `projectWhere`: on a Sales
+ * team the person reaches only as a member, only the projects of profiles they hold now, for lists, counts, opening,
+ * items, files, tickets and search alike.
+ */
+export const projectListWhere = (scope: WorkScope, opts: { noTeam?: boolean } = {}): Prisma.ProjectWhereInput => projectWhere(scope, opts);
 
 /** ADR 0034: Head or Deputy of a service line or department in Sales or Operation; ADR 0036: a Sales department Manager. */
 export const isManager = (actor: Actor, tree: OrgTree): boolean => ledUnits(actor, tree).length > 0;

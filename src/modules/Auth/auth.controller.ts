@@ -1,4 +1,5 @@
 import { Request } from 'express';
+import { features } from '../../config/features';
 import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
@@ -11,7 +12,13 @@ import {
   canManageUnassignedProfiles,
   canSeeNoTeamProjects,
   canSyncNow,
+  canSyncStatus,
+  canEditShifts,
 } from '../../authz/rules';
+import { canHoldProfiles } from '../Shift/shiftSession.service';
+import { canSeeProfilesBoard, leadsAnySalesTeam } from '../Shift/shiftHold.service';
+import { canSeeDashboard } from '../Work/work.dashboard';
+import { canUseOpsDesk, isOpsMember, isSalesUser } from '../Work/work.desk';
 import * as AuthService from './auth.service';
 import { clearRefreshCookieOptions, REFRESH_COOKIE, refreshCookieOptions } from './auth.utils';
 import {
@@ -69,14 +76,32 @@ const access = catchAsync(async (req, res) => {
         ? {
             canRegisterSheet: canRegisterSheetTab(req.actor, tree),
             canSyncNow: canSyncNow(req.actor, tree),
+            // ADR 0058: "Sync status now".
+            canSyncStatus: canSyncStatus(req.actor, tree),
             canMapTeamNames: [...tree.values()].some((n) => n.type === 'TEAM' && canMapTeamAlias(req.actor!, tree, n.id)),
             canOpenStations: [...tree.values()].some((n) => canSeeSalesTeam(req.actor!, tree, n.id)),
             // ADR 0048: the Profiles page (with Unassigned) and the "No team" project filter.
             canManageProfiles: canManageUnassignedProfiles(req.actor, tree),
             canSeeNoTeamProjects: canSeeNoTeamProjects(req.actor, tree),
+            // T-283 / ADR 0060: shift screens. The shift routes check the same rules again.
+            canHoldProfiles: canHoldProfiles(req.actor, tree),
+            canEditShifts: canEditShifts(req.actor, tree),
+            canSeeLiveProfiles: leadsAnySalesTeam(req.actor, tree),
+            // ADR 0067: the Profiles board, the same check as GET /shifts/live.
+            canSeeProfilesBoard: canSeeProfilesBoard(req.actor, tree),
+            // The shell menu: the same checks as GET /work/ops-desk and GET /work/my-tasks.
+            canUseOpsDesk: await canUseOpsDesk(req.actor, tree),
+            isOpsMember: isOpsMember(req.actor, tree),
+            // T-324: the same check as GET /work/sales-desk (the Sales "My dashboard").
+            canSeeSalesDesk: isSalesUser(req.actor, tree),
+            // T-322: the same check as GET /work/dashboard, so the menu and the landing page need not call it.
+            canSeeDashboard: canSeeDashboard(req.actor, tree),
+            isTeamLead: req.actor.memberships.some((m) => m.position === 'HEAD' && tree.get(m.unitId)?.type === 'TEAM'),
           }
         : {}),
     },
+    // T-337: the feature switches (src/config/features.ts), the one source the frontend hides features by.
+    features: { clientUpdates: features.clientUpdates, ai: features.ai, dailyLog: features.dailyLog },
   };
   sendResponse(res, { statusCode: 200, success: true, message: 'Access', data });
 });

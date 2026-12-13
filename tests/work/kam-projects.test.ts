@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // T-170 / ADR 0035: change team, manual refresh with its limit, no-team visibility, filters, sync status.
 // Real database; the sync run itself is a stub so no test touches the registered KAM sheet.
@@ -15,18 +15,18 @@ vi.mock('../../src/lib/realtime', () => {
   return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
 });
 vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
-const { groupSync, runKamSync } = vi.hoisted(() => ({
+const { groupSync } = vi.hoisted(() => ({
   groupSync: vi.fn(async (_id: string) => undefined),
-  runKamSync: vi.fn(),
 }));
 vi.mock('../../src/modules/Conversation/projectGroup', () => ({ syncProjectGroupSafely: groupSync }));
-vi.mock('../../src/modules/Sync/kam.sync', () => ({ runKamSync }));
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import type { Actor } from '../../src/authz/types';
 import { prisma } from '../../src/lib/prisma';
-import { manualSyncKey, manualSyncStore, syncStatus } from '../../src/modules/Work/work.team';
+import { linkOpsMembers } from '../helpers/opsLink';
+import { dropHolds, holdProfile } from '../helpers/hold';
+import { syncStatus } from '../../src/modules/Work/work.team';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -75,6 +75,7 @@ const project = (teamId: string | null, profileId: string, totalValueCents: bigi
     .then((p) => p.id);
 };
 
+const holdShifts: string[] = [];
 beforeAll(async () => {
   [omar, omar2, olive, oscar, odin, otto, sara, sid, admin, viewer] = await Promise.all([
     mk('Omar'), mk('Omar2'), mk('Olive'), mk('Oscar'), mk('Odin'), mk('Otto'), mk('Sara'), mk('Sid'),
@@ -106,6 +107,8 @@ beforeAll(async () => {
   invalidateOrgTree();
   p1 = (await prisma.profile.create({ data: { name: `kp_${tag}`, salesTeamId: s1 }, select: { id: true } })).id;
   p2 = (await prisma.profile.create({ data: { name: `kp_${tag}_two`, salesTeamId: s2 }, select: { id: true } })).id;
+  holdShifts.push(await holdProfile(prisma, sara.id, p1)); // T-279: Sales members list only held profiles
+  holdShifts.push(await holdProfile(prisma, sid.id, p2)); // T-279: Sales members list only held profiles
   sourceId = (
     await prisma.sheetSource.create({
       data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `kp ${tag}`, createdById: admin.id },
@@ -116,9 +119,11 @@ beforeAll(async () => {
   pA = await project(o1, p1, BigInt(500000));
   pN = await project(null, p1, null);
   pM = await project(o1, p1, null);
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `KP-${tag}-` } }, [oscar.id, otto.id]);
 });
 
 afterAll(async () => {
+  await dropHolds(prisma, [sara.id, sid.id], holdShifts);
   const projects = (await prisma.project.findMany({ where: { orderNumber: { startsWith: `KP-${tag}-` } }, select: { id: true } })).map((p) => p.id);
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `KP-${tag}-` } }, select: { id: true } })).map((u) => u.id);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
@@ -133,7 +138,6 @@ afterAll(async () => {
   await prisma.profile.deleteMany({ where: { id: { in: [p1, p2] } } });
   await prisma.sheetSource.deleteMany({ where: { id: { in: made.sources } } });
   await prisma.syncRun.deleteMany({ where: { message: { startsWith: `kp-${tag}` } } });
-  for (const u of userIds) await manualSyncStore.reset(manualSyncKey(u));
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
   for (const id of [...made.units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
@@ -186,7 +190,10 @@ describe('filters and row fields', () => {
     expect(rows.find((r) => r.id === pN)).toMatchObject({ name: expect.stringContaining('$ —'), amountMissing: true, noTeam: true, operationTeamId: null });
     expect(rows.find((r) => r.id === pA)).toMatchObject({ name: expect.stringContaining('$5,000'), amountMissing: false, noTeam: false, operationTeamId: o1 });
 
-    expect((await get(olive, `/work/projects/${pA}?peek=1`)).body.data).toMatchObject({ canChangeTeam: true, project: { amountMissing: false, noTeam: false } });
+    // ADR 0065: on the Operation side only a Manager above the team; the Team Lead no longer.
+    expect((await get(omar, `/work/projects/${pA}?peek=1`)).body.data).toMatchObject({ canChangeTeam: true, project: { amountMissing: false, noTeam: false } });
+    expect((await get(olive, `/work/projects/${pA}?peek=1`)).body.data.canChangeTeam).toBe(false);
+    expect((await get(sara, `/work/projects/${pA}?peek=1`)).body.data.canChangeTeam).toBe(true);
     expect((await get(oscar, `/work/projects/${pA}?peek=1`)).body.data.canChangeTeam).toBe(false);
     expect((await get(viewer, `/work/projects/${pA}?peek=1`)).body.data.canChangeTeam).toBe(false);
 
@@ -211,36 +218,57 @@ describe('filters and row fields', () => {
 describe('change team', () => {
   const teamOf = async (id: string) => (await prisma.project.findUniqueOrThrow({ where: { id }, select: { teamId: true } })).teamId;
 
-  it('refuses Viewer, an Operation member, a leader of another team, a Sales user of another team and a manager outside', async () => {
+  it('refuses Viewer, an Operation member, the team own Lead, a leader of another team, a Sales user of another team and a manager outside', async () => {
     const pT = await project(o1, p1, BigInt(100));
+    await linkOpsMembers(prisma, { id: pT }, [oscar.id]);
     for (const u of [viewer, oscar, odin, sid, omar2]) {
       const res = await patchTeam(u, pT, o2);
       expect([403, 404]).toContain(res.status);
     }
     expect((await patchTeam(viewer, pT, o2)).status).toBe(403);
     expect((await patchTeam(oscar, pT, o2)).status).toBe(403);
+    // ADR 0065: the current team's own Lead may not move it.
+    expect((await patchTeam(olive, pT, o2)).status).toBe(403);
     expect((await patchTeam(odin, pT, o2)).status).toBe(404);
     expect(await teamOf(pT)).toBe(o1);
     // A Viewer cannot change a project with no team either.
     expect((await patchTeam(viewer, pN, o1)).status).toBe(403);
   });
 
-  it('the current team leader moves it: event, notification, chat group, service line and Delivered By', async () => {
+  it('the Operation Manager moves it: event, notification, chat group, service line and Delivered By', async () => {
     const pT = await project(o1, p1, BigInt(100));
     groupSync.mockClear();
-    const res = await patchTeam(olive, pT, o2);
+    const res = await patchTeam(omar, pT, o2);
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({ teamId: o2, teamName: `Ops two ${tag}` });
     const p = await prisma.project.findUniqueOrThrow({ where: { id: pT }, select: { teamId: true, serviceLineId: true, deliveredBy: true, name: true } });
     expect(p).toMatchObject({ teamId: o2, serviceLineId: opsLine, deliveredBy: `Ops two ${tag}` });
     const ev = await prisma.workEvent.findFirstOrThrow({ where: { projectId: pT, type: 'TEAM_CHANGED' } });
-    expect(ev.actorId).toBe(olive.id);
+    expect(ev.actorId).toBe(omar.id);
     expect(ev.meta).toMatchObject({ fromTeamId: o1, toTeamId: o2 });
     const notes = await prisma.notification.findMany({ where: { type: 'PROJECT_TEAM_CHANGED', recipientId: { in: [otto.id, odin.id, omar.id] } } });
     const forThis = notes.filter((n) => (n.payload as { projectId?: string }).projectId === pT);
-    expect(forThis.map((n) => n.recipientId).sort()).toEqual(sorted(otto.id, odin.id, omar.id));
+    // T-281: with no assignee only the new team's Lead (and the away backup) hear it; the line Head (a Manager) gets escalations only.
+    expect(forThis.map((n) => n.recipientId).sort()).toEqual(sorted(odin.id));
     expect((forThis[0].payload as { message: string }).message).toBe(`New project assigned: ${p.name}`);
     expect(groupSync).toHaveBeenCalledWith(pT);
+  });
+
+  it('the open orders move with the project and wait unassigned for the new Lead; a delivered order keeps its team (ADR 0075)', async () => {
+    const pT = await project(o1, p1, BigInt(100));
+    const open = await prisma.order.create({ data: { projectId: pT, orderKey: `KP-${tag}-open`, kamStatus: 'WIP', opsStage: 'IN_PROGRESS', deliveredBy: `Ops one ${tag}`, deliveredByTeamId: o1, assigneeId: oscar.id, assignedAt: new Date() } });
+    const done = await prisma.order.create({ data: { projectId: pT, orderKey: `KP-${tag}-done`, kamStatus: 'DELIVERED', opsStage: 'DELIVERED', deliveredBy: `Ops one ${tag}`, deliveredByTeamId: o1, assigneeId: oscar.id, assignedAt: new Date() } });
+    expect((await patchTeam(omar, pT, o2)).status).toBe(200);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: open.id }, select: { deliveredByTeamId: true, deliveredBy: true, assigneeId: true, assignedAt: true, opsStage: true } })).toEqual({
+      deliveredByTeamId: o2, deliveredBy: `Ops two ${tag}`, assigneeId: null, assignedAt: null, opsStage: 'IN_PROGRESS',
+    });
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: done.id }, select: { deliveredByTeamId: true, assigneeId: true } })).toEqual({ deliveredByTeamId: o1, assigneeId: oscar.id });
+    const audit = await prisma.auditLog.findFirst({ where: { entity: 'ORDER', entityId: open.id, actorId: omar.id } });
+    expect(audit?.changes).toMatchObject({ deliveredByTeamId: { from: o1, to: o2 }, assigneeId: { from: oscar.id, to: null } });
+    // The new team's Lead finds it in New / Unassigned on their desk.
+    const desk = await request(app).get('/api/v1/work/ops-desk').set(auth(odin.id));
+    expect(desk.status).toBe(200);
+    expect(JSON.stringify(desk.body.data.newOrders)).toContain(open.id);
   });
 
   it('a manager of the current team, a Sales user of the project and Super Admin may move it', async () => {
@@ -286,58 +314,10 @@ describe('change team', () => {
 });
 
 describe('refresh', () => {
-  const done = { status: 'done', ok: true, created: 2, filled: 1, rowsRead: 9, errors: 0, message: null };
-
-  beforeEach(async () => {
-    runKamSync.mockReset();
-    for (const u of [sara, oscar, olive, viewer]) await manualSyncStore.reset(manualSyncKey(u.id));
-  });
-
-  it('runs one sync and limits each user to one manual sync per 30 seconds across both endpoints', async () => {
-    runKamSync.mockResolvedValue(done);
-    const first = await post(sara, '/work/sync');
-    expect(first.status).toBe(200);
-    expect(first.body.data).toEqual({ ok: true, created: 2, filled: 1, rowsRead: 9, errors: 0, message: null });
-    expect(runKamSync).toHaveBeenCalledWith(expect.anything(), { trigger: 'MANUAL', userId: sara.id });
-
-    const again = await post(sara, `/work/projects/${pA}/refresh`);
-    expect(again.status).toBe(429);
-    expect(again.body.message).toMatch(/wait (\d+) seconds/);
-    const secs = Number(/wait (\d+) seconds/.exec(again.body.message)![1]);
-    expect(secs).toBeGreaterThan(0);
-    expect(secs).toBeLessThanOrEqual(30);
-    expect((await post(sara, '/work/sync')).status).toBe(429);
-    expect(runKamSync).toHaveBeenCalledTimes(1);
-
-    // Another user is not limited by Sara.
-    expect((await post(oscar, '/work/sync')).status).toBe(200);
-  });
-
-  it('a project refresh returns the project after the sync', async () => {
-    runKamSync.mockResolvedValue(done);
-    const res = await post(olive, `/work/projects/${pA}/refresh`);
-    expect(res.status).toBe(200);
-    expect(res.body.data).toMatchObject({ ok: true, project: { project: { id: pA } } });
-    expect(runKamSync).toHaveBeenCalledWith(expect.anything(), { trigger: 'PROJECT', userId: olive.id });
-  });
-
-  it('an unreachable sheet or a crash answers 200 with ok false', async () => {
-    runKamSync.mockResolvedValue({ status: 'failed', ok: false, created: 0, filled: 0, rowsRead: 0, errors: 0, message: 'secret detail 403' });
-    const res = await post(sara, `/work/projects/${pA}/refresh`);
-    expect(res.status).toBe(200);
-    expect(res.body.data).toMatchObject({ ok: false, message: "Couldn't reach the KAM sheet. Showing saved data.", project: { project: { id: pA } } });
-    expect(JSON.stringify(res.body)).not.toContain('secret detail');
-
-    runKamSync.mockRejectedValue(new Error('boom'));
-    const crash = await post(oscar, '/work/sync');
-    expect(crash.status).toBe(200);
-    expect(crash.body.data.ok).toBe(false);
-  });
-
-  it('Viewers cannot refresh; a project outside scope is not found', async () => {
-    expect((await post(viewer, '/work/sync')).status).toBe(403);
-    expect((await post(oscar, `/work/projects/${pN}/refresh`)).status).toBe(404);
-    expect(runKamSync).not.toHaveBeenCalled();
+  // ADR 0058 §4.1: no manual full sync any more; a project fills its blanks through /kam-fill (tests/work/kam-fill.test.ts).
+  it('the manual full sync and the per-project refresh are gone', async () => {
+    expect((await post(sara, '/work/sync')).status).toBe(404);
+    expect((await post(sara, `/work/projects/${pA}/refresh`)).status).toBe(404);
   });
 });
 

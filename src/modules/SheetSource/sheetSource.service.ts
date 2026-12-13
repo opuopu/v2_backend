@@ -2,9 +2,7 @@ import AppError from '../../errors/AppError';
 import { canRegisterSheetTab } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
-import { readSheetTab } from '../../lib/google/readTab';
 import { prisma } from '../../lib/prisma';
-import { runOlderSync, type SyncDeps } from '../Sync/kam.sync';
 import { buildMeta, getPagination, type PaginationInput } from '../../utils/pagination';
 import { spreadsheetIdFrom, type CreateSheetSourceInput } from './sheetSource.validation';
 
@@ -71,8 +69,8 @@ export const registerSheetSource = async (actor: Actor, tree: OrgTree, input: Cr
 const monthKey = (d: Date) => d.toISOString().slice(0, 7);
 
 /**
- * Registers a tab for an earlier month (ADR 0027) without changing which tab is current. It is synced
- * once, on request, with syncOlderSheetSource.
+ * Registers a tab for an earlier month (ADR 0027) without changing which tab is current. ADR 0058: older tabs
+ * are no longer read, so registering one never syncs or creates anything.
  */
 export const registerOlderSheetSource = async (actor: Actor, tree: OrgTree, input: CreateSheetSourceInput) => {
   requireRegistrar(actor, tree);
@@ -103,21 +101,4 @@ export const registerOlderSheetSource = async (actor: Actor, tree: OrgTree, inpu
     });
     return row;
   });
-};
-
-/** Reads one registered older tab into the database now. Safe to repeat: known orders are not added twice. */
-export const syncOlderSheetSource = async (
-  actor: Actor,
-  tree: OrgTree,
-  id: string,
-  deps: SyncDeps = { readTab: readSheetTab },
-) => {
-  requireRegistrar(actor, tree);
-  const source = await prisma.sheetSource.findUnique({ where: { id }, select: { id: true, isCurrent: true } });
-  if (!source) throw new AppError(404, 'Sheet not found');
-  if (source.isCurrent) throw new AppError(409, 'This is the current tab; it syncs on its own');
-  const out = await runOlderSync(id, deps);
-  if (out.status === 'failed') throw new AppError(502, out.message);
-  if (out.status === 'no-source') throw new AppError(404, 'Sheet not found');
-  return { written: out.created + out.filled, unchanged: 0, issues: out.errors };
 };

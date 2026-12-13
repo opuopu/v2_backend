@@ -5,6 +5,7 @@ export const projectIdSchema = z.string().uuid();
 export const assigneeParamsSchema = z.object({ id: z.string().uuid(), userId: z.string().uuid() });
 
 const status = z.enum(['NRA', 'WIP', 'DELIVERED', 'REVISION', 'ISSUES', 'CANCELLED', 'MAINTENANCE']);
+// T-322: `open` on the list = every status that is not Delivered or Cancelled.
 const flag = z
   .enum(['true', 'false'])
   .default('false')
@@ -18,9 +19,11 @@ const filters = {
   includeGone: flag,
   // ADR 0048: "No team" projects.
   salesTeam: z.enum(['none']).optional(),
+  // T-322: projects with no Operation team yet.
+  operationTeam: z.enum(['none']).optional(),
 };
 
-export const listProjectsQuery = paginationQuery.extend({ ...filters, status: status.optional() });
+export const listProjectsQuery = paginationQuery.extend({ ...filters, status: status.or(z.literal('open')).optional() });
 export const countProjectsQuery = z.object(filters);
 
 export const findProjectsQuery = z.object({

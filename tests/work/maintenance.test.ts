@@ -27,8 +27,10 @@ vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
+import { dropHolds, holdProfile } from '../helpers/hold';
 import { syncSource } from '../../src/modules/Sync/kam.sync';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -108,10 +110,12 @@ beforeAll(async () => {
       select: { id: true },
     })
   ).id;
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WM-${tag}-` } }, [rakib.id, sumaiya.id], true);
 });
 
 afterAll(async () => {
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `WM-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  await dropHolds(prisma, userIds, holdShifts);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.workEvent.deleteMany({ where: { projectId: harbor } });
   await prisma.workItem.deleteMany({ where: { projectId: harbor } });
@@ -136,6 +140,7 @@ afterAll(async () => {
 
 const get = (as: U, path: string) => request(app).get(`/api/v1/work${path}`).set(auth(as.id));
 let profileId = '';
+const holdShifts: string[] = [];
 let teamId = '';
 const newClient = (n: number) => `New ${tag} ${n}`;
 const create = (as: U, n: number, over: Record<string, unknown> = {}) =>
@@ -144,6 +149,8 @@ const create = (as: U, n: number, over: Record<string, unknown> = {}) =>
 beforeAll(async () => {
   const opts = (await get(nadia, '/maintenance/options')).body.data;
   profileId = opts.profiles.find((p: { name: string }) => p.name === `wm_${tag}_a`).id;
+  // ADR 0060 §5.3: a Sales member sees and posts on the projects of profiles they hold now.
+  holdShifts.push(await holdProfile(prisma, nadia.id, profileId));
   teamId = opts.teams.find((t: { name: string }) => t.name === `Code Crafters ${tag}`).id;
   // KAM projects always carry their identity key; the shared fixture leaves it empty.
   await prisma.project.update({ where: { id: harbor }, data: { projectKey: `harbor ${tag}|wm_${tag}_a` } });
@@ -191,6 +198,14 @@ describe('create', () => {
     const p = await prisma.project.findUniqueOrThrow({ where: { id: projectId } });
     expect(p).toMatchObject({ status: 'MAINTENANCE', origin: 'PORTAL', sourceId: null, createdById: nadia.id, name: `${newClient(2)} | wm_${tag}_a | $1,500`, workOpen: true });
     expect(p.teamId).toBe(teamId);
+    // E2E finding: one To do order for the team, set as current, unassigned, so the Lead can assign it.
+    const orders = await prisma.order.findMany({ where: { projectId }, select: { id: true, kamStatus: true, opsStage: true, deliveredByTeamId: true, assigneeId: true } });
+    expect(orders).toHaveLength(1);
+    expect(orders[0]).toMatchObject({ kamStatus: 'MAINTENANCE', opsStage: 'TODO', deliveredByTeamId: teamId, assigneeId: null });
+    expect(p.currentOrderId).toBe(orders[0].id);
+    const first = await prisma.workItem.findFirstOrThrow({ where: { projectId, kind: 'CLIENT_MESSAGE' }, select: { orderId: true } });
+    expect(first.orderId).toBe(orders[0].id);
+    await linkOpsMembers(prisma, { id: projectId }, [rakib.id]);
     const queue = (await get(rakib, '/queue')).body.data;
     expect(queue.some((i: { project: { id: string }; latestWaiting: { kind: string } }) => i.project.id === projectId && i.latestWaiting.kind === 'CLIENT_MESSAGE')).toBe(true);
     const events = await prisma.workEvent.findMany({ where: { projectId }, orderBy: { id: 'asc' }, select: { type: true, actorId: true, meta: true } });
@@ -198,14 +213,17 @@ describe('create', () => {
     expect(events.filter((e) => e.type === 'REOPENED')).toHaveLength(0);
     const notes = await prisma.notification.findMany({ where: { payload: { path: ['projectId'], equals: projectId } }, select: { type: true, recipientId: true, payload: true } });
     expect(new Set(notes.map((n) => n.type))).toEqual(new Set(['MAINTENANCE_PROJECT_CREATED']));
-    for (const u of [rakib, sumaiya, imran, mona]) expect(notes.map((n) => n.recipientId)).toContain(u.id);
-    for (const u of [nadia, tanvir, lina, blocked, outsider]) expect(notes.map((n) => n.recipientId)).not.toContain(u.id);
+    // T-294: no assignee yet, so the Lead (and the away backup); ADR 0077: the line Head (Ops Manager) too.
+    expect(notes.map((n) => n.recipientId)).toContain(imran.id);
+    expect(notes.map((n) => n.recipientId)).toContain(mona.id);
+    for (const u of [rakib, sumaiya, nadia, tanvir, lina, blocked, outsider]) expect(notes.map((n) => n.recipientId)).not.toContain(u.id);
     expect((notes[0].payload as { text: string }).text).toBe(`New maintenance project · ${newClient(2)} | wm_${tag}_a | $1,500 · from Nadia`);
     expect((await get(rakib, '/projects?tab=MAINTENANCE')).body.data.some((r: { id: string }) => r.id === projectId)).toBe(true);
   });
 
   it('an empty value reads "$ —"', async () => {
-    const res = await create(tanvir, 3);
+    const res = await create(nadia, 3); // ADR 0060: the person holding the profile
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     const p = await prisma.project.findUniqueOrThrow({ where: { id: res.body.data.projectId }, select: { name: true } });
     expect(p.name).toBe(`${newClient(3)} | wm_${tag}_a | $ —`);
   });

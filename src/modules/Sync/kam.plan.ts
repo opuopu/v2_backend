@@ -97,7 +97,7 @@ const FILL_KEYS = [
   'deadlineAt',
 ] as const;
 
-type KeyRow = { row: ParsedRow; sheetRow: number };
+export type KeyRow = { row: ParsedRow; sheetRow: number };
 
 /** The first row in sheet order that has a value wins. */
 const firstValue = <T>(rows: KeyRow[], pick: (r: ParsedRow) => T | null): T | null => {
@@ -109,7 +109,7 @@ const firstValue = <T>(rows: KeyRow[], pick: (r: ParsedRow) => T | null): T | nu
 };
 
 /** Latest Incoming Date among rows with a readable status; a later sheet row wins a tie. */
-const latestStatus = (rows: KeyRow[]): ProjectStatusValue | null => {
+export const latestStatus = (rows: KeyRow[]): ProjectStatusValue | null => {
   let best: { at: number; status: ProjectStatusValue } | null = null;
   for (const { row } of rows) {
     if (!row.status) continue;

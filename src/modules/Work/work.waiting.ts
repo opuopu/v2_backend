@@ -3,9 +3,11 @@ import { getWaitingHours } from '../../lib/appSettings';
 import { prisma } from '../../lib/prisma';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { otherSide, type Side } from './work.access';
+import { TICKET_KINDS } from './work.constant';
 import { noticeProjectSelect, workNotice } from './work.notify';
 
 // ADR 0037: an item still New after the threshold alerts the receiving side's Leads and Managers, once.
+// T-290 (ADR 0060 amends 0037): kinds that open a ticket get the ticket timers instead, so they are left out here.
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -17,6 +19,7 @@ export const sendWaitingAlerts = async (now: Date = new Date(), opts: { projectI
       status: 'NEW',
       cancelledAt: null,
       waitingAlertAt: null,
+      kind: { notIn: [...TICKET_KINDS] },
       createdAt: { lte: new Date(now.getTime() - hours * HOUR_MS) },
       project: { status: { not: 'CANCELLED' } },
       ...(opts.projectIds ? { projectId: { in: opts.projectIds } } : {}),

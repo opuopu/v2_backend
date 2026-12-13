@@ -2,6 +2,7 @@ import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import { invalidateOrgTree } from '../../authz/orgTree';
 import {
+  ancestorsOf,
   canAppointHead,
   canBlock,
   canChangeLead,
@@ -14,6 +15,7 @@ import {
   canMoveTeamProfiles,
   canSeeTeamPage,
   headsAbove,
+  leadsTeam,
   isLive,
   isSuperAdmin,
   isWriter,
@@ -119,6 +121,28 @@ const loadLead = async (db: Prisma.TransactionClient, userId: string): Promise<{
   return user;
 };
 
+/**
+ * One unit per person. A new Lead may still hold one plain membership in a department or service line above the
+ * team, for example the department an invite placed them in: that membership is moved out (the caller then adds the
+ * Lead to the team). Any other membership (another team, a Head post, a unit elsewhere) refuses with ONE_UNIT.
+ */
+const moveUpFromAbove = async (tx: Prisma.TransactionClient, tree: OrgTree, actorId: string, userId: string, teamParentId: string | null): Promise<void> => {
+  const own = await tx.membership.findMany({ where: { userId }, select: { id: true, unitId: true, position: true } });
+  if (own.length === 0) return;
+  const above = new Set(teamParentId ? ancestorsOf(tree, teamParentId).map((n) => n.id) : []);
+  const only = own.length === 1 ? own[0] : null;
+  if (!only || only.position !== 'MEMBER' || !above.has(only.unitId) || tree.get(only.unitId)?.type === 'TEAM') throw new AppError(409, ONE_UNIT);
+  await tx.membership.delete({ where: { id: only.id } });
+  await writeAudit(tx, {
+    entity: 'MEMBERSHIP',
+    entityId: only.id,
+    action: 'DELETE',
+    actorId,
+    changes: { before: { unitId: only.unitId, position: only.position }, after: null },
+    meta: { userId, reason: 'MOVED_TO_LEAD_TEAM' },
+  });
+};
+
 /** Creates the team and its Lead (HEAD membership) in one transaction. The one-unit-per-person rule holds. */
 export const createTeam = async (actor: Actor, tree: OrgTree, input: CreateTeamInput): Promise<TeamWithLead> => {
   const problem = unitParentProblem(tree, 'TEAM', input.parentId);
@@ -128,7 +152,7 @@ export const createTeam = async (actor: Actor, tree: OrgTree, input: CreateTeamI
 
   const result = await prisma.$transaction(async (tx) => {
     await loadLead(tx, input.leadUserId);
-    if ((await tx.membership.count({ where: { userId: input.leadUserId } })) > 0) throw new AppError(409, ONE_UNIT);
+    await moveUpFromAbove(tx, tree, actor.id, input.leadUserId, input.parentId);
     const team = await tx.orgUnit.create({
       data: { name: input.name, type: 'TEAM', parentId: input.parentId, departmentKind: null },
       select: unitSelect,
@@ -180,7 +204,7 @@ export const changeLead = async (
       select: { id: true, unitId: true, position: true },
     });
     const here = own.find((m) => m.unitId === teamId);
-    if (own.length > 0 && !here) throw new AppError(409, ONE_UNIT);
+    if (own.length > 0 && !here) await moveUpFromAbove(tx, tree, actor.id, input.userId, team.parentId);
     if (here?.position === 'HEAD') throw new AppError(400, 'This person is already the Lead');
 
     const current = await tx.membership.findFirst({
@@ -303,6 +327,8 @@ export type TreeUnit = UnitView & {
   canChangeLead: boolean;
   /** Remove people from, or move people out of, this unit. */
   canRemoveMembers: boolean;
+  /** ADR 0077: the actor leads this team, so may remove its plain members (not move them). */
+  canRemoveTeamMembers: boolean;
   /** Teams in a Sales department: move profiles into this team (Super Admin or Sales Manager). */
   canMoveProfiles: boolean;
   /** Teams in a Sales department: add and remove this team's profiles. */
@@ -382,6 +408,7 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
     canAppointHead: canAppointHead(actor, tree, unit.id),
     canChangeLead: canChangeLead(actor, tree, unit.id),
     canRemoveMembers: headsAbove(actor, tree, unit.id),
+    canRemoveTeamMembers: unit.type === 'TEAM' && leadsTeam(actor, tree, unit.id),
     canMoveProfiles: unit.type === 'TEAM' && canMoveTeamProfiles(actor, tree, unit.id),
     canEditProfiles: unit.type === 'TEAM' && canEditTeamProfiles(actor, tree, unit.id),
     members: memberships

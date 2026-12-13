@@ -162,13 +162,16 @@ export const unitParentProblem = (tree: OrgTree, type: UnitType, parentId: strin
 };
 
 /** Why a position may not be held in this unit, or null. MANAGER only on Sales or BDT; no Head or Deputy on a department. */
+/** ADR 0075 */
+export const SALES_NO_MANAGER = 'Sales has no Manager. The Super Admin manages Sales; give the person a team as Lead or member.';
+
 export const positionProblem = (tree: OrgTree, unitId: string, position: Position): string | null => {
   const unit = tree.get(unitId);
   if (!unit) return 'Unit not found';
   if (position === 'MANAGER') {
-    return unit.type === 'DEPARTMENT' && (unit.departmentKind === 'SALES' || unit.departmentKind === 'BDT')
-      ? null
-      : 'A Manager can only be set on the Sales or BDT department';
+    // ADR 0075: Sales has no Manager; the Super Admin manages Sales. BDT keeps its Managers (ADR 0036).
+    if (unit.departmentKind === 'SALES') return SALES_NO_MANAGER;
+    return unit.type === 'DEPARTMENT' && unit.departmentKind === 'BDT' ? null : 'A Manager can only be set on the BDT department';
   }
   if (unit.type === 'DEPARTMENT' && position !== 'MEMBER') return 'A department has Managers, not a Head or Deputy';
   return null;
@@ -275,6 +278,10 @@ const holds = (target: Person, m: MembershipRef): boolean =>
 const isProtectedTarget = (actor: Actor, target: Person): boolean =>
   target.id === actor.id || target.systemRole === 'SUPER_ADMIN';
 
+/** ADR 0077: the actor is the Lead (HEAD) of this team. */
+export const leadsTeam = (actor: Actor, tree: OrgTree, unitId: string): boolean =>
+  isWriter(actor) && tree.get(unitId)?.type === 'TEAM' && actor.memberships.some((m) => m.position === 'HEAD' && m.unitId === unitId);
+
 export const canRemoveMember = (
   actor: Actor,
   tree: OrgTree,
@@ -285,6 +292,8 @@ export const canRemoveMember = (
   // U-09: undecided, denied until decided (Super Admin acting on another Super Admin).
   if (isProtectedTarget(actor, target)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
+  // ADR 0077: a team's Lead removes a plain member of their own team.
+  if (membership.position === 'MEMBER' && leadsTeam(actor, tree, membership.unitId)) return true;
   // ADR 0018: a department Head or a sub-department Manager removes people below them in their own scope.
   return actor.memberships.some((own) => {
     const u = unitOf(tree, own);
@@ -436,6 +445,10 @@ export const canPostAnnouncement = (actor: Actor): boolean =>
 
 export const canEditDesignations = (actor: Actor): boolean => isSuperAdmin(actor);
 
+/** ADR 0060 §5: the shift list is edited by the Super Admin and the Managers of the Sales department. */
+export const canEditShifts = (actor: Actor, tree: OrgTree): boolean =>
+  isWriter(actor) && (isSuperAdmin(actor) || isSalesDepartmentManager(actor, tree));
+
 // ───────────────────────── Update Sheet ─────────────────────────
 
 /** Where an Update Sheet entry belongs: who wrote it and which team and service line. */
@@ -562,6 +575,16 @@ export const canSyncNow = (actor: Actor, tree: OrgTree): boolean => {
   if (actor.systemRole === 'SUPER_ADMIN') return false;
   // U-19: undecided, denied until decided (team Heads and Co-leaders).
   return headMemberships(actor, tree, ['DEPARTMENT', 'SERVICE_LINE']).length > 0;
+};
+
+/**
+ * ADR 0058 §4.4: "Sync status now". Every Sales user, an Operation team Lead (HEAD of a team), an Operation
+ * Manager (HEAD of the Operation department or a service line in it) and Super Admin. Operation members do not.
+ */
+export const canSyncStatus = (actor: Actor, tree: OrgTree): boolean => {
+  if (!isWriter(actor)) return false;
+  if (actor.systemRole === 'SUPER_ADMIN' || isSalesMember(actor, tree)) return true;
+  return actor.memberships.some((m) => runsUnit(m.position) && tree.has(m.unitId) && departmentKindOf(tree, m.unitId) === 'OPERATION');
 };
 
 // ───────────────────────── Projects ─────────────────────────
@@ -716,6 +739,13 @@ export const canPlaceProfile = (actor: Actor, tree: OrgTree, fromTeamId: string 
 };
 
 /**
+ * T-334 / ADR 0071 §6: the person leads the Sales team or a unit above it (Head, Deputy or Manager), so they are not
+ * a plain member of it. The same split as the Work module's `salesMemberTeams`.
+ */
+export const leadsSalesTeam = (actor: Actor, tree: OrgTree, teamId: string): boolean =>
+  isLive(actor) && actor.memberships.some((m) => m.position !== 'MEMBER' && isAtOrBelow(tree, teamId, m.unitId));
+
+/**
  * ADR 0025: Sales sees a project only through its profile's sales team. Operation sees it by the delivering
  * team, its Manager and Head (ADR 0024). Holding a Head position elsewhere no longer opens every project.
  */
@@ -723,7 +753,10 @@ export const canSeeProject = (actor: Actor, tree: OrgTree, project: ProjectRef):
   if (!isLive(actor)) return false;
   const sales = salesTeamScope(actor, tree);
   if (sales.all) return true;
-  if (project.salesTeamId && sales.teamIds.includes(project.salesTeamId)) return true;
+  // T-334 / ADR 0071 §6: a plain member of the Sales team sees it only while holding the profile.
+  if (project.salesTeamId && sales.teamIds.includes(project.salesTeamId)) {
+    if (leadsSalesTeam(actor, tree, project.salesTeamId) || (project.holderIds ?? []).includes(actor.id)) return true;
+  }
   if (project.noSalesTeam === true && canSeeNoTeamProjects(actor, tree)) return true;
   const teamId = project.teamId;
   if (!teamId) return false;

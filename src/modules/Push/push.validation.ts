@@ -42,6 +42,8 @@ export const notificationSettingsSchema = z
     // ADR 0043: Web Push for every event, and landing on Activity after login.
     notifyPush: z.boolean().optional(),
     openActivityOnLogin: z.boolean().optional(),
+    // ADR 0060 §5.4 (T-281): a Lead's "Play sound for every notification".
+    leadSoundAll: z.boolean().optional(),
   })
   .strict()
   .refine((v) => Object.values(v).some((x) => x !== undefined), 'Nothing to change');

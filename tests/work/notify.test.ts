@@ -30,6 +30,7 @@ import { getWaitingHours, WAITING_HOURS_KEY } from '../../src/lib/appSettings';
 import { prisma } from '../../src/lib/prisma';
 import { sendWaitingAlerts } from '../../src/modules/Work/work.waiting';
 import { noticeProjectSelect, noticeRecipients } from '../../src/modules/Work/work.notify';
+import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -40,6 +41,20 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
     select: { id: true },
   });
 const post = (as: U, path: string, body: object = {}) => request(app).post(`/api/v1/work${path}`).set(auth(as.id)).send(body);
+// T-334 / ADR 0071 §6: a Sales member reaches only the projects of the profiles they hold now. Nobody holds the
+// profile in this file, so a Sales member's action takes the hold for that one request and gives it back at once,
+// and the Sales side of every Ops action stays the Sales Lead.
+const holdShifts: string[] = [];
+const salesPost = async (as: U, path: string, body: object = {}) => {
+  const projectId = path.split('/')[2];
+  const { profileId } = await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { profileId: true } });
+  if (profileId) holdShifts.push(await holdProfile(prisma, as.id, profileId));
+  try {
+    return await post(as, path, body);
+  } finally {
+    await prisma.profileHold.updateMany({ where: { userId: as.id, endedAt: null }, data: { endedAt: new Date(), endedReason: 'END_SHIFT' } });
+  }
+};
 const rows = (type: string, itemId: string) =>
   prisma.notification.findMany({ where: { type, payload: { path: ['itemId'], equals: itemId } }, select: { recipientId: true, payload: true } });
 
@@ -64,8 +79,10 @@ const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: strin
   return id;
 };
 
-const opsPeople = () => [rakib, sumaiya, imran, mona].map((u) => u.id);
-const salesPeople = () => [nadia, tanvir, lina].map((u) => u.id);
+// T-281: Mona (service line Head) is a Manager and hears escalations only. Nobody holds the profile here, so the
+// Sales side of an Ops action is the Sales Lead alone, loud.
+const opsPeople = () => [rakib, sumaiya, imran].map((u) => u.id);
+const salesPeople = () => [lina].map((u) => u.id);
 
 beforeAll(async () => {
   [rakib, sumaiya, imran, mona, nadia, tanvir, lina, outsider] = await Promise.all(
@@ -93,7 +110,8 @@ beforeAll(async () => {
       { userId: tanvir.id, unitId: teamA },
       { userId: salesBlocked.id, unitId: teamA },
       { userId: lina.id, unitId: teamA, position: 'HEAD' },
-      { userId: outsider.id, unitId: otherOps },
+      // T-294: a team change now tells the new team's Ops Lead (no assignee there yet), so Outsider leads Other ops.
+      { userId: outsider.id, unitId: otherOps, position: 'HEAD' },
     ],
   });
   await prisma.user.update({ where: { id: lina.id }, data: { notifyBrowser: false } });
@@ -115,10 +133,16 @@ beforeAll(async () => {
       select: { id: true },
     })
   ).id;
+  // T-294: Ops members reach a project as an order's assignee or a helper. Rakib is the assignee, Sumaiya a helper;
+  // with Imran (Ops Lead, silent) they are the Ops side of a Sales action, as before.
+  const order = await prisma.order.create({ data: { projectId: harbor, orderKey: `WN-${tag}-1`, orderNumber: `WN-${tag}-1`, kamStatus: 'WIP', assigneeId: rakib.id, assignedAt: new Date() }, select: { id: true } });
+  await prisma.project.update({ where: { id: harbor }, data: { currentOrderId: order.id } });
+  await prisma.projectHelper.create({ data: { projectId: harbor, userId: sumaiya.id, addedById: imran.id } });
 });
 
 afterAll(async () => {
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `WN-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  await dropHolds(prisma, userIds, holdShifts);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.issueActivity.deleteMany({ where: { issue: { projectId: harbor } } });
   await prisma.issueEntry.deleteMany({ where: { projectId: harbor } });
@@ -140,13 +164,13 @@ beforeEach(() => {
 });
 
 describe('Sales posts a client message', () => {
-  it('reaches every active Operation member, Lead and Manager; never the sender, the sender\'s teammates or anyone else', async () => {
-    const res = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Client sent the new logo' });
+  it('reaches the assignee, the helper and the Lead (T-294; T-281: not the Manager); never the sender, the sender\'s teammates or anyone else', async () => {
+    const res = await salesPost(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Client sent the new logo' });
     expect(res.status).toBe(200);
     const got = await rows('WORK_ITEM_NEW', res.body.data.itemId);
     const ids = got.map((r) => r.recipientId);
     expect(ids.sort()).toEqual(opsPeople().sort());
-    for (const u of [nadia, tanvir, lina, outsider, blocked, gone]) expect(ids).not.toContain(u.id);
+    for (const u of [nadia, tanvir, lina, mona, outsider, blocked, gone]) expect(ids).not.toContain(u.id);
     expect(got[0].payload).toMatchObject({
       projectId: harbor,
       itemId: res.body.data.itemId,
@@ -171,30 +195,30 @@ describe('Sales posts a client message', () => {
     const long = `Line one
 
 ${'x'.repeat(200)}`;
-    const res = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: long });
+    const res = await salesPost(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: long });
     const preview = ((await rows('WORK_ITEM_NEW', res.body.data.itemId))[0].payload as { preview: string }).preview;
     expect(preview).toHaveLength(100);
     expect(preview.startsWith('Line one x')).toBe(true);
     expect(preview.endsWith('…')).toBe(true);
   });
 
-  it('"Client wants update" goes to the same people', async () => {
-    const res = await post(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' });
+  it('"Client wants update" goes to the same people, and (ADR 0077, a ticket) to the Ops Manager', async () => {
+    const res = await salesPost(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' });
     expect(res.status).toBe(200);
-    expect((await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId).sort()).toEqual(opsPeople().sort());
+    expect((await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId).sort()).toEqual([...opsPeople(), mona.id].sort());
   });
 });
 
 describe('Operation posts a work update', () => {
-  it('reaches the Sales side only; the push goes to that side (pushNotice keeps those with Web Push on)', async () => {
+  it('reaches the Sales side only (T-281: nobody holds, so the Sales Lead); the push goes to that side', async () => {
     const res = await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'Homepage draft is up' });
     expect(res.status).toBe(200);
     const got = await rows('WORK_ITEM_NEW', res.body.data.itemId);
     const ids = got.map((r) => r.recipientId);
-    for (const id of salesPeople()) expect(ids).toContain(id);
-    for (const u of [rakib, sumaiya, imran, mona, outsider, salesBlocked]) expect(ids).not.toContain(u.id);
-    expect(got[0].payload).toMatchObject({ text: `New work update · Harbor ${tag} · from Rakib`, teamName: `Code Crafters ${tag}`, popup: true });
-    expect(pushed.calls[0].userIds).toContain(nadia.id);
+    expect(ids).toEqual([lina.id]);
+    for (const u of [rakib, sumaiya, imran, mona, outsider, salesBlocked, nadia, tanvir]) expect(ids).not.toContain(u.id);
+    expect(got[0].payload).toMatchObject({ text: `New work update · Harbor ${tag} · from Rakib`, teamName: `Code Crafters ${tag}`, popup: true, delivery: 'normal' });
+    expect(pushed.calls[0].userIds).not.toContain(nadia.id);
     // ADR 0043: browser notifications off (Lina) no longer stops Web Push; notifyPush does, inside pushNotice.
     expect(pushed.calls[0].userIds).toContain(lina.id);
     for (const u of [rakib, sumaiya, imran, mona]) expect(pushed.calls[0].userIds).not.toContain(u.id);
@@ -204,13 +228,13 @@ describe('Operation posts a work update', () => {
     const res = await post(imran, `/projects/${harbor}/items`, { kind: 'ASK_FEEDBACK' });
     const ids = (await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId);
     for (const id of salesPeople()) expect(ids).toContain(id);
-    expect(ids).not.toContain(imran.id);
+    for (const u of [imran, nadia, tanvir]) expect(ids).not.toContain(u.id);
   });
 });
 
 describe('quick updates and status changes', () => {
   it('a quick update reaches the other side, in-app only', async () => {
-    const res = await post(nadia, `/projects/${harbor}/quick`, { phrase: 0 });
+    const res = await salesPost(nadia, `/projects/${harbor}/quick`, { phrase: 0 });
     expect(res.status).toBe(200);
     const got = await rows('WORK_QUICK_UPDATE', res.body.data.itemId);
     expect(got.map((r) => r.recipientId).sort()).toEqual(opsPeople().sort());
@@ -219,7 +243,7 @@ describe('quick updates and status changes', () => {
   });
 
   it('Acknowledged and Done tell the sending side, in-app only; undo tells nobody', async () => {
-    const itemId = (await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Please add the menu page' })).body.data.itemId;
+    const itemId = (await salesPost(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Please add the menu page' })).body.data.itemId;
     pushed.calls = [];
     expect((await post(rakib, `/items/${itemId}/status`, { status: 'ACKNOWLEDGED' })).status).toBe(200);
     expect((await post(rakib, `/items/${itemId}/status`, { status: 'DONE' })).status).toBe(200);
@@ -227,7 +251,7 @@ describe('quick updates and status changes', () => {
     expect(got).toHaveLength(salesPeople().length * 2 + (got.length - salesPeople().length * 2));
     const ids = got.map((r) => r.recipientId);
     for (const id of salesPeople()) expect(ids.filter((x) => x === id)).toHaveLength(2);
-    for (const u of [rakib, sumaiya, imran, mona, outsider]) expect(ids).not.toContain(u.id);
+    for (const u of [rakib, sumaiya, imran, mona, outsider, nadia, tanvir]) expect(ids).not.toContain(u.id);
     const texts = got.map((r) => (r.payload as { text: string }).text);
     expect(texts).toContain(`Rakib marked your update Done · Harbor ${tag}`);
     expect(texts).toContain(`Rakib marked your update Acknowledged · Harbor ${tag}`);
@@ -240,7 +264,7 @@ describe('quick updates and status changes', () => {
   });
 
   it('the automatic close of a request by a real post sends no status notification', async () => {
-    const reqId = (await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' })).body.data.itemId;
+    const reqId = (await salesPost(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' })).body.data.itemId;
     await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'Here is the update' });
     expect(await prisma.workItem.findUniqueOrThrow({ where: { id: reqId }, select: { status: true } })).toMatchObject({ status: 'DONE' });
     expect(await rows('WORK_STATUS_CHANGED', reqId)).toHaveLength(0);
@@ -316,7 +340,7 @@ describe('settings (T-178)', () => {
   });
 
   it('opening an item marks only the caller\'s notifications about it read', async () => {
-    const itemId = (await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Read me please' })).body.data.itemId;
+    const itemId = (await salesPost(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Read me please' })).body.data.itemId;
     const res = await api(rakib).post('/notifications/read-item', { projectId: harbor, itemId });
     expect(res.status).toBe(200);
     expect(res.body.data.count).toBe(1);
@@ -333,34 +357,38 @@ describe('ADR 0043 recipients (T-206)', () => {
   const byKey = (type: string, key: string, value: string) =>
     prisma.notification.findMany({ where: { type, payload: { path: [key], equals: value } }, select: { recipientId: true, payload: true } });
 
-  it('an issue raised reaches everyone active on both sides; never the actor, blocked, deleted or other teams', async () => {
-    const res = await post(nadia, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK' });
+  it('an issue raised reaches both sides (T-281: Ops team, and the Sales Lead as nobody holds; ADR 0077: the Ops Manager); never the actor, blocked, deleted or other teams', async () => {
+    const res = await salesPost(nadia, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK' });
     expect(res.status).toBe(200);
     const issueId = res.body.data.issueId;
     const ids = (await byKey('ISSUE_RAISED', 'issueId', issueId)).map((r) => r.recipientId);
-    for (const id of [...opsPeople(), tanvir.id, lina.id]) expect(ids).toContain(id);
-    for (const u of [nadia, outsider, blocked, gone, salesBlocked]) expect(ids).not.toContain(u.id);
+    for (const id of [...opsPeople(), lina.id, mona.id]) expect(ids).toContain(id);
+    for (const u of [nadia, tanvir, outsider, blocked, gone, salesBlocked]) expect(ids).not.toContain(u.id);
     expect(pushed.calls.at(-1)).toMatchObject({ title: `Issue raised · Harbor ${tag}`, url: `/issues?projectId=${harbor}&issue=${issueId}` });
 
     pushed.calls = [];
     expect((await issueStatus(imran, issueId, 'WIP', 'On it', 0)).status).toBe(200);
     const changed = (await byKey('ISSUE_STATUS_CHANGED', 'issueId', issueId)).map((r) => r.recipientId);
-    for (const id of [rakib.id, sumaiya.id, mona.id, nadia.id, tanvir.id, lina.id]) expect(changed).toContain(id);
-    for (const u of [imran, outsider, blocked, gone, salesBlocked]) expect(changed).not.toContain(u.id);
+    for (const id of [rakib.id, sumaiya.id, lina.id]) expect(changed).toContain(id);
+    for (const u of [imran, mona, nadia, tanvir, outsider, blocked, gone, salesBlocked]) expect(changed).not.toContain(u.id);
     expect(pushed.calls).toHaveLength(1);
   });
 
-  it('a team change notifies the new team whole side through workNotice, with a project link and a push', async () => {
-    const res = await request(app).patch(`/api/v1/work/projects/${harbor}/team`).set(auth(imran.id)).send({ teamId: otherOps });
+  it('a team change notifies the new team through workNotice (T-281: not its Manager), with a project link and a push', async () => {
+    // ADR 0065: on the Operation side only a Manager changes the team (the Team Lead Imran no longer can).
+    expect((await request(app).patch(`/api/v1/work/projects/${harbor}/team`).set(auth(imran.id)).send({ teamId: otherOps })).status).toBe(403);
+    const res = await request(app).patch(`/api/v1/work/projects/${harbor}/team`).set(auth(mona.id)).send({ teamId: otherOps });
     expect(res.status).toBe(200);
     try {
       const got = (await byKey('PROJECT_TEAM_CHANGED', 'projectId', harbor)).filter((r) => (r.payload as { toTeamId?: string }).toTeamId === otherOps);
       const ids = got.map((r) => r.recipientId).sort();
-      expect(ids).toEqual([outsider.id, mona.id].sort());
-      expect(got[0].payload).toMatchObject({ projectName: `Harbor ${tag}`, popup: true, text: `New project assigned · Harbor ${tag} · by Imran` });
-      expect(pushed.calls.at(-1)).toMatchObject({ title: `New project assigned · Harbor ${tag}`, url: `/my-work?project=${harbor}` });
+      expect(ids).toEqual([outsider.id]);
+      expect(got[0].payload).toMatchObject({ projectName: `Harbor ${tag}`, popup: true, text: `New project assigned · Harbor ${tag} · by Mona` });
+      expect(pushed.calls.at(-1)).toMatchObject({ title: `New project assigned · Harbor ${tag}`, url: `/projects/${harbor}` });
     } finally {
       expect((await request(app).patch(`/api/v1/work/projects/${harbor}/team`).set(auth(mona.id)).send({ teamId: crafters })).status).toBe(200);
+      // ADR 0075: a team change unassigns the open orders and ends the assignments. Put the fixture back as it was.
+      await prisma.order.updateMany({ where: { projectId: harbor }, data: { assigneeId: rakib.id, assignedAt: new Date() } });
     }
   });
 });
@@ -377,7 +405,7 @@ describe('ADR 0056 (replaces T-234): a leader above both sides hears neither sid
   });
 
   it('gets no notice when a Sales member posts (she is on the acting side too)', async () => {
-    const res = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'The leader stays quiet' });
+    const res = await salesPost(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'The leader stays quiet' });
     expect(res.status).toBe(200);
     const to = (await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId);
     expect(to).not.toContain(mona.id);
@@ -393,7 +421,7 @@ describe('ADR 0056 (replaces T-234): a leader above both sides hears neither sid
     expect(await noticeRecipients(prisma, tree, p, ['OPERATION'], 'SALES', null)).not.toContain(mona.id);
     const both = await noticeRecipients(prisma, tree, p, ['OPERATION', 'SALES'], null, mona.id);
     expect(both).not.toContain(mona.id);
-    expect(both).toEqual(expect.arrayContaining([rakib.id, nadia.id]));
+    expect(both).toEqual(expect.arrayContaining([rakib.id, lina.id]));
   });
 });
 
@@ -435,15 +463,16 @@ describe('ADR 0056: notices go to the other side only (user rule 2026-11-30)', (
   });
 
   const opsOnly = () => [rakib.id, sumaiya.id, imran.id].sort();
-  const salesOnly = () => [nadia.id, tanvir.id, lina.id, sami.id].sort();
+  // T-281: nobody holds the profile, so the Sales side is its Lead; Sami (line Deputy) is a Manager.
+  const salesOnly = () => [lina.id];
   // The shared Sales department may hold other Managers, so the Sales side is checked by who is in and who is out.
   const isSalesSide = (to: string[]) => {
     expect(to).toEqual(expect.arrayContaining(salesOnly()));
-    for (const u of [rakib, sumaiya, imran, mona, dual, boss]) expect(to).not.toContain(u.id);
+    for (const u of [rakib, sumaiya, imran, mona, dual, boss, nadia, tanvir, sami]) expect(to).not.toContain(u.id);
   };
 
   it('a Sales post reaches only the Ops side: no sender, teammate, own Lead, own Manager, person on both teams or Super Admin', async () => {
-    const res = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Teammates stay quiet' });
+    const res = await salesPost(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Teammates stay quiet' });
     expect(res.status).toBe(200);
     const to = (await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId);
     expect(to.sort()).toEqual(opsOnly());
@@ -463,19 +492,19 @@ describe('ADR 0056: notices go to the other side only (user rule 2026-11-30)', (
   });
 
   it('a label change by Ops tells only the Sales side', async () => {
-    const itemId = (await post(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Label me please' })).body.data.itemId;
+    const itemId = (await salesPost(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Label me please' })).body.data.itemId;
     expect((await post(sumaiya, `/items/${itemId}/status`, { status: 'ACKNOWLEDGED' })).status).toBe(200);
     isSalesSide((await rows('WORK_STATUS_CHANGED', itemId)).map((r) => r.recipientId));
   });
 
   it('a one-tap request by Sales reaches only the Ops side', async () => {
-    const res = await post(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' });
+    const res = await salesPost(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' });
     expect(res.status).toBe(200);
     expect((await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId).sort()).toEqual(opsOnly());
   });
 
   it('with no Ops team, a Sales post notifies nobody and does not fail', async () => {
-    const res = await post(nadia, `/projects/${lone}/items`, { kind: 'CLIENT_MESSAGE', body: 'Nobody to tell yet' });
+    const res = await salesPost(nadia, `/projects/${lone}/items`, { kind: 'CLIENT_MESSAGE', body: 'Nobody to tell yet' });
     expect(res.status).toBe(200);
     expect(await rows('WORK_ITEM_NEW', res.body.data.itemId)).toHaveLength(0);
     expect(pushed.calls).toHaveLength(0);

@@ -28,6 +28,7 @@ import {
   verifyAccessToken,
   verifyRefreshToken,
 } from './auth.utils';
+import { endOpenSession } from '../Shift/shiftSession.service';
 
 /** The one message for every login failure, so nobody can tell whether an account exists. */
 export const INVALID_LOGIN = 'Invalid employee ID or password';
@@ -164,10 +165,17 @@ export const logout = async (refreshToken: string | undefined, accessToken: stri
     (refreshToken ? verifyRefreshToken(refreshToken) : null) ??
     (accessToken ? verifyAccessToken(accessToken) : null);
   if (!payload) return;
-  await prisma.user.updateMany({
+  const done = await prisma.user.updateMany({
     where: { id: payload.userId, sessionVersion: payload.sessionVersion },
     data: { sessionVersion: { increment: 1 } },
   });
+  if (done.count === 0) return;
+  // T-276 / ADR 0060 §5.2: logging out ends the open shift and releases its profiles. Logout itself never fails on it.
+  try {
+    await endOpenSession(payload.userId, 'LOGOUT');
+  } catch (err) {
+    console.error('Logout: shift not ended', (err as Error).message);
+  }
 };
 
 // ─────────────── Password reset, password change, email change (T-009) ───────────────

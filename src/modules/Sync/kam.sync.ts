@@ -1,5 +1,4 @@
 import type { Prisma } from '../../../generated/prisma/client';
-import { ancestorsOf } from '../../authz/rules';
 import { getOrgTree } from '../../authz/orgTree';
 import { findHeaders } from '../../lib/google/headers';
 import { prisma } from '../../lib/prisma';
@@ -8,23 +7,13 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notifyNow } from '../Notification/notification.service';
 import { syncProjectGroupSafely } from '../Conversation/projectGroup';
 import { linkIssues } from '../Issue/issue.link';
-import { BULK_NOTICE_OVER, projectNotice, teamSummaryNotice, type WorkNoticeInput } from '../Work/work.notify';
-import { normaliseAliasText } from '../TeamAlias/teamAlias.utils';
+import { BULK_NOTICE_OVER, projectNotice, teamSummaryNotice } from '../Work/work.notify';
+import { applyUpdate, kamProjectData, loadLookups, loadProfiles, newProjectNotice, shownProfile, type ProfileLookups } from './kam.create';
 import { planSync, type ExistingProject } from './kam.plan';
-import { hashOfRow, type Lookups } from './kam.row';
-import { formatAmount, projectKeyOf, projectName } from './project.name';
+import type { Lookups } from './kam.row';
+import { projectKeyOf, projectName } from './project.name';
 import { normaliseProfileName } from '../../lib/profileName';
 import { isUniqueViolation, relinkProjects } from '../../lib/profileNames';
-
-/** ADR 0043: a project placed with a team (new row or team filled in) notifies that Operation side; no actor. */
-const newProjectNotice = (teamId: string, name: string): WorkNoticeInput => ({
-  type: NOTIFICATION_TYPE.PROJECT_TEAM_CHANGED,
-  to: ['OPERATION'],
-  fromSide: null,
-  actorId: null,
-  popup: true,
-  extra: { toTeamId: teamId, message: `New project assigned: ${name}` },
-});
 
 export type SyncTrigger = 'SCHEDULE' | 'MANUAL' | 'PROJECT';
 
@@ -103,62 +92,6 @@ const recordFailure = async (
   const result: SyncResult = { ...empty, ...partial, ok: false, message };
   await logRun(startedAt, now, opts, result);
   return { status: 'failed', ...result, message };
-};
-
-const loadLookups = async (): Promise<Lookups> => {
-  const tree = await getOrgTree();
-  const [users, aliases, units] = await Promise.all([
-    prisma.user.findMany({
-      where: { deletedAt: null, accountStatus: 'ACTIVE' },
-      select: { id: true, employeeId: true },
-    }),
-    prisma.teamAlias.findMany({ select: { text: true, teamId: true } }),
-    prisma.orgUnit.findMany({ where: { type: 'TEAM', isActive: true }, select: { id: true, name: true } }),
-  ]);
-  const teamNames = new Map<string, { teamId: string; serviceLineId: string | null } | 'AMBIGUOUS'>();
-  for (const u of units) {
-    const node = tree.get(u.id);
-    if (!node || node.type !== 'TEAM' || !node.isActive || !u.name) continue;
-    const key = normaliseAliasText(u.name);
-    teamNames.set(
-      key,
-      teamNames.has(key) ? 'AMBIGUOUS' : { teamId: u.id, serviceLineId: ancestorsOf(tree, u.id).find((n) => n.type === 'SERVICE_LINE')?.id ?? null },
-    );
-  }
-  return {
-    employees: new Map(users.map((u) => [u.employeeId.trim().toLowerCase(), u.id])),
-    aliases: new Map(
-      aliases.map((a) => [
-        a.text,
-        {
-          teamId: a.teamId,
-          serviceLineId: ancestorsOf(tree, a.teamId).find((n) => n.type === 'SERVICE_LINE')?.id ?? null,
-        },
-      ]),
-    ),
-    teamNames,
-    profiles: new Map(),
-  };
-};
-
-/**
- * ADR 0048: every name and alias of an active profile, the current name per profile for project names, and the
- * keys held by inactive profiles (never linked, never created again).
- */
-type ProfileLookups = { byKey: Map<string, string>; nameById: Map<string, string>; inactiveKeys: Set<string> };
-
-const loadProfiles = async (db: Prisma.TransactionClient): Promise<ProfileLookups> => {
-  const rows = await db.profileName.findMany({ select: { key: true, profileId: true, profile: { select: { name: true, isActive: true } } } });
-  const out: ProfileLookups = { byKey: new Map(), nameById: new Map(), inactiveKeys: new Set() };
-  for (const r of rows) {
-    if (!r.profile.isActive) {
-      out.inactiveKeys.add(r.key);
-      continue;
-    }
-    out.byKey.set(r.key, r.profileId);
-    out.nameById.set(r.profileId, r.profile.name);
-  }
-  return out;
 };
 
 /**
@@ -254,7 +187,7 @@ export const syncSource = async (source: Source, deps: SyncDeps, opts: RunOption
         const newProfiles = await createUnknownProfiles(tx, sheetProfileNames, profiles);
         const lookupsNow: Lookups = { ...lookups, profiles: profiles.byKey };
         // ADR 0048: a linked project shows the portal profile name; an unlinked one the sheet text.
-        const shown = (profileId: string | null | undefined, sheetName: string) => (profileId && profiles.nameById.get(profileId)) || sheetName;
+        const shown = shownProfile(profiles);
 
         const found = await tx.project.findMany({
           where: { projectKey: { in: keys } },
@@ -275,86 +208,27 @@ export const syncSource = async (source: Source, deps: SyncDeps, opts: RunOption
           const r = c.row;
           const orderNumber = r.orderNumber && !taken.has(r.orderNumber) ? r.orderNumber : null;
           if (orderNumber) taken.add(orderNumber);
+          const name = projectName(r.clientUserId, shown(r.profileId, r.profileName), r.totalValueCents);
           const created = await tx.project.create({
-            data: {
-              orderNumber,
-              projectKey: r.projectKey,
-              name: projectName(r.clientUserId, shown(r.profileId, r.profileName), r.totalValueCents),
-              totalValueCents: r.totalValueCents,
-              sourceId: source.id,
-              sheetRow: c.sheetRow,
-              rowHash: hashOfRow(r),
-              salesPersonId: r.salesPersonId,
-              salesEmployeeId: r.salesEmployeeId,
-              salesTeamText: r.salesTeamText,
-              orderDate: r.orderDate,
-              profileName: r.profileName,
-              profileId: r.profileId,
-              clientUserId: r.clientUserId,
-              orderLink: r.orderLink,
-              instructionUrl: r.instructionUrl,
-              category: r.category,
-              deliveredBy: r.deliveredBy,
-              teamId: r.team?.teamId ?? null,
-              serviceLineId: r.team?.serviceLineId ?? null,
-              status: c.status,
-              valueCents: r.valueCents,
-              deadlineAt: r.deadlineAt,
-              lastSyncedAt: now,
-              workActivityAt: now,
-            },
+            data: kamProjectData({ row: r, status: c.status, sheetRow: c.sheetRow, sourceId: source.id, name, orderNumber, now }),
             select: { id: true },
           });
           groupIds.add(created.id);
           if (r.team) {
             changedTeams.add(r.team.teamId);
             // ADR 0043: a new project with a team tells that team's whole side (sent below, ADR 0046).
-            placed(r.team.teamId, created.id, projectName(r.clientUserId, shown(r.profileId, r.profileName), r.totalValueCents));
+            placed(r.team.teamId, created.id, name);
           }
         }
 
         let filled = 0;
         for (const u of plan.updates) {
-          const p = u.existing;
-          const data: Prisma.ProjectUncheckedUpdateInput = { ...u.fill, lastSyncedAt: now };
-          if (u.fill.orderNumber) {
-            const clash = await tx.project.findFirst({ where: { orderNumber: u.fill.orderNumber }, select: { id: true } });
-            if (clash) delete data.orderNumber;
+          const out = await applyUpdate(tx, u, now, shown);
+          if (out.teamFilled) {
+            groupIds.add(u.existing.id);
+            changedTeams.add(out.teamFilled);
+            placed(out.teamFilled, u.existing.id, out.name);
           }
-          let active = false;
-          const linkedProfile = (u.fill.profileId as string | undefined) ?? p.profileId;
-          if (u.fill.profileId) data.name = projectName(p.clientUserId, shown(linkedProfile, p.profileName), p.totalValueCents);
-          if (u.status) {
-            data.status = u.status;
-            await tx.workEvent.create({ data: { projectId: p.id, type: 'KAM_STATUS', meta: { from: p.status, to: u.status }, createdAt: now } });
-            active = true;
-          }
-          if (u.totalValueCents !== null) {
-            const amount = formatAmount(u.totalValueCents);
-            data.totalValueCents = u.totalValueCents;
-            data.name = projectName(p.clientUserId, shown(linkedProfile, p.profileName), u.totalValueCents);
-            await tx.workEvent.create({ data: { projectId: p.id, type: 'AMOUNT_ADDED', meta: { amount }, createdAt: now } });
-            active = true;
-          }
-          let name = data.name as string | undefined;
-          let teamFilled: string | null = null;
-          if (u.team) {
-            const unit = await tx.orgUnit.findUnique({ where: { id: u.team.teamId }, select: { name: true } });
-            data.teamId = u.team.teamId;
-            data.serviceLineId = u.team.serviceLineId;
-            data.deliveredBy = p.deliveredBy ?? u.team.deliveredBy;
-            await tx.workEvent.create({
-              data: { projectId: p.id, type: 'TEAM_ASSIGNED', meta: { teamId: u.team.teamId, teamName: unit?.name ?? '' }, createdAt: now },
-            });
-            name ??= p.name;
-            teamFilled = u.team.teamId;
-            groupIds.add(p.id);
-            changedTeams.add(u.team.teamId);
-            active = true;
-          }
-          if (active) data.workActivityAt = now;
-          await tx.project.update({ where: { id: p.id }, data });
-          if (teamFilled) placed(teamFilled, p.id, name ?? p.name);
           filled++;
         }
 

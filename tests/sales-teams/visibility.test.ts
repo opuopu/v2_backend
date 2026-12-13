@@ -24,6 +24,7 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueue
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -42,6 +43,7 @@ let project1: string, project2: string, projectU: string;
 let issue1: string, issue2: string;
 let entry1: string, entry2: string;
 let sourceId: string;
+const holdShifts: string[] = [];
 const order = (n: string) => `ST-${tag}-${n}`;
 
 const dept = async (kind: 'SALES' | 'OPERATION') => {
@@ -128,10 +130,13 @@ beforeAll(async () => {
       .create({ data: { clientName: `c-${tag}`, orderNumber: order(n), message: '<p>x</p>', updateTo: 'ORDER_PAGE_UPDATE', profileId, createdById: admin.id }, select: { id: true } })
       .then((e) => e.id);
   [entry1, entry2] = await Promise.all([entry('e1', profile1), entry('e2', profile2)]);
+  // T-279 / T-334 / ADR 0071: a plain Sales member sees a project only while holding its profile.
+  holdShifts.push(await holdProfile(prisma, s1.id, profile1), await holdProfile(prisma, s2.id, profile2));
 });
 
 afterAll(async () => {
   const ids = (await prisma.user.findMany({ where: { employeeId: { startsWith: `ST-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  await dropHolds(prisma, ids, holdShifts);
   await prisma.updateSheetEntry.deleteMany({ where: { orderNumber: { startsWith: `ST-${tag}-` } } });
   await prisma.issueEntry.deleteMany({ where: { orderNumber: { startsWith: `ST-${tag}-` } } });
   await prisma.project.deleteMany({ where: { orderNumber: { startsWith: `ST-${tag}-` } } });
@@ -216,6 +221,9 @@ describe('updates (Update Sheet)', () => {
 describe('moving a profile', () => {
   it('moves the project, issue and update with it, history included', async () => {
     await prisma.profile.update({ where: { id: profile1 }, data: { salesTeamId: team2 } });
+    // ADR 0071: the new team's member must hold the moved profile to see its project.
+    await prisma.profileHold.deleteMany({ where: { profileId: profile1 } });
+    holdShifts.push(await holdProfile(prisma, s2.id, profile1));
     try {
       expect((await get(s1, `/projects/${project1}`)).status).toBe(404);
       expect((await get(s2, `/projects/${project1}`)).status).toBe(200);

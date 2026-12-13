@@ -1,0 +1,2 @@
+# Migration checksums are taken from the file bytes, so every checkout must have the same line endings.
+prisma/migrations/**/*.sql text eol=lf

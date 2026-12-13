@@ -4,14 +4,18 @@ import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { afterKey, decodeCursor, encodeCursor, phasedPage } from '../../lib/cursor';
 import { historyWindow, type HistoryWindow } from './work.history';
+import { holdingOf, notHeldError } from './work.holding';
 import { prisma } from '../../lib/prisma';
-import { LATE_MS, QUICK_PHRASES, TAB_STATUSES, type Tab } from './work.constant';
+import { EDIT_WINDOW_MS, LATE_MS, QUICK_PHRASE_ACTIONS, QUICK_PHRASES, TAB_STATUSES, type Tab } from './work.constant';
 import {
   actingSide,
   canChangeTeam,
+  canKamFill,
   canSeeWorkProject,
   canTakeOver,
   otherSide,
+  listScope,
+  projectListWhere,
   projectWhere,
   sideOn,
   isManager,
@@ -23,6 +27,10 @@ import {
   type WorkScope,
 } from './work.access';
 import type { ListQuery, QueueQuery, TabCountQuery } from './work.validation';
+import { salesHomeWhere, salesTicketScope, ticketScope } from './work.tickets';
+import { itemGateFor, notHeldWhere, seesHeld } from './work.qcgate';
+import { lockAtOf } from './work.archive';
+import { canDeleteItem, canEditItem, editUntilOf } from './work.itemRules';
 
 // ADR 0033: the read side of My Work: the Open queue, the project list by KAM tab, one project's history and
 // the menu counts. Scope is applied in the query, so a project outside it is simply not found.
@@ -46,10 +54,17 @@ export const projectSelect = {
   workActivityAt: true,
   team: { select: { name: true } },
   profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } },
+  // T-272: the current order's value, for the title in list rows.
+  // The Delivered By team: the project's Operation team for opening and acting (as the My tickets board rule).
+  currentOrder: { select: { valueCents: true, deliveredByTeamId: true } },
 } as const;
 export type ProjectRow = Prisma.ProjectGetPayload<{ select: typeof projectSelect }>;
 
-export const sidesOf = (p: ProjectRow) => ({ teamId: p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
+/**
+ * The project's sides. The Operation side is the current order's Delivered By team, else the project's team: the
+ * same rule My tickets and the board use, so a ticket listed for a team also opens for it.
+ */
+export const sidesOf = (p: ProjectRow) => ({ teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
 
 export const projectHead = (p: ProjectRow) => ({
   id: p.id,
@@ -57,6 +72,8 @@ export const projectHead = (p: ProjectRow) => ({
   name: p.name,
   amountMissing: p.totalValueCents === null,
   amountCents: p.totalValueCents === null ? null : Number(p.totalValueCents),
+  // T-272: left out when the project has no current order; null when that order has no value yet.
+  ...(p.currentOrder ? { orderValueCents: p.currentOrder.valueCents === null ? null : Number(p.currentOrder.valueCents) } : {}),
   noTeam: p.teamId === null,
   operationTeamId: p.teamId,
   clientName: p.clientUserId,
@@ -85,27 +102,74 @@ export const itemSelect = {
   kind: true,
   fromSide: true,
   body: true,
+  editedAt: true,
   readyToShare: true,
+  updateType: true,
   status: true,
   statusChangedAt: true,
   firstOpenedAt: true,
   cancelledAt: true,
+  orderId: true,
+  progress: true,
+  // T-338 / ADR 0072: the QC hold. Only readers who see held items ever get a PENDING or FAILED row.
+  qcState: true,
+  qcNote: true,
+  qcAt: true,
+  qcBy: person,
   createdAt: true,
   createdBy: person,
   owner: person,
   attachments: { select: { id: true, key: true, name: true, contentType: true, size: true }, orderBy: { createdAt: 'asc' as const } },
+  // T-308 / ADR 0061: a Meeting item's card (time, link, who joins) comes from its meeting row, so a reschedule shows.
+  meeting: { select: { id: true, scheduledAt: true, link: true, joinIds: true, cancelledAt: true } },
+  // T-289: items sent before T-308 have no meeting row link; their card comes from the MEETING_SCHEDULED line.
+  events: { where: { type: 'MEETING_SCHEDULED' as const }, select: { meta: true }, orderBy: { id: 'asc' as const }, take: 1 },
 } as const;
 export type ItemRow = Prisma.WorkItemGetPayload<{ select: typeof itemSelect }>;
+
+type MeetingMeta = { meetingId?: string; scheduledAt?: string; link?: string | null; joins?: string | null };
+type Person = { id: string; fullName: string };
+/** The card of a Meeting item. `people` is filled by withJoinNames; `joins` is the free text of a pre-T-308 item. */
+export type MeetingCard = { id: string; scheduledAt: Date | string | null; link: string | null; cancelled: boolean; joinIds: string[]; people: Person[]; joins: string | null };
+/** T-289 / T-308: the card of a Meeting item; null for any other kind. */
+const meetingCard = (i: ItemRow): MeetingCard | null => {
+  if (i.kind !== 'MEETING') return null;
+  if (i.meeting) {
+    const m = i.meeting;
+    return { id: m.id, scheduledAt: m.scheduledAt, link: m.link, cancelled: m.cancelledAt !== null, joinIds: m.joinIds, people: [], joins: null };
+  }
+  const meta = i.events[0]?.meta as MeetingMeta | undefined;
+  return meta?.meetingId ? { id: meta.meetingId, scheduledAt: meta.scheduledAt ?? null, link: meta.link ?? null, cancelled: false, joinIds: [], people: [], joins: meta.joins ?? null } : null;
+};
+
+/** T-308: fills the names of who joins on Meeting cards, with one query for the whole list. */
+export const withJoinNames = async <T extends { meeting: MeetingCard | null }>(items: T[]): Promise<T[]> => {
+  const ids = [...new Set(items.flatMap((i) => i.meeting?.joinIds ?? []))];
+  if (ids.length === 0) return items;
+  const rows = await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, fullName: true } });
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  for (const i of items) if (i.meeting) i.meeting.people = i.meeting.joinIds.map((id) => byId.get(id)).filter((x): x is Person => !!x);
+  return items;
+};
 
 export const itemView = (i: ItemRow) => ({
   id: i.id,
   kind: i.kind,
   fromSide: i.fromSide,
   body: i.body,
+  editedAt: i.editedAt,
   readyToShare: i.readyToShare,
+  updateType: i.updateType,
   status: i.status,
   statusChangedAt: i.statusChangedAt,
   openedByReceiver: i.firstOpenedAt !== null,
+  orderId: i.orderId,
+  progress: i.progress,
+  qcState: i.qcState,
+  qcNote: i.qcNote,
+  qcAt: i.qcAt,
+  qcBy: i.qcBy,
+  meeting: meetingCard(i),
   createdAt: i.createdAt,
   createdBy: i.createdBy,
   owner: i.owner,
@@ -119,10 +183,10 @@ export const itemView = (i: ItemRow) => ({
  * first (then project id), with how many items wait, the oldest and the latest of them. Paged on the project.
  */
 export const queue = async (actor: Actor, tree: OrgTree, q: QueueQuery): Promise<Paged<QueueRow>> => {
-  const scope = workScope(actor, tree);
-  // ADR 0038: only projects that are open (Close takes them out for both sides).
+  const scope = await listScope(prisma, actor, tree);
+  // ADR 0038: only projects that are open (Close takes them out for both sides). T-279: only listed projects.
   const base: Prisma.WorkItemWhereInput = {
-    AND: [waitingOnMeWhere(scope), { project: { AND: [{ workOpen: true }, projectWhere(scope), await workFilterWhere(prisma, scope, q), searchWhere(q.q), await unreadWhere(actor, q)] } }],
+    AND: [waitingOnMeWhere(scope), itemGateFor(actor, scope), { project: { AND: [{ workOpen: true }, projectListWhere(scope), await workFilterWhere(prisma, scope, q), searchWhere(q.q), await unreadWhere(actor, q)] } }],
   };
 
   if (q.since) {
@@ -133,7 +197,7 @@ export const queue = async (actor: Actor, tree: OrgTree, q: QueueQuery): Promise
       OR: [{ createdAt: { gt: since } }, { statusChangedAt: { gt: since } }, { cancelledAt: { gt: since } }, { project: { workClosedAt: { gt: since } } }],
     };
     const changed = await prisma.workItem.findMany({
-      where: { AND: [{ project: projectWhere(scope) }, changedWhere] },
+      where: { AND: [{ project: projectListWhere(scope) }, changedWhere] },
       distinct: ['projectId'],
       take: CHANGED_MAX,
       select: { projectId: true },
@@ -259,43 +323,24 @@ const projectsSince = async (where: Prisma.ProjectWhereInput, scopeWhere: Prisma
 };
 
 /**
- * ADR 0038: open projects the caller sees with nothing waiting on their side. The Open tab lists them under the
- * waiting items, latest activity first.
+ * ADR 0056: the Open tab is one list of every open project the caller sees, latest activity first, the same order
+ * for both sides. Rows carry the new-activity dot (`unread`) and whether the caller may Close the project.
  */
 export const openProjects = async (actor: Actor, tree: OrgTree, q: QueueQuery) => {
-  const scope = workScope(actor, tree);
+  const scope = await listScope(prisma, actor, tree);
   const where: Prisma.ProjectWhereInput = {
-    AND: [
-      { workOpen: true },
-      projectWhere(scope),
-      await workFilterWhere(prisma, scope, q),
-      searchWhere(q.q),
-      await unreadWhere(actor, q),
-      { NOT: { workItems: { some: waitingOnMeWhere(scope) } } },
-    ],
+    AND: [{ workOpen: true }, projectListWhere(scope), await workFilterWhere(prisma, scope, q), searchWhere(q.q), await unreadWhere(actor, q)],
   };
-  const page = q.since ? await projectsSince(where, projectWhere(scope), q.since) : await pageProjects(where, q);
-  return { ...page, rows: await openProjectRows(actor, scope, page.rows) };
-};
-
-const openProjectRows = async (actor: Actor, scope: WorkScope, rows: ProjectRow[]) => {
-  if (rows.length === 0) return [];
-  const lastItems = await prisma.workItem.findMany({
-    where: { projectId: { in: rows.map((p) => p.id) }, cancelledAt: null },
-    orderBy: [{ projectId: 'asc' }, { createdAt: 'desc' }],
-    distinct: ['projectId'],
-    select: { projectId: true, kind: true, body: true, createdAt: true, createdBy: person },
-  });
-  const last = new Map(lastItems.map((i) => [i.projectId, i]));
-  return rows.map((p) => {
-    const l = last.get(p.id);
-    return {
-      ...projectHead(p),
-      lastLine: l ? { text: lineText(l.kind, l.body), byId: l.createdBy.id, byName: l.createdBy.fullName, at: l.createdAt } : null,
-      activityAt: p.workActivityAt,
-      canClose: actingSide(actor, scope, sidesOf(p)) !== null,
-    };
-  });
+  const page = q.since ? await projectsSince(where, projectListWhere(scope), q.since) : await pageProjects(where, q);
+  const rows = await listRows(actor, scope, page.rows);
+  const byId = new Map(page.rows.map((p) => [p.id, p]));
+  return {
+    ...page,
+    rows: rows.map((r) => {
+      const p = byId.get(r.id)!;
+      return { ...r, activityAt: p.workActivityAt, canClose: actingSide(actor, scope, sidesOf(p)) !== null };
+    }),
+  };
 };
 
 // ───────────────────────── Project list ─────────────────────────
@@ -317,15 +362,15 @@ const unreadWhere = async (actor: Actor, q: { unread?: boolean; muted?: boolean 
 };
 
 export const listProjects = async (actor: Actor, tree: OrgTree, q: ListQuery) => {
-  const scope = workScope(actor, tree);
+  const scope = await listScope(prisma, actor, tree);
   const where = await listWhere(scope, q, q.tab, await unreadWhere(actor, q));
-  const page = q.since ? await projectsSince(where, projectWhere(scope, { noTeam: q.noTeam }), q.since) : await pageProjects(where, q);
+  const page = q.since ? await projectsSince(where, projectListWhere(scope, { noTeam: q.noTeam }), q.since) : await pageProjects(where, q);
   return { ...page, rows: await listRows(actor, scope, page.rows) };
 };
 
 const listWhere = async (scope: WorkScope, q: TabCountQuery, tab: Tab, unread: Prisma.ProjectWhereInput = {}): Promise<Prisma.ProjectWhereInput> => ({
   AND: [
-    projectWhere(scope, { noTeam: q.noTeam }),
+    projectListWhere(scope, { noTeam: q.noTeam }),
     await workFilterWhere(prisma, scope, q),
     searchWhere(q.q),
     { status: { in: [...TAB_STATUSES[tab]] } },
@@ -340,10 +385,10 @@ const listWhere = async (scope: WorkScope, q: TabCountQuery, tab: Tab, unread: P
  * projects in scope, the same set for both sides; nothing about which side an item waits on.
  */
 export const tabCounts = async (actor: Actor, tree: OrgTree, q: TabCountQuery) => {
-  const scope = workScope(actor, tree);
+  const scope = await listScope(prisma, actor, tree);
   const unread = await unreadWhere(actor, q);
   const narrow = await workFilterWhere(prisma, scope, q);
-  const openWhere: Prisma.ProjectWhereInput = { AND: [{ workOpen: true }, projectWhere(scope), narrow, searchWhere(q.q), unread] };
+  const openWhere: Prisma.ProjectWhereInput = { AND: [{ workOpen: true }, projectListWhere(scope), narrow, searchWhere(q.q), unread] };
   const [open, wip, maintenance, delivered] = await Promise.all([
     prisma.project.count({ where: openWhere }),
     ...(['WIP', 'MAINTENANCE', 'DELIVERED'] as const).map(async (tab) => prisma.project.count({ where: await listWhere(scope, q, tab, unread) })),
@@ -357,13 +402,13 @@ const listRows = async (actor: Actor, scope: WorkScope, projects: ProjectRow[]) 
 
   const [lastItems, newItems, reads, lastEvents] = await Promise.all([
     prisma.workItem.findMany({
-      where: { projectId: { in: ids }, cancelledAt: null },
+      where: { AND: [{ projectId: { in: ids }, cancelledAt: null }, itemGateFor(actor, scope)] },
       orderBy: [{ projectId: 'asc' }, { createdAt: 'desc' }],
       distinct: ['projectId'],
-      select: { projectId: true, kind: true, body: true, createdAt: true, createdBy: person },
+      select: { projectId: true, kind: true, body: true, updateType: true, createdAt: true, createdBy: person },
     }),
     prisma.workItem.findMany({
-      where: { projectId: { in: ids }, status: 'NEW', cancelledAt: null },
+      where: { AND: [{ projectId: { in: ids }, status: 'NEW', cancelledAt: null }, itemGateFor(actor, scope)] },
       select: { projectId: true, fromSide: true, createdAt: true },
     }),
     prisma.workProjectRead.findMany({ where: { userId: actor.id, projectId: { in: ids } }, select: { projectId: true, lastReadAt: true } }),
@@ -388,7 +433,7 @@ const listRows = async (actor: Actor, scope: WorkScope, projects: ProjectRow[]) 
     const otherAt = other.get(p.id);
     return {
       ...projectHead(p),
-      lastLine: l ? { text: lineText(l.kind, l.body), byId: l.createdBy.id, byName: l.createdBy.fullName, at: l.createdAt } : null,
+      lastLine: l ? { text: lineText(l.kind, l.body, l.updateType), byId: l.createdBy.id, byName: l.createdBy.fullName, at: l.createdAt } : null,
       newCount: waiting.length,
       late: waiting.some((i) => now - i.createdAt.getTime() > LATE_MS),
       unread: !!otherAt && (!seen || otherAt > seen),
@@ -396,10 +441,14 @@ const listRows = async (actor: Actor, scope: WorkScope, projects: ProjectRow[]) 
   });
 };
 
-const lineText = (kind: string, body: string): string => {
+/** ADR 0059: "Draft: " or "Delivery: " goes before a typed work update. */
+const TYPE_PREFIX: Record<string, string> = { DRAFT: 'Draft: ', DELIVERY: 'Delivery: ' };
+
+export const lineText = (kind: string, body: string, updateType = 'UPDATE'): string => {
   if (kind === 'CLIENT_WANTS_UPDATE') return 'Client wants update';
-  if (kind === 'ASK_FEEDBACK') return 'Asked for feedback';
-  return body.split('\n')[0].slice(0, 140) || 'Sent files';
+  if (kind === 'ASK_FEEDBACK' && !body.trim()) return 'Asked for feedback';
+  if (kind === 'MEETING' && !body.trim()) return 'Meeting';
+  return (TYPE_PREFIX[updateType] ?? '') + (body.split('\n')[0].slice(0, 140) || 'Sent files');
 };
 
 // ───────────────────────── One project ─────────────────────────
@@ -407,7 +456,13 @@ const lineText = (kind: string, body: string): string => {
 /** `noTeam`: an Operation manager may also open a project with no team (read-only; ADR 0035). */
 export const loadProject = async (scope: WorkScope, id: string, opts: { noTeam?: boolean } = {}): Promise<ProjectRow> => {
   const p = await prisma.project.findFirst({ where: { AND: [{ id }, projectWhere(scope, opts)] }, select: projectSelect });
-  if (!p || !canSeeWorkProject(scope, sidesOf(p), opts)) throw new AppError(404, NOT_FOUND);
+  // T-294 / T-334: the query above already applied the Operation assignee/helper link and the Sales member's hold
+  // (projectWhere), so the row carries both.
+  // Either Operation team counts: the project's own and its current order's Delivered By team (projectWhere).
+  const seen = (s: ReturnType<typeof sidesOf>) => canSeeWorkProject(scope, { ...s, opsLinked: true, salesHeld: true }, opts);
+  if (!p || !(seen(sidesOf(p)) || seen({ ...sidesOf(p), teamId: p.teamId }))) {
+    throw (await notHeldError(scope, id)) ?? new AppError(404, NOT_FOUND);
+  }
   return p;
 };
 
@@ -423,8 +478,9 @@ export const getProject = async (actor: Actor, tree: OrgTree, id: string, opts: 
   if (!opts.peek) await markRead(actor, id, side, now);
   // Read the newest event id first: anything written after it comes back through /changes (the client dedupes).
   const lastEventId = await lastEventIdOf(id);
-  const [header, win] = await Promise.all([projectHeader(actor, scope, p, side, now), historyWindow(id, { latest: true })]);
-  return { ...header, lastEventId, syncedAt: now, ...windowView(actor, scope, p, side, win) };
+  const [header, win, holding] = await Promise.all([projectHeader(actor, scope, p, side, now), historyWindow(id, { latest: true }, undefined, seesHeld(actor, scope, sidesOf(p))), holdingOf(actor, scope, id)]);
+  // T-280: the held-by line (holder or nobody, and whether the caller may take over or take the profile).
+  return { ...header, holding, lastEventId, syncedAt: now, ...(await windowView(actor, scope, p, side, win)) };
 };
 
 export const markRead = async (actor: Actor, id: string, side: Side | null, now: Date) => {
@@ -435,7 +491,8 @@ export const markRead = async (actor: Actor, id: string, side: Side | null, now:
   });
   if (side) {
     await prisma.workItem.updateMany({
-      where: { projectId: id, fromSide: otherSide(side), firstOpenedAt: null },
+      // T-338: an item held for QC has not reached the receiving side, so opening the project does not open it.
+      where: { projectId: id, fromSide: otherSide(side), firstOpenedAt: null, ...notHeldWhere },
       data: { firstOpenedAt: now, firstOpenedById: actor.id },
     });
   }
@@ -446,19 +503,26 @@ export const lastEventIdOf = async (projectId: string): Promise<string> =>
 
 /** Everything on the project screen except the history. */
 export const projectHeader = async (actor: Actor, scope: WorkScope, p: ProjectRow, side: Side | null, now: Date) => {
-  const [issueOpen, meeting] = await Promise.all([
+  const [issueOpen, meeting, lockAt] = await Promise.all([
     prisma.issueEntry.count({ where: { projectId: p.id, status: { in: [...OPEN_ISSUE] } } }),
     prisma.updateMeeting.findFirst({
       where: { projectId: p.id, cancelledAt: null, scheduledAt: { gte: now } },
       orderBy: { scheduledAt: 'asc' },
       select: { id: true, scheduledAt: true },
     }),
+    lockAtOf(p),
   ]);
+  // ADR 0078: read-only 14 days after delivery; `lockAt` is when that happens (or happened).
+  const locked = lockAt !== null && lockAt.getTime() <= now.getTime();
   return {
     project: projectHead(p),
     mySide: side,
-    readOnly: side === null,
+    readOnly: side === null || locked,
+    archived: locked,
+    lockAt,
     canChangeTeam: canChangeTeam(actor, scope, sidesOf(p)),
+    // ADR 0058: the "Sync from KAM" button.
+    canKamFill: canKamFill(actor, scope, sidesOf(p)),
     // ADR 0038: in the Open tab, and whether this person may close it.
     open: p.workOpen,
     canClose: side !== null && p.workOpen,
@@ -467,13 +531,14 @@ export const projectHeader = async (actor: Actor, scope: WorkScope, p: ProjectRo
   };
 };
 
-export const eventSelect = { id: true, itemId: true, type: true, meta: true, createdAt: true, actor: person } as const;
+export const eventSelect = { id: true, itemId: true, type: true, meta: true, orderId: true, createdAt: true, actor: person } as const;
 export type EventRow = Prisma.WorkEventGetPayload<{ select: typeof eventSelect }>;
 export const eventView = (e: EventRow) => ({
   id: e.id.toString(),
   itemId: e.itemId,
   type: e.type,
   meta: e.meta,
+  orderId: e.orderId,
   at: e.createdAt,
   // Every event written by a person stores the side they acted for (`meta.side`).
   actor: e.actor ? { ...e.actor, side: sideFromMeta(e.meta) } : null,
@@ -487,12 +552,15 @@ export const itemFor = (actor: Actor, scope: WorkScope, p: ProjectRow, side: Sid
     mine: i.createdBy.id === actor.id,
     canSetStatus: !!side && i.status !== null && side !== i.fromSide && (!i.owner || i.owner.id === actor.id),
     canTakeOver: !!side && i.status !== null && side !== i.fromSide && !!i.owner && i.owner.id !== actor.id && canTakeOver(scope, receivingTeam(i.fromSide)),
-    canCancel: i.createdBy.id === actor.id && i.status === 'NEW',
+    // ADR 0079 (amends T-326): the author edits and deletes their own message; a Daily log is edited for 15 minutes only.
+    canCancel: !!side && canDeleteItem(actor.id, i),
+    canEdit: !!side && canEditItem(actor.id, i),
+    editUntil: i.createdBy.id === actor.id ? editUntilOf(i) : null,
   });
 };
 
-export const windowView = (actor: Actor, scope: WorkScope, p: ProjectRow, side: Side | null, win: HistoryWindow) => ({
-  items: win.items.map(itemFor(actor, scope, p, side)),
+export const windowView = async (actor: Actor, scope: WorkScope, p: ProjectRow, side: Side | null, win: HistoryWindow) => ({
+  items: await withJoinNames(win.items.map(itemFor(actor, scope, p, side))),
   events: win.events.map(eventView),
   hasOlder: win.hasOlder,
   olderCursor: win.olderCursor,
@@ -507,25 +575,27 @@ const sideFromMeta = (meta: Prisma.JsonValue): Side | null => {
 
 // ───────────────────────── Counts and phrases ─────────────────────────
 
-/** ADR 0056: projects of the person's own teams (Super Admin's "sees everything" does not count). */
-const teamProjectsWhere = (scope: WorkScope): Prisma.ProjectWhereInput => ({
-  OR: [{ teamId: { in: [...scope.opsTeams] } }, { profile: { salesTeamId: { in: [...scope.salesTeams] } } }],
-});
-
 /**
- * Main menu counts: (ADR 0056) open projects of my team(s), the same number for both sides, and (ADR 0043) upcoming meetings and issues changed by someone else
+ * Main menu counts: (ADR 0059 point 8) the Open tab number, open projects this person can see, and (ADR 0043) upcoming meetings and issues changed by someone else
  * since the person last opened Meetings / Issues. Before the first visit they are the old totals.
+ * T-325: `myTickets` (= `waitingOnUs`) and `waitingOnSales` are the one ticket count (work.tickets.ts); null for
+ * someone outside Operation.
+ * T-330 / ADR 0069 §3: `sales` is the Sales side of the same function (the My dashboard boxes); null for someone
+ * outside Sales. A Sales person's My Work badge is `sales.requestsFromOps` and their Issues badge
+ * `sales.clientIssues`. For someone on the Sales side only, the meetings count is limited to the same projects, so a
+ * member who holds no profile sees 0 on every badge.
  */
 export const counts = async (actor: Actor, tree: OrgTree) => {
-  const scope = workScope(actor, tree);
-  const visible = projectWhere(scope);
+  const scope = await listScope(prisma, actor, tree);
+  const [tickets, sales] = await Promise.all([ticketScope(actor, tree), salesTicketScope(actor, tree)]);
+  const visible: Prisma.ProjectWhereInput = sales && !tickets ? { AND: [projectWhere(scope), salesHomeWhere(scope)] } : projectWhere(scope);
   const seen = await prisma.user.findUnique({ where: { id: actor.id }, select: { meetingsSeenAt: true, issuesSeenAt: true } });
   const ms = seen?.meetingsSeenAt ?? null;
   const is = seen?.issuesSeenAt ?? null;
   const [myWork, meetings, issues] = await Promise.all([
-    scope.opsTeams.size || scope.salesTeams.size
-      ? prisma.project.count({ where: { AND: [{ workOpen: true }, teamProjectsWhere(scope)] } })
-      : Promise.resolve(0),
+    // ADR 0059 point 8: the menu badge is the Open tab's number (open projects this person can see, no filters).
+    // T-279: for a Sales member, only the projects of the profiles they hold now.
+    prisma.project.count({ where: { AND: [{ workOpen: true }, projectListWhere(scope)] } }),
     prisma.updateMeeting.count({
       where: { cancelledAt: null, scheduledAt: { gte: new Date() }, project: visible, ...(ms ? { updatedAt: { gt: ms }, createdById: { not: actor.id } } : {}) },
     }),
@@ -541,10 +611,36 @@ export const counts = async (actor: Actor, tree: OrgTree) => {
         : { status: { in: [...OPEN_ISSUE] }, project: visible },
     }),
   ]);
-  return { myWork, meetings, issues };
+  return {
+    myWork,
+    meetings,
+    issues,
+    // T-325 / ADR 0068 §3: the one ticket count. The Operation badge shows Waiting on us only.
+    myTickets: tickets ? tickets.waitingOnUs : null,
+    waitingOnUs: tickets ? tickets.waitingOnUs : null,
+    waitingOnSales: tickets ? tickets.waitingOnSales : null,
+    sales: sales
+      ? {
+          requestsFromOps: sales.requestsFromOps.length,
+          clientUpdatesDue: sales.clientUpdatesDue.length,
+          readyToDeliver: sales.readyToDeliver.length,
+          clientIssues: sales.clientIssues.length,
+        }
+      : null,
+  };
 };
 
-export const phrases = () => QUICK_PHRASES;
+/**
+ * The quick replies. `SALES` and `OPERATION` keep the plain texts; T-325 adds `actions`: per side, each phrase with
+ * its index (the id POST /work/projects/:id/quick takes), action and the order stages where it shows.
+ */
+export const phrases = () => ({
+  ...QUICK_PHRASES,
+  actions: {
+    SALES: QUICK_PHRASE_ACTIONS.SALES.map((p, index) => ({ index, ...p })),
+    OPERATION: QUICK_PHRASE_ACTIONS.OPERATION.map((p, index) => ({ index, ...p })),
+  },
+});
 
 /**
  * Who the caller is on My Work: the sides they act for, whether they are read-only, and the teams they may

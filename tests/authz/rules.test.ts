@@ -443,14 +443,19 @@ describe('canSeeProject (P-174 to P-186)', () => {
       expect(r.canSeeProject(a, tree, projT3)).toBe(true);
     }
     // ADR 0025: sales team 1 sees its own profile's project, not sales team 2's; a Head position elsewhere opens nothing.
-    for (const a of [stl1, salesMember]) {
-      expect(r.canSeeProject(a, tree, projT1)).toBe(true);
-      expect(r.canSeeProject(a, tree, projT3)).toBe(false);
-    }
+    // T-334 / ADR 0071 §6: a plain Sales member only while holding the profile.
+    expect(r.canSeeProject(stl1, tree, projT1)).toBe(true);
+    expect(r.canSeeProject(salesMember, tree, { ...projT1, holderIds: ['salesMember'] })).toBe(true);
+    for (const a of [stl1, salesMember]) expect(r.canSeeProject(a, tree, { ...projT3, holderIds: [a.id] })).toBe(false);
     expect(r.canSeeProject(fsdMgr, tree, projT3)).toBe(false);
     expect(r.canSeeProject(tl1, tree, projT3)).toBe(false);
     expect(r.canSeeProject(dev2, tree, { ...projT1, assigneeIds: [] })).toBe(false);
     expect(r.canSeeProject(dev1, tree, { ...projT1, assigneeIds: [] })).toBe(true);
+  });
+  it('T-334 a plain Sales member does not see a team project on a profile they do not hold; the team Head does', () => {
+    expect(r.canSeeProject(salesMember, tree, projT1)).toBe(false);
+    expect(r.canSeeProject(salesMember, tree, { ...projT1, holderIds: ['someoneElse'] })).toBe(false);
+    expect(r.canSeeProject(stl1, tree, { ...projT1, holderIds: ['someoneElse'] })).toBe(true);
   });
   it('P-183 an ops member does not see another team', () => {
     expect(r.canSeeProject(dev1, tree, projT3)).toBe(false);
@@ -464,7 +469,8 @@ describe('canSeeProject (P-174 to P-186)', () => {
 describe('canRaiseIssue (P-187 to P-193)', () => {
   it('P-187 to P-192 every active non-Viewer raises an issue', () => {
     for (const a of [sa, salesLead, opsHead]) expect(r.canRaiseIssue(a, tree, projT3)).toBe(true);
-    for (const a of [fsdMgr, tl1, stl1, salesMember]) expect(r.canRaiseIssue(a, tree, projT1)).toBe(true);
+    for (const a of [fsdMgr, tl1, stl1]) expect(r.canRaiseIssue(a, tree, projT1)).toBe(true);
+    expect(r.canRaiseIssue(salesMember, tree, { ...projT1, holderIds: ['salesMember'] })).toBe(true);
     expect(r.canRaiseIssue(dev1, tree, projT1)).toBe(true);
   });
   it('P-193 a Viewer never raises one', () => {
@@ -500,7 +506,7 @@ describe('canResolveIssue (P-194 to P-211)', () => {
     expect(r.canResolveIssue(co1, tree, issue(projT3))).toBe(false);
   });
   it('P-202 the sales person resolves; P-203 not on someone else’s sale', () => {
-    expect(r.canResolveIssue(salesMember, tree, issue(projT1))).toBe(true);
+    expect(r.canResolveIssue(salesMember, tree, issue({ ...projT1, holderIds: ['salesMember'] }))).toBe(true);
     expect(r.canResolveIssue(salesMember, tree, issue(projT3))).toBe(false);
   });
   it('P-204 an assigned developer resolves; P-205 (ADR 0019) so does any other member of the same team, but not another team', () => {

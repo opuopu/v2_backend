@@ -1,14 +1,17 @@
 import crypto from 'crypto';
 import AppError from '../../errors/AppError';
-import { canRegisterSheetTab, canSyncNow, isSuperAdmin } from '../../authz/rules';
+import { canRegisterSheetTab, canSyncStatus, isSuperAdmin } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import config from '../../config';
-import { enqueueJob } from '../../lib/jobQueue';
+import { readSheetTab } from '../../lib/google/readTab';
 import { prisma } from '../../lib/prisma';
 import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
+import { dhakaClock, runStatusSyncInSlot, statusSlotFreeAt, type StatusDeps } from './kam.status';
 
 const FORBIDDEN = 'You are not allowed to do this';
-export const KAM_SYNC_JOB = 'kamSync';
+export const SHEET_DOWN = 'KAM sheet not reachable, try again later.';
+export const NO_TAB = 'No KAM sheet is set for this month yet.';
+const defaultDeps: StatusDeps = { readTab: readSheetTab };
 /** KAM-10: data older than this shows a warning. */
 export const STALE_AFTER_MS = 10 * 60 * 1000;
 
@@ -29,29 +32,54 @@ export const secretMatches = (given: string | undefined, expected: string | null
   return crypto.timingSafeEqual(hash(given), hash(expected));
 };
 
-export const syncNow = async (actor: Actor, tree: OrgTree): Promise<{ queued: boolean }> => {
-  if (!canSyncNow(actor, tree)) throw new AppError(403, FORBIDDEN);
+/** ADR 0058 §4.4: "Sync status now" under the shared 5-minute slot. */
+export const syncStatusNow = async (actor: Actor, tree: OrgTree, deps: StatusDeps = defaultDeps): Promise<{ changed: number; syncedAt: Date }> => {
+  if (!canSyncStatus(actor, tree)) throw new AppError(403, FORBIDDEN);
   const source = await prisma.sheetSource.findFirst({ where: { isCurrent: true }, select: { id: true } });
-  if (!source) throw new AppError(409, 'No sheet is registered for this month');
-  return { queued: await enqueueJob(KAM_SYNC_JOB) };
+  if (!source) throw new AppError(409, NO_TAB);
+  const out = await runStatusSyncInSlot(deps, { trigger: 'MANUAL', userId: actor.id });
+  if (out.status === 'busy') {
+    throw new AppError(429, `Synced at ${dhakaClock(out.syncedAt)}. You can sync again at ${dhakaClock(out.nextAt)}.`);
+  }
+  if (out.status === 'no-source') throw new AppError(409, NO_TAB);
+  if (out.status === 'failed') throw new AppError(503, SHEET_DOWN);
+  return { changed: out.changed, syncedAt: out.syncedAt };
 };
 
-export const handleWebhook = async (secret: string | undefined): Promise<{ queued: boolean }> => {
+/** ADR 0058 §4.6: the webhook runs the status sync under the same slot; a taken slot skips quietly. */
+export const handleWebhook = async (
+  secret: string | undefined,
+  deps: StatusDeps = defaultDeps,
+): Promise<{ ran: boolean; changed: number }> => {
   if (!secretMatches(secret, config.sync_webhook_secret)) throw new AppError(401, 'Wrong or missing secret');
   const { allowed, retryAfterSeconds } = await webhookLimiter.consume('sync-webhook');
   if (!allowed) throw new AppError(429, `Too many calls; try again in ${retryAfterSeconds} seconds`);
-  return { queued: await enqueueJob(KAM_SYNC_JOB) };
+  const out = await runStatusSyncInSlot(deps, { trigger: 'SCHEDULE' });
+  if (out.status === 'busy') return { ran: false, changed: 0 };
+  if (out.status === 'no-source') throw new AppError(409, NO_TAB);
+  if (out.status === 'failed') throw new AppError(503, SHEET_DOWN);
+  return { ran: true, changed: out.changed };
 };
 
-/** Anyone logged in sees the sync time and the stale flag; only registrars also see the error text. */
+/** Anyone logged in sees the sync time, the stale flag and whether they may sync; only registrars also see the error text. */
 export const syncStatus = async (actor: Actor, tree: OrgTree, now: Date = new Date()) => {
   const source = await prisma.sheetSource.findFirst({
     where: { isCurrent: true },
     select: { month: true, tabName: true, lastSyncAt: true, lastError: true },
   });
-  if (!source) return { registered: false, lastSyncAt: null, stale: true };
+  const canSync = canSyncStatus(actor, tree);
+  let freeAt: Date | null = null;
+  try {
+    freeAt = await statusSlotFreeAt();
+  } catch {
+    freeAt = null;
+  }
+  // The store answers by its own clock, so an ended window is already null here.
+  const nextAllowedAt = freeAt ? freeAt.toISOString() : null;
+  if (!source) return { registered: false, lastSyncAt: null, stale: true, canSyncStatus: canSync, nextAllowedAt };
   const stale = !source.lastSyncAt || now.getTime() - source.lastSyncAt.getTime() > STALE_AFTER_MS;
-  const base = { registered: true, month: source.month, lastSyncAt: source.lastSyncAt, stale };
+  // ADR 0058 §4.5: lastSyncAt is the status sync's time.
+  const base = { registered: true, month: source.month, lastSyncAt: source.lastSyncAt, stale, canSyncStatus: canSync, nextAllowedAt };
   if (!canRegisterSheetTab(actor, tree)) return base;
   return { ...base, tabName: source.tabName, lastError: source.lastError };
 };

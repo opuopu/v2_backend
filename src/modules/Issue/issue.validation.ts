@@ -17,6 +17,8 @@ const filterFields = {
   riskLevel: risk.optional(),
   serviceLineId: z.string().uuid().optional(),
   teamId: z.string().uuid().optional(),
+  // T-322: issues on projects whose Sales team (through the profile) is this one.
+  salesTeamId: z.string().uuid().optional(),
   projectId: z.string().uuid().optional(),
   search: z.string().trim().min(1).max(100).optional(),
 };

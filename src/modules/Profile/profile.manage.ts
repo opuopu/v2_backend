@@ -35,6 +35,8 @@ export type ManagedProfile = {
   aliases: string[];
   isActive: boolean;
   team: { id: string; name: string } | null;
+  /** T-305 / ADR 0060 Q3: where this profile's new orders go when Delivered By names no team. */
+  defaultOpsTeamId: string | null;
   projectCount: number;
   updateCount: number;
   createdAt: Date;
@@ -68,6 +70,7 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
       createdAt: true,
       updatedAt: true,
       salesTeamId: true,
+      defaultOpsTeamId: true,
       salesTeam: { select: { id: true, name: true } },
       names: { select: { name: true, key: true }, orderBy: { createdAt: 'asc' } },
       _count: { select: { projects: true, updateEntries: true } },
@@ -82,6 +85,7 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
     aliases: r.names.filter((n) => n.key !== r.nameKey).map((n) => n.name),
     isActive: r.isActive,
     team: r.salesTeam,
+    defaultOpsTeamId: r.defaultOpsTeamId,
     projectCount: r._count.projects,
     updateCount: r._count.updateEntries,
     createdAt: r.createdAt,

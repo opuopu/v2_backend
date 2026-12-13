@@ -14,6 +14,8 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
     activities: [] as Row[],
     audits: [] as Row[],
     sent: [] as Row[],
+    // T-281: who holds the project's profile now (null: nobody).
+    holder: null as string | null,
   };
   let seq = 0;
   const id = () => `95000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
@@ -37,7 +39,8 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
     project: i.projectId
       ? (() => {
           const p = db.projects.find((x) => x.id === i.projectId)!;
-          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile, assignees: p.assignees };
+          // T-334: a Sales member sees the project while holding its profile.
+          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, assignees: p.assignees };
         })()
       : null,
   });
@@ -84,14 +87,38 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
     project: {
       findUnique: async ({ where }: Row) => {
         const p = db.projects.find((x) => (where.id ? x.id === where.id : x.orderNumber === where.orderNumber));
-        return p ? { ...p, name: p.orderNumber, team: null, serviceLine: { name: `Line ${p.serviceLineId}` } } : null;
+        // T-294: the current order's assignee (the first assignee in the fixture).
+        return p
+          ? { ...p, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, name: p.orderNumber, team: null, serviceLine: { name: `Line ${p.serviceLineId}` }, currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId } : null }
+          : null;
       },
       // ADR 0033: a status change bumps the project's My Work activity time.
       update: async () => ({}),
     },
     workEvent: { create: async ({ data }: Row) => data },
+    // T-294: Operation notices reach the current order's assignee and the helpers only (plain members get nothing).
+    order: {
+      findMany: async ({ where }: Row) =>
+        db.projects
+          .filter((p) => p.id === where.projectId)
+          .flatMap((p) => (p.assignees ?? []).slice(0, 1).map((a: Row) => ({ id: `order-${p.id}`, assigneeId: a.userId, assignedAt: new Date() }))),
+    },
+    projectHelper: { findMany: async () => [] },
+    // T-297: no Lead is away in these tests, so no backup stands in for the Lead.
+    leadBackup: { findMany: async () => [] },
+    // T-281: the current holder of the profile and the Leads' sound switch (all off here).
+    profileHold: { findFirst: async () => (db.holder ? { userId: db.holder } : null) },
+    appSetting: { findMany: async () => [] },
     membership: {
       findMany: async ({ where }: Row) => {
+        // T-294: the Operation team check (opsLinks) asks for one team's members by id, with no OR.
+        if (!where.OR) {
+          return Object.entries(db.members).flatMap(([userId, list]) =>
+            list
+              .filter((m) => where.unitId === m.unitId && (!where.userId?.in || (where.userId.in as string[]).includes(userId)))
+              .map((m) => ({ userId, unitId: m.unitId, position: m.position })),
+          );
+        }
         const out: Row[] = [];
         for (const [userId, list] of Object.entries(db.members)) {
           for (const m of list) {
@@ -100,7 +127,7 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
                 (typeof c.unitId === 'string' ? c.unitId === m.unitId : (c.unitId.in as string[]).includes(m.unitId)) &&
                 (c.position === undefined || (typeof c.position === 'string' ? c.position === m.position : c.position.in.includes(m.position))),
             );
-            if (hit) out.push({ userId });
+            if (hit) out.push({ userId, unitId: m.unitId, position: m.position });
           }
         }
         return out;
@@ -182,7 +209,7 @@ const DEV_B1 = u(8);
 const VIEWER = u(9);
 const ADMIN = u(10);
 const OUTSIDER = u(11);
-const SALES_MATE = u(12); // another member of the sales team that holds the project's profile
+const SALES_MATE = u(12); // another member of the project's sales team, not holding the profile (T-334: sees nothing)
 const SALES_OTHER = u(13); // a member of a different sales team
 const BDT_HEAD = u(14); // Head of another department
 const SALES_MGR = u(15); // ADR 0046: a Manager of the Sales department above the project's Sales team
@@ -216,6 +243,7 @@ beforeEach(() => {
   db.activities = [];
   db.audits = [];
   db.sent = [];
+  db.holder = SALES_PERSON;
   lines.length = 0;
   db.projects = [
     {
@@ -230,6 +258,7 @@ beforeEach(() => {
       teamId: TEAM_A1,
       serviceLineId: SL_A,
       salesPersonId: SALES_PERSON,
+      profileId: '34000000-0000-4000-8000-000000000001',
       profile: { salesTeamId: SALES_TEAM }, // ADR 0025: the profile belongs to the sales person's team
       assignees: [{ userId: DEV_ASSIGNED }],
     },
@@ -361,7 +390,6 @@ describe('changing status (ISS-05, ISS-06)', () => {
     ['Super Admin', ADMIN],
     // ADR 0046: the whole assigned Sales team, and the Operation Manager above the team.
     ['sales person of the project (the raiser, moving it to WIP)', SALES_PERSON],
-    ['member of the sales team that holds the profile', SALES_MATE],
     ['Sales department Manager', SALES_MGR],
     ['Operation department Manager', OPS_MGR],
   ])('%s can change the status', async (_n, who) => {
@@ -449,13 +477,16 @@ describe('changing status (ISS-05, ISS-06)', () => {
     expect(db.issues[0].statusChangedById).toBe(TL_A1);
   });
 
-  // ADR 0043: an issue on a project tells everyone active on both sides of it, not the actor.
-  it('notifies everyone on both sides of the project, not the actor', async () => {
+  // ADR 0043, amended by ADR 0060 §5.4 (T-281): the Operation team and the profile's current holder, not the actor.
+  // Other Sales members and Managers get no ordinary notice (Managers get escalations only).
+  it('notifies the Operation team and the current holder, not the actor', async () => {
     const { id } = await raised();
     db.sent = [];
     await change(TL_A1, id, { version: 0, status: 'WIP', note: 'On it' });
     expect(db.sent[0].type).toBe('ISSUE_STATUS_CHANGED');
-    expect([...db.sent[0].to].sort()).toEqual([SALES_PERSON, MGR_A, CO_A1, DEV_ASSIGNED, DEV_OTHER, SALES_MATE, SALES_MGR, OPS_MGR].sort());
+    // T-294: the Operation side is the order's assignee and helpers, plus the Ops Lead (the actor here). A plain member
+    // (DEV_OTHER) and the Deputy (CO_A1) get no notice.
+    expect([...db.sent[0].to].sort()).toEqual([SALES_PERSON, DEV_ASSIGNED].sort());
   });
 
   it('does not notify an assignee or sales person who cannot see the issue', async () => {
@@ -467,7 +498,7 @@ describe('changing status (ISS-05, ISS-06)', () => {
     await change(TL_A1, id, { version: 0, status: 'WIP', note: 'On it' });
     expect(db.sent[0].to).not.toContain(DEV_B1);
     expect(db.sent[0].to).not.toContain(SALES_OTHER);
-    expect(db.sent[0].to).toContain(MGR_A);
+    expect(db.sent[0].to).toContain(DEV_ASSIGNED);
   });
 
   it('refuses a stale version with 409 and the newer row, and changes nothing', async () => {
@@ -526,9 +557,10 @@ describe('editing a row', () => {
 describe('who sees an issue', () => {
   it('shows a linked issue to the team, its Manager and its sales team, and hides it from others with a 404', async () => {
     const { id } = (await api(SALES_PERSON).post('/', raise)).body.data;
-    const seen = [DEV_ASSIGNED, DEV_OTHER, TL_A1, MGR_A, SALES_PERSON, SALES_MATE, SALES_LEAD, VIEWER, ADMIN];
+    const seen = [DEV_ASSIGNED, DEV_OTHER, TL_A1, MGR_A, SALES_PERSON, SALES_LEAD, VIEWER, ADMIN];
     for (const who of seen) expect((await api(who).get(`/${id}`)).status).toBe(200);
-    for (const who of [DEV_B1, OUTSIDER, SALES_OTHER, BDT_HEAD]) expect((await api(who).get(`/${id}`)).status).toBe(404);
+    // T-334: a Sales member who does not hold the profile sees nothing either.
+    for (const who of [DEV_B1, OUTSIDER, SALES_OTHER, BDT_HEAD, SALES_MATE]) expect((await api(who).get(`/${id}`)).status).toBe(404);
     expect((await api(DEV_B1).get('/' + id + '/activities')).status).toBe(404);
   });
 
@@ -577,6 +609,5 @@ describe('what the row says the person may do', () => {
     // ADR 0024: without ISSUE_UPDATE the cells lock; ADR 0033: the status stays with leaders and managers.
     db.grants[TL_A1] = ['ISSUE_CREATE'];
     expect(await flags(TL_A1)).toEqual({ canEdit: false, canChangeStatus: true });
-    expect(await flags(SALES_MATE)).toEqual({ canEdit: false, canChangeStatus: true }); // ADR 0046: the whole Sales team
   });
 });

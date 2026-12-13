@@ -169,7 +169,8 @@ describe('issue list visibility (ISS-08)', () => {
     ['Super Admin', ADMIN, ['I1', 'I2', 'I3', 'I4', 'I5']],
     ['Viewer', VIEWER, ['I1', 'I2', 'I3', 'I4', 'I5']],
     // ADR 0025: Sales sees its own team's profile issues and the ones it raised; a Head position opens nothing else.
-    ['sales person of team 1 who raised I4', SALES_PERSON, ['I1', 'I2', 'I4']],
+    // T-334: without a hold on the profile, a Sales member sees only the issue they raised.
+    ['sales person of team 1 who raised I4', SALES_PERSON, ['I4']],
     ['Manager of service line A (also sees the unlinked issue of A)', MGR_A, ['I1', 'I2', 'I4']],
     ['Manager of service line B (not the unlinked issue of A)', MGR_B, ['I3', 'I5']],
     ['developer of team A1', DEV_A1, ['I1', 'I2']],

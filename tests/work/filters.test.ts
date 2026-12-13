@@ -18,6 +18,8 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueue
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { linkOpsMembers } from '../helpers/opsLink';
+import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -33,6 +35,7 @@ const inMinutes = (m: number) => new Date(Date.now() + m * 60_000).toISOString()
 
 let omar: U, olive: U, oscar: U, sam: U, sara: U, sol: U, admin: U, viewer: U;
 const made: { units: string[]; sources: string[] } = { units: [], sources: [] };
+const holdShifts: string[] = [];
 let o1 = '', o2 = '', ox = '', s1 = '', s2 = '', s3 = '', p1 = '', p2 = '', p3 = '';
 let pr1 = '', pr2 = '', pr3 = '';
 
@@ -108,6 +111,8 @@ beforeAll(async () => {
   pr2 = await project('two', o2, p2, `wf_${tag}_p2`);
   pr3 = await project('out', ox, p3, `wf_${tag}_p3`);
 
+  // T-334 / ADR 0071: a plain Sales member posts only while holding the profile, so Sara holds p1.
+  holdShifts.push(await holdProfile(prisma, sara.id, p1));
   // Sales to Operation: two on pr1, one on pr2. Operation to Sales: one on pr1, one on pr2.
   await post(sara, `/projects/${pr1}/items`, { kind: 'CLIENT_MESSAGE', body: 'msg a' });
   await post(sol, `/projects/${pr1}/items`, { kind: 'CLIENT_MESSAGE', body: 'msg b' });
@@ -119,11 +124,13 @@ beforeAll(async () => {
   await post(sam, `/projects/${pr2}/issues`, { reason: 'CLIENT_UNHAPPY' });
   await post(sam, `/projects/${pr1}/meetings`, { scheduledAt: inMinutes(600) });
   await post(sam, `/projects/${pr2}/meetings`, { scheduledAt: inMinutes(700) });
+  await linkOpsMembers(prisma, { orderNumber: { startsWith: `WF-${tag}-` } }, [oscar.id]);
 });
 
 afterAll(async () => {
   const projectIds = [pr1, pr2, pr3].filter(Boolean);
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `WF-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  await dropHolds(prisma, userIds, holdShifts);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.updateMeeting.deleteMany({ where: { projectId: { in: projectIds } } });
   await prisma.issueActivity.deleteMany({ where: { issue: { projectId: { in: projectIds } } } });

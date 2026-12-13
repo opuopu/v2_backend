@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { MAX_FILES, MAX_TEXT, POST_KINDS } from './work.constant';
+import { MAX_FILES, MAX_TEXT, MEETING_JOIN_MAX, POST_KINDS, UPDATE_TYPES } from './work.constant';
 
 export const idSchema = z.string().uuid();
 
@@ -14,11 +14,25 @@ export const postBodySchema = z.object({
   kind: z.enum(POST_KINDS),
   body: z.string().max(MAX_TEXT).optional().default(''),
   readyToShare: z.boolean().optional().default(false),
+  /** ADR 0059: only WORK_UPDATE may be DRAFT or DELIVERY. */
+  updateType: z.enum(UPDATE_TYPES).optional().default('UPDATE'),
   attachments: z.array(attachment).max(MAX_FILES).optional().default([]),
+  /** T-289: Daily log only, 0 to 100 in steps of 10. Range and step are checked in the service for a friendly message. */
+  progress: z.number({ invalid_type_error: 'Pick a progress from 0 to 100%' }).optional(),
+  /** T-289: Meeting only. T-308 / ADR 0061: the link (https://, 500 max, checked in the service) and who joins (user ids). */
+  meeting: z
+    .object({
+      scheduledAt: z.string().max(40).optional(),
+      link: z.string().trim().max(2000).optional(),
+      joinIds: z.array(z.string().uuid()).max(MEETING_JOIN_MAX, 'Pick up to 50 people').optional(),
+    })
+    .optional(),
+  /** T-325 / ADR 0068 §4: the order the post is about; the server checks the caller may act on it. Default: the current order. */
+  orderId: z.string().uuid('Pick one of the project orders').optional(),
 });
 export type PostBody = z.infer<typeof postBodySchema>;
 
-export const quickBodySchema = z.object({ phrase: z.number().int().min(0).max(50) });
+export const quickBodySchema = z.object({ phrase: z.number().int().min(0).max(50), orderId: z.string().uuid('Pick one of the project orders').optional() });
 
 export const statusBodySchema = z.object({
   status: z.enum(['ACKNOWLEDGED', 'DONE']),
@@ -77,7 +91,16 @@ export const tabCountQuerySchema = listQuerySchema.omit({ tab: true, limit: true
 export type TabCountQuery = z.infer<typeof tabCountQuerySchema>;
 
 export const sidePageSchema = z.object({ limit: paging(SIDE_PAGE).limit, cursor: paging(SIDE_PAGE).cursor });
-export type SidePage = z.infer<typeof sidePageSchema>;
+/** T-323: numbered pages for the Issues and Meetings pages, asked for with `page`. 20 rows by default, 100 at most. */
+export const NUMBERED_MAX = 100;
+export const numberedPageSchema = z.object({
+  page: z.coerce.number().int().min(1).max(1_000_000),
+  limit: z.coerce.number().int().min(1).max(NUMBERED_MAX).default(SIDE_PAGE),
+});
+/** With `page` the list answers that numbered page; without it the ADR 0041 cursor pages. */
+export type SidePage = { limit: number; cursor?: string; page?: number };
+export const sidePageOf = (query: Record<string, unknown>): SidePage =>
+  query.page !== undefined ? numberedPageSchema.parse(query) : sidePageSchema.parse(query);
 
 export const viewQuerySchema = z.object({ peek: z.enum(['1', 'true']).optional() });
 
@@ -92,6 +115,8 @@ export type IssueRaiseBody = z.infer<typeof issueRaiseSchema>;
 export const issueListQuerySchema = z.object({
   filter: z.enum(['open', 'resolved', 'all']).default('open'),
   projectId: z.string().uuid().optional(),
+  // T-322: only issues on projects of this Sales team. Never dropped, so an id outside the caller's scope gives nothing.
+  salesTeamId: z.string().uuid().optional(),
 });
 
 export const meetingCreateSchema = z.object({
@@ -120,7 +145,7 @@ export const syncRunsQuerySchema = z.object({
 // ───────── T-194 / ADR 0041: history pages, changes, log, search ─────────
 
 export const historyQuerySchema = z
-  .object({ before: z.string().max(500).optional(), after: z.string().max(500).optional(), around: z.string().uuid().optional() })
+  .object({ before: z.string().max(500).optional(), after: z.string().max(500).optional(), around: z.string().uuid().optional(), orderId: z.string().uuid().optional() })
   .refine((q) => [q.before, q.after, q.around].filter(Boolean).length <= 1, { message: 'Use one of before, after or around' });
 export type HistoryQuery = z.infer<typeof historyQuerySchema>;
 

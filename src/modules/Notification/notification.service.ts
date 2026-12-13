@@ -1,11 +1,13 @@
 import { randomUUID } from 'crypto';
 import type { Prisma } from '../../../generated/prisma/client';
+import { features } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { decodeCursor, encodeCursor } from '../../lib/cursor';
 import { prisma } from '../../lib/prisma';
 import type { NoticePush } from '../Push/push.deliver';
+import { defaultDelivery, DELIVERY, type Delivery } from './notification.delivery';
 import { queueFanout } from './notification.fanout';
-import { FILTER_TYPES, isSystemType, SYSTEM_TYPES, type ActivityFilter, type NotificationType } from './notification.constant';
+import { FILTER_TYPES, isSystemType, NOTIFICATION_TYPE, SYSTEM_TYPES, URGENT_TYPES, type ActivityFilter, type NotificationType } from './notification.constant';
 
 type Json = Prisma.InputJsonValue;
 type Created = { id: bigint; recipientId: string; type: string; payload: unknown; createdAt: Date };
@@ -29,7 +31,7 @@ export const notify = async (
   recipients: string[],
   type: NotificationType,
   payload: Json,
-  opts: { push?: { userIds: string[]; notice: NoticePush } } = {},
+  opts: { push?: { userIds: string[]; notice: NoticePush }; delivery?: Map<string, Delivery>; eventType?: 'notification' | 'sla.alert' } = {},
 ): Promise<{ publish: () => Promise<void> }> => {
   let ids = [...new Set(recipients)];
   const system = isSystemType(type);
@@ -43,16 +45,23 @@ export const notify = async (
   const eventId = randomUUID();
   const projectId = uuidField(payload, 'projectId');
   const itemId = uuidField(payload, 'itemId');
+  // ADR 0060 §5.4 (T-281): each row keeps its delivery class (normal, silent, escalation) in the payload.
+  const base = defaultDelivery(type);
+  const classOf = (id: string): Delivery => opts.delivery?.get(id) ?? base;
+  const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Record<string, Json>) : null;
   const rows: Created[] = await tx.notification.createManyAndReturn({
-    data: ids.map((recipientId) => ({ recipientId, type, payload, eventId, projectId, itemId })),
+    data: ids.map((recipientId) => ({ recipientId, type, payload: obj ? { ...obj, delivery: classOf(recipientId) } : payload, eventId, projectId, itemId })),
     select: { id: true, recipientId: true, type: true, payload: true, createdAt: true },
   });
   // System notices make no live toast or badge change; they wait on the System log.
   if (system) return { publish: async () => undefined };
   const saved = new Set(rows.map((r) => r.recipientId));
-  const event = sharedEvent(eventId, type, payload, { projectId, itemId, createdAt: rows[0]?.createdAt ?? new Date() });
-  // Push only to people who got a row (never a Super-Admin-only filter bypass) and whom the caller allowed.
-  const push = opts.push ? { userIds: opts.push.userIds.filter((id) => saved.has(id)), notice: opts.push.notice } : undefined;
+  // T-282: an SLA alert (Nobody holding) goes out as `sla.alert`; the browser treats it as a loud notification.
+  // T-281: one shared event; silentFor names the people whose screens count it without a sound.
+  const silentFor = [...saved].filter((id) => classOf(id) === DELIVERY.SILENT);
+  const event = { ...sharedEvent(eventId, type, payload, { projectId, itemId, createdAt: rows[0]?.createdAt ?? new Date() }), delivery: base, silentFor, ...(opts.eventType ? { type: opts.eventType } : {}) };
+  // Push only to people who got a row (never a Super-Admin-only filter bypass), whom the caller allowed, and who are not silent.
+  const push = opts.push ? { userIds: opts.push.userIds.filter((id) => saved.has(id) && classOf(id) !== DELIVERY.SILENT), notice: opts.push.notice } : undefined;
   return { publish: () => queueFanout({ userIds: [...saved], event, ...(push ? { push } : {}) }) };
 };
 
@@ -103,6 +112,20 @@ const afterCursor = (cursor: string | undefined): Prisma.NotificationWhereInput 
 };
 
 /**
+ * T-337: while FEATURE_CLIENT_UPDATES is off, the caller's reminders and escalations of Client update due rows stay
+ * out of the Activity list and its counts. They are found with a positive match and left out by id, because a negated
+ * JSON path test would also drop every notice that has no ticket type.
+ */
+export const featureNoticeWhere = async (userId: string): Promise<Prisma.NotificationWhereInput> => {
+  if (features.clientUpdates) return {};
+  const hidden = await prisma.notification.findMany({
+    where: { recipientId: userId, type: { in: [NOTIFICATION_TYPE.TICKET_REMINDER, NOTIFICATION_TYPE.TICKET_ESCALATED] }, payload: { path: ['ticketType'], equals: 'CLIENT_UPDATE_DUE' } },
+    select: { id: true },
+  });
+  return hidden.length ? { id: { notIn: hidden.map((h) => h.id) } } : {};
+};
+
+/**
  * ADR 0043, 0047: the caller's notifications, newest first, keyset-paged on (createdAt, id) with an Activity filter.
  * Each row says whether the caller muted its project. Only the caller's own rows are ever read. The unread count
  * has its own route (unreadCount below), so a page never counts.
@@ -113,7 +136,9 @@ export const listMyNotifications = async (userId: string, query: { cursor?: stri
     recipientId: userId,
     ...(filter === 'unread' ? { readAt: null } : {}),
     ...(filter === 'updates' || filter === 'meetings' || filter === 'issues' ? { type: { in: FILTER_TYPES[filter] } } : {}),
-    AND: [afterCursor(query.cursor), { type: { notIn: SYSTEM_TYPES } }],
+    // T-327: the urgent notices, read or not; the badge counts the unread ones (urgentCount below).
+    ...(filter === 'urgent' ? { type: { in: URGENT_TYPES } } : {}),
+    AND: [afterCursor(query.cursor), { type: { notIn: SYSTEM_TYPES } }, await featureNoticeWhere(userId)],
   };
   const rows = await prisma.notification.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: query.limit + 1, select });
   const page = rows.slice(0, query.limit);
@@ -131,7 +156,11 @@ export const listMyNotifications = async (userId: string, query: { cursor?: stri
 
 /** ADR 0047: one count on the (recipientId, readAt) index; never loads rows. */
 export const unreadCount = async (userId: string): Promise<number> =>
-  prisma.notification.count({ where: { recipientId: userId, readAt: null, type: { notIn: SYSTEM_TYPES } } });
+  prisma.notification.count({ where: { recipientId: userId, readAt: null, type: { notIn: SYSTEM_TYPES }, ...(await featureNoticeWhere(userId)) } });
+
+/** T-327: the Activity badge: the caller's unread urgent notices only (URGENT_TYPES). Same index, never loads rows. */
+export const urgentCount = async (userId: string): Promise<number> =>
+  prisma.notification.count({ where: { recipientId: userId, readAt: null, type: { in: URGENT_TYPES }, ...(await featureNoticeWhere(userId)) } });
 
 /** ADR 0047 (T-218): the System log, the caller's (a Super Admin's) technical notices, newest first, 20 a page. */
 export const listSystemNotices = async (userId: string, query: { cursor?: string; limit: number }) => {

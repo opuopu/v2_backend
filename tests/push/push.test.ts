@@ -203,7 +203,7 @@ describe('push routes', () => {
   });
 
   it('changes the two settings, with groups off and preview on by default', async () => {
-    const defaults = { showLastSeen: true, pushAllGroupMessages: false, pushShowPreview: true, notifySound: true, notifyBrowser: true, notifyPush: true, openActivityOnLogin: false };
+    const defaults = { showLastSeen: true, pushAllGroupMessages: false, pushShowPreview: true, notifySound: true, notifyBrowser: true, notifyPush: true, openActivityOnLogin: false, leadSoundAll: false };
     expect((await request(app).get('/api/v1/users/me/settings').set(auth(reader.id))).body.data).toEqual(defaults);
     const res = await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({ pushAllGroupMessages: true, pushShowPreview: false });
     expect(res.body.data).toEqual({ ...defaults, pushAllGroupMessages: true, pushShowPreview: false });

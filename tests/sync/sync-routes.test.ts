@@ -2,14 +2,14 @@ import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { db, fake, enqueueJob } = vi.hoisted(() => {
+const { db, fake, readTab } = vi.hoisted(() => {
   type Row = Record<string, any>;
   const db = {
     users: [] as Row[],
     members: {} as Record<string, { unitId: string; position: string }[]>,
     source: null as Row | null,
   };
-  const enqueueJob = vi.fn(async (_name: string) => true);
+  const readTab = vi.fn(async (_id: string, _tab: string): Promise<string[][]> => [['Client User ID', 'Profile Name']]);
   const fake: Row = {
     user: {
       findUnique: async ({ where }: Row) => {
@@ -26,17 +26,32 @@ const { db, fake, enqueueJob } = vi.hoisted(() => {
         { id: 'team-1', type: 'TEAM', departmentKind: null, parentId: 'ops-dept', isActive: true },
       ],
     },
-    sheetSource: { findFirst: async () => db.source },
+    sheetSource: { findFirst: async () => db.source, update: async ({ data }: Row) => Object.assign(db.source!, data) },
+    $transaction: async (fn: (tx: Row) => unknown) => fn(fake),
+    $executeRaw: async () => 0,
+    project: { findMany: async () => [] },
+    syncRun: { create: async () => ({}) },
   };
-  return { db, fake, enqueueJob };
+  return { db, fake, readTab };
 });
 
 vi.mock('../../src/lib/prisma', () => ({ prisma: fake }));
-vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob }));
+vi.mock('../../src/lib/google/readTab', () => ({ readSheetTab: readTab }));
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { resetWebhookLimit } from '../../src/modules/Sync/sync.service';
+import { useStatusSlotStore } from '../../src/modules/Sync/kam.status';
+import { MemoryRateLimitStore } from '../../src/lib/rateLimiter';
+
+// ADR 0058: the webhook runs the status sync under the shared slot. A fresh slot per test; peek is unused here.
+let slot = new MemoryRateLimitStore();
+useStatusSlotStore({
+  increment: (k, w) => slot.increment(k, w),
+  decrement: (k) => slot.decrement(k),
+  reset: (k) => slot.reset(k),
+  peek: async () => null,
+});
 
 const p = (n: number) => `20000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const HEAD = p(1);
@@ -53,7 +68,6 @@ const person = (id: string, systemRole: string) => ({
   sessionVersion: 0,
   deletedAt: null,
 });
-const run = (as: string) => request(app).post('/api/v1/sync/run').set('Authorization', auth(as));
 const status = (as: string) => request(app).get('/api/v1/sync/status').set('Authorization', auth(as));
 const hook = (secret?: string) => {
   const r = request(app).post('/api/v1/sync/webhook');
@@ -65,8 +79,8 @@ const NOW = Date.now();
 beforeEach(async () => {
   invalidateOrgTree();
   await resetWebhookLimit();
-  enqueueJob.mockClear();
-  enqueueJob.mockResolvedValue(true);
+  slot = new MemoryRateLimitStore();
+  readTab.mockClear();
   db.source = {
     month: new Date('2026-11-01'),
     tabName: 'Nov',
@@ -87,54 +101,23 @@ beforeEach(async () => {
   };
 });
 
-describe('sync now', () => {
-  it('queues a run for a Head', async () => {
-    const res = await run(HEAD);
-    expect(res.status).toBe(202);
-    expect(res.body.data).toEqual({ queued: true });
-    expect(enqueueJob).toHaveBeenCalledWith('kamSync');
-  });
-
-  it('says so when a run is already waiting', async () => {
-    enqueueJob.mockResolvedValue(false);
-    const res = await run(HEAD);
-    expect(res.status).toBe(202);
-    expect(res.body.data).toEqual({ queued: false });
-  });
-
-  it('refuses everyone who is not a Head, and the Viewer', async () => {
-    for (const who of [MEMBER, VIEWER]) expect((await run(who)).status).toBe(403);
-    expect((await request(app).post('/api/v1/sync/run')).status).toBe(401);
-    expect(enqueueJob).not.toHaveBeenCalled();
-  });
-
-  it('refuses Super Admin until the open question U-20 is decided', async () => {
-    expect((await run(ADMIN)).status).toBe(403);
-  });
-
-  it('answers 409 when no sheet is registered', async () => {
-    db.source = null;
-    expect((await run(HEAD)).status).toBe(409);
-    expect(enqueueJob).not.toHaveBeenCalled();
-  });
-});
-
 describe('webhook', () => {
-  it('queues a run with the right secret', async () => {
+  it('runs the status sync with the right secret', async () => {
     const res = await hook('test_sync_secret');
     expect(res.status).toBe(202);
-    expect(enqueueJob).toHaveBeenCalledTimes(1);
+    expect(res.body.data).toEqual({ ran: true, changed: 0 });
+    expect(readTab).toHaveBeenCalledTimes(1);
   });
 
-  it('answers 401 for a wrong, empty or missing secret and queues nothing', async () => {
+  it('answers 401 for a wrong, empty or missing secret and reads nothing', async () => {
     for (const secret of ['nope', '', undefined]) expect((await hook(secret)).status).toBe(401);
-    expect(enqueueJob).not.toHaveBeenCalled();
+    expect(readTab).not.toHaveBeenCalled();
   });
 
-  it('throttles repeated calls', async () => {
+  it('throttles repeated calls; the shared slot lets only the first one read the sheet', async () => {
     for (let i = 0; i < 6; i++) expect((await hook('test_sync_secret')).status).toBe(202);
     expect((await hook('test_sync_secret')).status).toBe(429);
-    expect(enqueueJob).toHaveBeenCalledTimes(6);
+    expect(readTab).toHaveBeenCalledTimes(1);
   });
 });
 

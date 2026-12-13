@@ -1,5 +1,4 @@
 import { Request } from 'express';
-import { z } from 'zod';
 import AppError from '../../errors/AppError';
 import { paginationQuery } from '../../utils/pagination';
 import catchAsync from '../../utils/catchAsync';
@@ -32,12 +31,4 @@ const createOlder = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 201, success: true, message: 'Older sheet registered', data });
 });
 
-const syncOlder = catchAsync(async (req, res) => {
-  const { actor, tree } = context(req);
-  const id = z.string().uuid().safeParse(req.params.id);
-  if (!id.success) throw new AppError(404, 'Sheet not found');
-  const data = await Service.syncOlderSheetSource(actor, tree, id.data);
-  sendResponse(res, { statusCode: 200, success: true, message: 'Older sheet synced', data });
-});
-
-export const SheetSourceController = { list, create, createOlder, syncOlder };
+export const SheetSourceController = { list, create, createOlder };

@@ -12,6 +12,9 @@ const base: NodeJS.ProcessEnv = {
   RESEND_API_KEY: 'r',
   MAIL_FROM: 'Portal <no-reply@realcompany.io>',
   CENTRIFUGO_ALLOWED_ORIGINS: undefined,
+  // The test env uses the fake AI provider, which production refuses (ADR 0063); AI stays off here.
+  AI_PROVIDER: undefined,
+  AI_API_KEY: undefined,
 };
 
 describe('allowedOriginsProblem', () => {

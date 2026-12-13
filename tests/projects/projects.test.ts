@@ -262,6 +262,17 @@ describe('who sees which projects (KAM-23)', () => {
   it('needs a login', async () => {
     expect((await request(app).get('/api/v1/projects')).status).toBe(401);
   });
+
+  it('every Operation manager also sees projects with no Operation team (blank Delivered By); others do not', async () => {
+    const P4 = '30000000-0000-4000-8000-0000000000e4';
+    db.projects.push({ ...project(P4, '31000000-0000-4000-8000-0000000000b6', '31000000-0000-4000-8000-0000000000b4', 'WIP'), teamId: null, serviceLineId: null });
+    for (const mgr of [MGR_A, MGR_B]) {
+      expect(ids(await list(mgr))).toContain(P4);
+      expect((await request(app).get(`/api/v1/projects/${P4}`).set('Authorization', auth(mgr))).status).toBe(200);
+    }
+    for (const who of [DEV_A1, TL_A1, OUTSIDER]) expect(ids(await list(who))).not.toContain(P4);
+    expect((await request(app).get(`/api/v1/projects/${P4}`).set('Authorization', auth(DEV_A1))).status).toBe(404);
+  });
 });
 
 describe('listing', () => {
