@@ -172,6 +172,7 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
           .filter((a) => a.issueId === where.issueId)
           .map((a) => ({ ...a, actor: safe(a.actorId) })),
     },
+    issueAttachment: { createMany: async ({ data }: Row) => ({ count: (data as unknown[]).length }) },
     auditLog: {
       create: async ({ data }: Row) => {
         db.audits.push(data);
@@ -380,7 +381,10 @@ describe('raising an issue', () => {
 
 describe('changing status (ISS-05, ISS-06)', () => {
   const raised = async () => (await api(SALES_PERSON).post('/', raise)).body.data as { id: string };
-  const change = (as: string, id: string, body: object) => api(as).post(`/${id}/status`, body);
+  // ADR 0080: Resolved needs a screenshot as proof, uploaded by the person resolving.
+  const proof = (as: string) => [{ key: `ISSUE_ATTACHMENT/${as}/0f6e1c1a-0000-4000-8000-000000000001-proof.png`, name: 'proof.png', contentType: 'image/png', size: 10 }];
+  const change = (as: string, id: string, body: { status?: string }) =>
+    api(as).post(`/${id}/status`, body.status === 'RESOLVED' && !('attachments' in body) ? { ...body, attachments: proof(as) } : body);
 
   it.each([
     ['Team Leader', TL_A1],

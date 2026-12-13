@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { issueFilesSchema } from '../Issue/issue.files';
 import { MAX_FILES, MAX_TEXT, MEETING_JOIN_MAX, POST_KINDS, UPDATE_TYPES } from './work.constant';
 
 export const idSchema = z.string().uuid();
@@ -109,6 +110,8 @@ export const viewQuerySchema = z.object({ peek: z.enum(['1', 'true']).optional()
 export const issueRaiseSchema = z.object({
   reason: z.enum(['LONG_NO_UPDATE', 'CLIENT_MAY_CANCEL', 'CLIENT_UNHAPPY', 'DEADLINE_AT_RISK', 'CUSTOM']),
   remarks: z.string().max(2000).optional(),
+  // ADR 0080: images and files showing the issue.
+  attachments: issueFilesSchema,
 });
 export type IssueRaiseBody = z.infer<typeof issueRaiseSchema>;
 

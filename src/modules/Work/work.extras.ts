@@ -5,6 +5,7 @@ import AppError from '../../errors/AppError';
 import { afterKey, decodeCursor, encodeCursor, phasedPage } from '../../lib/cursor';
 import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
+import { checkIssueFiles, issueFilesSelect, presentFiles, saveIssueFiles } from '../Issue/issue.files';
 import { statusChoices } from '../Issue/issue.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { isWriter } from '../../authz/rules';
@@ -46,6 +47,7 @@ export const raiseIssue = async (actor: Actor, tree: OrgTree, projectId: string,
   if (body.reason === 'CUSTOM' && !remarks) throw new AppError(400, 'Write remarks for a custom reason');
   const full = await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { serviceLineId: true, category: true, valueCents: true, instructionUrl: true } });
   if (!full.serviceLineId) throw new AppError(409, 'Assign a team to this project before raising an issue');
+  checkIssueFiles(actor.id, body.attachments);
   const now = new Date();
 
   const { issueId, publish } = await prisma.$transaction(async (tx) => {
@@ -68,6 +70,7 @@ export const raiseIssue = async (actor: Actor, tree: OrgTree, projectId: string,
       select: { id: true },
     });
     await tx.issueActivity.create({ data: { issueId: created.id, type: 'ISSUE_CREATED', actorId: actor.id } });
+    await saveIssueFiles(tx, created.id, actor.id, body.attachments);
     await logEvent(tx, { projectId, type: 'ISSUE_RAISED', actorId: actor.id, side: 'SALES', meta: { issueId: created.id, reason: body.reason, remarks: remarks || null } }, now);
     // ADR 0043: everyone active on both sides, the actor excepted.
     const sent = await workNotice(tx, tree, p, { type: NOTIFICATION_TYPE.ISSUE_RAISED, to: ['OPERATION', 'SALES'], fromSide: 'SALES', actorId: actor.id, popup: true, extra: { issueId: created.id, reason: body.reason } }, now);
@@ -90,6 +93,7 @@ const issueListSelect = {
   serviceLineId: true,
   createdBy: person,
   statusChangedBy: person,
+  attachments: issueFilesSelect,
   project: {
     select: {
       id: true,
@@ -198,6 +202,8 @@ export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | '
       resolvedBy: r.status === 'RESOLVED' ? r.statusChangedBy : null,
       resolvedAt: r.status === 'RESOLVED' ? r.statusChangedAt : null,
       project: r.project ? projectCard(r.project) : null,
+      // ADR 0080: the issue's files; proof ones came with Resolved.
+      files: presentFiles(r.attachments),
       statusChoices: statusChoices(actor, tree, r),
       canChangeStatus: statusChoices(actor, tree, r).length > 0,
     })),

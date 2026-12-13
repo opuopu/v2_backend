@@ -842,7 +842,8 @@ model IssueEntry {
   createdAt         DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime     @updatedAt @db.Timestamptz(3)
 
-  activities IssueActivity[]
+  activities  IssueActivity[]
+  attachments IssueAttachment[]
 
   @@index([status, createdAt, id])
   @@index([serviceLineId, status])
@@ -866,8 +867,28 @@ model IssueActivity {
   actor     User              @relation(fields: [actorId], references: [id], onDelete: Restrict)
   createdAt DateTime          @default(now()) @db.Timestamptz(3)
 
+  attachments IssueAttachment[]
+
   @@index([issueId, id])
   @@map("issue_activities")
+}
+
+// ADR 0080: files on an issue: added when it is raised, or given as proof when it is resolved (activityId set).
+model IssueAttachment {
+  id           String         @id @default(uuid()) @db.Uuid
+  issueId      String         @db.Uuid
+  issue        IssueEntry     @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  activityId   BigInt?
+  activity     IssueActivity? @relation(fields: [activityId], references: [id], onDelete: Cascade)
+  key          String         @unique
+  name         String
+  contentType  String
+  size         Int
+  uploadedById String         @db.Uuid
+  createdAt    DateTime       @default(now()) @db.Timestamptz(3)
+
+  @@index([issueId])
+  @@map("issue_attachments")
 }
 
 // Saved filters for the Issues grid and Projects list.
