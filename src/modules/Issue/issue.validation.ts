@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { issueFilesSchema } from './issue.files';
 
 export const issueIdSchema = z.string().uuid();
 
@@ -74,6 +75,8 @@ export const changeStatusBodySchema = z.object({
   version: z.number().int().min(0),
   status,
   note: text(500).min(1, 'A one-line note is required'),
+  // ADR 0080: proof files; Resolved needs at least one image.
+  attachments: issueFilesSchema,
 });
 
 export const commentBodySchema = z.object({ note: text(2000).min(1) });

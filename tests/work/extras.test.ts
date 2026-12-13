@@ -35,7 +35,11 @@ const get = (as: U, path: string) => request(app).get(`/api/v1/work${path}`).set
 const post = (as: U, path: string, body: object = {}) => request(app).post(`/api/v1/work${path}`).set(auth(as.id)).send(body);
 const patch = (as: U, path: string, body: object = {}) => request(app).patch(`/api/v1/work${path}`).set(auth(as.id)).send(body);
 const issueStatus = (as: U, id: string, status: string, note: string, version: number) =>
-  request(app).post(`/api/v1/issues/${id}/status`).set(auth(as.id)).send({ status, note, version });
+  request(app)
+    .post(`/api/v1/issues/${id}/status`)
+    .set(auth(as.id))
+    // ADR 0080: Resolved needs a screenshot as proof.
+    .send({ status, note, version, ...(status === 'RESOLVED' ? { attachments: [{ key: `ISSUE_ATTACHMENT/${as.id}/${randomUUID()}-proof.png`, name: 'proof.png', contentType: 'image/png', size: 10 }] } : {}) });
 const notes = (type: string, key: string, value: string) =>
   prisma.notification.findMany({ where: { type, payload: { path: [key], equals: value } }, select: { recipientId: true } });
 const inMinutes = (m: number) => new Date(Date.now() + m * 60_000).toISOString();
@@ -194,6 +198,51 @@ describe('issue status', () => {
     expect(mine.items.length).toBeGreaterThan(0);
     expect(mine.items.every((i: { project: { id: string } }) => i.project.id === harbor)).toBe(true);
     expect((await get(lina, `/issues?filter=all&projectId=${randomUUID()}`)).body.data.items).toHaveLength(0);
+  });
+});
+
+describe('issue files and proof (ADR 0080)', () => {
+  const file = (as: U, name: string, contentType = 'image/png') => ({ key: `ISSUE_ATTACHMENT/${as.id}/${randomUUID()}-${name}`, name, contentType, size: 1200 });
+  const dl = (as: U, key: string) => request(app).get(`/api/v1/files/download-url?key=${encodeURIComponent(key)}`).set(auth(as.id));
+  let id = '';
+  let shot: ReturnType<typeof file>;
+
+  it('Sales raises with an image and a PDF; both sides see and open them, an outsider cannot', async () => {
+    shot = file(lina, 'shot.png');
+    const doc = file(lina, 'brief.pdf', 'application/pdf');
+    const res = await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY', remarks: 'Logo wrong', attachments: [shot, doc] });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    id = res.body.data.issueId;
+    const row = (await get(imran, '/issues')).body.data.items.find((i: { id: string }) => i.id === id);
+    expect(row.files).toEqual([
+      { key: shot.key, name: 'shot.png', contentType: 'image/png', size: 1200, proof: false },
+      { key: doc.key, name: 'brief.pdf', contentType: 'application/pdf', size: 1200, proof: false },
+    ]);
+    expect((await dl(imran, shot.key)).status).toBe(200);
+    expect((await dl(lina, doc.key)).status).toBe(200);
+    expect((await dl(outsider, shot.key)).status).toBe(403);
+  });
+
+  it("refuses a file that is not the caller's own issue upload", async () => {
+    const res = await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY', remarks: 'x', attachments: [file(imran, 'not-mine.png')] });
+    expect(res.status).toBe(400);
+    const wrongPurpose = { ...file(lina, 'a.png'), key: `WORK_ATTACHMENT/${lina.id}/${randomUUID()}-a.png` };
+    expect((await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY', remarks: 'x', attachments: [wrongPurpose] })).status).toBe(400);
+  });
+
+  it('Resolved needs a note and a screenshot; a PDF alone is not enough; the proof is marked', async () => {
+    const send = (attachments: object[], note = 'Fixed and sent') =>
+      request(app).post(`/api/v1/issues/${id}/status`).set(auth(imran.id)).send({ status: 'RESOLVED', note, version: 0, attachments });
+    expect((await send([])).body.message).toBe('Add a screenshot as proof to resolve this issue');
+    expect((await send([file(imran, 'proof.pdf', 'application/pdf')])).status).toBe(400);
+    expect((await send([file(imran, 'proof.png')], '')).status).toBe(400);
+    expect((await send([file(lina, 'proof.png')])).status).toBe(400);
+    const proof = file(imran, 'proof.png');
+    expect((await send([proof])).status).toBe(200);
+    const row = (await get(lina, '/issues?filter=resolved')).body.data.items.find((i: { id: string }) => i.id === id);
+    expect(row.files.find((f: { key: string }) => f.key === proof.key)).toMatchObject({ proof: true });
+    expect(row.files.find((f: { key: string }) => f.key === shot.key)).toMatchObject({ proof: false });
+    expect((await dl(lina, proof.key)).status).toBe(200);
   });
 });
 

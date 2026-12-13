@@ -20,6 +20,10 @@ import { projectNotice } from '../Work/work.notify';
 import { REF_PROFILE_SELECT, refOf } from '../Project/project.service';
 import { postIssueLine, postStatusLine } from './issue.chat';
 import type { ChangeStatusInput, CreateIssueInput, UpdateIssueInput } from './issue.validation';
+import { checkIssueFiles, isImage, PROOF_IMAGE_NEEDED, saveIssueFiles } from './issue.files';
+import { registerDownloadCheck } from '../File/file.service';
+import { getOrgTree } from '../../authz/orgTree';
+import { projectWhere } from '../Work/work.access';
 
 const FORBIDDEN = 'You are not allowed to do this';
 const NOT_FOUND = 'Issue not found';
@@ -352,6 +356,9 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
   const row = await loadIssue(actor, tree, id);
   if (!mayChangeStatus(actor, tree, row, input.note, input.status)) throw new AppError(403, FORBIDDEN);
   if (input.status === row.status) throw new AppError(400, 'The status is already ' + row.status);
+  // ADR 0080: Resolved needs proof: the note (required for every change) and at least one image.
+  if (input.status === 'RESOLVED' && !input.attachments.some((f) => isImage(f.contentType))) throw new AppError(400, PROOF_IMAGE_NEEDED);
+  checkIssueFiles(actor.id, input.attachments);
 
   const recipients = await whoCanSee(
     tree,
@@ -376,7 +383,7 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
       },
     });
     if (done.count === 0) return { ok: false as const, current: await current(tx, actor, tree, id) };
-    await tx.issueActivity.create({
+    const activity = await tx.issueActivity.create({
       data: {
         issueId: id,
         type: 'STATUS_CHANGE',
@@ -384,7 +391,9 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
         meta: { from: row.status, to: input.status },
         actorId: actor.id,
       },
+      select: { id: true },
     });
+    await saveIssueFiles(tx, id, actor.id, input.attachments, activity.id);
     // ADR 0033: a note in the project's My Work history.
     if (row.projectId) {
       const now = new Date();
@@ -433,3 +442,16 @@ export const addComment = async (actor: Actor, tree: OrgTree, id: string, note: 
   });
   return activity;
 };
+
+// ADR 0080: an issue's file opens for everyone who sees the issue (the Issues page rule or the issue rule); before it
+// is saved on an issue, only for the uploader.
+registerDownloadCheck('ISSUE_ATTACHMENT', async (actor, file) => {
+  const att = await prisma.issueAttachment.findUnique({ where: { key: file.key }, select: { issueId: true } });
+  if (!att) return actor.id === file.uploaderId;
+  const tree = await getOrgTree();
+  const row = await prisma.issueEntry.findUnique({ where: { id: att.issueId }, select: issueSelect });
+  if (!row) return false;
+  if (canSeeIssue(actor, tree, issueRef(row), row.createdById)) return true;
+  if (!row.projectId) return false;
+  return (await prisma.project.count({ where: { AND: [{ id: row.projectId }, projectWhere(workScope(actor, tree))] } })) > 0;
+});

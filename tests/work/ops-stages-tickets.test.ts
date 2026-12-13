@@ -293,7 +293,7 @@ describe('T-325 · stage machine', () => {
       data: { orderNumber: `OS-${tag}-One`, projectId: projects.One, clientName: 'One', summary: 'Client is unhappy', status: 'OPEN', serviceLineId: opsLine, teamId: crafters, createdById: admin.id },
       select: { id: true },
     });
-    const res = await post(admin, `/issues/${issue.id}/status`, { version: 0, status: 'RESOLVED', note: 'Sorted' });
+    const res = await post(admin, `/issues/${issue.id}/status`, { version: 0, status: 'RESOLVED', note: 'Sorted', attachments: [{ key: `ISSUE_ATTACHMENT/${admin.id}/${randomUUID()}-proof.png`, name: 'proof.png', contentType: 'image/png', size: 10 }] });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(await stageOf('A')).toBe(before);
     // The Daily log above answered the first Client issue, so open a fresh one.
