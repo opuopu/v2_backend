@@ -3,18 +3,10 @@ import AppError from '../../errors/AppError';
 import { requireActor } from '../../middlewares/requireActor';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import {
-  attachRecording,
-  attachSchema,
-  createRecordingUpload,
-  getRecording,
-  myMeetingTasks,
-  setMeetingTaskDone,
-  taskDoneSchema,
-  uploadUrlSchema,
-} from './meetingRecording.service';
+import { getRecording, myMeetingTasks, recordingLinkSchema, setMeetingTaskDone, setRecordingLink, taskDoneSchema } from './meetingRecording.service';
 
-// T-316 / ADR 0063: meeting recordings and their action item tasks, mounted under /work.
+// T-316 / ADR 0063: meeting recordings and their action item tasks, mounted under /work. ADR 0092: a recording is a
+// link the Sales team adds; the two upload routes stay only to answer 410.
 
 const caller = (req: Request) => {
   if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
@@ -32,21 +24,20 @@ const ok = (res: Res, message: string, data: unknown) => sendResponse(res, { sta
 
 const router = Router();
 
-router.post(
-  '/meetings/:id/recording/upload-url',
-  requireActor(),
-  catchAsync(async (req, res) => {
-    const { actor, tree } = caller(req);
-    ok(res, 'Upload URL created', await createRecordingUpload(actor, tree, String(req.params.id), parse(uploadUrlSchema, req.body)));
-  }),
-);
+const UPLOADS_GONE = 'Recordings are added as a link.';
+for (const path of ['/meetings/:id/recording/upload-url', '/meetings/:id/recording']) {
+  router.post(path, requireActor(), () => {
+    throw new AppError(410, UPLOADS_GONE);
+  });
+}
 
-router.post(
-  '/meetings/:id/recording',
+router.put(
+  '/meetings/:id/recording-link',
   requireActor(),
   catchAsync(async (req, res) => {
     const { actor, tree } = caller(req);
-    ok(res, 'Recording saved', await attachRecording(actor, tree, String(req.params.id), parse(attachSchema, req.body)));
+    const { link } = parse(recordingLinkSchema, req.body);
+    ok(res, link.trim() ? 'Recording link saved' : 'Recording link removed', await setRecordingLink(actor, tree, String(req.params.id), link));
   }),
 );
 

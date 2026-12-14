@@ -303,21 +303,12 @@ describe('T-324 · Sales My dashboard · Lead', () => {
     expect(seen(await desk(lina, `?teamId=${teamOne}`))).toEqual(['PA', 'PB']);
   });
 
-  it('the dashboard’s Sales Open tickets box equals the Requests from Operation list of that team', async () => {
-    type Team = { teamId: string; openTickets: number };
+  it('ADR 0091: the dashboard has no Sales Open tickets figure; the Requests from Operation list stays', async () => {
     const board = await get(mona, '/work/dashboard');
     expect(board.status).toBe(200);
-    const teams = board.body.data.teams as Team[];
-    for (const [team, n] of [[teamOne, 1], [teamTwo, 1]] as const) {
-      const list = (await desk(mona, `?teamId=${team}`)).requestsFromOps;
-      expect(list.length).toBe(n);
-      expect(teams.find((t) => t.teamId === team)?.openTickets).toBe(n);
-    }
-    // Tickets are not counted (client issues, system tickets, Request delivery): one per thread waiting on Sales.
-    expect(board.body.data.totals.openTickets).toBe(2);
-    const own = (await get(lina, '/work/dashboard')).body.data.teams as Team[];
-    // The box is the Team view, not the Lead's own "Mine" list.
-    expect(own.map((t) => t.openTickets)).toEqual([(await desk(lina, `?teamId=${teamOne}`)).requestsFromOps.length]);
+    for (const t of board.body.data.teams as object[]) expect(t).not.toHaveProperty('openTickets');
+    expect(board.body.data.totals).not.toHaveProperty('openTickets');
+    for (const team of [teamOne, teamTwo]) expect((await desk(mona, `?teamId=${team}`)).requestsFromOps.length).toBe(1);
   });
 });
 

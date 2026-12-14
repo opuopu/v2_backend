@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { menuFor } from '../../src/authz/menu';
 import * as r from '../../src/authz/rules';
 import type { OrgNode, OrgTree } from '../../src/authz/types';
-import { actor, dev1, dev2, dev3, fsdMgr, mem, opsHead, person, sa, salesLead, tl1, tree as base, viewer } from './fixtures';
+import { actor, dev1, dev2, dev3, fsdMgr, mem, opsHead, person, sa, salesLead, stl1, tl1, tree as base, viewer } from './fixtures';
 
 // ADR 0018: three departments (Sales, Operation, BDT), each with sub-departments that have a Manager,
 // then teams with a Leader and members. Super Admin sets up the departments, sub-departments and Managers.
@@ -39,17 +39,42 @@ describe('who sets up the structure', () => {
     expect(r.canCreateTeam(sa, tree, 'S')).toBe(true);
     expect(r.canCreateTeam(sa, tree, 'B')).toBe(true);
   });
-  it('refuses another sub-department, another department, Sales or BDT sub-departments and a team straight under Operation', () => {
+  it('refuses another sub-department, another department, BDT sub-departments and a team straight under Operation', () => {
     expect(r.canCreateTeam(fsdMgr, tree, 'SMM')).toBe(false);
     expect(r.canCreateTeam(salesDeptMgr, tree, 'B')).toBe(false);
     expect(r.canCreateTeam(salesDeptMgr, tree, 'FSD')).toBe(false);
-    expect(r.canCreateTeam(salesMgr, tree, 'SS')).toBe(false);
     expect(r.canCreateTeam(bdtMgr, tree, 'BS')).toBe(false);
-    expect(r.canCreateTeam(sa, tree, 'SS')).toBe(false);
+    expect(r.canCreateTeam(sa, tree, 'BS')).toBe(false);
     expect(r.canCreateTeam(sa, tree, 'O')).toBe(false);
     expect(r.canCreateTeam(salesLead, tree, 'S')).toBe(false);
     expect(r.canCreateTeam(opsHead, tree, 'O')).toBe(false);
     expect(r.canCreateTeam(opsHead, tree, 'FSD')).toBe(false);
+  });
+  it('ADR 0081: Sales may have a sub-department; its Head (or Super Admin when none is set) runs its teams', () => {
+    expect(r.unitParentProblem(tree, 'SERVICE_LINE', 'S')).toBeNull();
+    expect(r.unitParentProblem(tree, 'SERVICE_LINE', 'B')).toMatch(/Operation or Sales/);
+    expect(r.unitParentProblem(tree, 'TEAM', 'SS')).toBeNull();
+    expect(r.unitParentProblem(tree, 'TEAM', 'BS')).not.toBeNull();
+    expect(r.canCreateTeam(sa, tree, 'SS')).toBe(true);
+    expect(r.canCreateTeam(salesMgr, tree, 'SS')).toBe(true);
+    expect(r.canCreateTeam(salesMgr, tree, 'S')).toBe(false);
+    expect(r.canMoveTeamProfiles(salesMgr, tree, 'ST3')).toBe(true);
+    expect(r.canMoveTeamProfiles(salesMgr, tree, 'ST1')).toBe(false);
+    expect(r.canAddMember(salesMgr, tree, { unitId: 'ST3', target: null, position: 'MEMBER', designationValid: true })).toBe(true);
+  });
+  it('ADR 0081: who adds a member to a team: Super Admin, the team Lead (Sales or Operation) and the Manager above', () => {
+    const add = (a: typeof sa, unitId: string) => r.canAddMember(a, tree, { unitId, target: null, position: 'MEMBER', designationValid: true });
+    expect(add(sa, 'ST1')).toBe(true);
+    expect(add(stl1, 'ST1')).toBe(true);
+    expect(add(stl1, 'ST2')).toBe(false);
+    expect(add(tl1, 'T1')).toBe(true);
+    expect(add(fsdMgr, 'T1')).toBe(true);
+    expect(add(fsdMgr, 'T3')).toBe(false);
+    expect(add(dev1, 'T1')).toBe(false);
+  });
+  it('ADR 0081: BDT has teams straight under it, with members and an optional Lead', () => {
+    expect(r.unitParentProblem(tree, 'TEAM', 'B')).toBeNull();
+    expect(r.canAddMember(sa, tree, { unitId: 'BT', target: null, position: 'MEMBER', designationValid: true })).toBe(true);
   });
   it('the Manager appoints the Leader of their teams, Sales included; a Leader appoints nobody', () => {
     expect(r.canAppointHead(salesMgr, tree, 'ST3')).toBe(true);

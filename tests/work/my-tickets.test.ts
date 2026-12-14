@@ -218,7 +218,9 @@ describe('T-326 · My tickets list: scope', () => {
     expect(idsOf(d.rows).sort()).toEqual([projects.One, projects.Late].sort());
     // T-339 / ADR 0073: only what waits on me, plus the Clear tab's count.
     // T-339 follow-up (ADR 0073 §6): Waiting on them (Info waits on Sales) is a third chip, not in the badge.
-    expect(d.counts).toEqual({ waitingOnMe: 2, waitingOnThem: 1, clear: 0 });
+    // ADR 0085: no Clear count; Projects and Archived counts instead.
+    expect(d.counts).toMatchObject({ waitingOnMe: 2, waitingOnThem: 1, archived: 0 });
+    expect(d.counts.projects).toBeGreaterThanOrEqual(3);
     const badge = (await get(rakib, '/work/counts')).body.data;
     expect(badge).toMatchObject({ myTickets: d.counts.waitingOnMe });
     expect((d.rows as Row[]).every((r) => r.assignee?.id === rakib.id)).toBe(true);
@@ -306,9 +308,13 @@ describe('ADR 0079 · My tickets list: pages', () => {
 });
 
 describe('T-326 · My tickets list: filters and order', () => {
-  it('filters Waiting on me and Clear only, and rejects any other filter (T-339 / ADR 0073)', async () => {
+  it('filters Projects, Waiting on me, Waiting on them and Archived, and rejects any other filter (ADR 0073, 0085)', async () => {
     expect(idsOf((await get(imran, '/work/my-tickets?filter=WAITING_ON_ME')).body.data.rows).sort()).toEqual([projects.One, projects.Late, projects.Sum, projects.Free].sort());
-    expect((await get(imran, '/work/my-tickets?filter=CLEAR')).body.data.rows).toEqual([]);
+    // ADR 0085: Projects holds every thread of the scope, the waiting ones included; the Clear tab is gone.
+    const projectIds = idsOf((await get(imran, '/work/my-tickets?filter=PROJECTS')).body.data.rows);
+    for (const id of [projects.One, projects.Late, projects.Sum, projects.Free, projects.Info]) expect(projectIds).toContain(id);
+    expect((await get(imran, '/work/my-tickets?filter=ARCHIVED')).body.data.rows).toEqual([]);
+    expect((await get(imran, '/work/my-tickets?filter=CLEAR')).status).toBe(400);
     // ADR 0070 §9: Late and QC are no longer list filters; ADR 0073: nor Waiting on them and All.
     // T-339 follow-up (ADR 0073): Waiting on them is a filter again (threads whose turn is on Sales).
     expect(idsOf((await get(imran, '/work/my-tickets?filter=WAITING_ON_THEM')).body.data.rows)).toEqual([projects.Info]);

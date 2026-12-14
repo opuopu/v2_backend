@@ -146,6 +146,7 @@ const listWhere = (actor: Actor, tree: OrgTree, f: CountProjectsInput): Prisma.P
     // T-322: a team is the project's Operation team or the Sales team of its profile. Both filters only narrow the scope above.
     f.teamId ? { OR: [{ teamId: f.teamId }, { profile: { salesTeamId: { in: [f.teamId] } } }] } : {},
     f.operationTeam === 'none' ? { teamId: null } : {},
+    f.missingAmount ? { totalValueCents: null } : {},
     f.mine ? { assignees: { some: { userId: actor.id } } } : {},
     f.search
       ? {

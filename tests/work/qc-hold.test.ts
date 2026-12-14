@@ -238,7 +238,7 @@ describe('T-338 · security: a held message never reaches Sales', () => {
 
   it('leaves it out of lists, counts, tickets and order counts for Sales', async () => {
     const { id, text } = await heldDraft();
-    for (const path of ['/work/open-projects', '/work/projects?tab=WIP', '/work/queue', '/work/my-tickets', '/work/my-tickets?filter=CLEAR', `/work/projects/${harbor}/orders`, '/work/counts', `/work/search?q=${encodeURIComponent(text)}`]) {
+    for (const path of ['/work/open-projects', '/work/projects?tab=WIP', '/work/queue', '/work/my-tickets', '/work/my-tickets?filter=PROJECTS', `/work/projects/${harbor}/orders`, '/work/counts', `/work/search?q=${encodeURIComponent(text)}`]) {
       const res = await get(lina, path);
       expect(res.status, `${path} ${JSON.stringify(res.body)}`).toBe(200);
       const body = JSON.stringify(res.body);

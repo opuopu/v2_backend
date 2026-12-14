@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { dayParam } from '../../utils/dayRange';
 import { issueFilesSchema } from './issue.files';
 
 export const issueIdSchema = z.string().uuid();
@@ -21,6 +22,9 @@ const filterFields = {
   // T-322: issues on projects whose Sales team (through the profile) is this one.
   salesTeamId: z.string().uuid().optional(),
   projectId: z.string().uuid().optional(),
+  // T-350: raised date, inclusive Dhaka days (YYYY-MM-DD).
+  from: dayParam,
+  to: dayParam,
   search: z.string().trim().min(1).max(100).optional(),
 };
 

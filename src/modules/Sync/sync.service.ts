@@ -62,7 +62,7 @@ export const handleWebhook = async (
 };
 
 /** Anyone logged in sees the sync time, the stale flag and whether they may sync; only registrars also see the error text. */
-export const syncStatus = async (actor: Actor, tree: OrgTree, now: Date = new Date()) => {
+export const syncStatus = async (actor: Actor, tree: OrgTree, _now: Date = new Date()) => {
   const source = await prisma.sheetSource.findFirst({
     where: { isCurrent: true },
     select: { month: true, tabName: true, lastSyncAt: true, lastError: true },
@@ -77,7 +77,8 @@ export const syncStatus = async (actor: Actor, tree: OrgTree, now: Date = new Da
   // The store answers by its own clock, so an ended window is already null here.
   const nextAllowedAt = freeAt ? freeAt.toISOString() : null;
   if (!source) return { registered: false, lastSyncAt: null, stale: true, canSyncStatus: canSync, nextAllowedAt };
-  const stale = !source.lastSyncAt || now.getTime() - source.lastSyncAt.getTime() > STALE_AFTER_MS;
+  // ADR 0082: no automatic sync any more, so an old time is normal; only "never synced" counts as stale.
+  const stale = !source.lastSyncAt;
   // ADR 0058 §4.5: lastSyncAt is the status sync's time.
   const base = { registered: true, month: source.month, lastSyncAt: source.lastSyncAt, stale, canSyncStatus: canSync, nextAllowedAt };
   if (!canRegisterSheetTab(actor, tree)) return base;

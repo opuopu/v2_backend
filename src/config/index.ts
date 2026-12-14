@@ -42,6 +42,8 @@ const envSchema = z.object({
   ALLOW_TEST_ACCOUNTS: z.string().optional(),
   // ADR 0052: chat is hidden unless this is "true". GET /chat/token works either way (live updates need it).
   CHAT_ENABLED: z.string().optional(),
+  // ADR 0082: the automatic KAM status sync runs only when this is "true". Off by default; Super Admin syncs by hand.
+  KAM_AUTO_SYNC: z.string().optional(),
   // ADR 0051 (T-236): connections each pg-boss instance (the API's sender, the worker) keeps open.
   PGBOSS_POOL_MAX: z.coerce.number().int().min(1).max(50).default(5),
   // ADR 0053 (T-241): the origins Centrifugo accepts; required (real https origins) in production.
@@ -119,6 +121,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     sync_webhook_secret: e.SYNC_WEBHOOK_SECRET?.trim() || null,
     allow_test_accounts: e.ALLOW_TEST_ACCOUNTS?.trim() === 'true',
     chat_enabled: e.CHAT_ENABLED?.trim() === 'true',
+    kam_auto_sync: e.KAM_AUTO_SYNC?.trim() === 'true',
     pgboss_pool_max: e.PGBOSS_POOL_MAX,
     ai: {
       provider: aiProvider,

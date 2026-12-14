@@ -172,7 +172,7 @@ const nameOf = (projectId: string) => Object.keys(projects).find((k) => projects
 type Week = { delivered: number; onTimePct: number | null; revisions: number; avgDelayHours: number | null };
 type Team = {
   teamId: string; leader: { id: string } | null; leaderAway: boolean; backup: { id: string } | null; warning: string | null; activeOrders: number; late: number; atRisk: number;
-  qcWaiting: number; qcOver8h: number; unassignedOver3h: number; openTickets: number; escalations: number; people: number; peopleIn: number; week: Week; lastWeek: Week;
+  qcWaiting: number; qcOver8h: number; unassignedOver3h: number; escalations: number; people: number; peopleIn: number; week: Week; lastWeek: Week;
 };
 type Escalation = { id: string; orderId: string; teamId: string; canAnswer: boolean; openedBy: string | null };
 type Oversight = { totals: Record<string, number>; teams: Team[]; escalations: Escalation[] };
@@ -219,9 +219,9 @@ describe('T-327 · Lead: their team', () => {
     const desk = (await get(lead, '/work/ops-desk')).body.data;
     expect(desk.teams).toEqual([t1]);
     expect(desk.counts).toMatchObject({ newOrders: 1, qcWaiting: 1, late: 1 });
-    // Box, list and badge agree: Waiting on us.
-    expect(desk.counts.waitingOnUs).toBe(desk.openTickets.length);
-    expect(o.teams[0].openTickets).toBe(desk.counts.waitingOnUs);
+    // The desk count and the badge agree: Waiting on us. ADR 0091: no Open tickets list or figure.
+    expect(desk).not.toHaveProperty('openTickets');
+    expect(o.teams[0]).not.toHaveProperty('openTickets');
     expect((await get(lead, '/work/counts')).body.data.myTickets).toBe(desk.counts.waitingOnUs);
   });
 

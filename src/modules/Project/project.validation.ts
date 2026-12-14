@@ -21,6 +21,8 @@ const filters = {
   salesTeam: z.enum(['none']).optional(),
   // T-322: projects with no Operation team yet.
   operationTeam: z.enum(['none']).optional(),
+  // ADR 0088: "Missing amount" moved here from My Work's WIP list (projects with no Total Project Value).
+  missingAmount: flag,
 };
 
 export const listProjectsQuery = paginationQuery.extend({ ...filters, status: status.or(z.literal('open')).optional() });

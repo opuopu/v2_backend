@@ -20,7 +20,7 @@ import { projectNotice } from '../Work/work.notify';
 import { REF_PROFILE_SELECT, refOf } from '../Project/project.service';
 import { postIssueLine, postStatusLine } from './issue.chat';
 import type { ChangeStatusInput, CreateIssueInput, UpdateIssueInput } from './issue.validation';
-import { checkIssueFiles, isImage, PROOF_IMAGE_NEEDED, saveIssueFiles } from './issue.files';
+import { checkIssueFiles, PROOF_IMAGE_NEEDED, saveIssueFiles } from './issue.files';
 import { registerDownloadCheck } from '../File/file.service';
 import { getOrgTree } from '../../authz/orgTree';
 import { projectWhere } from '../Work/work.access';
@@ -357,7 +357,7 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
   if (!mayChangeStatus(actor, tree, row, input.note, input.status)) throw new AppError(403, FORBIDDEN);
   if (input.status === row.status) throw new AppError(400, 'The status is already ' + row.status);
   // ADR 0080: Resolved needs proof: the note (required for every change) and at least one image.
-  if (input.status === 'RESOLVED' && !input.attachments.some((f) => isImage(f.contentType))) throw new AppError(400, PROOF_IMAGE_NEEDED);
+  if (input.status === 'RESOLVED' && input.attachments.length === 0) throw new AppError(400, PROOF_IMAGE_NEEDED);
   checkIssueFiles(actor.id, input.attachments);
 
   const recipients = await whoCanSee(

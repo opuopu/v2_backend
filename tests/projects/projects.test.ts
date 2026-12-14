@@ -302,6 +302,12 @@ describe('listing', () => {
     expect(ids(await list(ADMIN, '?includeGone=true'))).toEqual([P1, P2, P3]);
   });
 
+  it('ADR 0088: filters projects with no amount', async () => {
+    db.projects.forEach((p: any, i: number) => (p.totalValueCents = i === 1 ? null : BigInt(1000)));
+    expect(ids(await list(ADMIN, '?missingAmount=true'))).toEqual([P2]);
+    expect(ids(await list(ADMIN, '?missingAmount=false'))).toEqual([P1, P2, P3]);
+  });
+
   it('rejects an unknown status', async () => {
     expect((await list(ADMIN, '?status=DONE')).status).toBe(400);
   });

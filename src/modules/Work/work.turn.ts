@@ -36,7 +36,8 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
 export const NOTHING_WAITING = 'Nothing is waiting on you in this thread.';
-export const NOTHING_TO_CLEAR = 'There is nothing to clear in this thread.';
+// ADR 0085: the action is shown as "Close": it ends the ticket; the thread stays in Projects.
+export const NOTHING_TO_CLEAR = 'There is no open ticket to close in this thread.';
 export const ONLY_SALES_SENDS = 'Only Sales can mark a message sent to the client.';
 const VIEW_ONLY = 'You have view-only access.';
 const READ_ONLY = 'You can only view this project';
@@ -134,7 +135,7 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
       if (back) later.push(back);
     }
     const by = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
-    const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `✓ ${how === 'ACKNOWLEDGED' ? 'Acknowledged' : how === 'DONE' ? 'Done' : 'Cleared'} by ${by}`;
+    const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `✓ ${how === 'ACKNOWLEDGED' ? 'Acknowledged' : how === 'DONE' ? 'Done' : 'Ticket closed'} by ${by}`;
     await tx.workEvent.create({
       data: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line }, createdAt: now },
     });
@@ -155,7 +156,7 @@ export const turnActionHandler = catchAsync(async (req: Request, res) => {
   const id = idSchema.safeParse(req.params.id);
   if (!id.success) throw new AppError(404, NOT_FOUND);
   const body = turnBodySchema.safeParse(req.body);
-  if (!body.success) throw new AppError(400, 'Pick Acknowledged, Done, Clear or Sent to client');
+  if (!body.success) throw new AppError(400, 'Pick Acknowledged, Done, Close or Sent to client');
   sendResponse(res, { statusCode: 200, success: true, message: 'Turn updated', data: await turnAction(req.actor, req.orgTree, id.data, body.data.action) });
 });
 

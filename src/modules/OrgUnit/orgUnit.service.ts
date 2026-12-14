@@ -32,6 +32,8 @@ import type { ChangeLeadInput, CreateTeamInput, CreateUnitInput, RenameUnitInput
 
 const FORBIDDEN = 'You are not allowed to do this';
 const NAME_TAKEN = 'A unit with this name already exists here';
+/** ADR 0081: the KAM sheet's Delivered By is matched to a team by name, so a team name is used once in the portal. */
+export const TEAM_NAME_TAKEN = 'A team with this name already exists. Each team name is used once, so the KAM sheet matches one team.';
 /** Closing a unit that still has active members or open child units is not specified: refused until decided. */
 export const CLOSE_BLOCKED = 'This unit still has active members or open units below it';
 
@@ -61,8 +63,17 @@ const nameTaken = async (parentId: string | null, name: string, exceptId?: strin
   return found !== null;
 };
 
+/** ADR 0081: another open team (anywhere) already has this name, case and extra spaces ignored. */
+const teamNameTaken = async (name: string, exceptId?: string): Promise<boolean> => {
+  const found = await prisma.orgUnit.findFirst({
+    where: { type: 'TEAM', isActive: true, name: { equals: name.trim().replace(/\s+/g, ' '), mode: 'insensitive' }, ...(exceptId ? { NOT: { id: exceptId } } : {}) },
+    select: { id: true },
+  });
+  return found !== null;
+};
+
 /**
- * The parent shape the tree allows (ADR 0036): a sub-department only under Operation; a team under an Operation
+ * The parent shape the tree allows (ADR 0036, 0081): a sub-department under Operation or Sales; a team under a
  * sub-department or directly under Sales or BDT.
  */
 const checkParent = (tree: OrgTree, input: CreateUnitInput): void => {
@@ -85,6 +96,7 @@ export const createUnit = async (actor: Actor, tree: OrgTree, input: CreateUnitI
     if (existing) throw new AppError(409, 'This department already exists');
   }
   if (await nameTaken(parentId, input.name)) throw new AppError(409, NAME_TAKEN);
+  if (input.type === 'TEAM' && (await teamNameTaken(input.name))) throw new AppError(409, TEAM_NAME_TAKEN);
 
   const unit = await prisma.$transaction(async (tx) => {
     const created = await tx.orgUnit.create({
@@ -149,6 +161,7 @@ export const createTeam = async (actor: Actor, tree: OrgTree, input: CreateTeamI
   if (problem) throw new AppError(400, problem);
   if (!canCreateTeam(actor, tree, input.parentId)) throw new AppError(403, FORBIDDEN);
   if (await nameTaken(input.parentId, input.name)) throw new AppError(409, NAME_TAKEN);
+  if (await teamNameTaken(input.name)) throw new AppError(409, TEAM_NAME_TAKEN);
 
   const result = await prisma.$transaction(async (tx) => {
     await loadLead(tx, input.leadUserId);
@@ -253,6 +266,7 @@ export const renameUnit = async (
   const before = await loadForEdit(actor, tree, id);
   if (before.name === input.name) return before;
   if (await nameTaken(before.parentId, input.name, id)) throw new AppError(409, NAME_TAKEN);
+  if (before.type === 'TEAM' && (await teamNameTaken(input.name, id))) throw new AppError(409, TEAM_NAME_TAKEN);
 
   const unit = await prisma.$transaction(async (tx) => {
     const updated = await tx.orgUnit.update({ where: { id }, data: { name: input.name }, select: unitSelect });
@@ -403,7 +417,8 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
     canManage: manages(actor, tree, unit.id),
     canAddTeam: unit.type !== 'TEAM' && canCreateTeam(actor, tree, unit.id),
     canAddSubDepartment:
-      unit.type === 'DEPARTMENT' && unit.departmentKind === 'OPERATION' && canCreateDepartmentOrServiceLine(actor),
+      // ADR 0081: Operation and Sales may have sub-departments; BDT has teams only.
+      unit.type === 'DEPARTMENT' && (unit.departmentKind === 'OPERATION' || unit.departmentKind === 'SALES') && canCreateDepartmentOrServiceLine(actor),
     canEdit: canEdit(actor, tree, unit),
     canAppointHead: canAppointHead(actor, tree, unit.id),
     canChangeLead: canChangeLead(actor, tree, unit.id),

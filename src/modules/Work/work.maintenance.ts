@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { departmentKindOf } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
+import { holdersOf, PROFILE_NOT_HELD } from './work.holding';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
@@ -93,6 +94,15 @@ export const lookup = async (actor: Actor, tree: OrgTree, q: z.infer<typeof look
 export const create = async (actor: Actor, tree: OrgTree, body: MaintenanceBody) => {
   const scope = requireSales(actor, tree);
   const profile = await loadProfile(scope, body.profileId);
+  // ADR 0060 / 0071: a Sales member writes only on a profile they hold. Check before anything is created, so a refused
+  // first message never leaves a project behind without it.
+  if (profile.salesTeamId && scope.salesMemberTeams.has(profile.salesTeamId)) {
+    const holder = (await holdersOf([profile.id])).get(profile.id) ?? null;
+    if (holder?.id !== actor.id) {
+      const message = holder ? `Held by ${holder.name} — take the profile to add a project.` : `${profile.name} is free — take the profile to add a project.`;
+      throw new AppError(403, message, '', PROFILE_NOT_HELD);
+    }
+  }
   const team = tree.get(body.teamId);
   if (!team || team.type !== 'TEAM' || !team.isActive || departmentKindOf(tree, team.id) !== 'OPERATION') throw new AppError(400, 'Pick an Operation team');
   const parent = team.parentId ? tree.get(team.parentId) : undefined;

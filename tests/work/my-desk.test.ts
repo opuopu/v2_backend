@@ -207,7 +207,7 @@ describe('T-323 · My dashboard of an Operation member', () => {
     expect(d.orders.find((o: Row) => o.projectId === projects.Help).meetingAt).toBeNull();
     // Mine is due tomorrow; Far (5 days) and Help (3 days) are not inside 2 days. One running issue on his projects.
     // Far's turn is on Sales: the Waiting on Sales bucket.
-    expect(d.counts).toEqual({ openOrders: 3, late: 0, dueSoon: 1, openTickets: 1, waitingOnUs: 1, waitingOnSales: 1, runningIssues: 1 });
+    expect(d.counts).toEqual({ openOrders: 3, late: 0, dueSoon: 1, waitingOnUs: 1, waitingOnSales: 1, runningIssues: 1 });
     // The orders are the My tasks list itself, with the profile and the next meeting added.
     const tasks = await get(rakib, '/work/my-tasks');
     expect(d.orders.map(({ profileName: _p, meetingAt: _m, ...rest }: Record<string, unknown>) => rest)).toEqual(tasks.body.data.tasks);
@@ -229,7 +229,7 @@ describe('T-323 · My dashboard of an Operation member', () => {
     expect(ticketIds(d.tickets)).toEqual([projects.Sumon]);
     expect(ticketIds(d.waitingOnSalesTickets)).toEqual([projects.Help]);
     // T-325: Sumon's order is already late, so it is late and never due soon; Help is 3 days away.
-    expect(d.counts).toEqual({ openOrders: 2, late: 1, dueSoon: 0, openTickets: 1, waitingOnUs: 1, waitingOnSales: 1, runningIssues: 1 });
+    expect(d.counts).toEqual({ openOrders: 2, late: 1, dueSoon: 0, waitingOnUs: 1, waitingOnSales: 1, runningIssues: 1 });
   });
 
   it('shows a member of another team nothing of this team', async () => {
@@ -238,7 +238,7 @@ describe('T-323 · My dashboard of an Operation member', () => {
     const d = res.body.data;
     expect(names(d.orders)).toEqual(['Other']);
     expect(ticketIds(d.tickets)).toEqual([projects.Other]);
-    expect(d.counts).toEqual({ openOrders: 1, late: 0, dueSoon: 1, openTickets: 1, waitingOnUs: 1, waitingOnSales: 0, runningIssues: 1 });
+    expect(d.counts).toEqual({ openOrders: 1, late: 0, dueSoon: 1, waitingOnUs: 1, waitingOnSales: 0, runningIssues: 1 });
     const text = JSON.stringify(d);
     for (const name of ['Mine', 'Far', 'Help', 'Sumon']) {
       expect(text).not.toContain(projects[name]);
@@ -252,7 +252,7 @@ describe('T-323 · My dashboard of an Operation member', () => {
     // ADR 0070 §10: a Lead's threads are their team's (the board rule); never the other team's. Reminders are no rows.
     expect(ticketIds(d.tickets)).toEqual([tickets.mineIssue, projects.Sumon].sort());
     expect(ticketIds(d.waitingOnSalesTickets)).toEqual([projects.Far, projects.Help].sort());
-    expect(d.counts).toEqual({ openOrders: 0, late: 0, dueSoon: 0, openTickets: 2, waitingOnUs: 2, waitingOnSales: 2, runningIssues: 0 });
+    expect(d.counts).toEqual({ openOrders: 0, late: 0, dueSoon: 0, waitingOnUs: 2, waitingOnSales: 2, runningIssues: 0 });
   });
 
   it('refuses people outside the Operation team and people who are not logged in', async () => {
@@ -311,6 +311,6 @@ describe('T-323 · the Lead’s desk stays closed to a member', () => {
     // With the Client issue resolved, Mine waits on nobody: it leaves his list.
     const d = (await get(rakib, '/work/my-desk')).body.data;
     expect(ticketIds(d.tickets)).toEqual([]);
-    expect(d.counts.openTickets).toBe(0);
+    expect(d.counts.waitingOnUs).toBe(0);
   });
 });

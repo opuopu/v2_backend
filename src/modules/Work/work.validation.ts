@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { issueFilesSchema } from '../Issue/issue.files';
+import { dayParam } from '../../utils/dayRange';
 import { MAX_FILES, MAX_TEXT, MEETING_JOIN_MAX, POST_KINDS, UPDATE_TYPES } from './work.constant';
 
 export const idSchema = z.string().uuid();
@@ -120,6 +121,9 @@ export const issueListQuerySchema = z.object({
   projectId: z.string().uuid().optional(),
   // T-322: only issues on projects of this Sales team. Never dropped, so an id outside the caller's scope gives nothing.
   salesTeamId: z.string().uuid().optional(),
+  // T-350: raised date, inclusive Dhaka days (YYYY-MM-DD).
+  from: dayParam,
+  to: dayParam,
 });
 
 export const meetingCreateSchema = z.object({
@@ -134,7 +138,11 @@ export const meetingChangeSchema = z.union([
 ]);
 export type MeetingChangeBody = z.infer<typeof meetingChangeSchema>;
 
-export const meetingListQuerySchema = z.object({ when: z.enum(['upcoming', 'past']).default('upcoming') });
+/** A YYYY-MM-DD day; anything else is ignored. */
+const dayOnly = z.preprocess((v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) ? v : undefined), z.string().optional());
+const uuidOrNone = z.preprocess((v) => (typeof v === 'string' && z.string().uuid().safeParse(v).success ? v : undefined), z.string().optional());
+// T-351 / ADR 0089: Project and From / To (meeting time, Dhaka days) filters.
+export const meetingListQuerySchema = z.object({ when: z.enum(['upcoming', 'past']).default('upcoming'), projectId: uuidOrNone, from: dayOnly, to: dayOnly });
 
 // ───────── T-170: change team, sync log ─────────
 

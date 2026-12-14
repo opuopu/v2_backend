@@ -230,9 +230,17 @@ describe('create', () => {
 
   it('the same Client User ID + Profile (any case, extra spaces) is refused; two at once make one', async () => {
     expect((await create(lina, 2, { clientUserId: `  ${newClient(2).toUpperCase()}  ` })).status).toBe(409);
-    const [a, b] = await Promise.all([create(nadia, 4), create(tanvir, 4)]);
+    // Nadia holds the profile and Lina leads the team: both may write, so exactly one project is made.
+    const [a, b] = await Promise.all([create(nadia, 4), create(lina, 4)]);
     expect([a.status, b.status].sort()).toEqual([200, 409]);
     expect(await prisma.project.count({ where: { clientUserId: newClient(4) } })).toBe(1);
+  });
+
+  it('a Sales member who does not hold the profile is refused before anything is created', async () => {
+    const res = await create(tanvir, 9);
+    expect(res.status).toBe(403);
+    expect(res.body.message).toMatch(/take the profile to add a project/);
+    expect(await prisma.project.count({ where: { clientUserId: newClient(9) } })).toBe(0);
   });
 
   it('a later KAM row with the same identity makes no duplicate', async () => {

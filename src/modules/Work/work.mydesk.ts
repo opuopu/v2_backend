@@ -25,7 +25,7 @@ import { ticketScope, type ScopeTicketRow } from './work.tickets';
 //           that is a real open ticket POST /tickets/:id/resolve takes (a Client issue or a Request delivery), never on
 //           a plain thread row (whose id is the project), and never for a Viewer.
 //  counts   openOrders = orders length; late and dueSoon = the one rule of work.late.ts (the internal deadline, else
-//           the sheet deadline; a late order is never due soon); openTickets = waitingOnUs = tickets length;
+//           the sheet deadline; a late order is never due soon); waitingOnUs = tickets length;
 //           waitingOnSales = waitingOnSalesTickets length; runningIssues = issues with an open status the caller may
 //           see (the Issues list rule) on the projects of those orders.
 
@@ -101,7 +101,6 @@ export const myDesk = async (actor: Actor, tree: OrgTree, now: Date = new Date()
       openOrders: tasks.length,
       late,
       dueSoon: tasks.filter((t) => isDueSoon(due(t), now)).length,
-      openTickets: tickets.length,
       waitingOnUs: tickets.length,
       waitingOnSales: waitingOnSalesTickets.length,
       runningIssues,

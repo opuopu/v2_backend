@@ -216,8 +216,30 @@ export const canKamFill = (actor: Actor, scope: WorkScope, p: ProjectSides): boo
   if (!isWriter(actor)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) return true;
-  if (p.teamId) return scope.leads.has(p.teamId);
+  // 2026-12-14: anyone on the project's Operation team (member, Lead, Manager above) may sync it too.
+  if (p.teamId && (scope.leads.has(p.teamId) || scope.opsTeams.has(p.teamId))) return true;
+  if (p.teamId) return false;
   return scope.opsManager;
+};
+
+/**
+ * ADR 0090: who may move a delivered project to Maintenance. Viewers never; Super Admin; anyone who acts for the
+ * project's Sales team (members, Lead, leaders and Managers above it). Operation never.
+ */
+export const canMarkMaintenance = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => {
+  if (!isWriter(actor)) return false;
+  if (actor.systemRole === 'SUPER_ADMIN') return true;
+  return !!p.salesTeamId && scope.salesTeams.has(p.salesTeamId);
+};
+
+/**
+ * ADR 0092: who may add or change a meeting's recording link. Viewers never; Super Admin; anyone who acts for the
+ * project's Sales team (members, Lead, leaders and Managers above it). Operation never.
+ */
+export const canSetRecordingLink = (actor: Actor, scope: WorkScope, p: Pick<ProjectSides, 'salesTeamId'>): boolean => {
+  if (!isWriter(actor)) return false;
+  if (actor.systemRole === 'SUPER_ADMIN') return true;
+  return !!p.salesTeamId && scope.salesTeams.has(p.salesTeamId);
 };
 
 /**

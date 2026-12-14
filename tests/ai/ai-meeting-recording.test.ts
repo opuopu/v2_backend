@@ -3,8 +3,9 @@ import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// T-316 / ADR 0063: a meeting recording becomes a transcript, a 5-line summary and action items. Upload rules,
-// tasks for the order's assignee (once), the morning reminder (once), and the transcript kept out of logs and ai_calls.
+// T-316 / ADR 0063: a meeting recording becomes a transcript, a 5-line summary and action items. Tasks for the
+// order's assignee (once) and the transcript kept out of logs and ai_calls. ADR 0092: uploads answer 410 (the
+// reminder and the link are in tests/work/recording-link.test.ts).
 
 const store = vi.hoisted(() => ({ head: null as { size: number; contentType: string | null } | null, bytes: Buffer.concat([Buffer.from('ID3'), Buffer.from('fake-audio')]) }));
 
@@ -39,9 +40,7 @@ import type { AiProvider, AiRequest } from '../../src/modules/Ai/ai.provider';
 import { setAiProviderForTests } from '../../src/modules/Ai/ai.provider';
 import { aiRateLimitStore, runAiJob } from '../../src/modules/Ai/ai.service';
 import { AI_CAP_KEY, AI_ENABLED_KEY } from '../../src/modules/Ai/ai.settings';
-import { MEETING_RECORDING, RECORDING_MAX_BYTES, createMeetingTasks, sniffAudio } from '../../src/modules/Ai/features/meetingRecording';
-import { sendMissingRecordingReminders } from '../../src/modules/MeetingRecording/meetingRecording.service';
-import { NOTIFICATION_TYPE } from '../../src/modules/Notification/notification.constant';
+import { MEETING_RECORDING, createMeetingTasks, sniffAudio } from '../../src/modules/Ai/features/meetingRecording';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -177,29 +176,9 @@ afterAll(async () => {
 });
 
 describe('meeting recording upload', () => {
-  it('signs only audio up to 14 MB, for people who see the project, after the meeting', async () => {
-    expect((await uploadUrl(lead, 'past', { contentType: 'video/mp4', size: 1000 })).status).toBe(400);
-    expect((await uploadUrl(lead, 'past', { contentType: 'audio/mpeg', size: RECORDING_MAX_BYTES + 1 })).status).toBe(400);
-    expect((await uploadUrl(stranger, 'past', { contentType: 'audio/mpeg', size: 1000 })).status).toBe(404);
-    expect((await uploadUrl(lead, 'future', { contentType: 'audio/mpeg', size: 1000 })).status).toBe(400);
-    for (const t of ['audio/mpeg', 'audio/x-m4a', 'audio/wav', 'audio/ogg', 'audio/webm']) {
-      const res = await uploadUrl(lead, 'past', { contentType: t, size: RECORDING_MAX_BYTES });
-      expect(res.status).toBe(200);
-      expect(res.body.data.key.startsWith(`meeting-recording/${projectId}/${meetings.past}/`)).toBe(true);
-    }
-  });
-
-  it('attach checks the key, the stored type and size', async () => {
-    const otherKey = `meeting-recording/${projectId}/${meetings.future}/${randomUUID()}.mp3`;
-    expect((await attach(lead, 'past', otherKey)).status).toBe(400);
-    const key = (await uploadUrl(lead, 'past', { contentType: 'audio/mpeg', size: 5000 })).body.data.key as string;
-    expect((await attach(stranger, 'past', key)).status).toBe(404);
-    store.head = null;
-    expect((await attach(lead, 'past', key)).status).toBe(400);
-    store.head = { size: RECORDING_MAX_BYTES + 1, contentType: 'audio/mpeg' };
-    expect((await attach(lead, 'past', key)).status).toBe(400);
-    store.head = { size: 5000, contentType: 'application/pdf' };
-    expect((await attach(lead, 'past', key)).status).toBe(400);
+  it('ADR 0092: upload-url and attach answer 410', async () => {
+    expect((await uploadUrl(lead, 'past', { contentType: 'audio/mpeg', size: 1000 })).status).toBe(410);
+    expect((await attach(lead, 'past', 'k.mp3')).status).toBe(410);
     expect(await prisma.meetingRecording.count({ where: { meetingId: meetings.past } })).toBe(0);
   });
 });
@@ -207,11 +186,11 @@ describe('meeting recording upload', () => {
 describe('meeting recording AI run', () => {
   let resultId = '';
 
-  it('saves the recording, sends the audio inline, and makes tasks for the order assignee', async () => {
-    const key = (await uploadUrl(lead, 'past', { contentType: 'audio/mpeg', size: 5000 })).body.data.key as string;
-    store.head = { size: 5000, contentType: 'audio/mpeg' };
-    const res = await attach(lead, 'past', key);
-    expect(res.status).toBe(200);
+  it('an older upload still runs: sends the audio inline and makes tasks for the order assignee', async () => {
+    // ADR 0092: uploads have stopped; a recording stored before the change is set up directly.
+    await prisma.meetingRecording.create({ data: { meetingId: meetings.past, key: `meeting-recording/${projectId}/${meetings.past}/${randomUUID()}.mp3`, contentType: 'audio/mpeg', size: 5000, uploadedById: lead.id } });
+    const res = await request(app).post('/api/v1/ai/runs').set(auth(lead.id)).send({ feature: MEETING_RECORDING, projectId, input: { meetingId: meetings.past } });
+    expect(res.status).toBe(202);
     resultId = res.body.data.resultId;
     expect(resultId).toBeTruthy();
 
@@ -277,22 +256,5 @@ describe('meeting recording AI run', () => {
     expect(calls.length).toBeGreaterThan(0);
     expect(JSON.stringify(calls, (_k, v) => (typeof v === 'bigint' ? String(v) : v))).not.toContain(`TRANSCRIPT-SECRET-${tag}`);
     expect(logged.join('\n')).not.toContain(`TRANSCRIPT-SECRET-${tag}`);
-  });
-});
-
-describe('missing recording reminder', () => {
-  const sentFor = (name: string) =>
-    prisma.notification.findMany({ where: { type: NOTIFICATION_TYPE.MEETING_RECORDING_MISSING, payload: { path: ['meetingId'], equals: meetings[name] } }, select: { recipientId: true, payload: true } });
-
-  it('goes once, in the morning after, to the scheduler and the assignee', async () => {
-    const now = new Date(FUTURE);
-    expect(await sendMissingRecordingReminders(now)).toBe(1);
-    const rows = await sentFor('yesterday');
-    expect(rows.map((r) => r.recipientId).sort()).toEqual([lead.id, assignee.id].sort());
-    expect((rows[0].payload as { text: string }).text).toBe(`No recording yet for yesterday's meeting on client-mr-${tag}`);
-    for (const m of ['recorded', 'old', 'today']) expect(await sentFor(m)).toHaveLength(0);
-
-    expect(await sendMissingRecordingReminders(new Date(FUTURE + HOUR))).toBe(0);
-    expect(await sentFor('yesterday')).toHaveLength(2);
   });
 });

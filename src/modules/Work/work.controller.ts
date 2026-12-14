@@ -1,6 +1,7 @@
 import { Request } from 'express';
 import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
+import { dhakaDayRange } from '../../utils/dayRange';
 import sendResponse from '../../utils/sendResponse';
 import * as A from './work.actions';
 import { SIDE_LABEL } from './work.access';
@@ -11,6 +12,7 @@ import * as M from './work.maintenance';
 import * as H from './work.history';
 import * as KI from './work.kamImport';
 import { kamFill, kamFillNoTeam } from './work.kamFill';
+import { MARKED, markMaintenance } from './work.markMaintenance';
 import './work.files';
 import {
   filterQuerySchema,
@@ -179,6 +181,11 @@ export const WorkController = {
     const data = await kamFill(actor, tree, idOf(req, 'Project'));
     ok(res, data.message, data);
   }),
+  // ADR 0090
+  markMaintenance: catchAsync(async (req, res) => {
+    const { actor, tree } = caller(req);
+    ok(res, MARKED, await markMaintenance(actor, tree, idOf(req, 'Project')));
+  }),
   // ADR 0038
   close: catchAsync(async (req, res) => {
     const { actor, tree } = caller(req);
@@ -197,7 +204,7 @@ export const WorkController = {
     const { actor, tree } = caller(req);
     const q = issueListQuerySchema.parse(req.query);
     const pg = sidePageOf(req.query);
-    pagedBlock(res, 'Issues retrieved', pg, await E.listIssues(actor, tree, q.filter, q.projectId, filterQuerySchema.parse(req.query), pg, q.salesTeamId));
+    pagedBlock(res, 'Issues retrieved', pg, await E.listIssues(actor, tree, q.filter, q.projectId, filterQuerySchema.parse(req.query), pg, q.salesTeamId, dhakaDayRange(q.from, q.to)));
   }),
   people: catchAsync(async (req, res) => {
     const { actor, tree } = caller(req);
@@ -228,6 +235,7 @@ export const WorkController = {
   meetings: catchAsync(async (req, res) => {
     const { actor, tree } = caller(req);
     const pg = sidePageOf(req.query);
-    pagedBlock(res, 'Meetings retrieved', pg, await E.listMeetings(actor, tree, meetingListQuerySchema.parse(req.query).when, filterQuerySchema.parse(req.query), new Date(), pg));
+    const q = meetingListQuerySchema.parse(req.query);
+    pagedBlock(res, 'Meetings retrieved', pg, await E.listMeetings(actor, tree, q.when, filterQuerySchema.parse(req.query), new Date(), pg, { projectId: q.projectId, from: q.from, to: q.to }));
   }),
 };

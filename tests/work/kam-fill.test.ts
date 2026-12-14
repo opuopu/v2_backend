@@ -27,6 +27,7 @@ import { prisma } from '../../src/lib/prisma';
 import { dropHolds, holdProfile } from '../helpers/hold';
 import { linkOpsMembers } from '../helpers/opsLink';
 import { kamSheet } from '../../src/modules/Work/work.kamImport';
+import { kamFillLimiter } from '../../src/modules/Work/work.kamFill';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -95,7 +96,12 @@ const project = async (n: number, teamId: string | null) =>
     },
   });
 
-const fill = (as: U, id: string) => request(app).post(`/api/v1/work/projects/${id}/kam-fill`).set(auth(as.id)).send({});
+// Each call starts with a fresh 5-minute turn, so a test may press the button for several people in a row.
+const press = (as: U, id: string) => request(app).post(`/api/v1/work/projects/${id}/kam-fill`).set(auth(as.id)).send({});
+const fill = async (as: U, id: string) => {
+  await kamFillLimiter.reset(id);
+  return press(as, id);
+};
 
 beforeAll(async () => {
   [salesA, salesB, opsMember, opsLead, opsMgr, otherLead] = await Promise.all(['SalesA', 'SalesB', 'OpsMember', 'OpsLead', 'OpsMgr', 'OtherLead'].map((n) => mk(n)));
@@ -152,9 +158,9 @@ afterAll(async () => {
 });
 
 describe('fill', () => {
-  it('fills the team only, overwrites nothing and leaves the status; a second press finds nothing new', async () => {
+  it('fills the team only when status and amount match the sheet; a second press finds nothing new', async () => {
     const p = await project(1, null);
-    tab = [HEADER, row(client(1))];
+    tab = [HEADER, row(client(1), { status: 'WIP', total: '$250' })];
     const res = await fill(salesA, p.id);
     expect(res.status).toBe(200);
     expect(res.body.data).toEqual({ filled: ['teamId'], message: `Filled from the KAM sheet: Operation team (${squadName}).` });
@@ -171,6 +177,23 @@ describe('fill', () => {
     expect(again.body.data).toEqual({ filled: [], message: 'Nothing new in the KAM sheet yet.' });
     // T-268 / ADR 0060 §3.2: the same sheet read refreshed the KAM mirror.
     expect(await prisma.kamRow.findMany({ where: { sourceId }, select: { sheetRow: true, clientUserId: true } })).toEqual([{ sheetRow: 2, clientUserId: client(1) }]);
+  });
+
+  it('ADR 0083: the status and a changed amount follow the sheet; a set team is never moved', async () => {
+    const p = await project(3, squad);
+    tab = [HEADER, row(client(3), { team: 'Some Other Team | X' })];
+    const res = await fill(salesA, p.id);
+    expect(res.status).toBe(200);
+    const after = await prisma.project.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after).toMatchObject({ teamId: squad, status: 'DELIVERED', totalValueCents: BigInt(99900) });
+    expect(after.name).toContain('999');
+    const events = await prisma.workEvent.findMany({ where: { projectId: p.id }, select: { type: true, meta: true } });
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'KAM_STATUS', meta: { from: 'WIP', to: 'DELIVERED' } }),
+        expect.objectContaining({ type: 'AMOUNT_ADDED', meta: expect.objectContaining({ from: expect.stringContaining('250') }) }),
+      ]),
+    );
   });
 
   it("says when the project's row is not in the sheet", async () => {
@@ -195,12 +218,12 @@ describe('fill', () => {
 });
 
 describe('who may fill', () => {
-  it('with a team: the Sales team, the Ops Lead and Ops Manager, and Super Admin; never an Ops member', async () => {
+  it('with a team: the Sales team, the Ops team (member, Lead, Manager) and Super Admin', async () => {
     const p = await project(4, squad);
     await linkOpsMembers(prisma, { id: p.id }, [opsMember.id]);
     tab = [HEADER, row(client(4))];
-    for (const u of [salesA, opsLead, opsMgr, admin]) expect((await fill(u, p.id)).status).toBe(200);
-    for (const u of [opsMember, viewer]) expect((await fill(u, p.id)).status).toBe(403);
+    for (const u of [salesA, opsLead, opsMgr, admin, opsMember]) expect((await fill(u, p.id)).status).toBe(200);
+    for (const u of [viewer]) expect((await fill(u, p.id)).status).toBe(403);
     // Not in scope at all: not found.
     for (const u of [salesB, otherLead]) expect((await fill(u, p.id)).status).toBe(404);
 
@@ -209,7 +232,25 @@ describe('who may fill', () => {
     expect(await flag(opsLead)).toBe(true);
     expect(await flag(opsMgr)).toBe(true);
     expect(await flag(admin)).toBe(true);
-    expect(await flag(opsMember)).toBe(false);
+    expect(await flag(opsMember)).toBe(true);
+  });
+
+  it('once per project every 5 minutes, for anyone but Super Admin; a failed sync gives the turn back', async () => {
+    const p = await project(7, squad);
+    await linkOpsMembers(prisma, { id: p.id }, [opsMember.id]);
+    tab = [HEADER, row(client(7))];
+    await kamFillLimiter.reset(p.id);
+    expect((await press(opsMember, p.id)).status).toBe(200);
+    const again = await press(salesA, p.id);
+    expect(again.status).toBe(429);
+    expect(again.body.message).toMatch(/synced from KAM in the last 5 minutes\. Try again in \d+ min\./);
+    expect((await press(admin, p.id)).status).toBe(200);
+    // Another project has its own turn.
+    const q = await project(8, squad);
+    tab = [HEADER, row(client(7)), row(client(8))];
+    await kamFillLimiter.reset(q.id);
+    expect((await press(salesA, q.id)).status).toBe(200);
+    await kamFillLimiter.reset(p.id);
   });
 
   it('sync all (no team): an Operation Manager sets every team found and the Lead hears it; others are refused', async () => {

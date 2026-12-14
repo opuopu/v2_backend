@@ -352,6 +352,7 @@ model User {
 
   memberships            Membership[]         @relation("MemberUser")
   projectMutes           ProjectMute[]
+  threadArchives         ThreadArchive[]
   designationsCreated    Designation[]        @relation("DesignationCreatedBy")
   membershipsAdded       Membership[]         @relation("MembershipAddedBy")
   authTokens             AuthToken[]          @relation("TokenUser")
@@ -379,32 +380,33 @@ model User {
   messagesHidden           MessageHidden[]
   aiQuestions              AiQuestion[]
 
-  updateEntriesCreated   UpdateSheetEntry[]     @relation("UpdateCreatedBy")
-  updateMeetingsCreated  UpdateMeeting[]        @relation("UpdateMeetingCreatedBy")
-  updateEntriesTlChecked UpdateSheetEntry[]     @relation("UpdateTlCheckedBy")
-  updateEntriesDone      UpdateSheetEntry[]     @relation("UpdateDoneBy")
-  updateActivities       UpdateActivity[]
-  issuesCreated          IssueEntry[]           @relation("IssueCreatedBy")
-  issueStatusChanges     IssueEntry[]           @relation("IssueStatusChangedBy")
-  issueActivities        IssueActivity[]
-  stationsLed            ProfileStation[]       @relation("StationLeader")
-  stationMemberships     ProfileStationMember[] @relation("StationMember")
-  complaintsCreated      Complaint[]            @relation("ComplaintCreator")
-  complaintsResolved     Complaint[]            @relation("ComplaintResolver")
-  complaintManager       ComplaintManager?
-  auditLogs              AuditLog[]
-  notifications          Notification[]         @relation("NotificationRecipient")
-  createdProjects        Project[]              @relation("ProjectCreatedBy")
-  updateRequestsMade     UpdateRequest[]        @relation("UpdateRequestRequester")
-  updateRequestsReplied  UpdateRequest[]        @relation("UpdateRequestRepliedBy")
-  pushSubscriptions      PushSubscription[]
-  announcements          Announcement[]
-  workItemsCreated       WorkItem[]             @relation("WorkItemCreatedBy")
-  workItemsOwned         WorkItem[]             @relation("WorkItemOwner")
-  workItemsOpened        WorkItem[]             @relation("WorkItemFirstOpenedBy")
-  workItemsQcChecked     WorkItem[]             @relation("WorkItemQcBy")
-  workEvents             WorkEvent[]
-  workReads              WorkProjectRead[]
+  updateEntriesCreated          UpdateSheetEntry[]     @relation("UpdateCreatedBy")
+  updateMeetingsCreated         UpdateMeeting[]        @relation("UpdateMeetingCreatedBy")
+  updateMeetingsRecordingLinked UpdateMeeting[]        @relation("UpdateMeetingRecordingLinkBy")
+  updateEntriesTlChecked        UpdateSheetEntry[]     @relation("UpdateTlCheckedBy")
+  updateEntriesDone             UpdateSheetEntry[]     @relation("UpdateDoneBy")
+  updateActivities              UpdateActivity[]
+  issuesCreated                 IssueEntry[]           @relation("IssueCreatedBy")
+  issueStatusChanges            IssueEntry[]           @relation("IssueStatusChangedBy")
+  issueActivities               IssueActivity[]
+  stationsLed                   ProfileStation[]       @relation("StationLeader")
+  stationMemberships            ProfileStationMember[] @relation("StationMember")
+  complaintsCreated             Complaint[]            @relation("ComplaintCreator")
+  complaintsResolved            Complaint[]            @relation("ComplaintResolver")
+  complaintManager              ComplaintManager?
+  auditLogs                     AuditLog[]
+  notifications                 Notification[]         @relation("NotificationRecipient")
+  createdProjects               Project[]              @relation("ProjectCreatedBy")
+  updateRequestsMade            UpdateRequest[]        @relation("UpdateRequestRequester")
+  updateRequestsReplied         UpdateRequest[]        @relation("UpdateRequestRepliedBy")
+  pushSubscriptions             PushSubscription[]
+  announcements                 Announcement[]
+  workItemsCreated              WorkItem[]             @relation("WorkItemCreatedBy")
+  workItemsOwned                WorkItem[]             @relation("WorkItemOwner")
+  workItemsOpened               WorkItem[]             @relation("WorkItemFirstOpenedBy")
+  workItemsQcChecked            WorkItem[]             @relation("WorkItemQcBy")
+  workEvents                    WorkEvent[]
+  workReads                     WorkProjectRead[]
 
   shiftSessions      ShiftSession[] // ADR 0060
   profileHolds       ProfileHold[]  @relation("HoldUser")
@@ -717,6 +719,7 @@ model Project {
   workReads      WorkProjectRead[]
   meetings       UpdateMeeting[]
   mutes          ProjectMute[]
+  archives       ThreadArchive[] // ADR 0085
   testLink       TestProjectLink? // ADR 0049
 
   // ADR 0060: orders
@@ -725,9 +728,9 @@ model Project {
   currentOrder   Order?  @relation("ProjectCurrentOrder", fields: [currentOrderId], references: [id], onDelete: SetNull)
 
   // ADR 0060 Phase 3
-  tickets Ticket[]
+  tickets    Ticket[]
   threadTurn ThreadTurn? // ADR 0070
-  helpers ProjectHelper[]
+  helpers    ProjectHelper[]
 
   // ADR 0063
   aiCalls   AiCall[]
@@ -1123,6 +1126,10 @@ model UpdateMeeting {
   link                String? // ADR 0061: https:// only, at most 500 characters
   joinIds             String[]          @default([]) @db.Uuid // ADR 0061: who joins (user ids who can see the project)
   recordingReminderAt DateTime?         @db.Timestamptz(3) // T-316: the one "no recording yet" morning reminder was sent
+  recordingLink       String? // ADR 0092: the recording as a link (https:// only, at most 500 characters), added by Sales
+  recordingLinkById   String?           @db.Uuid
+  recordingLinkBy     User?             @relation("UpdateMeetingRecordingLinkBy", fields: [recordingLinkById], references: [id], onDelete: SetNull)
+  recordingLinkAt     DateTime?         @db.Timestamptz(3)
   createdAt           DateTime          @default(now()) @db.Timestamptz(3)
   updatedAt           DateTime          @updatedAt @db.Timestamptz(3)
 
@@ -1357,6 +1364,19 @@ model ProjectMute {
   @@id([userId, projectId])
   @@index([projectId])
   @@map("project_mutes")
+}
+
+/// ADR 0085: a person moved a project's thread out of their My Work Projects list (WhatsApp-style archive).
+model ThreadArchive {
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId String   @db.Uuid
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([userId, projectId])
+  @@index([projectId])
+  @@map("thread_archives")
 }
 
 // ───────────────────────── Announcements (added 2026-11-26, ADR 0010) ─────────────────────────

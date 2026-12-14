@@ -61,7 +61,10 @@ export const opsTeamProjectWhere = (teams: string[]): Prisma.ProjectWhereInput =
  * The caller's Operation thread scope, or null for someone outside Operation. `teamId` narrows a Lead or Manager to
  * one of their teams (the caller checks it is theirs); `mine` narrows a Lead to their own orders and unassigned ones.
  */
-export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: Date; teamId?: string; mine?: boolean } = {}): Promise<ThreadScope | null> => {
+/** ADR 0085: `all` is the My Work Projects list: every thread of the scope, closed, delivered or Done included. */
+const openOnly = (all?: boolean): Prisma.ProjectWhereInput[] => (all ? [] : [{ workOpen: true }]);
+
+export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: Date; teamId?: string; mine?: boolean; all?: boolean } = {}): Promise<ThreadScope | null> => {
   const now = opts.now ?? new Date();
   const teams = await boardTeamsOf(actor, tree, now);
   const scope = workScope(actor, tree);
@@ -76,7 +79,7 @@ export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: 
       side: 'OPERATION',
       role,
       teams,
-      where: { AND: [{ workOpen: true }, opsTeamProjectWhere(narrow), ...mine] },
+      where: { AND: [...openOnly(opts.all), opsTeamProjectWhere(narrow), ...mine] },
       reminderWhere: {
         status: 'OPEN',
         type: { in: [...OPS_REMINDERS] },
@@ -93,7 +96,16 @@ export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: 
     side: 'OPERATION',
     role: 'MEMBER',
     teams: [],
-    where: { AND: [{ workOpen: true }, projectWhere(scope), { orders: { some: { assigneeId: scope.userId, opsStage: { not: 'DONE' } } } }] },
+    // ADR 0085: the Projects list also holds the projects the member helps on (the My projects rule).
+    where: {
+      AND: [
+        ...openOnly(opts.all),
+        projectWhere(scope),
+        opts.all
+          ? { OR: [{ orders: { some: { assigneeId: scope.userId } } }, { helpers: { some: { userId: scope.userId } } }] }
+          : { orders: { some: { assigneeId: scope.userId, opsStage: { not: 'DONE' } } } },
+      ],
+    },
     reminderWhere: {
       status: 'OPEN',
       type: { in: OPS_REMINDERS.filter((t) => !MEMBER_HIDDEN_REMINDERS.includes(t)) },
@@ -113,7 +125,7 @@ export const inSales = (actor: Actor, tree: OrgTree) => {
  * The caller's Sales thread scope, or null for someone outside Sales. A Lead reads "Mine" unless `team` is set or a
  * `teamId` names one of the teams they lead (the caller checks it is theirs).
  */
-export const salesThreadScope = async (actor: Actor, tree: OrgTree, opts: { team?: boolean; teamId?: string } = {}): Promise<ThreadScope | null> => {
+export const salesThreadScope = async (actor: Actor, tree: OrgTree, opts: { team?: boolean; teamId?: string; all?: boolean } = {}): Promise<ThreadScope | null> => {
   if (!inSales(actor, tree)) return null;
   const scope = await listScope(prisma, actor, tree);
   const led = [...scope.salesTeams].filter((t) => !scope.salesMemberTeams.has(t));
@@ -128,7 +140,7 @@ export const salesThreadScope = async (actor: Actor, tree: OrgTree, opts: { team
     ledWhere = [{ profile: { salesTeamId: { in: led }, holds: { none: { endedAt: null, userId: { not: actor.id } } } } }];
   }
   const or = opts.teamId ? ledWhere : [...ledWhere, ...held];
-  const where: Prisma.ProjectWhereInput = { AND: [{ workOpen: true }, projectWhere(scope), or.length ? { OR: or } : { id: { in: [] } }] };
+  const where: Prisma.ProjectWhereInput = { AND: [...openOnly(opts.all), projectWhere(scope), or.length ? { OR: or } : { id: { in: [] } }] };
   return {
     side: 'SALES',
     role,
@@ -194,12 +206,12 @@ export const inClearTab = (t: Thread, since: Date) =>
  * `waitingOnly` limits to the waiting groups (the counts and the dashboard need no All clear rows); `clearedSince` adds
  * the threads cleared since then back (the Clear tab).
  */
-export const loadThreads = async (s: ThreadScope, opts: { projectId?: string; waitingOnly?: boolean; clearedSince?: Date } = {}): Promise<Thread[]> => {
+export const loadThreads = async (s: ThreadScope, opts: { projectId?: string; waitingOnly?: boolean; clearedSince?: Date; where?: Prisma.ProjectWhereInput } = {}): Promise<Thread[]> => {
   const waiting: Prisma.ProjectWhereInput[] = opts.waitingOnly
     ? [{ OR: [{ threadTurn: { side: { not: null } } }, { tickets: { some: { status: 'OPEN', type: 'CLIENT_ISSUE' } } }, ...(opts.clearedSince ? [clearedWhere(opts.clearedSince)] : [])] }]
     : [];
   const rows = await prisma.project.findMany({
-    where: { AND: [s.where, ...(opts.projectId ? [{ id: opts.projectId }] : []), ...waiting] },
+    where: { AND: [s.where, ...(opts.projectId ? [{ id: opts.projectId }] : []), ...(opts.where ? [opts.where] : []), ...waiting] },
     select: threadSelect,
   });
   return rows

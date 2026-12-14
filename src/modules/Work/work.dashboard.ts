@@ -15,7 +15,6 @@ import { qcTooLong, unassignedTooLong } from './work.attention';
 import { opsDeskNewOrderWhere, opsDeskTicketWhere, orderLabel } from './work.desk';
 import { isDueSoon, isLateOrder } from './work.late';
 import { BOARD_STAGES } from './work.stage';
-import { opsWaitingThreads, salesWaitingThreadsByTeam, threadOpsTeam } from './work.threads';
 
 // T-322: the team dashboard (GET /work/dashboard). Read-only.
 //
@@ -31,10 +30,7 @@ import { opsWaitingThreads, salesWaitingThreadsByTeam, threadOpsTeam } from './w
 //  Every figure is the size of the list its box opens, counted with that list's own filter:
 //    Open projects, value, Sales Unassigned   the projects list (current sheet tab, no dropped rows, the caller's
 //                                             own visibility) with status=open
-//    Open tickets, Operation team             the Ops desk "Open tickets" list of that team: its threads waiting on
-//                                             Operation (ADR 0070 §5-6, T-337); QC waiting and reminders never count
-//    Open tickets, Sales team                 the open threads of the team's projects waiting on Sales (ADR 0070
-//                                             §6): the Team view of My tickets and of Requests from Operation
+//    (ADR 0091: there is no Open tickets figure; the project thread is the ticket.)
 //    Unassigned, Operation team               the Ops desk "New orders" list of that team
 //    Running issues, Operation team           the Issues list with teamId and an open status
 //    Running issues, Sales team               the Issues list with salesTeamId and an open status
@@ -47,7 +43,7 @@ import { opsWaitingThreads, salesWaitingThreadsByTeam, threadOpsTeam } from './w
 //    late, atRisk                the Late and Due soon rules of My dashboard (ADR 0068 §2), on those orders
 //    qcWaiting, qcOver8h         in QC, and in QC for more than 8 hours (the Needs attention rule)
 //    unassignedOver3h            nobody assigned for more than 3 hours (the Needs attention rule)
-//    openTickets, escalations    the Waiting on us bucket of the team (the Ops desk list), and its open Escalations
+//    escalations                 the team's open Escalations
 //    leader, backup, warning     the team's Head, who stands in, and one sentence when either is missing or away
 //    peopleIn / people           active members not marked off today / all active members
 //    week, lastWeek              deliveries in the last 7 days and the 7 before: on-time %, revisions, average delay
@@ -57,7 +53,7 @@ import { opsWaitingThreads, salesWaitingThreadsByTeam, threadOpsTeam } from './w
 export const DASHBOARD_NOT_ALLOWED = 'Only a Team Lead, a Manager or the Super Admin can see the dashboard.';
 
 export type DashboardScope = 'ALL' | 'MANAGER' | 'LEAD';
-type Counts = { openProjects: number; runningIssues: number; manpower: number; unassigned: number; openTickets: number; valueCents: number };
+type Counts = { openProjects: number; runningIssues: number; manpower: number; unassigned: number; valueCents: number };
 export type DashboardTeam = { teamId: string; teamName: string; side: Side; parentName: string | null } & Counts;
 
 const sideOf = (tree: OrgTree, unitId: string): Side | null => {
@@ -107,7 +103,6 @@ export type OversightTeam = {
   qcWaiting: number;
   qcOver8h: number;
   unassignedOver3h: number;
-  openTickets: number;
   escalations: number;
   people: number;
   peopleIn: number;
@@ -136,13 +131,12 @@ const weekOf = (rows: { at: Date; deadlineAt: Date | null }[], revisions: number
   };
 };
 
-/** T-327: the Manager's figures for these Operation teams. `openTickets` is the count the team rows already carry. */
+/** T-327: the Manager's figures for these Operation teams. */
 const oversightOf = async (
   actor: Actor,
   tree: OrgTree,
   ops: string[],
   names: Map<string, { name: string; parentName: string | null }>,
-  openTickets: Map<string, number>,
   escalationRows: EscalationRow[],
   now: Date,
 ) => {
@@ -237,7 +231,6 @@ const oversightOf = async (
       ...lead,
       warning: leaderWarning(lead),
       ...figures.get(id)!,
-      openTickets: openTickets.get(id) ?? 0,
       escalations: escalations.get(id) ?? 0,
       people: people.size,
       peopleIn: [...people].filter((u) => !offSet.has(u)).length,
@@ -245,10 +238,10 @@ const oversightOf = async (
       lastWeek: weekOf([...w.lastWeek.delivered.values()], w.lastWeek.revisions),
     };
   });
-  const sum = (k: 'activeOrders' | 'late' | 'atRisk' | 'qcWaiting' | 'qcOver8h' | 'unassignedOver3h' | 'openTickets' | 'escalations') => teams.reduce((n, t) => n + t[k], 0);
+  const sum = (k: 'activeOrders' | 'late' | 'atRisk' | 'qcWaiting' | 'qcOver8h' | 'unassignedOver3h' | 'escalations') => teams.reduce((n, t) => n + t[k], 0);
   const managed = workScope(actor, tree).opsManagedTeams;
   return {
-    totals: { activeOrders: sum('activeOrders'), late: sum('late'), atRisk: sum('atRisk'), qcWaiting: sum('qcWaiting'), qcOver8h: sum('qcOver8h'), unassignedOver3h: sum('unassignedOver3h'), openTickets: sum('openTickets'), escalations: escalationRows.length },
+    totals: { activeOrders: sum('activeOrders'), late: sum('late'), atRisk: sum('atRisk'), qcWaiting: sum('qcWaiting'), qcOver8h: sum('qcOver8h'), unassignedOver3h: sum('unassignedOver3h'), escalations: escalationRows.length },
     teams,
     escalations: escalationRows.map((t) => {
       const teamId = opsTeamOf(t);
@@ -301,7 +294,7 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
     AND: [visibleWhere(actor, tree), listBaseWhere(), OPEN_PROJECT_WHERE, ...more],
   });
 
-  const [units, opsOpen, salesOpen, salesNoTeam, issueRows, memberRows, orderGroups, openTotal, escalationTickets, opsThreads, salesTickets] = await Promise.all([
+  const [units, opsOpen, salesOpen, salesNoTeam, issueRows, memberRows, orderGroups, openTotal, escalationTickets] = await Promise.all([
     prisma.orgUnit.findMany({ where: { id: { in: ids }, isActive: true }, select: { id: true, name: true, parent: { select: { name: true } } } }),
     prisma.project.groupBy({ by: ['teamId'], where: openIn(inOps), _count: { _all: true }, _sum: { valueCents: true } }),
     // A project reaches its Sales team through its profile, so Sales counts are grouped by profile first.
@@ -329,11 +322,6 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
     prisma.project.aggregate({ where: openIn(onTeams), _count: { _all: true }, _sum: { valueCents: true } }),
     // The open Escalations of the Operation teams (the Manager's box).
     prisma.ticket.findMany({ where: { AND: [opsDeskTicketWhere(ops), { type: 'ESCALATION' }] }, orderBy: { openedAt: 'asc' }, select: opsTicketSelect }),
-    // Open tickets, from the one count in work.threads.ts (ADR 0070 §6). Operation: the Ops desk list, the threads
-    // waiting on Operation. Sales: the open threads waiting on Sales, the Team view of My tickets and of the Sales desk
-    // "Requests from Operation" list.
-    opsWaitingThreads(ops),
-    salesWaitingThreadsByTeam(actor, tree, sales),
   ]);
 
   // Lookups for the grouped rows: profile → Sales team, project → Operation team.
@@ -350,7 +338,6 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
   const runningIssues = new Map<string, number>();
   const manpower = new Map<string, number>();
   const unassigned = new Map<string, number>();
-  const openTickets = new Map<string, number>();
   const valueCents = new Map<string, number>();
   /** Integer USD cents; a project with no value adds 0. */
   const cents = (v: bigint | null): number => (v === null ? 0 : Number(v));
@@ -379,19 +366,6 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
       issueIds.add(i.id);
     }
   }
-  // Each ticket is counted under the one side that owns it; the set keeps the total to one per ticket all the same.
-  const ticketIds = new Set<string>();
-  for (const t of opsThreads) {
-    const teamId = threadOpsTeam(t);
-    if (teams.get(teamId ?? '') !== 'OPERATION') continue;
-    bump(openTickets, teamId, 1);
-    ticketIds.add(`thread:${t.id}`);
-  }
-  for (const [teamId, projectIds] of salesTickets) {
-    if (teams.get(teamId) !== 'SALES') continue;
-    bump(openTickets, teamId, projectIds.length);
-    for (const id of projectIds) ticketIds.add(`thread:${id}`);
-  }
   for (const g of orderGroups) {
     const teamId = g.deliveredByTeamId ?? projectOf.get(g.projectId)?.teamId ?? null;
     if (teams.get(teamId ?? '') === 'OPERATION') bump(unassigned, teamId, g._count._all);
@@ -413,19 +387,17 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
       runningIssues: runningIssues.get(u.id) ?? 0,
       manpower: manpower.get(u.id) ?? 0,
       unassigned: unassigned.get(u.id) ?? 0,
-      openTickets: openTickets.get(u.id) ?? 0,
       valueCents: valueCents.get(u.id) ?? 0,
     }))
     .sort((a, b) => (a.side === b.side ? a.teamName.localeCompare(b.teamName) : a.side === 'OPERATION' ? -1 : 1));
 
-  // Totals count each thing once: a project, a ticket or an issue can show under its Operation team and its Sales
+  // Totals count each thing once: a project or an issue can show under its Operation team and its Sales
   // team, and a person can be in two of the teams.
   const totals: Counts = {
     openProjects: openTotal._count._all,
     runningIssues: issueIds.size,
     manpower: people.size,
     unassigned: rows.reduce((n, r) => n + r.unassigned, 0),
-    openTickets: ticketIds.size,
     valueCents: cents(openTotal._sum.valueCents),
   };
   const opsRows = rows.filter((r) => r.side === 'OPERATION');
@@ -435,7 +407,6 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
     tree,
     opsRows.map((r) => r.teamId),
     new Map(opsRows.map((r) => [r.teamId, { name: r.teamName, parentName: r.parentName }])),
-    openTickets,
     escalationTickets.filter((t) => teams.get(opsTeamOf(t) ?? '') === 'OPERATION'),
     now,
   );
