@@ -153,7 +153,12 @@ const resolve = (as: U, id: string) => request(app).post(`/api/v1/tickets/${id}/
 const stage = async () => (await prisma.order.findUniqueOrThrow({ where: { id: order } })).opsStage;
 const openOf = (type: 'QC_WAITING' | 'REQUEST_DELIVERY') => prisma.ticket.findMany({ where: { orderId: order, type, status: 'OPEN' } });
 const lastEvent = (type: 'STAGE_CHANGED' | 'QC_PASSED' | 'QC_SENT_BACK' | 'TICKET_OPENED' | 'TICKET_CLOSED') =>
-  prisma.workEvent.findFirstOrThrow({ where: { projectId: harbor, type }, orderBy: { id: 'desc' } });
+  // 2026-12-14: the thread's own "Ticket opened" line (meta.type THREAD) is not one of the order's tickets.
+  prisma.workEvent.findMany({ where: { projectId: harbor, type }, orderBy: { id: 'desc' } }).then((rows) => {
+    const row = rows.find((r) => (r.meta as { type?: string } | null)?.type !== 'THREAD');
+    if (!row) throw new Error(`No ${type} event`);
+    return row;
+  });
 const noticeOf = (userId: string, type: string) => prisma.notification.findFirst({ where: { recipientId: userId, type }, orderBy: { id: 'desc' } });
 const events = (type: string) => sent.filter((s) => s.event.type === type);
 const waitFor = (type: string) => vi.waitFor(() => expect(events(type).length).toBeGreaterThan(0), { timeout: 5000, interval: 50 });

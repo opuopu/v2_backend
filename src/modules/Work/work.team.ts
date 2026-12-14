@@ -90,6 +90,11 @@ export const changeTeam = async (actor: Actor, tree: OrgTree, projectId: string,
         meta: { projectId, reason: 'team changed in the portal' },
       });
     }
+    // ADR 0096: the old team's people on the project (order assignees, project assignees, helpers) keep the thread by
+    // default; each may press Leave thread. Saved after the new team's notice below, so they are not told
+    // "New project assigned".
+    const helpers = await tx.projectHelper.findMany({ where: { projectId }, select: { userId: true } });
+    const keep = [...new Set([...ended.map((a) => a.userId), ...moving.map((o) => o.assigneeId), ...helpers.map((h) => h.userId)].filter((id): id is string => !!id))];
     await logEvent(tx, {
       projectId,
       type: 'TEAM_CHANGED',
@@ -98,7 +103,7 @@ export const changeTeam = async (actor: Actor, tree: OrgTree, projectId: string,
       meta: { fromTeamId, toTeamId: teamId, fromTeamName: p.team?.name ?? null, toTeamName: team.name },
     }, now);
     // ADR 0043 / T-281: the new team (members, Lead) through workNotice, the actor excepted; Managers only for escalations.
-    return (
+    const notice = (
       await projectNotice(tx, tree, projectId, {
         type: NOTIFICATION_TYPE.PROJECT_TEAM_CHANGED,
         to: ['OPERATION'],
@@ -108,6 +113,12 @@ export const changeTeam = async (actor: Actor, tree: OrgTree, projectId: string,
         extra: { fromTeamId, toTeamId: teamId, message: `New project assigned: ${p.name}` },
       }, now)
     ).publish;
+    if (keep.length > 0) {
+      await tx.projectFollower.createMany({ data: keep.map((userId) => ({ projectId, userId, fromTeamId })), skipDuplicates: true });
+    }
+    // Corner case #10: the old helper rows end; the people keep only the thread (as followers above).
+    await tx.projectHelper.deleteMany({ where: { projectId } });
+    return notice;
   });
 
   await publish();

@@ -26,6 +26,7 @@ import {
   workScope,
   type Side,
   type WorkScope,
+  follows,
 } from './work.access';
 import type { ListQuery, QueueQuery, TabCountQuery } from './work.validation';
 import { salesHomeWhere, salesTicketScope, ticketScope } from './work.tickets';
@@ -43,6 +44,8 @@ export const person = { select: { id: true, fullName: true } } as const;
 
 export const projectSelect = {
   id: true,
+  // ADR 0096: the old team's people who kept the thread after a team change.
+  followers: { select: { userId: true } },
   orderNumber: true,
   name: true,
   totalValueCents: true,
@@ -65,7 +68,11 @@ export type ProjectRow = Prisma.ProjectGetPayload<{ select: typeof projectSelect
  * The project's sides. The Operation side is the current order's Delivered By team, else the project's team: the
  * same rule My tickets and the board use, so a ticket listed for a team also opens for it.
  */
-export const sidesOf = (p: ProjectRow) => ({ teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
+export const sidesOf = (p: ProjectRow) => ({
+  teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId,
+  salesTeamId: p.profile?.salesTeamId ?? null,
+  followerIds: p.followers.map((f) => f.userId),
+});
 
 export const projectHead = (p: ProjectRow) => ({
   id: p.id,
@@ -481,7 +488,9 @@ export const getProject = async (actor: Actor, tree: OrgTree, id: string, opts: 
   const lastEventId = await lastEventIdOf(id);
   const [header, win, holding] = await Promise.all([projectHeader(actor, scope, p, side, now), historyWindow(id, { latest: true }, undefined, seesHeld(actor, scope, sidesOf(p))), holdingOf(actor, scope, id)]);
   // T-280: the held-by line (holder or nobody, and whether the caller may take over or take the profile).
-  return { ...header, holding, lastEventId, syncedAt: now, ...(await windowView(actor, scope, p, side, win)) };
+  // ADR 0096: the caller kept this thread after a team change, so the ⋯ menu offers Leave thread.
+  const canLeave = follows(scope, sidesOf(p));
+  return { ...header, holding, lastEventId, syncedAt: now, canLeave, ...(await windowView(actor, scope, p, side, win)) };
 };
 
 export const markRead = async (actor: Actor, id: string, side: Side | null, now: Date) => {

@@ -79,7 +79,13 @@ export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: 
       side: 'OPERATION',
       role,
       teams,
-      where: { AND: [...openOnly(opts.all), opsTeamProjectWhere(narrow), ...mine] },
+      // ADR 0096: plus the threads the person kept after a team change (not when narrowed to one team).
+      where: {
+        AND: [
+          ...openOnly(opts.all),
+          opts.teamId ? { AND: [opsTeamProjectWhere(narrow), ...mine] } : { OR: [{ AND: [opsTeamProjectWhere(narrow), ...mine] }, { followers: { some: { userId: actor.id } } }] },
+        ],
+      },
       reminderWhere: {
         status: 'OPEN',
         type: { in: [...OPS_REMINDERS] },
@@ -101,9 +107,10 @@ export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: 
       AND: [
         ...openOnly(opts.all),
         projectWhere(scope),
+        // ADR 0096: a thread the member kept after a team change counts like their own.
         opts.all
-          ? { OR: [{ orders: { some: { assigneeId: scope.userId } } }, { helpers: { some: { userId: scope.userId } } }] }
-          : { orders: { some: { assigneeId: scope.userId, opsStage: { not: 'DONE' } } } },
+          ? { OR: [{ orders: { some: { assigneeId: scope.userId } } }, { helpers: { some: { userId: scope.userId } } }, { followers: { some: { userId: scope.userId! } } }] }
+          : { OR: [{ orders: { some: { assigneeId: scope.userId, opsStage: { not: 'DONE' } } } }, { followers: { some: { userId: scope.userId! } } }] },
       ],
     },
     reminderWhere: {
@@ -357,7 +364,7 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
   ]);
   const marked = [...new Set(marks.map((m) => (m.meta as { how?: string } | null)?.how).filter((h): h is string => !!h && h !== 'CLEARED'))];
   const nameOf = new Map(names.map((n) => [n.id, n.fullName]));
-  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
+  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId, salesTeamId: p.profile?.salesTeamId ?? null, followerIds: p.followers.map((f) => f.userId) });
   const waitingOn = turn?.side ?? null;
   const preview = firstLine(latest?.body);
   const since = waitingOn ? (turn?.since ?? null) : null;

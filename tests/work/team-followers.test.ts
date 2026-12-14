@@ -1,0 +1,186 @@
+import { randomUUID } from 'crypto';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// ADR 0096: after a project moves to another Operation team, the old team's people on it (the order's assignee and
+// the helpers) keep the thread: they see it, act for Operation, find it in My tickets and hear its notices, until they
+// press Leave thread. The old team's other people lose it as before.
+
+const sent = vi.hoisted(() => [] as { ids: string[]; event: Record<string, unknown> }[]);
+
+vi.mock('../../src/lib/prisma', async () => {
+  const { createTestPrisma } = await import('../helpers/db');
+  return { prisma: createTestPrisma() };
+});
+vi.mock('../../src/lib/realtime', () => {
+  const push = async (ids: string[], event: unknown) => {
+    sent.push({ ids, event: event as Record<string, unknown> });
+  };
+  return { personalChannel: (id: string) => `personal:${id}`, broadcast: push, broadcastStrict: push, onlineUsers: async () => [], disconnect: async () => undefined };
+});
+vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async (n: string, d: unknown) => (await import('../helpers/fanoutInline')).enqueueInline(n, d) }));
+
+import app from '../../src/app';
+import { invalidateOrgTree } from '../../src/authz/orgTree';
+import { prisma } from '../../src/lib/prisma';
+
+const tag = randomUUID().slice(0, 8);
+const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
+type U = { id: string };
+const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
+  prisma.user.create({
+    data: { employeeId: `TF-${tag}-${name}`, fullName: name, email: `tf-${tag}-${name.toLowerCase()}@example.test`, accountStatus: 'ACTIVE', ...over },
+    select: { id: true },
+  });
+
+let nusrat: U, sumaiya: U, imran: U, manager: U, outsider: U, otherHead: U, lina: U, admin: U, viewer: U;
+const made: { units: string[]; sources: string[] } = { units: [], sources: [] };
+let harbor = '';
+let otherOps = '';
+let profileId = '';
+let order = '';
+
+const dept = async (kind: 'SALES' | 'OPERATION') => {
+  const found = await prisma.orgUnit.findFirst({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } });
+  if (found) return found.id;
+  const created = await prisma.orgUnit.create({ data: { name: `${kind} ${tag}`, type: 'DEPARTMENT', departmentKind: kind }, select: { id: true } });
+  made.units.push(created.id);
+  return created.id;
+};
+const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: string) => {
+  const id = (await prisma.orgUnit.create({ data: { name: `${name} ${tag}`, type, parentId }, select: { id: true } })).id;
+  made.units.push(id);
+  return id;
+};
+
+beforeAll(async () => {
+  [nusrat, sumaiya, imran, manager, outsider, otherHead, lina, admin, viewer] = await Promise.all([
+    mk('Nusrat'), mk('Sumaiya'), mk('Imran'), mk('Manager'), mk('Outsider'), mk('Otherhead'), mk('Lina'),
+    mk('Admin', { systemRole: 'SUPER_ADMIN' }), mk('Viewer', { systemRole: 'VIEWER' }),
+  ]);
+  const ops = await dept('OPERATION');
+  const sales = await dept('SALES');
+  const opsLine = await unit('Ops line', 'SERVICE_LINE', ops);
+  const crafters = await unit('Code Crafters', 'TEAM', opsLine);
+  otherOps = await unit('Other ops', 'TEAM', opsLine);
+  const salesLine = await unit('Sales line', 'SERVICE_LINE', sales);
+  const salesTeam = await unit('Sales Team A', 'TEAM', salesLine);
+  await prisma.membership.createMany({
+    data: [
+      { userId: nusrat.id, unitId: crafters },
+      { userId: sumaiya.id, unitId: crafters },
+      { userId: imran.id, unitId: crafters, position: 'HEAD' },
+      { userId: manager.id, unitId: opsLine, position: 'HEAD' },
+      { userId: outsider.id, unitId: otherOps },
+      { userId: otherHead.id, unitId: otherOps, position: 'HEAD' },
+      { userId: lina.id, unitId: salesTeam, position: 'HEAD' },
+    ],
+  });
+  invalidateOrgTree();
+  const sourceId = (
+    await prisma.sheetSource.create({
+      data: { month: new Date(Date.UTC(2300 + Math.floor(Math.random() * 600), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `tf ${tag}`, createdById: admin.id },
+      select: { id: true },
+    })
+  ).id;
+  made.sources.push(sourceId);
+  profileId = (await prisma.profile.create({ data: { name: `tf_${tag}`, nameKey: `tf_${tag}`, salesTeamId: salesTeam }, select: { id: true } })).id;
+  harbor = (
+    await prisma.project.create({
+      data: {
+        orderNumber: `TF-${tag}-harbor`, sourceId, rowHash: 'h', profileName: `tf_${tag}`, clientUserId: `Harbor ${tag}`, name: `Harbor ${tag}`,
+        deliveredBy: 'x', profileId, teamId: crafters, serviceLineId: opsLine, status: 'WIP', orderDate: new Date('2026-11-01'), lastSyncedAt: new Date(),
+      },
+      select: { id: true },
+    })
+  ).id;
+  order = (await prisma.order.create({ data: { projectId: harbor, orderKey: `TF-${tag}-1`, orderNumber: `TF-${tag}-1`, kamStatus: 'WIP' }, select: { id: true } })).id;
+  await prisma.project.update({ where: { id: harbor }, data: { currentOrderId: order } });
+  // Nusrat works the order; Sumaiya helps; Imran (the old Lead) and the rest of Crafters are not linked.
+  await prisma.order.update({ where: { id: order }, data: { assigneeId: nusrat.id, deliveredByTeamId: crafters } });
+  await prisma.projectHelper.create({ data: { projectId: harbor, userId: sumaiya.id, addedById: imran.id } });
+});
+
+afterAll(async () => {
+  const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `TF-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  await prisma.auditLog.deleteMany({ where: { entity: 'PROJECT_HELPER', entityId: harbor } });
+  await prisma.projectHelper.deleteMany({ where: { projectId: harbor } });
+  await prisma.projectFollower.deleteMany({ where: { projectId: harbor } });
+  await prisma.workItem.deleteMany({ where: { projectId: harbor } });
+  await prisma.threadTurn.deleteMany({ where: { projectId: harbor } });
+  await prisma.auditLog.deleteMany({ where: { entityId: harbor } });
+  await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
+  await prisma.project.updateMany({ where: { id: harbor }, data: { currentOrderId: null } });
+  await prisma.workEvent.deleteMany({ where: { projectId: harbor } });
+  await prisma.order.deleteMany({ where: { projectId: harbor } });
+  const convs = (await prisma.conversation.findMany({ where: { projectId: harbor }, select: { id: true } })).map((c) => c.id);
+  await prisma.conversation.updateMany({ where: { id: { in: convs } }, data: { lastMessageId: null } });
+  await prisma.message.deleteMany({ where: { conversationId: { in: convs } } });
+  await prisma.conversationMember.deleteMany({ where: { conversationId: { in: convs } } });
+  await prisma.conversation.deleteMany({ where: { id: { in: convs } } });
+  await prisma.workProjectRead.deleteMany({ where: { projectId: harbor } });
+  await prisma.project.deleteMany({ where: { id: harbor } });
+  await prisma.profile.deleteMany({ where: { id: profileId } });
+  await prisma.sheetSource.deleteMany({ where: { id: { in: made.sources } } });
+  await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
+  for (const id of [...made.units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
+  await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+  invalidateOrgTree();
+  await prisma.$disconnect();
+});
+
+const get = (as: U, path: string) => request(app).get(`/api/v1${path}`).set(auth(as.id));
+const post = (as: U, path: string, body: object = {}) => request(app).post(`/api/v1${path}`).set(auth(as.id)).send(body);
+const say = (as: U, text: string) => post(as, `/work/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: text, attachments: [], readyToShare: false });
+const inProjects = async (as: U) => {
+  const res = await get(as, '/work/my-tickets?filter=PROJECTS');
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+  return (res.body.data.rows as { projectId: string }[]).some((r) => r.projectId === harbor);
+};
+
+describe('ADR 0096 · the old team keeps the thread after a team change', () => {
+  it('before the move: Nusrat, Sumaiya and Imran all see it', async () => {
+    for (const u of [nusrat, sumaiya, imran]) expect((await get(u, `/work/projects/${harbor}`)).status).toBe(200);
+  });
+
+  it('the Manager moves it: the assignee and the helper keep it, the old Lead loses it, the new Lead gets it', async () => {
+    const res = await request(app).patch(`/api/v1/work/projects/${harbor}/team`).set(auth(manager.id)).send({ teamId: otherOps });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const kept = (await prisma.projectFollower.findMany({ where: { projectId: harbor }, select: { userId: true } })).map((f) => f.userId).sort();
+    expect(kept).toEqual([nusrat.id, sumaiya.id].sort());
+    expect((await get(imran, `/work/projects/${harbor}`)).status).toBe(404);
+    const lead = await get(otherHead, `/work/projects/${harbor}`);
+    expect(lead.status).toBe(200);
+    expect(lead.body.data.canLeave).toBe(false);
+  });
+
+  it('a follower sees it, can leave it, posts for Operation, finds it in My tickets and hears new messages', async () => {
+    const view = await get(nusrat, `/work/projects/${harbor}`);
+    expect(view.status).toBe(200);
+    expect(view.body.data).toMatchObject({ canLeave: true, mySide: 'OPERATION' });
+    const posted = await say(nusrat, 'Still working on the header');
+    expect(posted.status, JSON.stringify(posted.body)).toBe(200);
+    expect((await prisma.workItem.findFirstOrThrow({ where: { projectId: harbor, createdById: nusrat.id }, select: { fromSide: true } })).fromSide).toBe('OPERATION');
+    expect(await inProjects(nusrat)).toBe(true);
+    // Sales writes: the follower hears it like the rest of Operation.
+    await prisma.notification.deleteMany({ where: { recipientId: sumaiya.id } });
+    expect((await say(lina, 'Client asks for the header')).status).toBe(200);
+    expect(await prisma.notification.count({ where: { recipientId: sumaiya.id } })).toBeGreaterThan(0);
+  });
+
+  it('Leave thread: the access goes, the thread says who left, and only a follower can leave', async () => {
+    const res = await post(sumaiya, `/work/projects/${harbor}/leave`);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.message).toBe('You left the thread.');
+    expect((await get(sumaiya, `/work/projects/${harbor}`)).status).toBe(404);
+    expect(await inProjects(sumaiya)).toBe(false);
+    const ev = await prisma.workEvent.findFirstOrThrow({ where: { projectId: harbor, type: 'THREAD_LEFT' }, orderBy: { id: 'desc' } });
+    expect(ev).toMatchObject({ actorId: sumaiya.id, itemId: null });
+    expect(ev.meta).toMatchObject({ line: 'Sumaiya left the thread' });
+    // Leaving twice, or someone who never kept it, is refused; Nusrat still has it.
+    expect((await post(sumaiya, `/work/projects/${harbor}/leave`)).status).toBe(404);
+    expect((await post(otherHead, `/work/projects/${harbor}/leave`)).status).toBe(404);
+    expect((await get(nusrat, `/work/projects/${harbor}`)).status).toBe(200);
+  });
+});

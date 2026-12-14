@@ -373,6 +373,12 @@ export const noticeAudience = async (
         }
         continue;
       }
+      // ADR 0096: the old team's people who kept the thread after a team change hear it as they did before.
+      const followers = (await db.projectFollower.findMany({ where: { projectId: p.id }, select: { userId: true } })).map((f) => f.userId);
+      for (const id of followers) {
+        everyone.add(id);
+        put(m, id, loud);
+      }
       const links = await opsLinks(db, p, { last: opts.type === NOTIFICATION_TYPE.ORDER_ADDED });
       for (const id of links.linked) everyone.add(id);
       const lead = (await opsLeadsOf(db, [teamId])).get(teamId)?.id ?? null;

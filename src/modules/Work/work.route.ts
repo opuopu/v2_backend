@@ -5,6 +5,7 @@ import { WorkController as C } from './work.controller';
 import { markClientUpdatedHandler } from './work.clientUpdate';
 import { assignHandler, assignListHandler } from './work.assign';
 import { addHelperHandler, listHelpersHandler, removeHelperHandler } from './work.helpers';
+import { leaveThreadHandler } from './work.follow';
 import { addOrderHandler } from './work.orderSync';
 import { boardHandler, moveStageHandler } from './work.stage';
 import { qcListHandler, qcPassHandler, sendBackHandler, submitQcHandler } from './work.qc';
@@ -93,6 +94,8 @@ router.post('/projects/:id/turn', requireActor(), turnActionHandler);
 router.get('/projects/:id/helpers', requireActor(), listHelpersHandler);
 router.post('/projects/:id/helpers', requireActor(), addHelperHandler);
 router.delete('/projects/:id/helpers/:userId', requireActor(), removeHelperHandler);
+// ADR 0096: a follower leaves a thread they kept after a team change.
+router.post('/projects/:id/leave', requireActor(), leaveThreadHandler);
 // T-170 / ADR 0035: sync status, change team (ADR 0058 removed the manual full sync and refresh).
 router.get('/sync-status', requireActor(), C.syncStatus);
 router.get('/team-choices', requireActor(), C.teamChoices);
