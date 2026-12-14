@@ -13,6 +13,7 @@ import { notify } from '../Notification/notification.service';
 import { opsLeadsOf, opsTeamOf, salesLeadsOf } from '../Ticket/ticket.owner';
 import { actingSide, otherSide, workScope, type Side } from './work.access';
 import { announceWorkChange } from './work.notify';
+import { requireThreadOpen } from './work.archive';
 import { loadProject, NOT_FOUND, sidesOf } from './work.service';
 import { requestInfoClosed, requestInfoOpened, type Announce } from './work.stage';
 import { turnView } from './work.threads';
@@ -127,9 +128,12 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
   if (actor.systemRole === 'VIEWER') throw new AppError(403, VIEW_ONLY);
   const side = actingSide(actor, scope, sidesOf(p));
   if (!side) throw new AppError(403, READ_ONLY);
+  // ADR 0097 §3: a read-only (archived) thread takes no marks or Close, so they cannot move its lock date.
+  await requireThreadOpen(p, now);
   // ADR 0095 §5: Sent to client is always offered to Sales, whatever FEATURE_CLIENT_UPDATES says.
   if (action === 'SENT_TO_CLIENT' && side !== 'SALES') throw new AppError(403, ONLY_SALES_SENDS);
   const later: Announce[] = [];
+  const afterClose: (() => Promise<void>)[] = [];
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT 1 FROM "thread_turns" WHERE "projectId" = ${projectId}::uuid FOR UPDATE`;
     const cur = await tx.threadTurn.findUnique({ where: { projectId } });
@@ -165,6 +169,11 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
       const back = await requestInfoClosed(tx, cur!.holdOrderId, now);
       if (back) later.push(back);
     }
+    // ADR 0097 §6: Close also closes the thread's person tickets (Request info, Request delivery, Client wants update),
+    // so their reminders and escalations stop. A Client issue stays open until Resolve with proof.
+    const { closeTicketsByCause } = await import('../Ticket/ticket.service');
+    const personal = await tx.ticket.findMany({ where: { projectId, status: 'OPEN', type: { in: ['REQUEST_INFO', 'REQUEST_DELIVERY', 'CLIENT_WANTS_UPDATE'] } }, select: { id: true } });
+    afterClose.push(...(await closeTicketsByCause(tx, personal.map((t) => t.id), actor.id, side, now)));
     const line = '✓ Ticket closed by ' + by;
     await tx.workEvent.create({
       data: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line }, createdAt: now },
@@ -173,6 +182,7 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
     await writeAudit(tx, { entity: 'PROJECT', entityId: projectId, action: 'STATUS_CHANGE', actorId: actor.id, meta: { turn: how, side } });
   });
   for (const a of later) await a.publish();
+  for (const a of afterClose) await a();
   await announceWorkChange(tree, p, actor.id);
   return { turn: await turnView(actor, tree, p, now) };
 };
@@ -196,6 +206,7 @@ const timerSelect = {
   projectId: true,
   side: true,
   since: true,
+  latestItemId: true,
   remindedAt: true,
   escalatedAt: true,
   project: {
@@ -205,7 +216,7 @@ const timerSelect = {
       teamId: true,
       profileId: true,
       profile: { select: { salesTeamId: true } },
-      currentOrder: { select: { assigneeId: true, deliveredByTeamId: true } },
+      currentOrder: { select: { assigneeId: true, deliveredByTeamId: true, opsStage: true } },
     },
   },
 } as const satisfies Prisma.ThreadTurnSelect;
@@ -255,8 +266,16 @@ export const runTurnTimers = async (now: Date = new Date(), opts: { projectIds?:
   });
   if (turns.length === 0) return { fired: 0 };
   const owners = await turnOwnersOf(prisma, turns, now);
+  // ADR 0097 §5: the receiver marked the latest message (Acknowledged, Done, Sent to client): no reminder or escalation.
+  const latest = turns.map((t) => t.latestItemId).filter((x): x is string => !!x);
+  const marked = new Set(
+    latest.length
+      ? (await prisma.workEvent.findMany({ where: { itemId: { in: latest }, type: 'TURN_CLEARED', meta: { path: ['marked'], equals: true } }, select: { itemId: true } })).map((e) => e.itemId)
+      : [],
+  );
   let fired = 0;
   for (const t of turns) {
+    if (t.latestItemId && marked.has(t.latestItemId)) continue;
     const age = now.getTime() - t.since!.getTime();
     const who = owners.get(t.projectId) ?? { ownerId: null, leadId: null };
     const steps: ('REMINDER' | 'ESCALATION')[] = [];
@@ -265,6 +284,8 @@ export const runTurnTimers = async (now: Date = new Date(), opts: { projectIds?:
     for (const step of steps) {
       const reminder = step === 'REMINDER';
       const to = reminder ? who.ownerId : (who.leadId ?? who.ownerId);
+      // ADR 0097 §4: with nobody to tell, the step is not used up; it fires once someone can receive it.
+      if (!to) continue;
       const sent = await prisma.$transaction(async (tx) => {
         const { count } = await tx.threadTurn.updateMany({
           where: { projectId: t.projectId, side: t.side, since: t.since, ...(reminder ? { remindedAt: null } : { escalatedAt: null }) },

@@ -364,7 +364,7 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
   ]);
   const marked = [...new Set(marks.map((m) => (m.meta as { how?: string } | null)?.how).filter((h): h is string => !!h && h !== 'CLEARED'))];
   const nameOf = new Map(names.map((n) => [n.id, n.fullName]));
-  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId, salesTeamId: p.profile?.salesTeamId ?? null, followerIds: p.followers.map((f) => f.userId) });
+  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: opsTeamOf({ order: p.currentOrder, project: p }), salesTeamId: p.profile?.salesTeamId ?? null, followerIds: p.followers.map((f) => f.userId) });
   const waitingOn = turn?.side ?? null;
   const preview = firstLine(latest?.body);
   const since = waitingOn ? (turn?.since ?? null) : null;

@@ -248,7 +248,7 @@ describe('Sales action (T-294: the order assignee and the Ops Lead)', () => {
 describe('Managers and Super Admin', () => {
   it('a Manager gets no ordinary notice from either side, only the Ops Manager a ticket (ADR 0077); Super Admin none at all', async () => {
     await holdBy(nadia);
-    const a = await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'One' });
+    const a = await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'One update' });
     const b = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' });
     const plain = ids(await rows('WORK_ITEM_NEW', a.body.data.itemId));
     for (const u of [mona, sami, boss]) expect(plain).not.toContain(u.id);

@@ -1,13 +1,15 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import { writeAudit } from '../../lib/audit';
 
-export type MemberMoved = { userId: string; fromUnitId: string; toUnitId: string };
+export type MemberMoved = { userId: string; fromUnitId: string; toUnitId: string; actorId: string };
 
 /**
- * Called inside the move transaction. A later task re-checks the member's open project
- * assignments here (ORG-11); until then it does nothing. Throwing rolls the move back.
+ * Called inside the move transaction. ADR 0097 §9: leaving the old team works like being removed from it: the open
+ * orders of that team go back to its New / Unassigned list, and the threads kept from that team end. Throwing rolls
+ * the move back.
  */
-export const onMemberMoved = async (_tx: Prisma.TransactionClient, _moved: MemberMoved): Promise<void> => {};
+export const onMemberMoved = async (tx: Prisma.TransactionClient, moved: MemberMoved): Promise<void> =>
+  onMemberRemoved(tx, { userId: moved.userId, unitId: moved.fromUnitId, actorId: moved.actorId });
 
 export type MemberRemoved = { userId: string; unitId: string; actorId: string };
 
@@ -16,6 +18,8 @@ export type MemberRemoved = { userId: string; unitId: string; actorId: string };
  * New / Unassigned list, so the Lead assigns them again. Delivered and done orders keep their assignee.
  */
 export const onMemberRemoved = async (tx: Prisma.TransactionClient, removed: MemberRemoved): Promise<void> => {
+  // ADR 0097 §10: threads the person kept because of this team (after a team change, ADR 0096) end with the team.
+  await tx.projectFollower.deleteMany({ where: { userId: removed.userId, fromTeamId: removed.unitId } });
   const open = await tx.order.findMany({
     where: { assigneeId: removed.userId, deliveredByTeamId: removed.unitId, opsStage: { notIn: ['DELIVERED', 'DONE'] } },
     select: { id: true, projectId: true },

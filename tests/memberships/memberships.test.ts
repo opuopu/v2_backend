@@ -487,7 +487,7 @@ describe('moving a member', () => {
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({ id, unitId: TEAM_B1, position: 'MEMBER' });
     expect(db.audits[0]).toMatchObject({ entity: 'MEMBERSHIP', action: 'UPDATE' });
-    expect(hook).toHaveBeenCalledWith(expect.anything(), { userId: MEMBER, fromUnitId: TEAM_A1, toUnitId: TEAM_B1 });
+    expect(hook).toHaveBeenCalledWith(expect.anything(), { userId: MEMBER, fromUnitId: TEAM_A1, toUnitId: TEAM_B1, actorId: expect.any(String) });
   });
 
   it('refuses a non-team target, a Head, and a failing hook rolls the move back', async () => {

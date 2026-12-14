@@ -28,6 +28,7 @@ import {
   type WorkScope,
   follows,
 } from './work.access';
+import { opsTeamOf } from '../Ticket/ticket.owner';
 import type { ListQuery, QueueQuery, TabCountQuery } from './work.validation';
 import { salesHomeWhere, salesTicketScope, ticketScope } from './work.tickets';
 import { itemGateFor, notHeldWhere, seesHeld } from './work.qcgate';
@@ -60,7 +61,7 @@ export const projectSelect = {
   profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } },
   // T-272: the current order's value, for the title in list rows.
   // The Delivered By team: the project's Operation team for opening and acting (as the My tickets board rule).
-  currentOrder: { select: { valueCents: true, deliveredByTeamId: true } },
+  currentOrder: { select: { valueCents: true, deliveredByTeamId: true, opsStage: true } },
 } as const;
 export type ProjectRow = Prisma.ProjectGetPayload<{ select: typeof projectSelect }>;
 
@@ -69,7 +70,7 @@ export type ProjectRow = Prisma.ProjectGetPayload<{ select: typeof projectSelect
  * same rule My tickets and the board use, so a ticket listed for a team also opens for it.
  */
 export const sidesOf = (p: ProjectRow) => ({
-  teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId,
+  teamId: opsTeamOf({ order: p.currentOrder, project: p }),
   salesTeamId: p.profile?.salesTeamId ?? null,
   followerIds: p.followers.map((f) => f.userId),
 });
@@ -490,7 +491,11 @@ export const getProject = async (actor: Actor, tree: OrgTree, id: string, opts: 
   // T-280: the held-by line (holder or nobody, and whether the caller may take over or take the profile).
   // ADR 0096: the caller kept this thread after a team change, so the ⋯ menu offers Leave thread.
   const canLeave = follows(scope, sidesOf(p));
-  return { ...header, holding, lastEventId, syncedAt: now, canLeave, ...(await windowView(actor, scope, p, side, win)) };
+  // ADR 0097 §12: the team's Lead sees who kept the thread and may remove them.
+  const { canRemoveFollowers, followersOf } = await import('./work.follow');
+  const canRemove = p.followers.length > 0 && canRemoveFollowers(actor, tree, sidesOf(p).teamId);
+  const followers = canRemove ? await followersOf(p.id) : [];
+  return { ...header, holding, lastEventId, syncedAt: now, canLeave, canRemoveFollowers: canRemove, followers, ...(await windowView(actor, scope, p, side, win)) };
 };
 
 export const markRead = async (actor: Actor, id: string, side: Side | null, now: Date) => {

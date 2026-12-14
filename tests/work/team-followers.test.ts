@@ -24,6 +24,7 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueue
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { onMemberMoved } from '../../src/modules/Membership/membership.hooks';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -37,6 +38,7 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
 let nusrat: U, sumaiya: U, imran: U, manager: U, outsider: U, otherHead: U, lina: U, admin: U, viewer: U;
 const made: { units: string[]; sources: string[] } = { units: [], sources: [] };
 let harbor = '';
+let crafters = '';
 let otherOps = '';
 let profileId = '';
 let order = '';
@@ -62,7 +64,7 @@ beforeAll(async () => {
   const ops = await dept('OPERATION');
   const sales = await dept('SALES');
   const opsLine = await unit('Ops line', 'SERVICE_LINE', ops);
-  const crafters = await unit('Code Crafters', 'TEAM', opsLine);
+  crafters = await unit('Code Crafters', 'TEAM', opsLine);
   otherOps = await unit('Other ops', 'TEAM', opsLine);
   const salesLine = await unit('Sales line', 'SERVICE_LINE', sales);
   const salesTeam = await unit('Sales Team A', 'TEAM', salesLine);
@@ -149,6 +151,8 @@ describe('ADR 0096 · the old team keeps the thread after a team change', () => 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const kept = (await prisma.projectFollower.findMany({ where: { projectId: harbor }, select: { userId: true } })).map((f) => f.userId).sort();
     expect(kept).toEqual([nusrat.id, sumaiya.id].sort());
+    // ADR 0097: the old helpers become followers; the helper rows end with the old team.
+    expect(await prisma.projectHelper.count({ where: { projectId: harbor } })).toBe(0);
     expect((await get(imran, `/work/projects/${harbor}`)).status).toBe(404);
     const lead = await get(otherHead, `/work/projects/${harbor}`);
     expect(lead.status).toBe(200);
@@ -182,5 +186,40 @@ describe('ADR 0096 · the old team keeps the thread after a team change', () => 
     expect((await post(sumaiya, `/work/projects/${harbor}/leave`)).status).toBe(404);
     expect((await post(otherHead, `/work/projects/${harbor}/leave`)).status).toBe(404);
     expect((await get(nusrat, `/work/projects/${harbor}`)).status).toBe(200);
+  });
+});
+
+const del = (as: U, path: string) => request(app).delete(`/api/v1${path}`).set(auth(as.id));
+
+describe('ADR 0097 · followers after a team change', () => {
+  it('§11: a follower sends messages only; Draft and Delivery belong to the new team', async () => {
+    const draft = await post(nusrat, `/work/projects/${harbor}/items`, { kind: 'WORK_UPDATE', updateType: 'DRAFT', body: 'Header draft attached', attachments: [], readyToShare: false });
+    expect(draft.status, JSON.stringify(draft.body)).toBe(403);
+    expect((await say(nusrat, 'One more note here')).status).toBe(200);
+  });
+
+  it('§12: the new Lead sees the followers and removes one; others may not', async () => {
+    const view = await get(otherHead, `/work/projects/${harbor}`);
+    expect(view.body.data.canRemoveFollowers).toBe(true);
+    expect(view.body.data.followers).toEqual([{ userId: nusrat.id, name: 'Nusrat' }]);
+    expect((await get(nusrat, `/work/projects/${harbor}`)).body.data.canRemoveFollowers).toBe(false);
+    // Someone who cannot see the project gets 404; a follower, who sees it, gets 403.
+    for (const u of [outsider, viewer]) expect([403, 404]).toContain((await del(u, `/work/projects/${harbor}/followers/${nusrat.id}`)).status);
+    expect((await del(nusrat, `/work/projects/${harbor}/followers/${nusrat.id}`)).status).toBe(403);
+    const res = await del(otherHead, `/work/projects/${harbor}/followers/${nusrat.id}`);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect((await get(nusrat, `/work/projects/${harbor}`)).status).toBe(404);
+    const ev = await prisma.workEvent.findFirstOrThrow({ where: { projectId: harbor, type: 'THREAD_LEFT', actorId: otherHead.id } });
+    expect(ev.meta).toMatchObject({ line: 'Nusrat was removed from the thread by Otherhead' });
+    expect((await del(otherHead, `/work/projects/${harbor}/followers/${nusrat.id}`)).status).toBe(404);
+  });
+
+  it('§9/§10: moving out of the old team, or a blocked account, ends the kept thread', async () => {
+    await prisma.projectFollower.createMany({ data: [{ projectId: harbor, userId: nusrat.id, fromTeamId: crafters }, { projectId: harbor, userId: sumaiya.id, fromTeamId: crafters }], skipDuplicates: true });
+    await prisma.$transaction((tx) => onMemberMoved(tx, { userId: nusrat.id, fromUnitId: crafters, toUnitId: otherOps, actorId: admin.id }));
+    expect(await prisma.projectFollower.count({ where: { projectId: harbor, userId: nusrat.id } })).toBe(0);
+    const blocked = await post(admin, `/users/${sumaiya.id}/block`, { reason: 'left the company' });
+    expect(blocked.status, JSON.stringify(blocked.body)).toBe(200);
+    expect(await prisma.projectFollower.count({ where: { projectId: harbor, userId: sumaiya.id } })).toBe(0);
   });
 });

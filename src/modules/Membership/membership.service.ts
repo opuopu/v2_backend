@@ -255,7 +255,7 @@ export const moveMember = async (
       changes: { before: { unitId: membership.unitId }, after: { unitId: input.unitId } },
       meta: { userId: membership.userId, kind: 'MOVE' },
     });
-    await onMemberMoved(tx, { userId: membership.userId, fromUnitId: membership.unitId, toUnitId: input.unitId });
+    await onMemberMoved(tx, { userId: membership.userId, fromUnitId: membership.unitId, toUnitId: input.unitId, actorId: actor.id });
     return row;
   });
   invalidateOrgTree();

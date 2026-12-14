@@ -113,7 +113,7 @@ beforeAll(async () => {
   profP = await profile('wt_p');
   profQ = await profile('wt_q');
   profFree = await profile('coord_test_profile');
-  for (const n of ['One', 'Two', 'Three', 'Four', 'Five', 'Six']) await project(n, profP, rafi.id);
+  for (const n of ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'C1', 'C2', 'C3', 'C4', 'C5', 'C6']) await project(n, profP, rafi.id);
   await project('Moving', profQ, rafi.id);
   await project('FreeA', profFree, sumon.id);
   await project('FreeB', profFree, sumon.id);
@@ -366,5 +366,73 @@ describe('T-333 · whose turn', () => {
     await prisma.ticket.create({ data: { projectId: projects.FreeA, orderId: orders.FreeA, type: 'CLIENT_UPDATE_DUE', ownerSide: 'SALES', profileId: profFree, openedAt: new Date() } });
     const again = ((await get(sara, '/shifts/live')).body.data.profiles as { profileId: string; waiting: number }[]).find((p) => p.profileId === profFree);
     expect(again?.waiting).toBe(2);
+  });
+});
+
+// ADR 0097 (2026-12-14): corner cases found in review.
+describe('ADR 0097 · thread corner cases', () => {
+  it('§6: Close ticket also closes the Request info ticket, so its timers stop; a Client issue stays', async () => {
+    const asked = await post(rafi, `/work/projects/${projects.C1}/items`, { kind: 'ASK_FEEDBACK', body: 'Need the logo files please', attachments: [], readyToShare: false, orderId: orders.C1 });
+    expect(asked.status, JSON.stringify(asked.body)).toBe(200);
+    // Request info is opened from the ticket menu, not by a post; make one waiting on Sales.
+    await prisma.ticket.create({ data: { projectId: projects.C1, orderId: orders.C1, type: 'REQUEST_INFO', ownerSide: 'SALES', openedById: rafi.id, dueAt: new Date(Date.now() + HOUR) } });
+    await prisma.ticket.create({ data: { projectId: projects.C1, orderId: orders.C1, type: 'CLIENT_ISSUE', ownerSide: 'OPERATION', openedById: nadia.id } });
+    expect(await prisma.ticket.count({ where: { projectId: projects.C1, type: 'REQUEST_INFO', status: 'OPEN' } })).toBe(1);
+    expect((await turn(nadia, 'C1', 'CLEAR')).status).toBe(200);
+    expect(await prisma.ticket.count({ where: { projectId: projects.C1, type: 'REQUEST_INFO', status: 'OPEN' } })).toBe(0);
+    expect(await prisma.ticket.count({ where: { projectId: projects.C1, type: 'CLIENT_ISSUE', status: 'OPEN' } })).toBe(1);
+  });
+
+  it('§5: no reminder once the receiver marked the latest message', async () => {
+    await say(nadia, 'C2', 'CLIENT_MESSAGE', 'Client asks about the fonts');
+    expect((await turn(rafi, 'C2', 'ACKNOWLEDGED')).status).toBe(200);
+    await ago('C2', 3);
+    await runTurnTimers(new Date(), { projectIds: [projects.C2] });
+    expect(await turnNotices([rafi.id, imran.id], 'C2')).toHaveLength(0);
+    expect((await prisma.threadTurn.findUniqueOrThrow({ where: { projectId: projects.C2 } })).remindedAt).toBeNull();
+  });
+
+  it('§4: with nobody to tell, the reminder is not used up; it fires once someone can receive it', async () => {
+    await say(rafi, 'C3', 'WORK_UPDATE', 'Draft is ready for you');
+    await prisma.project.update({ where: { id: projects.C3 }, data: { profileId: null } });
+    await ago('C3', 3);
+    await runTurnTimers(new Date(), { projectIds: [projects.C3] });
+    expect((await prisma.threadTurn.findUniqueOrThrow({ where: { projectId: projects.C3 } })).remindedAt).toBeNull();
+    const prof = (await prisma.project.findFirstOrThrow({ where: { id: projects.C1 }, select: { profileId: true } })).profileId;
+    await prisma.project.update({ where: { id: projects.C3 }, data: { profileId: prof } });
+    await runTurnTimers(new Date(), { projectIds: [projects.C3] });
+    expect((await prisma.threadTurn.findUniqueOrThrow({ where: { projectId: projects.C3 } })).remindedAt).not.toBeNull();
+  });
+
+  it('§3: a read-only (archived) thread refuses the buttons, so they cannot move its lock date', async () => {
+    await say(nadia, 'C4', 'CLIENT_MESSAGE', 'One more question here');
+    await prisma.project.update({ where: { id: projects.C4 }, data: { status: 'DELIVERED' } });
+    await prisma.workEvent.create({ data: { projectId: projects.C4, type: 'KAM_STATUS', meta: { from: 'WIP', to: 'DELIVERED' }, createdAt: new Date(Date.now() - 20 * DAY) } });
+    expect((await turn(rafi, 'C4', 'DONE')).status).toBe(409);
+    await prisma.project.update({ where: { id: projects.C4 }, data: { status: 'WIP' } });
+  });
+
+  it("§2: deleting a reply puts the other side's question back to waiting", async () => {
+    await say(nadia, 'C5', 'CLIENT_MESSAGE', 'Is the logo ready yet');
+    const reply = await say(rafi, 'C5', 'WORK_UPDATE', 'Yes it is ready');
+    expect(await groupOf(rafi, 'C5')).toBeUndefined();
+    expect((await post(rafi, `/work/items/${reply}/cancel`)).status).toBe(200);
+    expect(await groupOf(rafi, 'C5')).toBe('WAITING_ON_ME');
+    expect((await prisma.threadTurn.findUniqueOrThrow({ where: { projectId: projects.C5 } })).side).toBe('OPERATION');
+  });
+
+  it('§1 and §8: an edit needs 2 words; edit and delete close 20 minutes after sending', async () => {
+    const id = await say(rafi, 'C6', 'WORK_UPDATE', 'First draft sent over');
+    const short = await post(rafi, `/work/items/${id}/edit`, { body: 'ok' });
+    expect(short.status).toBe(400);
+    expect(short.body.message).toBe('Write at least 2 words');
+    expect((await post(rafi, `/work/items/${id}/edit`, { body: 'Second draft sent over' })).status).toBe(200);
+    await prisma.workItem.update({ where: { id }, data: { createdAt: new Date(Date.now() - 21 * 60_000) } });
+    const late = await post(rafi, `/work/items/${id}/edit`, { body: 'Third draft sent over' });
+    expect(late.status).toBe(409);
+    expect(late.body.message).toBe('A message can be edited for 20 minutes after sending.');
+    const del = await post(rafi, `/work/items/${id}/cancel`);
+    expect(del.status).toBe(409);
+    expect(del.body.message).toBe('A message can be deleted for 20 minutes after sending.');
   });
 });

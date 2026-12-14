@@ -11,12 +11,13 @@ import { logEvent } from './work.actions';
 import { MAX_TEXT, MIN_TEXT, PROGRESS_STEP } from './work.constant';
 import { NO_EDIT_KINDS, windowOf } from './work.itemRules';
 import { requireThreadOpen } from './work.archive';
+import { MIN_WORDS, TOO_SHORT, wordCount } from './work.validation';
 import { getProject, loadProject, sidesOf } from './work.service';
 import { keepNotHeld } from './work.holding';
 
 // T-326, ADR 0079: the author edits their own message. A Daily log: the note and the progress, for 15 minutes (the
 // order's progress follows only while it is still the order's latest Daily log). Any other message: its text, for
-// 24 hours. Client wants update has no text and the Portal Bot's Request delivery is not a person's.
+// 20 minutes (ADR 0097 §8). Client wants update has no text and the Portal Bot's Request delivery is not a person's.
 //
 //   Who     the person who sent it, still acting on the project (not a Viewer). Anyone else gets 403; a project
 //           the caller cannot see answers 404, so the item id tells nothing.
@@ -26,7 +27,7 @@ import { keepNotHeld } from './work.holding';
 export const ONLY_AUTHOR = 'Only the person who sent it can edit it';
 export const ONLY_DAILY_LOG = 'This message cannot be edited';
 export const EDIT_CLOSED = 'A Daily log can be edited for 15 minutes after sending.';
-export const MESSAGE_EDIT_CLOSED = 'A message can be edited for 24 hours after sending.';
+export const MESSAGE_EDIT_CLOSED = 'A message can be edited for 20 minutes after sending.';
 
 export const editBodySchema = z.object({
   body: z.string().max(MAX_TEXT),
@@ -54,6 +55,8 @@ export const editDailyLog = async (actor: Actor, tree: OrgTree, id: string, body
   const text = stripTags(body.body).trim();
   if (daily && text.length < MIN_TEXT) throw new AppError(400, "Write a short note about today's work.");
   if (!daily && text.length < 1) throw new AppError(400, 'Write the message, or delete it.');
+  // ADR 0097 §1: an edit keeps the 2-word rule of a new message (ADR 0095 §3).
+  if (wordCount(text) < MIN_WORDS) throw new AppError(400, TOO_SHORT);
   const progress = daily ? (body.progress ?? item.progress ?? 0) : item.progress;
   if (daily && (typeof progress !== 'number' || !Number.isInteger(progress) || progress < 0 || progress > 100 || progress % PROGRESS_STEP !== 0)) {
     throw new AppError(400, 'Pick a progress from 0 to 100%, in steps of 10');
