@@ -16,7 +16,7 @@ import { needsAttention, REASON_LABEL } from './work.attention';
 import { BOARD_STAGES, boardTeamsOf, CLOSED_STAGES, STAGE_LABEL } from './work.stage';
 import { dueDateOf, isLateOrder, orderLate, type DueRow } from './work.late';
 import { salesRequestWhere, salesTicketScope, ticketScope, type SalesTicketRow } from './work.tickets';
-import { loadThreads, opsWaitingThreads, salesThreadScope, threadOpsTeam, turnView } from './work.threads';
+import { loadThreads, opsWaitingThreads, salesThreadScope, turnView } from './work.threads';
 import { loadProject, NOT_FOUND } from './work.service';
 
 // T-299 / ADR 0060 §6, C8, v4 UI wording 3.4, 3.5, 3.6, 3.14: the read side of the three work screens. Read-only.
@@ -172,8 +172,7 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, teamId?: string, now:
 
   // Team members with their load (one groupBy) and Off today (one query).
   const memberIds = [...new Set(memberRows.map((m) => m.user.id))];
-  const unassignedTeams = [...new Set(threads.filter((t) => !t.currentOrder?.assignee).map(threadOpsTeam).filter((x): x is string => !!x))];
-  const [active, off, prev, leads] = await Promise.all([
+  const [active, off, prev] = await Promise.all([
     memberIds.length
       ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: memberIds }, opsStage: { notIn: [...CLOSED_STAGES] } }, _count: { _all: true } })
       : Promise.resolve([]),
@@ -187,7 +186,6 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, teamId?: string, now:
           select: { projectId: true, assigneeId: true, deliveredByTeamId: true },
         })
       : Promise.resolve([]),
-    opsLeadsOf(prisma, unassignedTeams, now),
   ]);
   const load = new Map(active.map((a) => [a.assigneeId, a._count._all]));
   const offSet = new Set(off.map((o) => o.userId));
@@ -227,35 +225,6 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, teamId?: string, now:
     };
   });
 
-  // One row per waiting thread, oldest wait first: a Client issue row is its ticket, any other row its project.
-  const openTickets = threads
-    .map((t) => {
-      const issue = t.tickets[0];
-      const teamId = threadOpsTeam(t);
-      const assignee = t.currentOrder?.assignee ?? null;
-      const lead = !assignee && teamId ? leads.get(teamId) : undefined;
-      const owner = assignee
-        ? { userId: assignee.id, name: assignee.fullName, via: 'ASSIGNEE' as const, line: `Owner: ${assignee.fullName}` }
-        : { userId: lead?.id ?? null, name: lead?.fullName ?? null, via: 'OPS_LEAD' as const, line: 'Owner: Ops Lead · not assigned' };
-      const openedAt = t.waitingSince ?? t.lastActivityAt;
-      return {
-        ...ticketBrief({ id: issue?.id ?? t.id, type: issue ? 'CLIENT_ISSUE' : 'THREAD', ownerSide: 'OPERATION', openedAt, dueAt: null }, now),
-        name: issue ? TICKET_NAME.CLIENT_ISSUE : 'Waiting on Ops',
-        projectId: t.id,
-        orderId: t.currentOrder?.id ?? issue?.orderId ?? null,
-        itemId: t.threadTurn?.latestItemId ?? issue?.itemId ?? null,
-        orderNumber: t.currentOrder ? orderLabel(t.currentOrder) : null,
-        client: t.clientUserId,
-        projectName: t.name,
-        teamId,
-        // T-322: the project's own Operation team, which the dashboard counts tickets under.
-        projectTeamId: t.teamId,
-        owner: { userId: owner.userId, name: owner.name, via: owner.via },
-        ownerLine: owner.line,
-      };
-    })
-    .sort((a, b) => a.openedAt.getTime() - b.openedAt.getTime());
-
   const members = teams.map((team) => ({
     teamId: team,
     members: [...(membersOf.get(team) ?? new Map<string, string>()).entries()]
@@ -274,19 +243,17 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, teamId?: string, now:
   return {
     teams,
     backupFor,
-    // T-327: `late` is the Late rows of the Needs attention list. T-337: `openTickets` = `waitingOnUs` = the threads
-    // waiting on Operation for these teams (work.threads.ts), so the card, its list and the Lead's badge agree.
+    // T-327: `late` is the Late rows of the Needs attention list. T-337: `waitingOnUs` = the threads waiting on
+    // Operation for these teams (work.threads.ts), the same count as the Lead's badge. ADR 0091: no Open tickets list.
     counts: {
       newOrders: newOrders.length,
       qcWaiting: qcCount,
       atRisk: attention.orders.length,
       late: attention.orders.filter((o) => o.reasons.some((r) => r.code === 'LATE')).length,
-      openTickets: openTickets.length,
-      waitingOnUs: openTickets.length,
+      waitingOnUs: threads.length,
     },
     lists: { qcWaiting: 'GET /work/qc', atRisk: 'GET /work/needs-attention' },
     newOrders,
-    openTickets,
     members,
   };
 };

@@ -30,7 +30,7 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
   });
 const dash = (as: U) => request(app).get('/api/v1/work/dashboard').set(auth(as.id));
 
-type Team = { teamId: string; teamName: string; side: string; parentName: string | null; openProjects: number; runningIssues: number; manpower: number; unassigned: number; openTickets: number; valueCents: number };
+type Team = { teamId: string; teamName: string; side: string; parentName: string | null; openProjects: number; runningIssues: number; manpower: number; unassigned: number; valueCents: number };
 type Data = { scope: string; teams: Team[]; totals: Omit<Team, 'teamId' | 'teamName' | 'side' | 'parentName'> };
 const dataOf = async (as: U): Promise<Data> => {
   const res = await dash(as);
@@ -288,15 +288,10 @@ describe('counts', () => {
     expect(row(d, s1)?.unassigned).toBe(1);
   });
 
-  it('open tickets: the Ops desk list for Operation, the open threads waiting on Sales for Sales (ADR 0070)', async () => {
+  it('ADR 0091: sends no openTickets figure on a team row or the totals', async () => {
     const d = await dataOf(admin);
-    // ADR 0070: Operation counts its open threads waiting on Operation (pB); tickets alone move nothing.
-    expect(row(d, o1)?.openTickets).toBe(1);
-    expect(row(d, o2)?.openTickets).toBe(0);
-    // ADR 0070 section 6: open threads whose turn is on Sales (pA and the dropped row), not Sales-owned tickets; a
-    // closed thread (pD) and one waiting on Operation (pC) are not counted.
-    expect(row(d, s1)?.openTickets).toBe(2);
-    expect(row(d, s2)?.openTickets).toBe(0);
+    for (const t of d.teams) expect(t).not.toHaveProperty('openTickets');
+    expect(d.totals).not.toHaveProperty('openTickets');
   });
 
   it('valueCents sums the open projects in whole cents, a missing value as 0', async () => {
@@ -310,11 +305,11 @@ describe('counts', () => {
   });
 
   it('totals count a project and a person once', async () => {
-    expect((await dataOf(omar)).totals).toEqual({ openProjects: 2, runningIssues: 3, manpower: 3, unassigned: 2, openTickets: 1, valueCents: 170075 });
-    expect((await dataOf(olive)).totals).toEqual({ openProjects: 1, runningIssues: 2, manpower: 2, unassigned: 2, openTickets: 1, valueCents: 150050 });
-    expect((await dataOf(sara)).totals).toEqual({ openProjects: 3, runningIssues: 3, manpower: 3, unassigned: 1, openTickets: 2, valueCents: 170075 });
+    expect((await dataOf(omar)).totals).toEqual({ openProjects: 2, runningIssues: 3, manpower: 3, unassigned: 2, valueCents: 170075 });
+    expect((await dataOf(olive)).totals).toEqual({ openProjects: 1, runningIssues: 2, manpower: 2, unassigned: 2, valueCents: 150050 });
+    expect((await dataOf(sara)).totals).toEqual({ openProjects: 3, runningIssues: 3, manpower: 3, unassigned: 1, valueCents: 170075 });
     // Dee is the only member of both of her teams.
-    expect((await dataOf(dee)).totals).toEqual({ openProjects: 0, runningIssues: 0, manpower: 1, unassigned: 0, openTickets: 0, valueCents: 0 });
+    expect((await dataOf(dee)).totals).toEqual({ openProjects: 0, runningIssues: 0, manpower: 1, unassigned: 0, valueCents: 0 });
   });
 
   it('totals are not the sum of the rows: a project shared by a Sales and an Operation team counts once', async () => {
@@ -325,11 +320,9 @@ describe('counts', () => {
     const sum = (k: keyof Data['totals']) => d.teams.reduce((n, t) => n + t[k], 0);
     expect(sum('openProjects')).toBe(5);
     expect(sum('valueCents')).toBe(340150);
-    // One thread waiting on Ops one, two threads waiting on Sales one.
-    expect(sum('openTickets')).toBe(3);
     // The three running issues sit under their Operation team and under Sales one: once in the total.
     expect(sum('runningIssues')).toBe(6);
-    expect(d.totals).toEqual({ openProjects: 3, runningIssues: 3, manpower: 6, unassigned: 3, openTickets: 3, valueCents: 170075 });
+    expect(d.totals).toEqual({ openProjects: 3, runningIssues: 3, manpower: 6, unassigned: 3, valueCents: 170075 });
   });
 
   it('a maintenance project made in the portal (no sheet tab) counts and is listed like any other (ADR 0040)', async () => {
@@ -443,19 +436,17 @@ describe('each figure equals the list its box opens', () => {
     return n;
   };
 
-  it('an Operation team: open projects, open tickets and running issues', async () => {
+  it('an Operation team: open projects and running issues', async () => {
     const mine = row(await dataOf(olive), o1)!;
     expect(mine.openProjects).toBe(await projectTotal(olive, { teamId: o1, status: 'open' }));
     const desk = await get(olive, '/work/ops-desk', { teamId: o1 });
     expect(desk.status).toBe(200);
-    expect(mine.openTickets).toBe(desk.body.data.openTickets.length);
-    expect(mine.openTickets).toBe(desk.body.data.counts.openTickets);
+    expect(desk.body.data).not.toHaveProperty('openTickets');
     expect(mine.runningIssues).toBe(await issueTotal(olive, o1));
     // The same through a Manager's and the Super Admin's dashboard.
     for (const u of [omar, admin]) {
       const theirs = row(await dataOf(u), o1)!;
       expect(theirs.openProjects).toBe(await projectTotal(u, { teamId: o1, status: 'open' }));
-      expect(theirs.openTickets).toBe((await get(u, '/work/ops-desk', { teamId: o1 })).body.data.counts.openTickets);
       expect(theirs.runningIssues).toBe(await issueTotal(u, o1));
     }
   });
@@ -516,17 +507,16 @@ describe('each figure equals the list its box opens', () => {
     const d = await dataOf(pat);
     expect(row(d, o1)).toMatchObject({ openProjects: 1, valueCents: 150050 });
     expect(row(d, s1)).toMatchObject({ openProjects: 3, unassigned: 1, valueCents: 170075 });
-    // ADR 0070 section 6: the Sales box is the Team view of the threads waiting on Sales, which follows the thread, not
-    // the sheet row: the dropped row's open thread is in the box, the Sales desk list and My tickets alike.
-    expect(row(d, s1)!.openTickets).toBe(2);
+    // ADR 0070 section 6: the threads waiting on Sales follow the thread, not the sheet row: the dropped row's open
+    // thread is in the Sales desk list and My tickets alike (ADR 0091: the dashboard no longer counts them).
     const listed = await get(sara, '/work/sales-desk', { teamId: s1 });
     expect(listed.status).toBe(200);
-    expect(row(d, s1)!.openTickets).toBe(listed.body.data.requestsFromOps.length);
-    expect(row(d, s1)!.openTickets).toBe(listed.body.data.counts.requestsFromOps);
+    expect(listed.body.data.requestsFromOps.length).toBe(2);
+    expect(listed.body.data.counts.requestsFromOps).toBe(2);
     expect((listed.body.data.requestsFromOps as { projectId: string }[]).map((r) => r.projectId)).toContain(ids.pGone);
     const mine = await get(sara, '/work/my-tickets', { teamId: s1 });
     expect(mine.status).toBe(200);
-    expect(row(d, s1)!.openTickets).toBe(mine.body.data.counts.waitingOnMe);
+    expect(mine.body.data.counts.waitingOnMe).toBe(2);
     const gone = await get(sara, '/projects', { teamId: s1, status: 'open', includeGone: 'true', limit: '100' });
     expect((gone.body.data as { id: string }[]).map((p) => p.id)).toContain(ids.pGone);
     expect(gone.body.meta.total).toBe(row(d, s1)!.openProjects + 1);

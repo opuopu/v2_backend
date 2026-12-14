@@ -163,7 +163,9 @@ export const applyUpdate = async (
     const amount = formatAmount(u.totalValueCents);
     data.totalValueCents = u.totalValueCents;
     data.name = projectName(p.clientUserId, shown(linkedProfile, p.profileName), u.totalValueCents);
-    await tx.workEvent.create({ data: { projectId: p.id, type: 'AMOUNT_ADDED', meta: { amount }, createdAt: now } });
+    // ADR 0083: a changed amount keeps the old one in the event.
+    const meta = p.totalValueCents === null ? { amount } : { amount, from: formatAmount(p.totalValueCents) };
+    await tx.workEvent.create({ data: { projectId: p.id, type: 'AMOUNT_ADDED', meta, createdAt: now } });
     filled.push('totalValueCents');
     active = true;
   }

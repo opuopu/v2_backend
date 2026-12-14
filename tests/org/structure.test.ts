@@ -137,22 +137,32 @@ afterAll(async () => {
 });
 
 describe('structure refusals', () => {
-  it('puts a sub-department only under Operation', async () => {
-    expect((await createUnit(admin, { type: 'SERVICE_LINE', name: `SL ${tag}`, parentId: sales })).status).toBe(400);
+  it('puts a sub-department under Operation or Sales (ADR 0081), never under BDT or a sub-department', async () => {
     expect((await createUnit(admin, { type: 'SERVICE_LINE', name: `SL ${tag}`, parentId: bdt })).status).toBe(400);
     expect((await createUnit(admin, { type: 'SERVICE_LINE', name: `SL ${tag}`, parentId: lineA })).status).toBe(400);
-    const ok = await createUnit(admin, { type: 'SERVICE_LINE', name: `SL ${tag}`, parentId: ops });
-    expect(ok.status).toBe(201);
-    made.push(ok.body.data.id);
+    for (const parentId of [ops, sales]) {
+      const ok = await createUnit(admin, { type: 'SERVICE_LINE', name: `SL ${tag}`, parentId });
+      if (ok.status === 201) made.push(ok.body.data.id);
+      expect(ok.status).toBe(201);
+    }
   });
 
-  it('refuses a team directly under Operation, under a Sales sub-department, or under a team', async () => {
-    for (const parentId of [ops, legacyLine, teamA1]) {
-      expect((await createUnit(admin, { type: 'TEAM', name: `X ${tag}`, parentId })).status).toBe(400);
+  it('refuses a team directly under Operation, under a BDT sub-department, or under a team', async () => {
+    const bdtLine = await unit('BDT line', 'SERVICE_LINE', bdt);
+    for (const parentId of [ops, bdtLine, teamA1]) {
+      const res = await createUnit(admin, { type: 'TEAM', name: `X ${tag}`, parentId });
+      if (res.status === 201) made.push(res.body.data.id);
+      expect(res.status).toBe(400);
       expect((await createTeam(admin, parentId, (await free()).id)).status).toBe(400);
     }
     const res = await createTeam(admin, ops, (await free()).id);
     expect(res.body.message).toMatch(/sub-department/);
+  });
+
+  it('ADR 0081: a team goes under a Sales sub-department', async () => {
+    const res = await createUnit(admin, { type: 'TEAM', name: `SalesSub ${tag}`, parentId: legacyLine });
+    if (res.status === 201) made.push(res.body.data.id);
+    expect(res.status).toBe(201);
   });
 
   it('allows a team under an Operation sub-department and directly under Sales or BDT', async () => {

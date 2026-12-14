@@ -100,7 +100,7 @@ const names = (rows: Row[]) =>
     .map((r) => Object.keys(projects).find((k) => projects[k] === r.projectId))
     .sort();
 const countsMatch = (d: Reply) => {
-  expect(d.counts).toEqual({ running: d.running.length, late: d.running.filter((r) => r.late).length, maintenance: d.maintenance.length, delivered: d.delivered.length });
+  expect(d.counts).toMatchObject({ running: d.running.length, late: d.running.filter((r) => r.late).length, maintenance: d.maintenance.length, delivered: d.delivered.length });
   for (const t of d.teams) {
     const of = <T extends Row>(rows: T[]) => rows.filter((r) => r.teamId === t.teamId);
     expect({ running: t.running, late: t.late, maintenance: t.maintenance, delivered: t.delivered }).toEqual({

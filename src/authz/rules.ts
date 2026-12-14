@@ -149,16 +149,17 @@ export const unitParentProblem = (tree: OrgTree, type: UnitType, parentId: strin
   const parent = parentId ? tree.get(parentId) : undefined;
   if (!parent || !parent.isActive) return 'The parent unit does not exist or is closed';
   const kind = departmentKindOf(tree, parent.id);
+  // ADR 0081: a sub-department sits under Operation or Sales (optional for Sales), never under BDT.
   if (type === 'SERVICE_LINE') {
-    return parent.type === 'DEPARTMENT' && kind === 'OPERATION' ? null : 'A sub-department can only sit under Operation';
+    return parent.type === 'DEPARTMENT' && (kind === 'OPERATION' || kind === 'SALES') ? null : 'A sub-department can only sit under Operation or Sales';
   }
   if (parent.type === 'SERVICE_LINE') {
-    return kind === 'OPERATION' ? null : 'A team can only sit under an Operation sub-department';
+    return kind === 'OPERATION' || kind === 'SALES' ? null : 'A team can only sit under an Operation or Sales sub-department';
   }
   if (parent.type === 'DEPARTMENT') {
     return kind === 'SALES' || kind === 'BDT' ? null : 'An Operation team must sit under a sub-department';
   }
-  return 'A team can only sit under an Operation sub-department or the Sales or BDT department';
+  return 'A team can only sit under a sub-department or the Sales or BDT department';
 };
 
 /** Why a position may not be held in this unit, or null. MANAGER only on Sales or BDT; no Head or Deputy on a department. */
@@ -581,11 +582,8 @@ export const canSyncNow = (actor: Actor, tree: OrgTree): boolean => {
  * ADR 0058 §4.4: "Sync status now". Every Sales user, an Operation team Lead (HEAD of a team), an Operation
  * Manager (HEAD of the Operation department or a service line in it) and Super Admin. Operation members do not.
  */
-export const canSyncStatus = (actor: Actor, tree: OrgTree): boolean => {
-  if (!isWriter(actor)) return false;
-  if (actor.systemRole === 'SUPER_ADMIN' || isSalesMember(actor, tree)) return true;
-  return actor.memberships.some((m) => runsUnit(m.position) && tree.has(m.unitId) && departmentKindOf(tree, m.unitId) === 'OPERATION');
-};
+/** ADR 0082: "Sync status now" (every project's status from the current sheet) is Super Admin only. */
+export const canSyncStatus = (actor: Actor, _tree: OrgTree): boolean => isWriter(actor) && actor.systemRole === 'SUPER_ADMIN';
 
 // ───────────────────────── Projects ─────────────────────────
 
@@ -677,11 +675,13 @@ export const canSeeUnassignedProfiles = (actor: Actor, tree: OrgTree): boolean =
     isHeadOfDepartment(actor, tree, 'SALES') ||
     actor.memberships.some((m) => m.position === 'HEAD' && isSalesTeam(tree, m.unitId)));
 
-/** ADR 0036: a MANAGER of the Sales department that holds this team. */
+/** ADR 0036: a MANAGER of the Sales department that holds this team; ADR 0081: or the Head of the Sales sub-department above it. */
 const isSalesManagerOf = (actor: Actor, tree: OrgTree, teamId: string): boolean =>
   actor.memberships.some((m) => {
     const u = tree.get(m.unitId);
-    return m.position === 'MANAGER' && u?.type === 'DEPARTMENT' && u.departmentKind === 'SALES' && isAtOrBelow(tree, teamId, u.id);
+    if (!u || !isAtOrBelow(tree, teamId, u.id) || u.id === teamId) return false;
+    if (m.position === 'MANAGER' && u.type === 'DEPARTMENT' && u.departmentKind === 'SALES') return true;
+    return m.position === 'HEAD' && u.type === 'SERVICE_LINE' && departmentKindOf(tree, u.id) === 'SALES';
   });
 
 /** ADR 0036: move profiles into a Sales team. Super Admin, or a Sales department Manager. */

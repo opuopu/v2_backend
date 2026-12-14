@@ -209,9 +209,10 @@ describe('T-299 · Ops desk', () => {
     expect(d.counts.newOrders).toBe(d.newOrders.length);
     expect(d.newOrders.map((o: Row) => o.orderId)).toEqual([orders.New]);
     expect(d.newOrders[0]).toMatchObject({ risk: { code: 'LATE', label: 'Late' }, suggestion: { userId: rakib.id, label: 'Assign to Rakib' } });
-    expect(d.counts.openTickets).toBe(d.openTickets.length);
-    expect(has(d.openTickets, 'Sumon')).toBe(true);
-    expect(has(d.openTickets, 'Other')).toBe(false);
+    // ADR 0091: no Open tickets list or count; the thread count stays as waitingOnUs.
+    expect(d).not.toHaveProperty('openTickets');
+    expect(d.counts).not.toHaveProperty('openTickets');
+    expect(d.counts.waitingOnUs).toBeGreaterThan(0);
     // QC waiting and At risk equal the lists their cards open.
     const qc = await get(imran, `/work/qc?teamId=${crafters}`);
     expect(d.counts.qcWaiting).toBe(qc.body.data.orders.length);
@@ -230,7 +231,6 @@ describe('T-299 · Ops desk', () => {
     expect(other.status).toBe(200);
     expect(other.body.data.teams).toEqual([otherOps]);
     expect(has(other.body.data.newOrders, 'New')).toBe(false);
-    expect(has(other.body.data.openTickets, 'Sumon')).toBe(false);
     expect((await get(otherHead, `/work/ops-desk?teamId=${crafters}`)).status).toBe(403);
   });
 

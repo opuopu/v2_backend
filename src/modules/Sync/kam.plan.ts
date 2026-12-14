@@ -119,17 +119,21 @@ export const latestStatus = (rows: KeyRow[]): ProjectStatusValue | null => {
   return best?.status ?? null;
 };
 
+/** ADR 0090: a project in Maintenance stays there while the sheet says Delivered; any other sheet status follows. */
+export const keepsMaintenance = (current: string, sheet: string): boolean => current === 'MAINTENANCE' && sheet === 'DELIVERED';
+
 /**
  * Decides what one run must do. No database and no clock: rows in, decisions out (ADR 0035).
  * Row 1 of the sheet is the header, so the first data row is sheet row 2.
- * With `statusFollows` false (an older tab) the status of an existing project is left alone.
+ * With `statusFollows` false (an older tab) the status of an existing project is left alone. With `amountFollows`
+ * (ADR 0083) a changed amount is copied too; otherwise the amount only fills a blank.
  */
 export const planSync = (
   rows: readonly string[][],
   headers: Extract<HeaderResult, { ok: true }>,
   lookups: Lookups,
   existing: ReadonlyMap<string, ExistingProject>,
-  opts: { statusFollows: boolean } = { statusFollows: true },
+  opts: { statusFollows: boolean; amountFollows?: boolean } = { statusFollows: true },
 ): Plan => {
   const plan: Plan = { creates: [], updates: [], issues: [], rowsRead: 0 };
   const byKey = new Map<string, KeyRow[]>();
@@ -176,7 +180,10 @@ export const planSync = (
       const v = firstValue(keyRows, (r) => r[k] as never);
       if (v !== null) (fill as Record<string, unknown>)[k] = v;
     }
-    const total = found.totalValueCents === null ? firstValue(keyRows, (r) => r.totalValueCents) : null;
+    // ADR 0083: with amountFollows (the project's own Sync from KAM) a changed sheet amount replaces the old one.
+    const sheetTotal = firstValue(keyRows, (r) => r.totalValueCents);
+    const total =
+      found.totalValueCents === null || (opts.amountFollows && sheetTotal !== null && sheetTotal !== found.totalValueCents) ? sheetTotal : null;
     const team =
       found.teamId === null && teamRow?.row.team
         ? { teamId: teamRow.row.team.teamId, serviceLineId: teamRow.row.team.serviceLineId, deliveredBy: teamRow.row.deliveredBy }
@@ -186,7 +193,8 @@ export const planSync = (
       const text = firstValue(keyRows, (r) => r.deliveredBy);
       if (text !== null) fill.deliveredBy = text;
     }
-    const status = opts.statusFollows && found.origin !== 'PORTAL' && latest && latest !== found.status ? latest : null;
+    const status =
+      opts.statusFollows && found.origin !== 'PORTAL' && latest && latest !== found.status && !keepsMaintenance(found.status, latest) ? latest : null;
     if (status || total !== null || team || Object.keys(fill).length > 0) {
       plan.updates.push({ existing: found, sheetRow: keyRows[0].sheetRow, status, fill, totalValueCents: total, team });
     }

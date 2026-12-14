@@ -212,7 +212,7 @@ describe('departments and service lines', () => {
 describe('sub-teams', () => {
   it('P-029: Super Admin creates and closes a sub-team anywhere', async () => {
     expect((await create(SA, team(LINE_B))).status).toBe(201);
-    expect((await create(SA, team(SALES))).status).toBe(201); // ADR 0036: Sales teams sit directly under Sales
+    expect((await create(SA, team(SALES, 'Sales New'))).status).toBe(201); // ADR 0036: Sales teams sit directly under Sales
     expect((await close(SA, emptyTeam(LINE_A))).status).toBe(200);
   });
 
@@ -278,10 +278,26 @@ describe('tree shape', () => {
     expect(db.units).toHaveLength(7);
   });
 
-  it('puts a sub-department only under Operation (ADR 0036), never under another sub-department', async () => {
-    expect((await create(SA, { type: 'SERVICE_LINE', name: 'X', parentId: SALES })).status).toBe(400);
+  it('puts a sub-department under Operation or Sales (ADR 0081), never under BDT or another sub-department', async () => {
+    expect((await create(SA, { type: 'SERVICE_LINE', name: 'X', parentId: SALES })).status).toBe(201);
     expect((await create(SA, { type: 'SERVICE_LINE', name: 'X', parentId: OPS })).status).toBe(201);
     expect((await create(SA, { type: 'SERVICE_LINE', name: 'Y', parentId: LINE_A })).status).toBe(400);
+  });
+
+  it('ADR 0081: a Sales sub-department takes teams; only Super Admin makes the sub-department', async () => {
+    const sub = await create(SA, { type: 'SERVICE_LINE', name: 'Sales Unit', parentId: SALES });
+    expect(sub.status).toBe(201);
+    expect((await create(SALES_LEAD, { type: 'SERVICE_LINE', name: 'Other', parentId: SALES })).status).toBe(403);
+    expect((await create(SA, team(sub.body.data.id, 'Sales Unit Team'))).status).toBe(201);
+  });
+
+  it('ADR 0081: a team name is used once in the whole portal, so the KAM sheet matches one team', async () => {
+    const dup = await create(SA, team(LINE_B, 'TEAM  a1'));
+    expect(dup.status).toBe(409);
+    expect(dup.body.message).toMatch(/KAM sheet/);
+    expect((await create(SA, team(SALES, 'Team A1'))).status).toBe(409);
+    expect((await rename(SA, TEAM_B1, 'team a1')).status).toBe(409);
+    expect((await create(SA, team(LINE_B, 'Brand New'))).status).toBe(201);
   });
 
   it('refuses a closed parent and a duplicate name', async () => {

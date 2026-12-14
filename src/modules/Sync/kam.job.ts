@@ -1,3 +1,4 @@
+import config from '../../config';
 import { registerJob } from '../../jobs/registry';
 import { readSheetTab as readTab } from '../../lib/google/readTab';
 import { runStatusSyncInSlot } from './kam.status';
@@ -12,4 +13,6 @@ export const kamStatusSync = async (): Promise<void> => {
 };
 
 // The worker imports this file, so the job registers there and nowhere else.
-registerJob({ name: 'kamStatusSync', cron: KAM_STATUS_CRON, singleton: true, handler: kamStatusSync });
+// ADR 0082: off unless KAM_AUTO_SYNC=true. Projects come in through Import from KAM, each project has its own
+// Sync from KAM, and Super Admin has "Sync status now"; nothing needs the sheet read every 5 minutes.
+if (config.kam_auto_sync) registerJob({ name: 'kamStatusSync', cron: KAM_STATUS_CRON, singleton: true, handler: kamStatusSync });

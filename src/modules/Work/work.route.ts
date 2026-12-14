@@ -15,8 +15,9 @@ import { dashboardHandler } from './work.dashboard';
 import { myTasksHandler, opsDeskHandler, salesDeskHandler, workStageHandler } from './work.desk';
 import { myDeskHandler } from './work.mydesk';
 import { myProjectsHandler } from './work.myprojects';
-import { myTicketsHandler } from './work.tickets';
+import { archiveThreadHandler, myTicketsHandler, unarchiveThreadHandler } from './work.tickets';
 import { salesLeadDeskHandler } from './work.salesLead';
+import { salesBoardHandler } from './work.salesBoard';
 import { editItemHandler } from './work.edit';
 
 // ADR 0033: My Work v2.
@@ -40,6 +41,8 @@ router.post('/kam-import', requireActor(), C.kamImport);
 router.post('/kam-import/order', requireActor(), addOrderHandler);
 router.post('/projects/:id/kam-fill', requireActor(), C.kamFill);
 router.post('/kam-fill-no-team', requireActor(), C.kamFillNoTeam);
+// T-353 / ADR 0090: move a delivered project to Maintenance.
+router.post('/projects/:id/maintenance', requireActor(), C.markMaintenance);
 router.get('/projects', requireActor(), C.projects);
 router.get('/search', requireActor(), C.search);
 // T-280 / ADR 0060: search in four groups, and Ask Sales to add (Ops).
@@ -81,6 +84,8 @@ router.get('/my-tickets', requireActor(), myTicketsHandler);
 router.get('/sales-desk', requireActor(), salesDeskHandler);
 // T-332 / ADR 0069 §5: the Sales Lead's team dashboard.
 router.get('/sales-lead-desk', requireActor(), salesLeadDeskHandler);
+// T-348 / ADR 0087: the one Sales dashboard (member and Lead).
+router.get('/sales-board', requireActor(), salesBoardHandler);
 router.get('/projects/:id/work-stage', requireActor(), workStageHandler);
 // T-333 / ADR 0070 §3: On it, Noted, Sent to client
 router.post('/projects/:id/turn', requireActor(), turnActionHandler);
@@ -94,7 +99,9 @@ router.get('/team-choices', requireActor(), C.teamChoices);
 router.patch('/projects/:id/team', requireActor(), C.changeTeam);
 router.post('/projects/:id/items', requireActor(), C.post);
 router.post('/projects/:id/quick', requireActor(), C.quick);
-router.post('/projects/:id/close', requireActor(), C.close);
+// ADR 0085: "Close project" is gone; Close ends a ticket (POST /projects/:id/turn). Archive hides a thread for one person.
+router.put('/projects/:id/archive', requireActor(), archiveThreadHandler);
+router.delete('/projects/:id/archive', requireActor(), unarchiveThreadHandler);
 // T-310 / ADR 0063: Mark client updated (Sales of the profile).
 router.post('/projects/:id/client-updated', requireActor(), markClientUpdatedHandler);
 // T-160: issues and meetings from the project.

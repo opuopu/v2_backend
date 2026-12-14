@@ -3,7 +3,8 @@ import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// T-182 / ADR 0038: Close takes a project out of the Open tab for both sides; any message brings it back.
+// ADR 0085: My Work Projects holds every thread of the scope; a person archives a thread for themselves only.
+// "Close project" is gone (POST /projects/:id/close answers 404).
 
 const pushed = vi.hoisted(() => ({ calls: [] as { userIds: string[]; body: string; url: string }[], live: [] as { ids: string[]; event: { type?: string; projectId?: string } }[] }));
 
@@ -40,8 +41,6 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
     select: { id: true },
   });
 const post = (as: U, path: string, body: object = {}) => request(app).post(`/api/v1/work${path}`).set(auth(as.id)).send(body);
-const rows = (type: string, itemId: string) =>
-  prisma.notification.findMany({ where: { type, payload: { path: ['itemId'], equals: itemId } }, select: { recipientId: true, payload: true } });
 
 let rakib: U, sumaiya: U, imran: U, mona: U, nadia: U, tanvir: U, lina: U, outsider: U, blocked: U, gone: U, salesBlocked: U;
 const made: { units: string[]; sources: string[] } = { units: [], sources: [] };
@@ -60,8 +59,6 @@ const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: strin
   return id;
 };
 
-const opsPeople = () => [rakib, sumaiya, imran, mona].map((u) => u.id);
-const salesPeople = () => [nadia, tanvir, lina].map((u) => u.id);
 
 const holdShifts: string[] = [];
 beforeAll(async () => {
@@ -132,86 +129,54 @@ afterAll(async () => {
 });
 
 const get = (as: U, path: string) => request(app).get(`/api/v1/work${path}`).set(auth(as.id));
-const queueHas = async (as: U) => (await get(as, '/queue')).body.data.some((i: { project: { id: string } }) => i.project.id === harbor);
-const openRow = async (as: U) => (await get(as, '/open-projects')).body.data.find((p: { id: string }) => p.id === harbor);
-const inOpenTab = async (as: U) => (await queueHas(as)) || !!(await openRow(as));
-const events = async (type: string) => prisma.workEvent.findMany({ where: { projectId: harbor, type: type as never }, orderBy: { id: 'asc' }, select: { actorId: true, meta: true } });
 
 beforeEach(() => {
   pushed.live = [];
 });
 
-describe('close and reopen', () => {
-  let itemId = '';
+const list = async (as: U, filter: string) => {
+  const res = await get(as, `/my-tickets?filter=${filter}`);
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+  return res.body.data as { counts: { projects: number; archived: number }; rows: { projectId: string; archived: boolean }[] };
+};
+const has = async (as: U, filter: string) => (await list(as, filter)).rows.some((r) => r.projectId === harbor);
+const archive = (as: U) => request(app).put(`/api/v1/work/projects/${harbor}/archive`).set(auth(as.id));
+const unarchive = (as: U) => request(app).delete(`/api/v1/work/projects/${harbor}/archive`).set(auth(as.id));
 
-  it('a project with no message yet is not in the Open tab; a first message opens it with no "reopened" note', async () => {
-    expect(await inOpenTab(rakib)).toBe(false);
-    itemId = (await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Logo needs a change' })).body.data.itemId;
-    expect(await queueHas(rakib)).toBe(true);
-    // The sender's side has nothing waiting on it, so it sees the project row.
-    expect(await openRow(nadia)).toMatchObject({ id: harbor, canClose: true, lastLine: { byName: 'Nadia' } });
-    expect(await events('REOPENED')).toHaveLength(0);
+describe('ADR 0085: Projects list and archive', () => {
+  it('a project with no message yet is already in Projects for Operation and Sales', async () => {
+    expect(await has(rakib, 'PROJECTS')).toBe(true);
+    expect(await has(imran, 'PROJECTS')).toBe(true);
+    expect(await has(nadia, 'PROJECTS')).toBe(true);
+    expect(await has(outsider, 'PROJECTS')).toBe(false);
   });
 
-  it('anyone on either side closes it for both, at once; labels and the KAM tab stay as they are', async () => {
-    expect((await post(rakib, `/items/${itemId}/status`, { status: 'ACKNOWLEDGED' })).status).toBe(200);
-    const badgeBefore = (await get(imran, '/counts')).body.data.myWork;
-    const res = await post(nadia, `/projects/${harbor}/close`);
-    expect(res.status).toBe(200);
-    expect(res.body.data).toMatchObject({ open: false, canClose: false });
-    for (const u of [rakib, imran, mona, nadia, tanvir, lina]) expect(await inOpenTab(u)).toBe(false);
-    const item = await prisma.workItem.findUniqueOrThrow({ where: { id: itemId }, select: { status: true, ownerId: true } });
-    expect(item).toEqual({ status: 'ACKNOWLEDGED', ownerId: rakib.id });
-    expect((await prisma.project.findUniqueOrThrow({ where: { id: harbor }, select: { status: true } })).status).toBe('WIP');
-    expect((await get(rakib, '/projects?tab=WIP')).body.data.some((p: { id: string }) => p.id === harbor)).toBe(true);
-    expect((await get(imran, '/counts')).body.data.myWork).toBeLessThanOrEqual(badgeBefore);
-    const closed = await events('CLOSED');
-    expect(closed).toHaveLength(1);
-    expect(closed[0]).toMatchObject({ actorId: nadia.id, meta: { side: 'SALES' } });
-    // The close announcement is the last work_changed (the label change before it sends a quiet one).
-    const live = pushed.live.filter((l) => l.event.type === 'work_changed').at(-1);
-    for (const u of [rakib, imran, mona, nadia, lina]) expect(live?.ids).toContain(u.id);
-    // T-282: a Sales member who does not hold the profile does not see the project, so gets none of its events.
-    for (const u of [outsider, tanvir]) expect(live?.ids).not.toContain(u.id);
+  it('archiving moves it to Archived for that person only; the counts follow', async () => {
+    const before = (await list(imran, 'PROJECTS')).counts;
+    const res = await archive(imran);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data).toEqual({ archived: true });
+    expect((await archive(imran)).status).toBe(200);
+    expect(await has(imran, 'PROJECTS')).toBe(false);
+    const arch = await list(imran, 'ARCHIVED');
+    expect(arch.rows.find((r) => r.projectId === harbor)).toMatchObject({ archived: true });
+    expect(arch.counts).toMatchObject({ projects: before.projects - 1, archived: before.archived + 1 });
+    for (const u of [rakib, nadia]) expect(await has(u, 'PROJECTS')).toBe(true);
   });
 
-  it('closing again changes nothing and logs nothing; read-only and outside people are refused', async () => {
-    expect((await post(rakib, `/projects/${harbor}/close`)).status).toBe(200);
-    expect(await events('CLOSED')).toHaveLength(1);
-    expect((await post(outsider, `/projects/${harbor}/close`)).status).toBe(404);
-    const viewer = await mk('Viewer', { systemRole: 'VIEWER' });
-    expect((await post(viewer, `/projects/${harbor}/close`)).status).toBe(403);
+  it('an archived thread that waits on me still shows in Waiting on me', async () => {
+    const res = await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Logo needs a change' });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await has(imran, 'WAITING_ON_ME')).toBe(true);
+    expect(await has(imran, 'PROJECTS')).toBe(false);
   });
 
-  it('a quick update brings it back for both sides, with a "reopened" note before the message', async () => {
-    const res = await post(rakib, `/projects/${harbor}/quick`, { phrase: 0 });
-    expect(res.status).toBe(200);
-    for (const u of [rakib, nadia]) expect(await inOpenTab(u)).toBe(true);
-    const reopened = await events('REOPENED');
-    expect(reopened).toHaveLength(1);
-    expect(reopened[0]).toMatchObject({ actorId: rakib.id, meta: { side: 'OPERATION', byName: 'Rakib' } });
-    const order = await prisma.workEvent.findMany({ where: { projectId: harbor }, orderBy: { id: 'desc' }, take: 2, select: { type: true } });
-    expect(order.map((e) => e.type)).toEqual(['POSTED', 'REOPENED']);
-    expect(pushed.live.some((l) => l.event.type === 'work_changed')).toBe(true);
-  });
-
-  it('every kind of message reopens it', async () => {
-    // T-334 / ADR 0071 §6: a Sales member who does not hold the profile cannot post on it, so the Sales Lead posts the
-    // second kind; Tanvir (same team, no hold) is refused.
-    expect((await post(tanvir, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE', body: 'Another update here' })).status).toBe(403);
-    const kinds: [U, string][] = [[nadia, 'CLIENT_MESSAGE'], [lina, 'CLIENT_WANTS_UPDATE'], [rakib, 'WORK_UPDATE'], [imran, 'ASK_FEEDBACK']];
-    for (const [who, kind] of kinds) {
-      await post(lina, `/projects/${harbor}/close`);
-      expect(await inOpenTab(rakib)).toBe(false);
-      const res = await post(who, `/projects/${harbor}/items`, { kind, body: 'Another update here' });
-      expect(res.status).toBe(200);
-      expect(await inOpenTab(rakib)).toBe(true);
-      expect(await inOpenTab(nadia)).toBe(true);
-    }
-    expect(await events('REOPENED')).toHaveLength(5);
-  });
-
-  it('the project view says whether it is open', async () => {
-    expect((await get(rakib, `/projects/${harbor}?peek=1`)).body.data).toMatchObject({ open: true, canClose: true });
+  it('unarchiving brings it back; outside people and the old close route are refused', async () => {
+    expect((await unarchive(imran)).status).toBe(200);
+    expect(await has(imran, 'PROJECTS')).toBe(true);
+    expect(await has(imran, 'ARCHIVED')).toBe(false);
+    expect((await archive(outsider)).status).toBe(404);
+    expect(await prisma.threadArchive.count({ where: { projectId: harbor } })).toBe(0);
+    expect((await post(nadia, `/projects/${harbor}/close`)).status).toBe(404);
   });
 });

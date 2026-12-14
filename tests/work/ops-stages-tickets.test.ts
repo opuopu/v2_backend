@@ -179,7 +179,7 @@ describe('T-325 · one ticket count', () => {
     expect(typeof counts.myWork).toBe('number');
 
     const desk = (await get(rakib, '/work/my-desk')).body.data;
-    expect(desk.counts).toMatchObject({ openTickets: 2, waitingOnUs: 2, waitingOnSales: 1 });
+    expect(desk.counts).toMatchObject({ waitingOnUs: 2, waitingOnSales: 1 });
     // A thread with an open Client issue is listed by its ticket, which its owner may resolve; a plain thread by its
     // project, which is no ticket to resolve.
     expect(desk.tickets.map((t: { id: string }) => t.id).sort()).toEqual([tickets.aIssue, tickets.lIssue].sort());
@@ -208,11 +208,10 @@ describe('T-325 · one ticket count', () => {
     // T-337 / ADR 0070 §5-6: the Ops desk card counts the same threads (One, Late, Sumo); the No daily log and QC
     // waiting reminders on A are never in it.
     const desk = (await get(imran, '/work/ops-desk')).body.data;
-    expect(desk.counts).toMatchObject({ openTickets: 3, waitingOnUs: 3 });
-    expect(desk.counts.openTickets).toBe(counts.myTickets);
-    expect(desk.openTickets.map((t: { projectId: string }) => t.projectId).sort()).toEqual([projects.One, projects.Late, projects.Sumo].sort());
-    expect(desk.openTickets.find((t: { projectId: string }) => t.projectId === projects.One)).toMatchObject({ id: tickets.aIssue, type: 'CLIENT_ISSUE' });
-    expect(desk.openTickets.find((t: { projectId: string }) => t.projectId === projects.Sumo)).toMatchObject({ id: projects.Sumo, type: 'THREAD' });
+    expect(desk.counts).toMatchObject({ waitingOnUs: 3 });
+    expect(desk.counts.waitingOnUs).toBe(counts.myTickets);
+    // ADR 0091: the Ops desk no longer sends an Open tickets list.
+    expect(desk).not.toHaveProperty('openTickets');
     expect((await get(imran, `/work/projects/${projects.One}/work-stage`)).body.data).toMatchObject({ openTickets: 1, waitingOnUs: 1, waitingOnSales: 0 });
   });
 

@@ -1,6 +1,7 @@
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
+import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
 import { syncProjectGroupSafely } from '../Conversation/projectGroup';
 import { queueFanout } from '../Notification/notification.fanout';
 import { applyUpdate, loadLookups, loadProfiles, newProjectNotice, shownProfile } from '../Sync/kam.create';
@@ -55,6 +56,28 @@ export const kamFill = async (actor: Actor, tree: OrgTree, projectId: string, sh
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId, { noTeam: true });
   if (!canKamFill(actor, scope, sidesOf(p))) throw new AppError(403, 'You are not allowed to sync this project from KAM');
+  // 2026-12-14: one "Sync from KAM" per project every 5 minutes, whoever presses it (Super Admin and the
+  // "sync all" run, which passes its own sheet, are exempt). A failed sync gives its turn back.
+  const limited = !sheet && actor.systemRole !== 'SUPER_ADMIN';
+  if (limited) {
+    const hit = await kamFillLimiter.consume(projectId);
+    if (!hit.allowed) throw new AppError(429, kamFillWait(hit.retryAfterSeconds));
+  }
+  try {
+    return await fillOne(actor, tree, projectId, sheet);
+  } catch (e) {
+    if (limited) await kamFillLimiter.refund(projectId).catch(() => undefined);
+    throw e;
+  }
+};
+
+export const KAM_FILL_LIMIT = { max: 1, windowMs: 5 * 60 * 1000 };
+export const kamFillStore = newSharedRateLimitStore();
+export const kamFillLimiter = createSharedRateLimiter(kamFillStore, 'kam-fill', KAM_FILL_LIMIT);
+export const kamFillWait = (seconds: number) =>
+  `This project was synced from KAM in the last 5 minutes. Try again in ${Math.max(1, Math.ceil(seconds / 60))} min.`;
+
+const fillOne = async (actor: Actor, tree: OrgTree, projectId: string, sheet?: Sheet): Promise<FillResult> => {
 
   const { tab, lookups } = sheet ?? (await readSheet());
   const now = new Date();
@@ -70,12 +93,13 @@ export const kamFill = async (actor: Actor, tree: OrgTree, projectId: string, sh
       // T-270 / T-271: the same order step as the job and "Add order to project".
       const noticeP = await tx.project.findUniqueOrThrow({ where: { id: projectId }, select: syncProjectSelect });
       const orders = await syncProjectOrders(tx, tree, { project: noticeP, rows: group.rows, sourceId: tab.source.id, actorId: actor.id, trigger: 'KAM_FILL', now });
-      // Only this project is "existing", and the status never follows here.
+      // Only this project is "existing".
       const existing = new Map<string, ExistingProject>([[project.projectKey, project]]);
-      const plan = planSync(tab.rows, tab.headers, lookupsNow, existing, { statusFollows: false });
+      // ADR 0083: this project's status and amount follow the sheet; the team is still only filled when blank.
+      const plan = planSync(tab.rows, tab.headers, lookupsNow, existing, { statusFollows: true, amountFollows: true });
       const u = plan.updates.find((x) => x.existing.id === projectId);
       if (!u) return { gone: false as const, filled: [] as string[], labels: [] as string[], teamId: null, publish: null, orders };
-      const res = await applyUpdate(tx, { ...u, status: null }, now, shownProfile(profiles));
+      const res = await applyUpdate(tx, u, now, shownProfile(profiles));
       const labels = res.filled.map((k) => (k === 'teamId' ? `Operation team (${res.teamName ?? ''})` : (LABEL[k] ?? k)));
       const publish = res.teamFilled ? (await projectNotice(tx, tree, projectId, newProjectNotice(res.teamFilled, res.name), now)).publish : null;
       return { gone: false as const, filled: res.filled, labels, teamId: res.teamFilled, publish, orders };

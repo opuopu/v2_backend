@@ -153,7 +153,7 @@ type Row = { projectId: string; group: string; type: string; clientIssue: unknow
 const list = async (as: U, filter = 'WAITING_ON_ME') => {
   const res = await get(as, `/work/my-tickets?filter=${filter}`);
   expect(res.status, JSON.stringify(res.body)).toBe(200);
-  return res.body.data as { counts: { waitingOnMe: number; clear: number }; rows: Row[]; side: string; role: string };
+  return res.body.data as { counts: { projects: number; waitingOnMe: number; waitingOnThem: number; archived: number }; rows: Row[]; side: string; role: string };
 };
 const meCount = async (as: U) => (await list(as)).counts.waitingOnMe;
 const stage = async (as: U, name: string) => {
@@ -162,7 +162,6 @@ const stage = async (as: U, name: string) => {
   return res.body.data;
 };
 const turn = (as: U, name: string, action: string) => post(as, `/work/projects/${projects[name]}/turn`, { action });
-const clearTab = async (as: U) => list(as, 'CLEAR');
 const inList = async (as: U, name: string, filter = 'WAITING_ON_ME') => (await list(as, filter)).rows.some((r) => r.projectId === projects[name]);
 const lineOf = async (name: string) =>
   ((await prisma.workEvent.findFirst({ where: { projectId: projects[name], type: 'TURN_CLEARED' }, orderBy: { id: 'desc' }, select: { meta: true } }))?.meta as { line?: string } | undefined)?.line;
@@ -194,7 +193,7 @@ describe('T-339 · My tickets: only mine', () => {
     expect(await inList(nadia, 'Follow', 'WAITING_ON_THEM')).toBe(false);
   });
 
-  it('case 2: Acknowledged takes it off my list, writes the grey line, and puts it in no Clear tab', async () => {
+  it('case 2: Acknowledged takes it off my list, writes the grey line, and keeps it in Projects (ADR 0085)', async () => {
     await say(nadia, 'Ack', 'CLIENT_MESSAGE', 'Can you check the font?');
     const before = await meCount(rafi);
     expect((await stage(rafi, 'Ack')).turn).toMatchObject({ canAct: true, canClear: true });
@@ -205,7 +204,7 @@ describe('T-339 · My tickets: only mine', () => {
     expect(await lineOf('Ack')).toBe('✓ Acknowledged by Rafi');
     for (const who of [rafi, nadia]) {
       expect(await inList(who, 'Ack')).toBe(false);
-      expect(await inList(who, 'Ack', 'CLEAR')).toBe(false);
+      expect(await inList(who, 'Ack', 'PROJECTS')).toBe(true);
     }
     // Only the receiver marks it; the other side cannot Acknowledge a thread that does not wait on them.
     await say(rafi, 'Ack', 'WORK_UPDATE', 'Checked, all fine');
@@ -220,34 +219,27 @@ describe('T-339 · My tickets: only mine', () => {
     expect(await lineOf('Done')).toBe('✓ Done by Rafi');
     for (const who of [rafi, nadia]) {
       expect(await inList(who, 'Done')).toBe(false);
-      expect(await inList(who, 'Done', 'CLEAR')).toBe(false);
+      expect(await inList(who, 'Done', 'PROJECTS')).toBe(true);
     }
   });
 
-  it("case 4: Clear (either side) puts it in both sides' Clear tab for 24 h and keeps the history", async () => {
+  it('case 4 (ADR 0085): Close (either side) ends the ticket for both; the thread stays in Projects with its history', async () => {
     await say(rafi, 'Clear', 'WORK_UPDATE', 'Sent the second draft');
     expect(await inList(nadia, 'Clear')).toBe(true);
     const items = await prisma.workItem.count({ where: { projectId: projects.Clear } });
-    // The sender (Operation) clears a thread that waits on Sales.
+    // The sender (Operation) closes a thread that waits on Sales.
     expect((await stage(rafi, 'Clear')).turn.canClear).toBe(true);
     const res = await turn(rafi, 'Clear', 'CLEAR');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(await inList(nadia, 'Clear')).toBe(false);
     for (const who of [rafi, nadia]) {
-      const tab = await clearTab(who);
-      const row = tab.rows.find((r) => r.projectId === projects.Clear) as unknown as { cleared: { byName: string } } | undefined;
-      expect(row?.cleared.byName).toBe('Rafi');
-      expect(tab.counts.clear).toBe(tab.rows.length);
+      expect(await inList(who, 'Clear')).toBe(false);
+      expect(await inList(who, 'Clear', 'WAITING_ON_THEM')).toBe(false);
+      expect(await inList(who, 'Clear', 'PROJECTS')).toBe(true);
     }
-    expect(await lineOf('Clear')).toBe('✓ Cleared by Rafi');
+    expect(await lineOf('Clear')).toBe('✓ Ticket closed by Rafi');
     expect(await prisma.workItem.count({ where: { projectId: projects.Clear } })).toBe(items);
-    // A second Clear has nothing to clear.
+    // A second Close has nothing to close.
     expect((await turn(nadia, 'Clear', 'CLEAR')).status).toBe(409);
-    // After 24 h it drops off the Clear tab; the history stays.
-    await prisma.threadTurn.update({ where: { projectId: projects.Clear }, data: { clearedAt: new Date(Date.now() - 25 * HOUR) } });
-    for (const who of [rafi, nadia]) expect(await inList(who, 'Clear', 'CLEAR')).toBe(false);
-    expect(await prisma.workItem.count({ where: { projectId: projects.Clear } })).toBe(items);
-    await prisma.threadTurn.update({ where: { projectId: projects.Clear }, data: { clearedAt: new Date() } });
   });
 
   it("case 5: a new message after Done or Clear puts it back in the receiver's list", async () => {
@@ -255,7 +247,7 @@ describe('T-339 · My tickets: only mine', () => {
     expect(await inList(rafi, 'Done')).toBe(true);
     await say(rafi, 'Clear', 'WORK_UPDATE', 'And the final files');
     expect(await inList(nadia, 'Clear')).toBe(true);
-    for (const who of [rafi, nadia]) expect(await inList(who, 'Clear', 'CLEAR')).toBe(false);
+    for (const who of [rafi, nadia]) expect(await inList(who, 'Clear', 'PROJECTS')).toBe(true);
   });
 
   it("case 6: a Client issue stays in Ops' list after a reply, Acknowledged or Done, until Resolve", async () => {
@@ -271,7 +263,6 @@ describe('T-339 · My tickets: only mine', () => {
     // Clear does not resolve it either.
     expect((await turn(rafi, 'Issue', 'CLEAR')).status).toBe(200);
     expect(await inList(rafi, 'Issue')).toBe(true);
-    expect(await inList(rafi, 'Issue', 'CLEAR')).toBe(false);
     const issue = await prisma.ticket.findFirstOrThrow({ where: { projectId: projects.Issue, type: 'CLIENT_ISSUE', status: 'OPEN' }, select: { id: true } });
     expect((await post(rafi, `/tickets/${issue.id}/resolve`)).status).toBe(200);
     expect(await inList(rafi, 'Issue')).toBe(false);
@@ -290,7 +281,7 @@ describe('T-339 · My tickets: only mine', () => {
         expect(badge.myTickets).toBe(page.counts.waitingOnMe);
         expect(desk.counts.waitingOnUs).toBe(page.counts.waitingOnMe);
         expect(page.rows).toHaveLength(page.counts.waitingOnMe);
-        out.push([page.counts.waitingOnMe, page.counts.clear]);
+        out.push([page.counts.waitingOnMe, page.counts.archived]);
       }
       for (const who of [nadia, sara]) {
         const page = await list(who);
@@ -300,7 +291,7 @@ describe('T-339 · My tickets: only mine', () => {
         expect(badge.sales.requestsFromOps).toBe(page.counts.waitingOnMe);
         expect(desk.counts.requestsFromOps).toBe(page.counts.waitingOnMe);
         expect(page.rows).toHaveLength(page.counts.waitingOnMe);
-        out.push([page.counts.waitingOnMe, page.counts.clear]);
+        out.push([page.counts.waitingOnMe, page.counts.archived]);
       }
       return out;
     };
@@ -315,11 +306,11 @@ describe('T-339 · My tickets: only mine', () => {
     expect(held.body.data.held).toBe(true);
     expect(await snapshot()).toEqual(before);
     for (const who of [nadia, sara]) {
-      for (const filter of ['WAITING_ON_ME', 'CLEAR']) {
-        const body = JSON.stringify((await get(who, `/work/my-tickets?filter=${filter}`)).body);
-        expect(body).not.toContain(`Held draft ${tag}`);
-        expect(body).not.toContain(projects.Held);
-      }
+      const waiting = JSON.stringify((await get(who, '/work/my-tickets?filter=WAITING_ON_ME')).body);
+      expect(waiting).not.toContain(`Held draft ${tag}`);
+      expect(waiting).not.toContain(projects.Held);
+      // ADR 0085: the project may be in Projects, but never with the held draft as its last line.
+      expect(JSON.stringify((await get(who, '/work/my-tickets?filter=PROJECTS')).body)).not.toContain(`Held draft ${tag}`);
     }
   });
   it("case 8: a Manager's Mine lists only the threads of orders assigned to them; Team lists every team's", async () => {

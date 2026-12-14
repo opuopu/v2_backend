@@ -32,6 +32,7 @@ vi.mock('../../src/modules/Notification/notification.fanout', () => ({
 }));
 vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
 
+import { kamFillLimiter } from '../../src/modules/Work/work.kamFill';
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { findHeaders } from '../../src/lib/google/headers';
@@ -329,6 +330,7 @@ describe('Sync from KAM', () => {
     expect(await prisma.workEvent.count({ where: { projectId: p.id, type: 'ORDER_ADDED', orderId: orders[1].id } })).toBe(1);
     expect(await prisma.auditLog.count({ where: { entity: 'ORDER', entityId: orders[1].id, meta: { path: ['trigger'], equals: 'KAM_FILL' } } })).toBe(1);
     // A second press adds nothing.
+    await kamFillLimiter.reset(p.id);
     const again = await request(app).post(`/api/v1/work/projects/${p.id}/kam-fill`).set(auth(salesA2.id));
     expect(again.body.message).toBe('Nothing new in the KAM sheet yet.');
     expect(await ordersOf(p.id)).toHaveLength(2);

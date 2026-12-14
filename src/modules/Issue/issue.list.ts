@@ -2,6 +2,7 @@ import type { Prisma } from '../../../generated/prisma/client';
 import { canSeeIssue } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { prisma } from '../../lib/prisma';
+import { dhakaDayRange } from '../../utils/dayRange';
 import { buildMeta } from '../../utils/pagination';
 import { visibleWhere } from '../Project/project.service';
 import { issueSelect, present } from './issue.service';
@@ -43,6 +44,7 @@ const where = (actor: Actor, tree: OrgTree, f: IssueFilters): Prisma.IssueEntryW
     // Only narrows: it sits beside `visible`, so another Sales team's id gives an empty list.
     f.salesTeamId ? { project: { profile: { salesTeamId: f.salesTeamId } } } : {},
     f.projectId ? { projectId: f.projectId } : {},
+    f.from || f.to ? { createdAt: dhakaDayRange(f.from, f.to) } : {},
     f.search
       ? {
           OR: [

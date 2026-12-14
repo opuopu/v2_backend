@@ -275,7 +275,8 @@ describe('file links', () => {
   });
 });
 
-describe('the realtime server settings', () => {
+// The realtime server config lives next to this repo (../centrifugo); CI checks out the backend alone.
+describe.skipIf(!fs.existsSync(path.join(process.cwd(), '..', 'centrifugo')))('the realtime server settings', () => {
   const read = (file: string) => JSON.parse(fs.readFileSync(path.join(process.cwd(), '..', 'centrifugo', file), 'utf8')) as {
     client?: Record<string, unknown>;
     channel?: { namespaces?: Record<string, unknown>[]; without_namespace?: Record<string, unknown> };

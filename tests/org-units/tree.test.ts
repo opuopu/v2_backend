@@ -182,8 +182,8 @@ describe('GET /org-units/team (T-130)', () => {
     expect(units.find((u: any) => u.id === SL).parentId).toBeNull();
     expect(units.find((u: any) => u.id === TB).parentId).toBe(SL);
     expect(res.body.data.superAdmins).toEqual([]);
-    // ADR 0036: no new team goes under a Sales sub-department.
-    expect(units.find((u: any) => u.id === SL)).toMatchObject({ canManage: true, canAddTeam: false, canEdit: false });
+    // ADR 0081: the Head of a Sales sub-department adds teams in it.
+    expect(units.find((u: any) => u.id === SL)).toMatchObject({ canManage: true, canAddTeam: true, canEdit: false });
     expect(units.find((u: any) => u.id === TB)).toMatchObject({ canManage: true, canEdit: true, canRemoveMembers: true });
   });
 

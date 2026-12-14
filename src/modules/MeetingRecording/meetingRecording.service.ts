@@ -1,54 +1,37 @@
-import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import type { Prisma } from '../../../generated/prisma/client';
+import { getOrgTree } from '../../authz/orgTree';
 import { canSeeProject, isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
-import { headObject, presignUpload, UPLOAD_URL_TTL_SECONDS } from '../../lib/storage';
-import { features } from '../../config/features';
-import { AI_DRAFT_LABEL, startAiRun } from '../Ai/ai.service';
+import { stripTags } from '../../lib/sanitize';
+import { presignDownload } from '../../lib/storage';
+import { AI_DRAFT_LABEL } from '../Ai/ai.service';
 import { dhakaDayStart } from '../Ai/ai.settings';
-import {
-  isRecordingType,
-  MEETING_RECORDING,
-  readRecordingResult,
-  RECORDING_MAX_BYTES,
-  RECORDING_TYPES,
-  taskOrderOf,
-} from '../Ai/features/meetingRecording';
+import { MEETING_RECORDING, readRecordingResult, taskOrderOf } from '../Ai/features/meetingRecording';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
 import { REF_PROFILE_SELECT, refOf } from '../Project/project.service';
+import { projectEventPeople } from '../Work/work.notify';
+import { canSetRecordingLink, workScope } from '../Work/work.access';
+import { MEETING_LINK_MAX } from '../Work/work.constant';
 import { deniedProject } from '../Work/work.holding';
 
-// T-316 / ADR 0063: a recording for a project meeting. Presigned PUT (audio only, 14 MB), then "attach" checks the
-// stored object and queues the AI run; the result (transcript, 5-line summary, action items) is read back here by
-// anyone who can see the project. Action items are tasks for the order's assignee, who ticks them off.
-// A past meeting with no recording gets one morning reminder (Asia/Dhaka), marked on the meeting row.
+// T-316 / ADR 0063, changed by ADR 0092: a project meeting's recording is a link the Sales team adds. Uploads have
+// stopped (the routes answer 410); an older upload and its AI result (transcript, 5-line summary, action items) stay
+// readable by anyone who can see the project. Action items are tasks for the order's assignee, who ticks them off.
+// A past meeting with no link and no older upload gets one morning reminder (Asia/Dhaka) to its Sales side.
 
 const MEETING_NOT_FOUND = 'Meeting not found';
 const TASK_NOT_FOUND = 'Task not found';
-const PREFIX = 'meeting-recording';
-const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-const KEY_RE = new RegExp(`^${PREFIX}/(${UUID})/(${UUID})/${UUID}\\.(mp3|m4a|wav|ogg|webm)$`);
 const DAY = 24 * 60 * 60 * 1000;
 /** How far back the morning reminder looks, so old meetings are not all reminded at once. */
 export const REMINDER_LOOKBACK_DAYS = 7;
 
-export const uploadUrlSchema = z
-  .object({ contentType: z.string().min(1).max(100), size: z.number().int().positive() })
-  .strict();
-export const attachSchema = z.object({ key: z.string().min(1).max(300) }).strict();
+/** ADR 0092: `link` up to a little over 500 so a too-long link gets the plain message from the service. */
+export const recordingLinkSchema = z.object({ link: z.string().max(2000) }).strict();
 export const taskDoneSchema = z.object({ done: z.boolean() }).strict();
-
-/** `meeting-recording/<projectId>/<meetingId>/<uuid>.<ext>`: the key names the one meeting it belongs to. */
-export const recordingKey = (projectId: string, meetingId: string, contentType: keyof typeof RECORDING_TYPES) =>
-  `${PREFIX}/${projectId}/${meetingId}/${randomUUID()}.${RECORDING_TYPES[contentType]}`;
-export const isRecordingKeyFor = (key: string, projectId: string, meetingId: string): boolean => {
-  const m = KEY_RE.exec(key);
-  return !!m && m[1] === projectId && m[2] === meetingId;
-};
 
 const projectRefSelect = {
   teamId: true,
@@ -65,71 +48,51 @@ const visibleMeeting = async (actor: Actor, tree: OrgTree, meetingId: string) =>
     select: { id: true, projectId: true, scheduledAt: true, cancelledAt: true, project: { select: projectRefSelect } },
   });
   if (!m || !m.projectId || !m.project || !canSeeProject(actor, tree, refOf(m.project))) throw await deniedProject(actor, tree, m?.projectId, MEETING_NOT_FOUND);
-  return { ...m, projectId: m.projectId };
+  return { ...m, projectId: m.projectId, project: m.project };
 };
 
-const uploadable = async (actor: Actor, tree: OrgTree, meetingId: string, now: Date) => {
+const LINK_ERROR = 'Paste the full recording link, starting with https://';
+const HTTPS_LINK = /^https:\/\/[^\s/?#]+\.[^\s]*$/i;
+
+/** ADR 0092: a recording link, https:// only, at most 500 characters (the ADR 0061 meeting link rule). Null when empty. */
+export const recordingLinkOf = (raw: string): string | null => {
+  const link = stripTags(raw).trim();
+  if (!link) return null;
+  if (link.length > MEETING_LINK_MAX || !HTTPS_LINK.test(link)) throw new AppError(400, LINK_ERROR);
+  return link;
+};
+
+/** PUT /work/meetings/:id/recording-link: Sales (or Super Admin) sets, replaces or (empty link) clears the link. */
+export const setRecordingLink = async (actor: Actor, tree: OrgTree, meetingId: string, raw: string, now: Date = new Date()) => {
   const m = await visibleMeeting(actor, tree, meetingId);
-  if (!isWriter(actor)) throw new AppError(403, 'You are not allowed to do this');
-  if (m.cancelledAt) throw new AppError(409, 'This meeting was cancelled');
-  if (m.scheduledAt.getTime() > now.getTime()) throw new AppError(400, 'Add the recording after the meeting');
-  return m;
-};
-
-const TYPE_ERROR = 'Only MP3, M4A, WAV, OGG or WebM audio is allowed';
-const SIZE_ERROR = 'The recording must be 14 MB or smaller';
-
-/** POST /work/meetings/:id/recording/upload-url */
-export const createRecordingUpload = async (actor: Actor, tree: OrgTree, meetingId: string, body: z.infer<typeof uploadUrlSchema>, now: Date = new Date()) => {
-  const m = await uploadable(actor, tree, meetingId, now);
-  if (!isRecordingType(body.contentType)) throw new AppError(400, TYPE_ERROR);
-  if (body.size > RECORDING_MAX_BYTES) throw new AppError(400, SIZE_ERROR);
-  const key = recordingKey(m.projectId, m.id, body.contentType);
-  const url = await presignUpload(key, body.contentType, body.size);
-  return { url, key, method: 'PUT', headers: { 'Content-Type': body.contentType }, expiresIn: UPLOAD_URL_TTL_SECONDS, maxBytes: RECORDING_MAX_BYTES };
-};
-
-/**
- * POST /work/meetings/:id/recording: the uploaded object is checked (key, type, size), saved as the meeting's one
- * recording (a new upload replaces it) and the AI run is queued. When AI is off or paused the recording is still
- * saved and `message` says why no run started.
- */
-export const attachRecording = async (actor: Actor, tree: OrgTree, meetingId: string, body: z.infer<typeof attachSchema>, now: Date = new Date()) => {
-  const m = await uploadable(actor, tree, meetingId, now);
-  if (!isRecordingKeyFor(body.key, m.projectId, m.id)) throw new AppError(400, 'This upload does not belong to this meeting');
-  const stored = await headObject(body.key);
-  if (!stored) throw new AppError(400, 'The recording was not uploaded');
-  const contentType = (stored.contentType ?? '').split(';')[0].trim().toLowerCase();
-  if (!isRecordingType(contentType)) throw new AppError(400, TYPE_ERROR);
-  if (stored.size <= 0 || stored.size > RECORDING_MAX_BYTES) throw new AppError(400, SIZE_ERROR);
-  const data = { key: body.key, contentType, size: stored.size, uploadedById: actor.id };
-  await prisma.meetingRecording.upsert({ where: { meetingId: m.id }, create: { meetingId: m.id, ...data }, update: data });
-  let run: { resultId: string | null; message: string | null } = { resultId: null, message: null };
-  // T-337: while FEATURE_AI is off the recording is kept and no AI run is started.
-  if (features.ai) {
-    try {
-      const started = await startAiRun(actor, tree, { feature: MEETING_RECORDING, projectId: m.projectId, input: { meetingId: m.id } });
-      run = { resultId: started.resultId, message: null };
-    } catch (err) {
-      if (!(err instanceof AppError)) throw err;
-      run = { resultId: null, message: err.message };
-    }
+  if (!canSetRecordingLink(actor, workScope(actor, tree), { salesTeamId: m.project.profile?.salesTeamId ?? null })) {
+    throw new AppError(403, 'Only the Sales team can add the recording link');
   }
-  return { meetingId: m.id, ...run, recording: await recordingView(m.id) };
+  const link = recordingLinkOf(raw);
+  const row = await prisma.updateMeeting.update({
+    where: { id: m.id },
+    data: link ? { recordingLink: link, recordingLinkById: actor.id, recordingLinkAt: now } : { recordingLink: null, recordingLinkById: null, recordingLinkAt: null },
+    select: { id: true, recordingLink: true, recordingLinkAt: true, recordingLinkBy: { select: { id: true, fullName: true } } },
+  });
+  return { meetingId: row.id, recordingLink: row.recordingLink, recordingLinkAt: row.recordingLinkAt, recordingLinkBy: row.recordingLinkBy };
 };
 
 const recordingView = async (meetingId: string) => {
   const r = await prisma.meetingRecording.findUnique({
     where: { meetingId },
-    select: { contentType: true, size: true, createdAt: true, updatedAt: true, uploadedBy: { select: { id: true, fullName: true } } },
+    select: { key: true, contentType: true, size: true, createdAt: true, updatedAt: true, uploadedBy: { select: { id: true, fullName: true } } },
   });
-  return r ? { contentType: r.contentType, size: r.size, uploadedAt: r.updatedAt, uploadedBy: r.uploadedBy } : null;
+  // ADR 0092: an upload from before links stays readable through a short-lived download address.
+  return r ? { contentType: r.contentType, size: r.size, uploadedAt: r.updatedAt, uploadedBy: r.uploadedBy, url: await presignDownload(r.key) } : null;
 };
 
-/** GET /work/meetings/:id/recording: the recording, the latest AI result and the tasks, for anyone who can see the project. */
+/**
+ * GET /work/meetings/:id/recording: the recording link, an older upload (read-only), the latest AI result and the
+ * tasks, for anyone who can see the project.
+ */
 export const getRecording = async (actor: Actor, tree: OrgTree, meetingId: string) => {
   const m = await visibleMeeting(actor, tree, meetingId);
-  const [recording, results, tasks, target] = await Promise.all([
+  const [recording, results, tasks, target, linkRow] = await Promise.all([
     recordingView(m.id),
     prisma.aiResult.findMany({
       where: { feature: MEETING_RECORDING, projectId: m.projectId, input: { path: ['meetingId'], equals: m.id } },
@@ -146,6 +109,10 @@ export const getRecording = async (actor: Actor, tree: OrgTree, meetingId: strin
       where: { id: m.id },
       select: { order: { select: { id: true, assigneeId: true } }, project: { select: { currentOrder: { select: { id: true, assigneeId: true } } } } },
     }),
+    prisma.updateMeeting.findUnique({
+      where: { id: m.id },
+      select: { recordingLink: true, recordingLinkAt: true, recordingLinkBy: { select: { id: true, fullName: true } } },
+    }),
   ]);
   const ok = results.find((r) => r.status === 'OK');
   const latest = results[0];
@@ -155,6 +122,10 @@ export const getRecording = async (actor: Actor, tree: OrgTree, meetingId: strin
   const assignee = assigneeId ? await prisma.user.findUnique({ where: { id: assigneeId }, select: { id: true, fullName: true } }) : null;
   return {
     meetingId: m.id,
+    recordingLink: linkRow?.recordingLink ?? null,
+    recordingLinkAt: linkRow?.recordingLinkAt ?? null,
+    recordingLinkBy: linkRow?.recordingLinkBy ?? null,
+    canSetRecordingLink: canSetRecordingLink(actor, workScope(actor, tree), { salesTeamId: m.project.profile?.salesTeamId ?? null }),
     recording,
     writing,
     lastStatus: latest?.status ?? null,
@@ -206,8 +177,9 @@ const dayText = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Dhaka', day: 
 
 /**
  * Morning job: a project meeting from the last 7 days (before today, Asia/Dhaka) that is not cancelled and has no
- * recording reminds the person who scheduled it and the order's assignee, once. `recordingReminderAt` is set in
- * the same transaction as the notice, so a second run sends nothing.
+ * recording link and no older upload reminds the project's Sales side (the Sales team's leaders and the profile's
+ * current holder, ADR 0092), once. `recordingReminderAt` is set in the same transaction as the notice, so a second
+ * run sends nothing.
  */
 export const sendMissingRecordingReminders = async (now: Date = new Date()): Promise<number> => {
   const today = dhakaDayStart(now);
@@ -218,29 +190,31 @@ export const sendMissingRecordingReminders = async (now: Date = new Date()): Pro
       cancelledAt: null,
       recordingReminderAt: null,
       recording: { is: null },
+      recordingLink: null,
       scheduledAt: { gte: new Date(today.getTime() - REMINDER_LOOKBACK_DAYS * DAY), lt: today },
     },
     select: {
       id: true,
       scheduledAt: true,
-      createdById: true,
       projectId: true,
-      order: { select: { id: true, assigneeId: true } },
-      project: { select: { name: true, clientUserId: true, currentOrder: { select: { id: true, assigneeId: true } } } },
+      project: { select: { id: true, name: true, orderNumber: true, clientUserId: true, teamId: true, profileId: true, profile: { select: { salesTeamId: true } } } },
     },
     orderBy: { scheduledAt: 'asc' },
     take: 500,
   });
   let sent = 0;
+  const tree = due.length ? await getOrgTree() : null;
   for (const m of due) {
     if (!m.project || !m.projectId) continue;
     const client = m.project.clientUserId;
     const which = m.scheduledAt.getTime() >= yesterday.getTime() ? "yesterday's meeting" : `the meeting on ${dayText.format(m.scheduledAt)}`;
     const text = `No recording yet for ${which} on ${client}`;
-    const recipients = [...new Set([m.createdById, taskOrderOf(m)?.assigneeId].filter((id): id is string => !!id))];
+    const project = m.project;
     const publish = await prisma.$transaction(async (tx) => {
       const { count } = await tx.updateMeeting.updateMany({ where: { id: m.id, recordingReminderAt: null }, data: { recordingReminderAt: now } });
       if (count !== 1) return null;
+      const recipients = await projectEventPeople(tx, tree!, project, ['SALES']);
+      if (recipients.length === 0) return null;
       const n = await notify(
         tx,
         recipients,

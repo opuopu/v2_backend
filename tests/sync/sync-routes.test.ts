@@ -122,10 +122,10 @@ describe('webhook', () => {
 });
 
 describe('sync status', () => {
-  it('flags data older than 10 minutes as stale', async () => {
+  it('ADR 0082: an old sync time is not stale (no automatic sync); never synced is', async () => {
     expect((await status(MEMBER)).body.data.stale).toBe(false);
-    db.source!.lastSyncAt = new Date(NOW - 11 * 60_000);
-    expect((await status(MEMBER)).body.data.stale).toBe(true);
+    db.source!.lastSyncAt = new Date(NOW - 3 * 24 * 60 * 60_000);
+    expect((await status(MEMBER)).body.data.stale).toBe(false);
     db.source!.lastSyncAt = null;
     expect((await status(MEMBER)).body.data.stale).toBe(true);
   });

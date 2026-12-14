@@ -77,7 +77,7 @@ beforeAll(async () => {
     mk('sa', { systemRole: 'SUPER_ADMIN' }),
     mk('head2'),
   ]);
-  const operation = await prisma.orgUnit.findUniqueOrThrow({ where: { departmentKind: 'OPERATION' } });
+  const operation = await prisma.orgUnit.upsert({ where: { departmentKind: 'OPERATION' }, update: {}, create: { name: 'Operation', type: 'DEPARTMENT', departmentKind: 'OPERATION' } });
   const line = await prisma.orgUnit.create({ data: { name: `C73 line ${tag}`, type: 'SERVICE_LINE', parentId: operation.id } });
   lineId = line.id;
   teamId = (await prisma.orgUnit.create({ data: { name: `C73 team ${tag}`, type: 'TEAM', parentId: lineId } })).id;

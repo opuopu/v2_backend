@@ -9,7 +9,7 @@ import sendResponse from '../../utils/sendResponse';
 import { dhakaDay, opsTeamOf } from '../Ticket/ticket.owner';
 import { opsLinkWhere, projectWhere, workScope } from './work.access';
 import { isOpsMember, teamOrderWhere } from './work.desk';
-import { dueDateOf, orderLate } from './work.late';
+import { dueDateOf, isDueSoon, orderLate } from './work.late';
 import { boardTeamsOf, CLOSED_STAGES, isClosedStage, STAGE_LABEL } from './work.stage';
 
 // T-335: the "My projects" section of the three Operation dashboards (GET /work/my-projects). Read-only.
@@ -28,6 +28,16 @@ import { boardTeamsOf, CLOSED_STAGES, isClosedStage, STAGE_LABEL } from './work.
 //               reopens the order, so it leaves this list and is back in running.
 //
 //  Late is the one rule of work.late.ts. Every count is the length of its list; a team's counts are its rows.
+//
+//  T-347 / ADR 0086 (one design for the three dashboards):
+//    running[].people     the assignee and the project's helpers: everyone the row counts for.
+//    running[].atRisk     the Due soon rule of work.late.ts (a late order is never at risk).
+//    openTicket           the project's thread waits on Operation (the turn is on Operation, or a Client issue is
+//                         open): the My tickets rule for Operation, on running and Maintenance rows.
+//    counts               also atRisk and qcWaiting (running rows in QC). ADR 0091: no openTickets figure.
+//    members              LEAD and MANAGER only: one row per active member of the teams, plus anyone else on a row.
+//                         Each figure is the number of rows of that person's filtered list (a project with several
+//                         people counts for each of them), so a figure always equals the list it opens.
 
 const DAY = 24 * 60 * 60 * 1000;
 export const DELIVERED_WINDOW_DAYS = 30;
@@ -50,7 +60,9 @@ const orderSelect = {
   lastLogAt: true,
   deliveredByTeamId: true,
   assignee: { select: { id: true, fullName: true } },
-  project: { select: { teamId: true, name: true, clientUserId: true, profileName: true, status: true } },
+  project: {
+    select: { teamId: true, name: true, clientUserId: true, profileName: true, status: true, helpers: { orderBy: { createdAt: 'asc' }, select: { user: { select: { id: true, fullName: true } } } } },
+  },
 } as const satisfies Prisma.OrderSelect;
 type OrderRow = Prisma.OrderGetPayload<{ select: typeof orderSelect }>;
 
@@ -126,6 +138,16 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
     : [];
   const lastPostOf = new Map(lastPosts.map((r) => [r.projectId, r._max.createdAt]));
 
+  // The projects whose thread waits on Operation (the My tickets rule for Operation, ADR 0070 §6).
+  const rowProjectIds = [...new Set([...open.map((o) => o.projectId), ...helping.flatMap((h) => (h.project.currentOrder ? [h.project.currentOrder.projectId] : [])), ...maintenanceIds])];
+  const waitingRows = rowProjectIds.length
+    ? await prisma.project.findMany({
+        where: { id: { in: rowProjectIds }, workOpen: true, OR: [{ threadTurn: { side: 'OPERATION' } }, { tickets: { some: { status: 'OPEN', type: 'CLIENT_ISSUE' } } }] },
+        select: { id: true },
+      })
+    : [];
+  const waiting = new Set(waitingRows.map((p) => p.id));
+
   const today = dhakaDay(now).getTime();
   const person = (u: { id: string; fullName: string } | null): Person | null => (u ? { id: u.id, name: u.fullName } : null);
   const base = (o: OrderRow) => ({
@@ -139,6 +161,12 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
     mine: o.assignee?.id === actor.id,
   });
 
+  const peopleOn = (o: OrderRow): Person[] => {
+    const all = new Map<string, Person>();
+    if (o.assignee) all.set(o.assignee.id, { id: o.assignee.id, name: o.assignee.fullName });
+    for (const h of o.project.helpers) all.set(h.user.id, { id: h.user.id, name: h.user.fullName });
+    return [...all.values()];
+  };
   const runningRow = (o: OrderRow, helper: boolean) => {
     const due = orderLate(o, now);
     return {
@@ -152,6 +180,9 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
       progress: o.progress,
       noLogToday: o.opsStage === 'IN_PROGRESS' && (!o.lastLogAt || dhakaDay(o.lastLogAt).getTime() !== today),
       helper,
+      atRisk: !due.late && isDueSoon(o, now),
+      openTicket: waiting.has(o.projectId),
+      people: peopleOn(o),
     };
   };
   const running = [
@@ -180,6 +211,7 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
         orderId: current?.id ?? null,
         progress: current?.progress ?? null,
         canAssign: mayAssign,
+        openTicket: waiting.has(p.id),
       };
     })
     // Unassigned first, then the one nobody has worked on for the longest.
@@ -196,14 +228,55 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
   const count = (teamId?: string) => {
     const of = <T extends { teamId: string | null }>(rows: T[]) => (teamId ? rows.filter((r) => r.teamId === teamId) : rows);
     const run = of(running);
-    return { running: run.length, late: run.filter((r) => r.late).length, maintenance: of(maintenance).length, delivered: of(delivered).length };
+    const maint = of(maintenance);
+    return {
+      running: run.length,
+      late: run.filter((r) => r.late).length,
+      maintenance: maint.length,
+      delivered: of(delivered).length,
+      atRisk: run.filter((r) => r.atRisk).length,
+      qcWaiting: run.filter((r) => r.stage === 'QC').length,
+    };
   };
+
+  // T-347: the Lead's table, one row per person. A project with several people counts for each of them.
+  const memberRows =
+    role === 'MEMBER'
+      ? []
+      : await prisma.membership.findMany({
+          where: { unitId: { in: teams }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
+          orderBy: [{ createdAt: 'asc' }, { userId: 'asc' }],
+          select: { unitId: true, user: { select: { id: true, fullName: true } } },
+        });
+  const crew = new Map<string, Person & { teamId: string | null }>();
+  for (const m of memberRows) if (!crew.has(m.user.id)) crew.set(m.user.id, { id: m.user.id, name: m.user.fullName, teamId: m.unitId });
+  if (role !== 'MEMBER') {
+    for (const r of running) for (const p of r.people) if (!crew.has(p.id)) crew.set(p.id, { ...p, teamId: r.teamId });
+    for (const r of maintenance) for (const p of r.assignees) if (!crew.has(p.id)) crew.set(p.id, { ...p, teamId: r.teamId });
+  }
+  const members = [...crew.values()]
+    .map((p) => {
+      const run = running.filter((r) => r.people.some((x) => x.id === p.id));
+      const maint = maintenance.filter((r) => r.assignees.some((x) => x.id === p.id));
+      return {
+        person: { id: p.id, name: p.name },
+        teamId: p.teamId,
+        activeOrders: run.length,
+        maintenance: maint.length,
+        late: run.filter((r) => r.late).length,
+        atRisk: run.filter((r) => r.atRisk).length,
+        qcWaiting: run.filter((r) => r.stage === 'QC').length,
+      };
+    })
+    // Worst first: late, then at risk; then by name.
+    .sort((a, b) => b.late - a.late || b.atRisk - a.atRisk || a.person.name.localeCompare(b.person.name));
 
   return {
     role,
     deliveredDays: DELIVERED_WINDOW_DAYS,
     counts: count(),
     teams: teamRows.map((t) => ({ teamId: t.id, teamName: t.name, ...count(t.id) })),
+    members,
     running,
     maintenance,
     delivered,

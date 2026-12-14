@@ -9,7 +9,7 @@ import { checkIssueFiles, issueFilesSelect, presentFiles, saveIssueFiles } from 
 import { statusChoices } from '../Issue/issue.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { isWriter } from '../../authz/rules';
-import { actingSide, projectWhere, workFilterWhere, workScope } from './work.access';
+import { actingSide, canSetRecordingLink, projectWhere, workFilterWhere, workScope } from './work.access';
 import { logEvent } from './work.actions';
 import { noticeProjectSelect, workNotice } from './work.notify';
 import { getProject, loadProject, sidesOf, type ProjectRow } from './work.service';
@@ -137,11 +137,14 @@ const projectCard = (p: CardSource) => ({
 });
 
 /** The Issues page: issues on projects the caller sees. Open first, oldest first. */
-export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | 'resolved' | 'all', projectId?: string, f: FilterQuery = {}, pg: SidePage = { limit: SIDE_PAGE }, salesTeamId?: string) => {
+export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | 'resolved' | 'all', projectId?: string, f: FilterQuery = {}, pg: SidePage = { limit: SIDE_PAGE }, salesTeamId?: string, raised?: { gte?: Date; lt?: Date }) => {
   const scope = workScope(actor, tree);
   const narrow = await workFilterWhere(prisma, scope, f);
   const ofSales: Prisma.ProjectWhereInput[] = salesTeamId ? [{ profile: { salesTeamId } }] : [];
-  const base: Prisma.IssueEntryWhereInput = { project: { AND: [projectWhere(scope), narrow, ...ofSales, ...(projectId ? [{ id: projectId }] : [])] } };
+  const base: Prisma.IssueEntryWhereInput = {
+    project: { AND: [projectWhere(scope), narrow, ...ofSales, ...(projectId ? [{ id: projectId }] : [])] },
+    ...(raised ? { createdAt: raised } : {}),
+  };
   const statusWhere: Prisma.IssueEntryWhereInput =
     filter === 'open' ? { status: { in: [...OPEN] } } : filter === 'resolved' ? { status: 'RESOLVED' } : {};
   // ADR 0041: open issues oldest first, then the rest newest first; each group is one phase of the cursor.
@@ -272,11 +275,28 @@ export const changeMeeting = async (actor: Actor, tree: OrgTree, meetingId: stri
 };
 
 /** The Meetings page: Upcoming (soonest first) or Past (latest first), on projects the caller sees. */
-export const listMeetings = async (actor: Actor, tree: OrgTree, when: 'upcoming' | 'past', f: FilterQuery = {}, now: Date = new Date(), pg: SidePage = { limit: SIDE_PAGE }) => {
+export const listMeetings = async (
+  actor: Actor,
+  tree: OrgTree,
+  when: 'upcoming' | 'past',
+  f: FilterQuery = {},
+  now: Date = new Date(),
+  pg: SidePage = { limit: SIDE_PAGE },
+  extra: { projectId?: string; from?: string; to?: string } = {},
+) => {
   const scope = workScope(actor, tree);
-  const base: Prisma.UpdateMeetingWhereInput = { cancelledAt: null, project: { AND: [projectWhere(scope), await workFilterWhere(prisma, scope, f)] } };
-  const upcomingWhere = { ...base, scheduledAt: { gte: now } };
-  const pastWhere = { ...base, scheduledAt: { lt: now } };
+  // T-351: days are Asia/Dhaka (UTC+6), both ends inclusive.
+  const DHAKA = '+06:00';
+  const at: Prisma.DateTimeFilter = {};
+  if (extra.from) at.gte = new Date(`${extra.from}T00:00:00${DHAKA}`);
+  if (extra.to) at.lt = new Date(new Date(`${extra.to}T00:00:00${DHAKA}`).getTime() + 86_400_000);
+  const base: Prisma.UpdateMeetingWhereInput = {
+    cancelledAt: null,
+    ...(extra.from || extra.to ? { scheduledAt: at } : {}),
+    project: { AND: [projectWhere(scope), await workFilterWhere(prisma, scope, f), ...(extra.projectId ? [{ id: extra.projectId }] : [])] },
+  };
+  const upcomingWhere = { AND: [base, { scheduledAt: { gte: now } }] };
+  const pastWhere = { AND: [base, { scheduledAt: { lt: now } }] };
   const dir = when === 'upcoming' ? 'asc' : 'desc';
   // T-323: a numbered page skips the rows before it; the cursor pages (ADR 0041) continue after the last row sent.
   const cursor = pg.page ? null : decodeCursor(pg.cursor);
@@ -292,6 +312,7 @@ export const listMeetings = async (actor: Actor, tree: OrgTree, when: 'upcoming'
         note: true,
         link: true,
         joinIds: true,
+        recordingLink: true,
         createdBy: person,
         project: { select: { id: true, orderNumber: true, name: true, totalValueCents: true, clientUserId: true, profileName: true, teamId: true, team: { select: { name: true } }, profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } } } },
       },
@@ -319,6 +340,9 @@ export const listMeetings = async (actor: Actor, tree: OrgTree, when: 'upcoming'
       scheduledBy: m.createdBy,
       project: m.project ? projectCard(m.project) : null,
       canChange: !!m.project && isWriter(actor),
+      // ADR 0092: the recording link, and whether this person (Sales or Super Admin) may set it.
+      recordingLink: m.recordingLink,
+      canSetRecordingLink: !!m.project && canSetRecordingLink(actor, scope, { salesTeamId: m.project.profile?.salesTeamId ?? null }),
     })),
   };
 };

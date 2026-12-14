@@ -166,7 +166,8 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       data.deadlineAt = m.deadlineAt;
       u.dates.push({ field: 'deadlineAt', from: o.deadlineAt, to: m.deadlineAt });
     }
-    if (o.valueCents === null && m.valueCents !== null) {
+    // ADR 0083: the order's amount follows the sheet when it changes, not only when blank.
+    if (m.valueCents !== null && m.valueCents !== o.valueCents) {
       data.valueCents = m.valueCents;
       u.filled.push('valueCents');
     }

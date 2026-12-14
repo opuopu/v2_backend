@@ -116,6 +116,7 @@ const OPS_LEAD = p(3);
 const OPS_MANAGER = p(4);
 const OPS_MEMBER = p(5);
 const ADMIN = p(6);
+const ADMIN2 = p(60);
 const VIEWER = p(7);
 const OPS_HEAD = p(8);
 
@@ -170,7 +171,7 @@ beforeEach(async () => {
   db.runs = [];
   db.updates = [];
   db.users = [SALES_MEMBER, SALES_LEAD, OPS_LEAD, OPS_MANAGER, OPS_MEMBER, OPS_HEAD].map((id) => person(id));
-  db.users.push(person(ADMIN, 'SUPER_ADMIN'), person(VIEWER, 'VIEWER'));
+  db.users.push(person(ADMIN, 'SUPER_ADMIN'), person(ADMIN2, 'SUPER_ADMIN'), person(VIEWER, 'VIEWER'));
   db.members = {
     [SALES_MEMBER]: [{ unitId: 'sales-team', position: 'MEMBER' }],
     [SALES_LEAD]: [{ unitId: 'sales-team', position: 'HEAD' }],
@@ -183,7 +184,7 @@ beforeEach(async () => {
 
 describe('status-only sync', () => {
   it('changes only the status of KAM projects, by the latest Incoming Date', async () => {
-    const res = await now(SALES_MEMBER);
+    const res = await now(ADMIN);
     expect(res.status).toBe(200);
     expect(res.body.data.changed).toBe(1);
     expect(typeof res.body.data.syncedAt).toBe('string');
@@ -201,39 +202,39 @@ describe('status-only sync', () => {
 
     expect(db.events).toEqual([expect.objectContaining({ projectId: 'proj-1', type: 'KAM_STATUS', meta: { from: 'WIP', to: 'DELIVERED' } })]);
     expect(db.source!.lastSyncAt).toBeInstanceOf(Date);
-    expect(db.runs).toEqual([expect.objectContaining({ ok: true, trigger: 'MANUAL', userId: SALES_MEMBER, created: 0, filled: 1 })]);
+    expect(db.runs).toEqual([expect.objectContaining({ ok: true, trigger: 'MANUAL', userId: ADMIN, created: 0, filled: 1 })]);
   });
 
   it('leaves portal-made projects alone', async () => {
-    await now(SALES_MEMBER);
+    await now(ADMIN);
     expect(db.projects.find((x) => x.id === 'proj-2')!.status).toBe('MAINTENANCE');
     expect(db.updates.some((u) => u.id === 'proj-2')).toBe(false);
   });
 
   it('creates nothing for rows not in the portal', async () => {
-    await now(SALES_MEMBER);
+    await now(ADMIN);
     expect(counters.creates).toBe(0);
     expect(db.projects).toHaveLength(3);
   });
 
   it('reads only the current tab', async () => {
-    await now(SALES_MEMBER);
+    await now(ADMIN);
     expect(readTab).toHaveBeenCalledTimes(1);
     expect(readTab).toHaveBeenCalledWith('sheet', 'Dec');
   });
 });
 
 describe('who may sync status', () => {
-  it('allows every Sales user, Ops Leads, Ops Managers and Super Admin', async () => {
-    for (const who of [SALES_MEMBER, SALES_LEAD, OPS_LEAD, OPS_MANAGER, OPS_HEAD, ADMIN]) {
+  it('ADR 0082: allows Super Admin only', async () => {
+    for (const who of [ADMIN]) {
       counter.clear();
       expect((await now(who)).status, who).toBe(200);
       expect((await status(who)).body.data.canSyncStatus, who).toBe(true);
     }
   });
 
-  it('refuses Operation members and the Viewer', async () => {
-    for (const who of [OPS_MEMBER, VIEWER]) {
+  it('refuses Sales, Operation Leads, Managers, members and the Viewer', async () => {
+    for (const who of [SALES_MEMBER, SALES_LEAD, OPS_LEAD, OPS_MANAGER, OPS_HEAD, OPS_MEMBER, VIEWER]) {
       expect((await now(who)).status, who).toBe(403);
       expect((await status(who)).body.data.canSyncStatus, who).toBe(false);
     }
@@ -250,10 +251,10 @@ describe('who may sync status', () => {
 });
 
 describe('the shared 5-minute slot', () => {
-  it('holds across two users and says when it frees, in Dhaka time', async () => {
-    expect((await now(SALES_MEMBER)).status).toBe(200);
+  it('holds across two Super Admins and says when it frees, in Dhaka time', async () => {
+    expect((await now(ADMIN)).status).toBe(200);
     clock += 60_000;
-    const second = await now(OPS_LEAD);
+    const second = await now(ADMIN2);
     expect(second.status).toBe(429);
     expect(second.body.message).toBe('Synced at 10:40. You can sync again at 10:45.');
     expect(readTab).toHaveBeenCalledTimes(1);
@@ -262,11 +263,11 @@ describe('the shared 5-minute slot', () => {
     expect(s.body.data.nextAllowedAt).toBe(new Date(Date.parse('2026-12-01T04:45:00.000Z')).toISOString());
     clock += 4 * 60_000;
     expect((await status(OPS_LEAD)).body.data.nextAllowedAt).toBeNull();
-    expect((await now(OPS_LEAD)).status).toBe(200);
+    expect((await now(ADMIN2)).status).toBe(200);
   });
 
   it('a manual run delays the job; the job runs once the slot frees', async () => {
-    expect((await now(SALES_MEMBER)).status).toBe(200);
+    expect((await now(ADMIN)).status).toBe(200);
     clock += 60_000;
     await kamStatusSync();
     expect(readTab).toHaveBeenCalledTimes(1);
@@ -277,7 +278,7 @@ describe('the shared 5-minute slot', () => {
   });
 
   it('the webhook uses the same slot', async () => {
-    expect((await now(SALES_MEMBER)).status).toBe(200);
+    expect((await now(ADMIN)).status).toBe(200);
     const hook = await request(app).post('/api/v1/sync/webhook').set('X-Sync-Secret', 'test_sync_secret');
     expect(hook.status).toBe(202);
     expect(hook.body.data).toEqual({ ran: false, changed: 0 });
@@ -288,7 +289,7 @@ describe('the shared 5-minute slot', () => {
 describe('sheet down and no tab', () => {
   it('answers 503, writes nothing and frees the slot', async () => {
     readTab.mockRejectedValueOnce(new Error('socket hang up'));
-    const res = await now(SALES_MEMBER);
+    const res = await now(ADMIN);
     expect(res.status).toBe(503);
     expect(res.body.message).toBe('KAM sheet not reachable, try again later.');
     expect(db.updates).toHaveLength(0);
@@ -296,7 +297,7 @@ describe('sheet down and no tab', () => {
     expect(db.runs).toEqual([expect.objectContaining({ ok: false, message: 'socket hang up' })]);
 
     expect((await status(SALES_MEMBER)).body.data.nextAllowedAt).toBeNull();
-    expect((await now(SALES_MEMBER)).status).toBe(200);
+    expect((await now(ADMIN)).status).toBe(200);
   });
 
   it('a failed job run also frees the slot for the next check', async () => {
@@ -309,7 +310,7 @@ describe('sheet down and no tab', () => {
 
   it('answers 409 when no tab is set for this month', async () => {
     db.source = null;
-    const res = await now(SALES_MEMBER);
+    const res = await now(ADMIN);
     expect(res.status).toBe(409);
     expect(res.body.message).toBe('No KAM sheet is set for this month yet.');
     expect(counter.size).toBe(0);

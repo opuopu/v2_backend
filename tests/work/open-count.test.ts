@@ -147,7 +147,6 @@ const get = (as: U, path: string) => request(app).get(`/api/v1/work${path}`).set
 const myWork = async (as: U) => (await get(as, '/counts')).body.data.myWork as number;
 const openTab = async (as: U, qs = '') => (await get(as, `/tab-counts${qs}`)).body.data as Record<string, number>;
 const both = async () => ({ ops: await myWork(rakib), sales: await myWork(nadia), opsTab: (await openTab(rakib)).open, salesTab: (await openTab(nadia)).open });
-const close = (as: U) => post(as, `/projects/${harbor}/close`);
 /** Users that got a work_changed for harbor through the fan-out job since `from`. */
 const changedFor = (from: number) =>
   new Set(
@@ -201,58 +200,4 @@ describe('ADR 0056: Open = open projects of my teams', () => {
   });
 });
 
-describe('ADR 0056: Close and reopen move the count for both sides, live', () => {
-  const closeAndCheck = async (by: U) => {
-    const before = await both();
-    const from = pushed.live.length;
-    expect((await close(by)).status).toBe(200);
-    expect(await both()).toEqual({ ops: before.ops - 1, sales: before.sales - 1, opsTab: before.opsTab - 1, salesTab: before.salesTab - 1 });
-    const got = changedFor(from);
-    for (const u of [rakib, sumaiya, imran, mona, nadia, lina]) expect(got.has(u.id)).toBe(true);
-    return { ops: before.ops - 1, sales: before.sales - 1 };
-  };
-  const reopenCheck = async (send: () => Promise<{ status: number }>, closed: { ops: number; sales: number }) => {
-    const from = pushed.live.length;
-    const t0 = Date.now();
-    expect((await send()).status).toBe(200);
-    const got = changedFor(from);
-    // The fan-out job (run inline here) has reached both sides by the time the request answers.
-    expect(Date.now() - t0).toBeLessThan(1000);
-    for (const u of [rakib, sumaiya, imran, mona, nadia, lina]) expect(got.has(u.id)).toBe(true);
-    expect(got.has(outsider.id)).toBe(false);
-    const c = await both();
-    expect(c.ops).toBe(closed.ops + 1);
-    expect(c.sales).toBe(closed.sales + 1);
-  };
-
-  it('Close drops it for both; a client message reopens it for both', async () => {
-    const closed = await closeAndCheck(nadia);
-    await reopenCheck(() => post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Client is back' }), closed);
-  });
-
-  it('an Ops update reopens it', async () => {
-    const closed = await closeAndCheck(rakib);
-    await reopenCheck(() => post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'One more change' }), closed);
-  });
-
-  it('a quick update reopens it', async () => {
-    const closed = await closeAndCheck(nadia);
-    await reopenCheck(() => post(rakib, `/projects/${harbor}/quick`, { phrase: 0 }), closed);
-  });
-
-  it('a one-tap request reopens it', async () => {
-    const closed = await closeAndCheck(rakib);
-    // T-334 / ADR 0071: a plain Sales member posts only while holding the profile, so Nadia (the holder) sends it.
-    await reopenCheck(() => post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' }), closed);
-  });
-
-  it('a label on a closed project does not reopen it or change the count', async () => {
-    const itemId = (await post(nadia, `/projects/${harbor}/items`, { kind: 'CLIENT_MESSAGE', body: 'Label after close' })).body.data.itemId;
-    const closed = await closeAndCheck(nadia);
-    expect((await post(rakib, `/items/${itemId}/status`, { status: 'ACKNOWLEDGED' })).status).toBe(200);
-    const c = await both();
-    expect(c.ops).toBe(closed.ops);
-    expect(c.sales).toBe(closed.sales);
-    expect((await prisma.project.findUniqueOrThrow({ where: { id: harbor }, select: { workOpen: true } })).workOpen).toBe(false);
-  });
-});
+// ADR 0085: "Close project" is gone, so the Close and reopen cases left with it (tests/work/thread-projects.test.ts).

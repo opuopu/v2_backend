@@ -11,8 +11,9 @@ import sendResponse from '../../utils/sendResponse';
 import { LEAD_OWNED_TYPES, opsTeamOf } from '../Ticket/ticket.owner';
 import { listScope, projectListWhere, projectWhere, workScope, type Side, type WorkScope } from './work.access';
 import { boardTeamsOf, STAGE_LABEL } from './work.stage';
-import { countThreads, inClearTab, loadThreads, opsThreadScope, salesThreadScope, type Thread, type ThreadScope } from './work.threads';
+import { countThreads, loadThreads, opsThreadScope, salesThreadScope, type Thread, type ThreadScope } from './work.threads';
 import { notHeldWhere } from './work.qcgate';
+import { loadProject } from './work.service';
 
 // T-325 / ADR 0068 §3, T-333 / ADR 0070 §6: the one count. Since T-333 it counts threads, not tickets (work.threads.ts):
 //
@@ -251,14 +252,14 @@ export const salesTicketScope = async (actor: Actor, tree: OrgTree, opts: { team
 //   Scope    the same functions as the badge (work.threads.ts). Nothing in the request widens it: `teamId` only
 //            narrows a Lead or Manager to one of their own teams (403 for any other team, and for a Member); `mine`
 //            narrows an Ops Lead to their own orders; `team` widens a Sales Lead from Mine to their teams.
-//   Filters  ADR 0073: WAITING_ON_ME (default), the same count as the badge and the dashboard block; CLEAR, the
-//            threads cleared in the last 24 h (both sides). T-339 follow-up (ADR 0073 §6): WAITING_ON_THEM, the threads
-//            whose turn is on the other side, oldest first (not in the badge). All is gone.
-//   Order    latest activity first (Clear: latest cleared first).
+//   Filters  ADR 0073: WAITING_ON_ME (default), the same count as the badge and the dashboard block. T-339 follow-up
+//            (ADR 0073 §6): WAITING_ON_THEM, the threads whose turn is on the other side, oldest first (not in the badge).
+//            ADR 0085: PROJECTS, every thread of the scope (closed, delivered and Done included) except the ones the
+//            caller archived, latest activity first; ARCHIVED, the caller's archived threads. The Clear tab is gone.
+//   Order    latest activity first.
 //   Counts   one number per filter over the whole scope (before the search), so the chips agree with the badge.
 
-export const TICKET_FILTERS = ['WAITING_ON_ME', 'WAITING_ON_THEM', 'CLEAR'] as const;
-export const CLEAR_TAB_HOURS = 24;
+export const TICKET_FILTERS = ['PROJECTS', 'WAITING_ON_ME', 'WAITING_ON_THEM', 'ARCHIVED'] as const;
 export type TicketFilter = (typeof TICKET_FILTERS)[number];
 export const TEAM_NOT_YOURS = 'You can only see the tickets of your own teams.';
 export const NOT_OPERATION = 'My tickets is for the Operation and Sales teams.';
@@ -284,26 +285,40 @@ export const myTickets = async (
 ) => {
   const now = opts.now ?? new Date();
   const filter: TicketFilter = opts.filter ?? 'WAITING_ON_ME';
-  const clearedSince = new Date(now.getTime() - CLEAR_TAB_HOURS * 60 * 60_000);
   const ops = await opsThreadScope(actor, tree, { now });
   let s: ThreadScope | null = ops;
+  let sAll: ThreadScope | null = null;
   if (ops) {
     if (opts.teamId && !ops.teams.includes(opts.teamId)) throw new AppError(403, TEAM_NOT_YOURS);
     s = await opsThreadScope(actor, tree, { now, teamId: opts.teamId, mine: opts.mine });
+    sAll = await opsThreadScope(actor, tree, { now, teamId: opts.teamId, mine: opts.mine, all: true });
   } else {
     const sales = await salesThreadScope(actor, tree);
     if (!sales) throw new AppError(403, NOT_OPERATION);
     if (opts.teamId && !sales.teams.includes(opts.teamId)) throw new AppError(403, TEAM_NOT_YOURS);
     s = opts.teamId || opts.team ? await salesThreadScope(actor, tree, { team: opts.team, teamId: opts.teamId }) : sales;
+    sAll = await salesThreadScope(actor, tree, { team: opts.team, teamId: opts.teamId, all: true });
   }
-  if (!s) throw new AppError(403, NOT_OPERATION);
-  const [threads, remindersToday] = await Promise.all([loadThreads(s, { waitingOnly: true, clearedSince }), prisma.ticket.count({ where: s.reminderWhere })]);
+  if (!s || !sAll) throw new AppError(403, NOT_OPERATION);
+  const mineArchived: Prisma.ProjectWhereInput = { archives: { some: { userId: actor.id } } };
+  const notArchived: Prisma.ProjectWhereInput = { archives: { none: { userId: actor.id } } };
+  const listAll = filter === 'PROJECTS' || filter === 'ARCHIVED';
+  const [threads, listed, projectsCount, archivedCount, remindersToday] = await Promise.all([
+    loadThreads(s, { waitingOnly: true }),
+    listAll ? loadThreads(sAll, { where: filter === 'ARCHIVED' ? mineArchived : notArchived }) : Promise.resolve([] as Thread[]),
+    prisma.project.count({ where: { AND: [sAll.where, notArchived] } }),
+    prisma.project.count({ where: { AND: [sAll.where, mineArchived] } }),
+    prisma.ticket.count({ where: s.reminderWhere }),
+  ]);
   const c = countThreads(threads);
-  const cleared = threads.filter((t) => inClearTab(t, clearedSince)).sort((a, b) => b.threadTurn!.clearedAt!.getTime() - a.threadTurn!.clearedAt!.getTime());
   const q = (opts.q ?? '').trim().toLowerCase();
   const matches = (t: Thread) => !q || [t.clientUserId, t.name, t.profileName].some((x) => (x ?? '').toLowerCase().includes(q));
   const them = threads.filter((t) => t.group === 'WAITING_ON_THEM').sort((a, b) => (a.waitingSince ?? a.lastActivityAt).getTime() - (b.waitingSince ?? b.lastActivityAt).getTime());
-  const all = (filter === 'CLEAR' ? cleared : filter === 'WAITING_ON_THEM' ? them : threads.filter((t) => t.group === 'WAITING_ON_ME')).filter(matches);
+  const byActivity = (list: Thread[]) => [...list].sort((a, b) => b.lastActivityAt.getTime() - a.lastActivityAt.getTime());
+  const all = (listAll ? byActivity(listed) : filter === 'WAITING_ON_THEM' ? them : threads.filter((t) => t.group === 'WAITING_ON_ME')).filter(matches);
+  const archivedIds = new Set(
+    (await prisma.threadArchive.findMany({ where: { userId: actor.id, projectId: { in: all.map((t) => t.id) } }, select: { projectId: true } })).map((a) => a.projectId),
+  );
   // ADR 0079: one page of rows; only this page pays for its last line, team names and cleared-by names.
   const limit = Math.min(Math.max(opts.limit ?? TICKETS_PAGE, 1), TICKETS_PAGE_MAX);
   const page = Math.max(opts.page ?? 1, 1);
@@ -336,7 +351,8 @@ export const myTickets = async (
     return {
       id: t.id,
       type: issue ? ('CLIENT_ISSUE' as const) : ('THREAD' as const),
-      name: issue && t.group === 'WAITING_ON_ME' ? 'Client issue' : filter === 'CLEAR' ? 'Cleared' : waitingOn === 'SALES' ? 'Waiting on Sales' : 'Waiting on Ops',
+      name: issue && t.group === 'WAITING_ON_ME' ? 'Client issue' : waitingOn === 'SALES' ? 'Waiting on Sales' : waitingOn === 'OPERATION' ? 'Waiting on Ops' : 'Project',
+      archived: archivedIds.has(t.id),
       group: t.group,
       bucket: t.group === 'ALL_CLEAR' ? null : waitingOn === 'OPERATION' ? ('WAITING_ON_US' as const) : ('WAITING_ON_SALES' as const),
       waitingOn,
@@ -363,25 +379,20 @@ export const myTickets = async (
         side: t.threadTurn?.side ?? null,
         since: t.threadTurn?.side ? t.threadTurn.since : null,
       },
-      // The Clear tab: who cleared it and when.
-      cleared: filter === 'CLEAR' && t.threadTurn?.clearedAt ? { byId: t.threadTurn.clearedById, at: t.threadTurn.clearedAt } : null,
     };
   });
-  // The names of the people who cleared, in one query.
-  const byIds = [...new Set(rows.map((r) => r.cleared?.byId).filter((x): x is string => !!x))];
-  const byNames = new Map((byIds.length ? await prisma.user.findMany({ where: { id: { in: byIds } }, select: { id: true, fullName: true } }) : []).map((u) => [u.id, u.fullName]));
   return {
     role: s.role,
     side: s.side,
     filter,
-    counts: { waitingOnMe: c.waitingOnMe, waitingOnThem: them.length, clear: cleared.length },
+    counts: { projects: projectsCount, waitingOnMe: c.waitingOnMe, waitingOnThem: them.length, archived: archivedCount },
     // The team filter of a Lead or Manager with more than one team.
     teams: s.teams.map((id) => ({ id, name: teamName(id) ?? 'Team' })).sort((a, b) => a.name.localeCompare(b.name)),
     remindersToday,
     page,
     total: all.length,
     hasMore: page * limit < all.length,
-    rows: rows.map((r) => ({ ...r, cleared: r.cleared ? { ...r.cleared, byName: r.cleared.byId ? (byNames.get(r.cleared.byId) ?? 'Someone') : 'Someone' } : null })),
+    rows,
   };
 };
 
@@ -408,3 +419,34 @@ export const myTicketsHandler = catchAsync(async (req: Request, res) => {
     data: await myTickets(req.actor, req.orgTree, { filter: q.data.filter, teamId: q.data.teamId, mine: q.data.mine === '1', team: q.data.team === '1', q: q.data.q, page: q.data.page, limit: q.data.limit }),
   });
 });
+
+// ───────────────────────── Archive a thread (ADR 0085) ─────────────────────────
+// PUT /work/projects/:id/archive and DELETE /work/projects/:id/archive: the caller moves a project's thread out of
+// (or back into) their own Projects list. Only for a project the caller may open; it changes nothing for anyone else,
+// and an archived thread that waits on the caller still shows in Waiting on me.
+
+export const setThreadArchived = async (actor: Actor, tree: OrgTree, projectId: string, archived: boolean): Promise<{ archived: boolean }> => {
+  await loadProject(workScope(actor, tree), projectId);
+  if (archived) {
+    await prisma.threadArchive.upsert({ where: { userId_projectId: { userId: actor.id, projectId } }, create: { userId: actor.id, projectId }, update: {} });
+  } else {
+    await prisma.threadArchive.deleteMany({ where: { userId: actor.id, projectId } });
+  }
+  return { archived };
+};
+
+const archiveHandler = (archived: boolean) =>
+  catchAsync(async (req: Request, res) => {
+    if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) throw new AppError(404, 'Project not found');
+    sendResponse(res, {
+      statusCode: 200,
+      success: true,
+      message: archived ? 'Archived' : 'Moved back to Projects',
+      data: await setThreadArchived(req.actor, req.orgTree, id.data, archived),
+    });
+  });
+
+export const archiveThreadHandler = archiveHandler(true);
+export const unarchiveThreadHandler = archiveHandler(false);

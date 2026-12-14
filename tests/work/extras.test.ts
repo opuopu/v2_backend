@@ -230,11 +230,10 @@ describe('issue files and proof (ADR 0080)', () => {
     expect((await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY', remarks: 'x', attachments: [wrongPurpose] })).status).toBe(400);
   });
 
-  it('Resolved needs a note and a screenshot; a PDF alone is not enough; the proof is marked', async () => {
+  it('ADR 0084: Resolved needs a note and a proof file (image or PDF); the proof is marked', async () => {
     const send = (attachments: object[], note = 'Fixed and sent') =>
       request(app).post(`/api/v1/issues/${id}/status`).set(auth(imran.id)).send({ status: 'RESOLVED', note, version: 0, attachments });
-    expect((await send([])).body.message).toBe('Add a screenshot as proof to resolve this issue');
-    expect((await send([file(imran, 'proof.pdf', 'application/pdf')])).status).toBe(400);
+    expect((await send([])).body.message).toBe('Add a screenshot or a file as proof to resolve this issue');
     expect((await send([file(imran, 'proof.png')], '')).status).toBe(400);
     expect((await send([file(lina, 'proof.png')])).status).toBe(400);
     const proof = file(imran, 'proof.png');

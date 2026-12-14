@@ -5,7 +5,7 @@ import type { RateLimitHit, RateLimitStore } from '../../lib/rateLimiter';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notifyNow } from '../Notification/notification.service';
 import { SYNC_LOCK_KEY } from './kam.sync';
-import { latestStatus } from './kam.plan';
+import { keepsMaintenance, latestStatus } from './kam.plan';
 import { parseRow, type Lookups, type ParsedRow } from './kam.row';
 import { refreshMirrorSafely } from './kam.mirror';
 import { syncOrdersFromTabSafely } from '../Work/work.orderSync';
@@ -165,7 +165,7 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
           // ADR 0040: a project made in the portal keeps its status.
           if (p.origin !== 'KAM') continue;
           const latest = latestStatus(byKey.get(key) ?? []);
-          if (!latest || latest === p.status) continue;
+          if (!latest || latest === p.status || keepsMaintenance(p.status, latest)) continue;
           await tx.workEvent.create({ data: { projectId: p.id, type: 'KAM_STATUS', meta: { from: p.status, to: latest }, createdAt: now } });
           await tx.project.update({ where: { id: p.id }, data: { status: latest, workActivityAt: now } });
           n++;
@@ -183,7 +183,8 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
   const mirror = await refreshMirrorSafely(source.id, rows, headers.columns, now);
   const mirrorNote = mirror ? `; mirror ${mirror.inserted} new, ${mirror.updated} changed, ${mirror.deleted} removed` : '; mirror not refreshed';
   // ADR 0060 §3.3 (T-270, T-271): new orders on existing projects, and order status and dates. Never a new project.
-  const orders = await syncOrdersFromTabSafely(source.id, rows, headers.columns, now);
+  // ADR 0083: the automatic run (KAM_AUTO_SYNC) moves project status only; orders follow each project's Sync from KAM.
+  const orders = opts.trigger === 'SCHEDULE' ? null : await syncOrdersFromTabSafely(source.id, rows, headers.columns, now);
   const orderNote = orders
     ? `; orders ${orders.added} added, ${orders.blocked} waiting, ${orders.statusChanged + orders.datesChanged + orders.filled} changed${orders.failed ? `, ${orders.failed} failed` : ''}`
     : '; orders not synced';

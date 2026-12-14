@@ -87,6 +87,13 @@ const groupIds = async (as: U) => {
   return (res.body.data.groups as { rows: { id?: string }[] }[]).flatMap((g) => g.rows.map((r) => r.id));
 };
 
+/** The holder got past the project check: no "not found" and no "not held" (AI may still be off or limited). */
+const passesHold = async (res: Promise<request.Response>, label: string) => {
+  const r = await res;
+  expect(r.status, label).not.toBe(404);
+  expect(r.body.code, label).not.toBe('PROFILE_NOT_HELD');
+};
+
 const expectNotHeld = (res: request.Response, label: string, holderName: string | null) => {
   expect(res.status, label).toBe(403);
   expect(res.body.code, label).toBe('PROFILE_NOT_HELD');
@@ -182,7 +189,7 @@ describe('T-334 · a Sales member opens only the profiles they hold', () => {
   });
 
   it('AI help: the holder passes the project check, a non-holder gets 403', async () => {
-    expect([403, 404]).not.toContain((await ai(holder, P.held)).status);
+    await passesHold(ai(holder, P.held), 'ai as holder');
     expectNotHeld(await ai(plain, P.held), 'ai', `Holder ${tag}`);
   });
 
@@ -197,7 +204,7 @@ describe('T-334 · a Sales member opens only the profiles they hold', () => {
     for (const u of [leadA, opsLead]) {
       for (const [label, call] of groups) expect((await call(u, P.held)).status, `${label} as lead`).toBe(200);
       expect((await download(u)).status).toBe(200);
-      expect([403, 404]).not.toContain((await ai(u, P.held)).status);
+      await passesHold(ai(u, P.held), 'ai as lead');
     }
     expect(await searchIds(leadA)).toContain(P.held);
   });
