@@ -209,6 +209,8 @@ describe('T-333 · whose turn', () => {
     const res = await post(rafi, `/work/projects/${projects.Three}/items`, { kind: 'WORK_UPDATE', body: 'One more update', attachments: [], readyToShare: false });
     expect(res.status).toBe(429);
     expect(res.body.message).toBe('You can send up to 10 messages a minute. Wait a moment and try again.');
+    // A quick reply chip counts too.
+    expect((await post(rafi, `/work/projects/${projects.Three}/quick`, { phrase: 0 })).status).toBe(429);
     // Someone else is not limited, and a minute later it works again.
     await prisma.workItem.updateMany({ where: { projectId: projects.Three, body: { startsWith: 'Rate test' } }, data: { createdAt: new Date(at.getTime() - 61_000) } });
     await say(rafi, 'Three', 'WORK_UPDATE', 'One more update');
