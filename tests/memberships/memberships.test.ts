@@ -19,6 +19,10 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
     Object.entries(where).every(([k, v]) => {
       if (k === 'NOT') return !matches(row, v);
       if (k === 'OR') return (v as Row[]).some((w) => matches(row, w));
+      if (k === 'AND') return (v as Row[]).every((w) => matches(row, w));
+      // Lead picker: `memberships: { some: { unitId, position: { not: 'HEAD' } } }`.
+      if (k === 'memberships' && v?.some?.unitId)
+        return db.memberships.some((m) => m.userId === row.id && m.unitId === v.some.unitId && m.position !== v.some.position?.not);
       // ADR 0077 candidate search: `memberships: { none: { unit: { type } } }`.
       if (k === 'memberships' && v?.none?.unit?.type)
         return !db.memberships.some((m) => m.userId === row.id && db.units.find((u) => u.id === m.unitId)?.type === v.none.unit.type);
@@ -498,14 +502,26 @@ describe('moving a member', () => {
 });
 
 describe('candidate search', () => {
-  const search = (as: string, q: string) =>
-    request(app).get('/api/v1/memberships/candidates').query({ q }).set('Authorization', auth(as));
+  const search = (as: string, q: string, teamId?: string) =>
+    request(app).get('/api/v1/memberships/candidates').query(teamId ? { q, teamId } : { q }).set('Authorization', auth(as));
 
   it('finds active users by name or employee ID, without email', async () => {
     const res = await search(TL, 'Person 011');
     expect(res.status).toBe(200);
     expect(res.body.data.map((x: any) => x.id)).toEqual([FREE]);
     expect(Object.keys(res.body.data[0]).sort()).toEqual(['employeeId', 'fullName', 'id']);
+  });
+
+  it("offers a team's own members (not its Lead) when picking that team's Lead, and only then", async () => {
+    const member = db.memberships.find((m) => m.unitId === TEAM_A1 && m.position === 'MEMBER')!;
+    const name = `Person ${member.userId.slice(-3)}`;
+    expect((await search(TL, name)).body.data.map((x: any) => x.id)).not.toContain(member.userId);
+    expect((await search(TL, name, TEAM_A1)).body.data.map((x: any) => x.id)).toContain(member.userId);
+    const head = db.memberships.find((m) => m.unitId === TEAM_A1 && m.position === 'HEAD')!;
+    expect((await search(TL, `Person ${head.userId.slice(-3)}`, TEAM_A1)).body.data.map((x: any) => x.id)).not.toContain(head.userId);
+    // Someone in another team is still left out.
+    const other = db.memberships.find((m) => m.unitId === TEAM_B1)!;
+    expect((await search(TL, `Person ${other.userId.slice(-3)}`, TEAM_A1)).body.data.map((x: any) => x.id)).not.toContain(other.userId);
   });
 
   it('does not list blocked users', async () => {

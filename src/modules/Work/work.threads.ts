@@ -232,6 +232,24 @@ export const countThreads = (threads: Thread[]) => {
 };
 
 /**
+ * ADR 0094: the Operation Manager's team table and cards. Per Operation team, the open project threads whose turn is
+ * on Operation (or with an open Client issue) and those whose turn is on Sales. A thread counts for the team of its
+ * current order (Delivered By), else the project's team: the same rule as the Ops thread scope.
+ */
+export const opsWaitingByTeam = async (teams: string[]): Promise<Map<string, { waitingOnOps: number; waitingOnSales: number }>> => {
+  const out = new Map(teams.map((t) => [t, { waitingOnOps: 0, waitingOnSales: 0 }]));
+  if (teams.length === 0) return out;
+  const s: ThreadScope = { side: 'OPERATION', role: 'MANAGER', teams, where: { AND: [...openOnly(), opsTeamProjectWhere(teams)] }, reminderWhere: { id: { in: [] } } };
+  for (const t of await loadThreads(s, { waitingOnly: true })) {
+    const f = out.get(t.currentOrder?.deliveredByTeamId ?? t.teamId ?? '');
+    if (!f) continue;
+    if (t.group === 'WAITING_ON_ME') f.waitingOnOps += 1;
+    else if (t.group === 'WAITING_ON_THEM') f.waitingOnSales += 1;
+  }
+  return out;
+};
+
+/**
  * The team summary's Sales "Open tickets" box: per Sales team, the ids of the open projects whose thread waits on
  * Sales, inside the caller's project rule. The same rule as the Team view of GET /work/my-tickets and of
  * GET /work/sales-desk?teamId= (`salesThreadScope` with a teamId), so the box equals the list and the badge.

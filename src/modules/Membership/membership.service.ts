@@ -265,18 +265,20 @@ export const moveMember = async (
 export type CandidateView = { id: string; employeeId: string; fullName: string };
 
 /** Search of active users for the add-member form. Only people who manage something may use it. */
-export const searchCandidates = async (actor: Actor, q: string): Promise<CandidateView[]> => {
+export const searchCandidates = async (actor: Actor, q: string, teamId?: string): Promise<CandidateView[]> => {
   const mayAdd = isSuperAdmin(actor) || (isWriter(actor) && actor.memberships.some((m) => m.position !== 'MEMBER'));
   if (!mayAdd) throw new AppError(403, FORBIDDEN);
   return prisma.user.findMany({
     where: {
       accountStatus: 'ACTIVE',
       deletedAt: null,
-      // ADR 0077: a Lead or Head adds only people who are in no team yet (one unit per person); Super Admin sees all.
-      ...(isSuperAdmin(actor) ? {} : { memberships: { none: { unit: { type: 'TEAM' } } } }),
-      OR: [
-        { fullName: { contains: q, mode: 'insensitive' } },
-        { employeeId: { contains: q, mode: 'insensitive' } },
+      AND: [
+        // ADR 0077: a Lead or Head adds only people who are in no team yet (one unit per person); Super Admin sees all.
+        // Picking a team's Lead (`teamId`) also offers that team's own members, who move up in place.
+        ...(isSuperAdmin(actor)
+          ? []
+          : [{ OR: [{ memberships: { none: { unit: { type: 'TEAM' as const } } } }, ...(teamId ? [{ memberships: { some: { unitId: teamId, position: { not: 'HEAD' as const } } } }] : [])] }]),
+        { OR: [{ fullName: { contains: q, mode: 'insensitive' as const } }, { employeeId: { contains: q, mode: 'insensitive' as const } }] },
       ],
     },
     select: { id: true, employeeId: true, fullName: true },

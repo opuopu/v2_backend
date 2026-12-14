@@ -15,6 +15,7 @@ import { qcTooLong, unassignedTooLong } from './work.attention';
 import { opsDeskNewOrderWhere, opsDeskTicketWhere, orderLabel } from './work.desk';
 import { isDueSoon, isLateOrder } from './work.late';
 import { BOARD_STAGES } from './work.stage';
+import { opsWaitingByTeam } from './work.threads';
 
 // T-322: the team dashboard (GET /work/dashboard). Read-only.
 //
@@ -46,6 +47,8 @@ import { BOARD_STAGES } from './work.stage';
 //    escalations                 the team's open Escalations
 //    leader, backup, warning     the team's Head, who stands in, and one sentence when either is missing or away
 //    peopleIn / people           active members not marked off today / all active members
+//    waitingOnOps, waitingOnSales  ADR 0094: open project threads whose turn is on Operation (or with an open Client
+//                                issue) / on Sales, by the team of the current order
 //    week, lastWeek              deliveries in the last 7 days and the 7 before: on-time %, revisions, average delay
 //    escalations                 the open Escalation tickets of those teams, oldest first; `canAnswer` is the close rule
 //                                of POST /tickets/:id/resolve (the Manager above the team, or the Super Admin)
@@ -104,6 +107,8 @@ export type OversightTeam = {
   qcOver8h: number;
   unassignedOver3h: number;
   escalations: number;
+  waitingOnOps: number;
+  waitingOnSales: number;
   people: number;
   peopleIn: number;
   week: Week;
@@ -142,7 +147,7 @@ const oversightOf = async (
 ) => {
   const byTeam: Prisma.OrderWhereInput = { OR: [{ deliveredByTeamId: { in: ops } }, { deliveredByTeamId: null, project: { teamId: { in: ops } } }] };
   const day = dhakaToday(now);
-  const [orders, members, backups, events] = await Promise.all([
+  const [orders, members, backups, events, waiting] = await Promise.all([
     prisma.order.findMany({
       where: { opsStage: { in: [...BOARD_STAGES] }, ...byTeam },
       select: {
@@ -178,6 +183,7 @@ const oversightOf = async (
       orderBy: { createdAt: 'asc' },
       select: { createdAt: true, meta: true, orderId: true, order: { select: { deadlineAt: true, deliveredByTeamId: true, project: { select: { teamId: true } } } } },
     }),
+    opsWaitingByTeam(ops),
   ]);
   const userIds = [...new Set(members.map((m) => m.user.id))];
   const off = userIds.length ? await prisma.opsOffDay.findMany({ where: { userId: { in: userIds }, day }, select: { userId: true } }) : [];
@@ -232,16 +238,18 @@ const oversightOf = async (
       warning: leaderWarning(lead),
       ...figures.get(id)!,
       escalations: escalations.get(id) ?? 0,
+      waitingOnOps: waiting.get(id)?.waitingOnOps ?? 0,
+      waitingOnSales: waiting.get(id)?.waitingOnSales ?? 0,
       people: people.size,
       peopleIn: [...people].filter((u) => !offSet.has(u)).length,
       week: weekOf([...w.week.delivered.values()], w.week.revisions),
       lastWeek: weekOf([...w.lastWeek.delivered.values()], w.lastWeek.revisions),
     };
   });
-  const sum = (k: 'activeOrders' | 'late' | 'atRisk' | 'qcWaiting' | 'qcOver8h' | 'unassignedOver3h' | 'escalations') => teams.reduce((n, t) => n + t[k], 0);
+  const sum = (k: 'activeOrders' | 'late' | 'atRisk' | 'qcWaiting' | 'qcOver8h' | 'unassignedOver3h' | 'escalations' | 'waitingOnOps' | 'waitingOnSales') => teams.reduce((n, t) => n + t[k], 0);
   const managed = workScope(actor, tree).opsManagedTeams;
   return {
-    totals: { activeOrders: sum('activeOrders'), late: sum('late'), atRisk: sum('atRisk'), qcWaiting: sum('qcWaiting'), qcOver8h: sum('qcOver8h'), unassignedOver3h: sum('unassignedOver3h'), escalations: escalationRows.length },
+    totals: { activeOrders: sum('activeOrders'), late: sum('late'), atRisk: sum('atRisk'), qcWaiting: sum('qcWaiting'), qcOver8h: sum('qcOver8h'), unassignedOver3h: sum('unassignedOver3h'), escalations: escalationRows.length, waitingOnOps: sum('waitingOnOps'), waitingOnSales: sum('waitingOnSales') },
     teams,
     escalations: escalationRows.map((t) => {
       const teamId = opsTeamOf(t);

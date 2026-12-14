@@ -264,6 +264,16 @@ describe('T-327 · Manager: every team under the line', () => {
     expect(JSON.stringify(o)).not.toContain(tFar);
   });
 
+  it('ADR 0094: counts each team\'s open threads waiting on Operation and on Sales, with totals', async () => {
+    const o = await oversight(manager);
+    // Soon has an open Client issue (waits on Operation); Late's thread waits on Sales.
+    expect(o.teams.find((t) => t.teamId === t1)).toMatchObject({ waitingOnOps: 1, waitingOnSales: 1 });
+    expect(o.teams.find((t) => t.teamId === t2)).toMatchObject({ waitingOnOps: 0, waitingOnSales: 0 });
+    expect(o.totals).toMatchObject({ waitingOnOps: 1, waitingOnSales: 1 });
+    // Far's Client issue is on another line: not counted.
+    expect((await oversight(otherManager)).totals).toMatchObject({ waitingOnOps: 1, waitingOnSales: 0 });
+  });
+
   it('can open each team under the line as its Lead view, and no team of another line', async () => {
     for (const team of [t1, t2]) {
       const desk = await get(manager, `/work/ops-desk?teamId=${team}`);

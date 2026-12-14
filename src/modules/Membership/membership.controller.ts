@@ -53,8 +53,8 @@ const move = catchAsync(async (req, res) => {
 
 const candidates = catchAsync(async (req, res) => {
   const { actor } = caller(req);
-  const { q } = candidateQuerySchema.parse(req.query);
-  const data = await MembershipService.searchCandidates(actor, q);
+  const { q, teamId } = candidateQuerySchema.parse(req.query);
+  const data = await MembershipService.searchCandidates(actor, q, teamId);
   sendResponse(res, { statusCode: 200, success: true, message: 'Users found', data });
 });
 
