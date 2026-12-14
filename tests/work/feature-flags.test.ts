@@ -176,13 +176,9 @@ describe('T-337 · FEATURE_CLIENT_UPDATES', () => {
     expect((await get(nadia, '/work/my-tickets')).body.data.remindersToday).toBe(0);
   });
 
-  it('hides Sent to client and refuses it and Mark client updated with FEATURE_OFF while off', async () => {
-    expect((await get(nadia, `/work/projects/${projects.Due}/work-stage`)).body.data.turn.canSendToClient).toBe(true);
+  it('keeps Sent to client (ADR 0095 §5) but refuses Mark client updated with FEATURE_OFF while off', async () => {
     features.clientUpdates = false;
-    expect((await get(nadia, `/work/projects/${projects.Due}/work-stage`)).body.data.turn.canSendToClient).toBe(false);
-    const sent = await post(nadia, `/work/projects/${projects.Due}/turn`, { action: 'SENT_TO_CLIENT' });
-    expect(sent.status).toBe(403);
-    expect(sent.body.code).toBe(FEATURE_OFF);
+    expect((await get(nadia, `/work/projects/${projects.Due}/work-stage`)).body.data.turn.canSendToClient).toBe(true);
     const marked = await post(nadia, `/work/projects/${projects.Due}/client-updated`);
     expect(marked.status).toBe(403);
     expect(marked.body.code).toBe(FEATURE_OFF);

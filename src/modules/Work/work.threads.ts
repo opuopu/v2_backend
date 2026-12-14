@@ -390,7 +390,7 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
     canAct,
     marked,
     canClear,
-    canSendToClient: canAct && side === 'SALES' && features.clientUpdates,
+    canSendToClient: canAct && side === 'SALES',
     canResolveIssue,
     reopenable: !issue && side === 'SALES' && lastIssue?.closedAt ? { ticketId: lastIssue.id, closedAt: lastIssue.closedAt } : null,
   };

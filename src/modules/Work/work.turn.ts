@@ -3,7 +3,6 @@ import { z } from 'zod';
 import type { Prisma } from '../../../generated/prisma/client';
 import type { Actor, OrgTree } from '../../authz/types';
 import { TURN_TIMERS } from '../../config/turn';
-import { requireFeature } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -114,8 +113,7 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
   if (actor.systemRole === 'VIEWER') throw new AppError(403, VIEW_ONLY);
   const side = actingSide(actor, scope, sidesOf(p));
   if (!side) throw new AppError(403, READ_ONLY);
-  // T-337: Sent to client is part of the client updates feature.
-  if (action === 'SENT_TO_CLIENT') requireFeature('clientUpdates');
+  // ADR 0095 §5: Sent to client is always offered to Sales, whatever FEATURE_CLIENT_UPDATES says.
   if (action === 'SENT_TO_CLIENT' && side !== 'SALES') throw new AppError(403, ONLY_SALES_SENDS);
   const later: Announce[] = [];
   await prisma.$transaction(async (tx) => {
