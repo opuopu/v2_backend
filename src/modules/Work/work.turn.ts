@@ -78,6 +78,20 @@ export const moveTurn = async (
         ...(answered ? { clearedAt: at, clearedById: post.actorId ?? null, clearedHow: 'REPLY' as const } : {}),
       },
     });
+    // 2026-12-14: a thread that waited on nobody (new, or closed) opens a ticket: a log line both sides see.
+    if (!cur.side) {
+      await tx.workEvent.create({
+        data: {
+          projectId: post.projectId,
+          itemId: post.itemId,
+          orderId: post.orderId ?? null,
+          type: 'TICKET_OPENED',
+          actorId: post.actorId ?? null,
+          meta: { type: 'THREAD', side: waitOn, line: `Ticket opened · waiting on ${waitOn === 'OPERATION' ? 'Operation' : 'Sales'}` },
+          createdAt: at,
+        },
+      });
+    }
     // The turn left Sales: an order held in Waiting on Sales goes back to its stage.
     if (cur.side === 'SALES' && cur.holdOrderId) {
       const back = await requestInfoClosed(tx, cur.holdOrderId, at);
@@ -121,7 +135,8 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
     const cur = await tx.threadTurn.findUnique({ where: { projectId } });
     if (action === 'CLEAR') {
       // Either side: a waiting thread, or one the receiver marked. A cleared or never-used thread has nothing to clear.
-      if (!cur || !(cur.side || (cur.clearedHow && MARKED_HOWS.includes(cur.clearedHow)))) throw new AppError(409, NOTHING_TO_CLEAR);
+      // ADR 0095 §6: only an open ticket (the thread waits on a side) can be closed.
+      if (!cur || !cur.side) throw new AppError(409, NOTHING_TO_CLEAR);
     } else if (!cur || cur.side !== side) throw new AppError(409, NOTHING_WAITING);
     const how = HOW_OF[action];
     const by = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';

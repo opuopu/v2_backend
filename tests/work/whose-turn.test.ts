@@ -188,6 +188,9 @@ describe('T-333 · whose turn', () => {
   it('case 2 (2026-12-14): Ops clicks Done on a client concern: a line under the message, the ticket stays open', async () => {
     await say(nadia, 'Two', 'CLIENT_MESSAGE', 'The client is worried about the colours');
     expect(await groupOf(rafi, 'Two')).toBe('WAITING_ON_ME');
+    // 2026-12-14: the first message of a waiting period logs "Ticket opened".
+    const opened = await prisma.workEvent.findFirst({ where: { projectId: projects.Two, type: 'TICKET_OPENED' }, select: { meta: true } });
+    expect(opened?.meta).toMatchObject({ type: 'THREAD', side: 'OPERATION', line: 'Ticket opened · waiting on Operation' });
     const res = await turn(rafi, 'Two', 'DONE');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.data.turn).toMatchObject({ side: 'OPERATION', marked: ['DONE'] });

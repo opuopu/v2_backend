@@ -376,7 +376,8 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
   }
   const canAct = !!side && !!waitingOn && side === waitingOn;
   // ADR 0073: Clear works for either side, on a waiting thread or one the receiver marked.
-  const canClear = !!side && (!!waitingOn || (!!turn?.clearedHow && ['ACKNOWLEDGED', 'DONE', 'SENT_TO_CLIENT'].includes(turn.clearedHow)));
+  // ADR 0095 §6: Close only while the ticket is open (the thread waits on Operation or Sales), for either side.
+  const canClear = !!side && !!waitingOn;
   return {
     side: waitingOn,
     since,

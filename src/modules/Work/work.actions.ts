@@ -192,7 +192,7 @@ const checkMeeting = (kind: PostKind, m: PostBody['meeting'], now: Date): Meetin
 
 /** `noticeType` replaces the usual notification (ADR 0040: a new maintenance project sends one notice, not two). */
 /** ADR 0095 §4 (2026-12-14): one person may post at most 10 messages a minute in one project thread. */
-export const POST_RATE = { max: 10, windowMs: 60_000 } as const;
+export const POST_RATE: { max: number; windowMs: number } = { max: 10, windowMs: 60_000 };
 export const TOO_FAST = 'You can send up to 10 messages a minute. Wait a moment and try again.';
 const requirePostRate = async (projectId: string, actorId: string) => {
   const recent = await prisma.workItem.count({ where: { projectId, createdById: actorId, createdAt: { gte: new Date(Date.now() - POST_RATE.windowMs) } } });

@@ -18,6 +18,7 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueue
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { POST_RATE } from '../../src/modules/Work/work.actions';
 import { linkOpsMembers } from '../helpers/opsLink';
 import { dropHolds, holdProfile } from '../helpers/hold';
 import { sendProjectMeetingReminders } from '../../src/modules/Work/work.extras';
@@ -59,6 +60,8 @@ const itemOf = async (as: U, itemId: string) => (await view(as)).items.find((i: 
 
 const holdShifts: string[] = [];
 beforeAll(async () => {
+  // These cases post many messages in a row; the 10-a-minute limit has its own test (whose-turn).
+  POST_RATE.max = 1000;
   [rakib, sumaiya, imran, mona, nadia, tanvir, lina, outsider, admin, viewer] = await Promise.all([
     mk('Rakib'), mk('Sumaiya'), mk('Imran'), mk('Mona'), mk('Nadia'), mk('Tanvir'), mk('Lina'), mk('Outsider'),
     mk('Admin', { systemRole: 'SUPER_ADMIN' }), mk('Viewer', { systemRole: 'VIEWER' }),
