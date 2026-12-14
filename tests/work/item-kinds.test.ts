@@ -244,7 +244,7 @@ describe('T-289 · Daily log progress', () => {
 
 describe('T-289 · Meeting', () => {
   it('refuses a meeting with no time, a past time, a bad link, or meeting fields on another type', async () => {
-    expect(msgOf(await send(nadia, { kind: 'MEETING', body: 'Call' }))).toBe('Pick a date and time for the meeting.');
+    expect(msgOf(await send(nadia, { kind: 'MEETING', body: 'Call soon' }))).toBe('Pick a date and time for the meeting.');
     expect(msgOf(await send(nadia, { kind: 'MEETING', meeting: { scheduledAt: 'tomorrow' } }))).toBe('Pick a date and time for the meeting.');
     expect(msgOf(await send(nadia, { kind: 'MEETING', meeting: { scheduledAt: soon(-5) } }))).toBe('Pick a time in the future');
     expect((await send(nadia, { kind: 'MEETING', meeting: { scheduledAt: soon(60), link: 'javascript:alert(1)' } })).status).toBe(400);
@@ -364,7 +364,7 @@ describe('T-308 · Sales Message, Client title and Request info text', () => {
     expect(item.body).toBe('Which logo did the client pick?');
     expect((await send(rakib, { kind: 'ASK_FEEDBACK' })).status).toBe(200);
     // Client wants update still keeps no text.
-    const cwu = await send(nadia, { kind: 'CLIENT_WANTS_UPDATE', body: 'ignored' });
+    const cwu = await send(nadia, { kind: 'CLIENT_WANTS_UPDATE', body: 'ignored text' });
     expect((cwu.body.data.items as Item[]).find((i) => i.id === cwu.body.data.itemId)!.body).toBe('');
   });
 

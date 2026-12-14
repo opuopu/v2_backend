@@ -347,10 +347,15 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
     }),
   ]);
   const ids = [turn?.clearedById].filter((x): x is string => !!x);
-  const [names, latest] = await Promise.all([
+  const [names, latest, marks] = await Promise.all([
     ids.length ? prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, fullName: true } }) : Promise.resolve([]),
     turn?.latestItemId ? prisma.workItem.findFirst({ where: { id: turn.latestItemId, ...notHeldWhere }, select: { body: true } }) : Promise.resolve(null),
+    // 2026-12-14: the marks already put on the latest message, so a pressed button is not offered again.
+    turn?.side && turn.latestItemId
+      ? prisma.workEvent.findMany({ where: { projectId: p.id, itemId: turn.latestItemId, type: 'TURN_CLEARED' }, select: { meta: true } })
+      : Promise.resolve([]),
   ]);
+  const marked = [...new Set(marks.map((m) => (m.meta as { how?: string } | null)?.how).filter((h): h is string => !!h && h !== 'CLEARED'))];
   const nameOf = new Map(names.map((n) => [n.id, n.fullName]));
   const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
   const waitingOn = turn?.side ?? null;
@@ -383,6 +388,7 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
     line: issue ? `Client issue open · ${shortAge(issue.openedAt, now)}${issueText ? ` — ${issueText}` : ''}` : turnLine,
     turnLine,
     canAct,
+    marked,
     canClear,
     canSendToClient: canAct && side === 'SALES' && features.clientUpdates,
     canResolveIssue,

@@ -12,9 +12,19 @@ const attachment = z.object({
   size: z.number().int().positive().max(25 * 1024 * 1024),
 });
 
+/** 2026-12-14 client rule: a written message needs at least 2 words. A post with only files (or a Meeting / Ask feedback
+ *  with no text) still has an empty body and is not affected. */
+export const MIN_WORDS = 2;
+export const TOO_SHORT = 'Write at least 2 words';
+export const wordCount = (text: string) => text.trim().split(/\s+/).filter(Boolean).length;
+const messageText = z
+  .string()
+  .max(MAX_TEXT)
+  .refine((t) => !t.trim() || wordCount(t) >= MIN_WORDS, TOO_SHORT);
+
 export const postBodySchema = z.object({
   kind: z.enum(POST_KINDS),
-  body: z.string().max(MAX_TEXT).optional().default(''),
+  body: messageText.optional().default(''),
   readyToShare: z.boolean().optional().default(false),
   /** ADR 0059: only WORK_UPDATE may be DRAFT or DELIVERY. */
   updateType: z.enum(UPDATE_TYPES).optional().default('UPDATE'),

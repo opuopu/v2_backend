@@ -24,10 +24,9 @@ import { turnView } from './work.threads';
 //                row from the same side keep one waiting period (`since` stays at the first one). Runs in the posting
 //                transaction. An Operation Request info also puts the order in Waiting on Sales until the turn leaves
 //                Sales (ADR 0070 §8).
-//   turnAction   the buttons (ADR 0073): the receiver's Acknowledged and Done mark the thread (no waiting side, so in
-//                nobody's My tickets until the next message), Sent to client (Sales only, FEATURE_CLIENT_UPDATES) does
-//                the same; Clear (either side) clears it into both sides' Clear tab for 24 h. Each writes one grey
-//                line; the thread history is never deleted. On it and Noted are gone (ADR 0070 §3 amended).
+//   turnAction   the buttons (ADR 0073, client rule 2026-12-14): the receiver's Acknowledged and Done, and Sent to client
+//                (Sales only, FEATURE_CLIENT_UPDATES), only write a line under the latest message; the thread keeps
+//                waiting. Only Close (either side, the ⋯ menu) ends the ticket. The thread history is never deleted.
 //   runTurnTimers  the minute job: the reminder and the escalation of each waiting period, once each, to the person
 //                the thread waits on at that moment (worked out now, never stored: ADR 0070 §10).
 
@@ -36,6 +35,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
 export const NOTHING_WAITING = 'Nothing is waiting on you in this thread.';
+export const ALREADY_MARKED = 'This message is already marked that way.';
 // ADR 0085: the action is shown as "Close": it ends the ticket; the thread stays in Projects.
 export const NOTHING_TO_CLEAR = 'There is no open ticket to close in this thread.';
 export const ONLY_SALES_SENDS = 'Only Sales can mark a message sent to the client.';
@@ -126,6 +126,24 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
       if (!cur || !(cur.side || (cur.clearedHow && MARKED_HOWS.includes(cur.clearedHow)))) throw new AppError(409, NOTHING_TO_CLEAR);
     } else if (!cur || cur.side !== side) throw new AppError(409, NOTHING_WAITING);
     const how = HOW_OF[action];
+    const by = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
+    // 2026-12-14 client rule: Acknowledged, Done and Sent to client never close the ticket. They only write a line
+    // under the latest message; the thread keeps waiting until someone presses Close ticket.
+    if (action !== 'CLEAR') {
+      const already = await tx.workEvent.findFirst({
+        where: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { path: ['how'], equals: how } },
+        select: { id: true },
+      });
+      if (already) throw new AppError(409, ALREADY_MARKED);
+      const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `${how === 'ACKNOWLEDGED' ? 'Acknowledged' : 'Done'} by ${by} · ${dhakaTime(now)}`;
+      await tx.workEvent.create({
+        data: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line, marked: true }, createdAt: now },
+      });
+      await tx.threadTurn.update({ where: { projectId }, data: { activityAt: now } });
+      await tx.project.update({ where: { id: projectId }, data: { workActivityAt: now } });
+      await writeAudit(tx, { entity: 'PROJECT', entityId: projectId, action: 'STATUS_CHANGE', actorId: actor.id, meta: { turn: how, side } });
+      return;
+    }
     await tx.threadTurn.update({
       where: { projectId },
       data: { side: null, since: null, onItById: null, onItUntil: null, remindedAt: null, escalatedAt: null, holdOrderId: null, clearedAt: now, clearedById: actor.id, clearedHow: how },
@@ -134,8 +152,7 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
       const back = await requestInfoClosed(tx, cur!.holdOrderId, now);
       if (back) later.push(back);
     }
-    const by = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
-    const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `✓ ${how === 'ACKNOWLEDGED' ? 'Acknowledged' : how === 'DONE' ? 'Done' : 'Ticket closed'} by ${by}`;
+    const line = '✓ Ticket closed by ' + by;
     await tx.workEvent.create({
       data: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line }, createdAt: now },
     });

@@ -191,12 +191,18 @@ const checkMeeting = (kind: PostKind, m: PostBody['meeting'], now: Date): Meetin
 };
 
 /** `noticeType` replaces the usual notification (ADR 0040: a new maintenance project sends one notice, not two). */
+/** ADR 0095 §4 (2026-12-14): one person may post at most 10 messages a minute in one project thread. */
+export const POST_RATE = { max: 10, windowMs: 60_000 } as const;
+export const TOO_FAST = 'You can send up to 10 messages a minute. Wait a moment and try again.';
+
 export const post = async (actor: Actor, tree: OrgTree, projectId: string, body: PostInput, opts: { noticeType?: NotificationType } = {}) => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId);
   const side = requireSide(actor, tree, p);
   // ADR 0078: no posts 14 days after delivery.
   await requireThreadOpen(p);
+  const recent = await prisma.workItem.count({ where: { projectId, createdById: actor.id, createdAt: { gte: new Date(Date.now() - POST_RATE.windowMs) } } });
+  if (recent >= POST_RATE.max) throw new AppError(429, TOO_FAST);
   // ADR 0059: only a work update can be a Draft or a Delivery.
   const updateType = body.updateType ?? 'UPDATE';
   if (updateType !== 'UPDATE' && body.kind !== 'WORK_UPDATE') throw new AppError(400, 'Only a work update can be a Draft or a Delivery');

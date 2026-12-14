@@ -185,18 +185,34 @@ describe('T-333 · whose turn', () => {
     expect(await meCount(nadia)).toBe(nadiaBefore + 1);
   });
 
-  it('case 2: Ops clicks Done on a client concern: off both lists, no reply typed', async () => {
+  it('case 2 (2026-12-14): Ops clicks Done on a client concern: a line under the message, the ticket stays open', async () => {
     await say(nadia, 'Two', 'CLIENT_MESSAGE', 'The client is worried about the colours');
     expect(await groupOf(rafi, 'Two')).toBe('WAITING_ON_ME');
     const res = await turn(rafi, 'Two', 'DONE');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.data.turn.line).toBe('All clear');
-    expect(await groupOf(rafi, 'Two')).toBeUndefined();
-    expect(await groupOf(nadia, 'Two')).toBeUndefined();
+    expect(res.body.data.turn).toMatchObject({ side: 'OPERATION', marked: ['DONE'] });
+    expect(await groupOf(rafi, 'Two')).toBe('WAITING_ON_ME');
     const line = await prisma.workEvent.findFirst({ where: { projectId: projects.Two, type: 'TURN_CLEARED' }, select: { meta: true } });
-    expect((line?.meta as { line: string }).line).toBe('✓ Done by Rafi');
-    // Nothing waits on Ops now, so a second Done is refused.
+    expect((line?.meta as { line: string }).line).toMatch(/^Done by Rafi · /);
+    // The same mark twice on one message is refused.
     expect((await turn(rafi, 'Two', 'DONE')).status).toBe(409);
+    // Only Close ends it.
+    expect((await turn(rafi, 'Two', 'CLEAR')).status).toBe(200);
+    expect(await groupOf(rafi, 'Two')).toBeUndefined();
+  });
+
+  it('ADR 0095 §4: one person posts at most 10 messages a minute in a thread', async () => {
+    const at = new Date();
+    await prisma.workItem.createMany({
+      data: Array.from({ length: 10 }, (_, i) => ({ projectId: projects.Three, kind: 'WORK_UPDATE' as const, fromSide: 'OPERATION' as const, body: `Rate test ${i}`, status: 'NEW' as const, createdById: rafi.id, createdAt: at })),
+    });
+    const res = await post(rafi, `/work/projects/${projects.Three}/items`, { kind: 'WORK_UPDATE', body: 'One more update', attachments: [], readyToShare: false });
+    expect(res.status).toBe(429);
+    expect(res.body.message).toBe('You can send up to 10 messages a minute. Wait a moment and try again.');
+    // Someone else is not limited, and a minute later it works again.
+    await prisma.workItem.updateMany({ where: { projectId: projects.Three, body: { startsWith: 'Rate test' } }, data: { createdAt: new Date(at.getTime() - 61_000) } });
+    await say(rafi, 'Three', 'WORK_UPDATE', 'One more update');
+    await prisma.workItem.deleteMany({ where: { projectId: projects.Three, body: { startsWith: 'Rate test' } } });
   });
 
   it('case 3: On it and Noted are no longer offered; the reminder fires; Sent to client is Sales only', async () => {
@@ -210,14 +226,14 @@ describe('T-333 · whose turn', () => {
     expect((await turn(rafi, 'Three', 'SENT_TO_CLIENT')).status).toBe(403);
   });
 
-  it('case 4: four Ops updates count once for Sales; Sent to client clears it', async () => {
+  it('case 4: four Ops updates count once for Sales; Sent to client logs a line and keeps it open', async () => {
     const before = await meCount(nadia);
     for (let i = 1; i <= 4; i += 1) await say(rafi, 'Four', 'WORK_UPDATE', `Update number ${i}`);
     expect(await meCount(nadia)).toBe(before + 1);
     const res = await turn(nadia, 'Four', 'SENT_TO_CLIENT');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(await meCount(nadia)).toBe(before);
-    expect(await groupOf(nadia, 'Four')).toBeUndefined();
+    expect(await meCount(nadia)).toBe(before + 1);
+    expect(await groupOf(nadia, 'Four')).toBe('WAITING_ON_ME');
     const line = await prisma.workEvent.findFirst({ where: { projectId: projects.Four, type: 'TURN_CLEARED' }, select: { meta: true } });
     expect((line?.meta as { line: string }).line).toMatch(/^Sent to client by Nadia at \d{1,2}:\d{2} (AM|PM)$/);
   });

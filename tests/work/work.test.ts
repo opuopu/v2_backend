@@ -273,7 +273,7 @@ describe('3. Sales chases an update', () => {
 
   it('refuses a kind that belongs to the other side', async () => {
     // T-308: Sales may send a plain work update, but not a Draft.
-    expect((await post(nadia, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'hello', updateType: 'DRAFT' })).status).toBe(403);
+    expect((await post(nadia, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'hello there', updateType: 'DRAFT' })).status).toBe(403);
     expect((await post(rakib, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' })).status).toBe(403);
   });
 
