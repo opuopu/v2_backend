@@ -35,8 +35,8 @@ const project = (profileName: string, profileId: string | null, team: { teamId: 
 beforeAll(async () => {
   skip = (await prisma.user.count({ where: { isTest: true } })) > 0;
   if (skip) return;
-  const sales = await prisma.orgUnit.findUniqueOrThrow({ where: { departmentKind: 'SALES' } });
-  const ops = await prisma.orgUnit.findUniqueOrThrow({ where: { departmentKind: 'OPERATION' } });
+  const sales = await prisma.orgUnit.upsert({ where: { departmentKind: 'SALES' }, update: {}, create: { name: 'Sales', type: 'DEPARTMENT', departmentKind: 'SALES' } });
+  const ops = await prisma.orgUnit.upsert({ where: { departmentKind: 'OPERATION' }, update: {}, create: { name: 'Operation', type: 'DEPARTMENT', departmentKind: 'OPERATION' } });
   ids.real = (await prisma.user.create({
     data: { employeeId: `T221-${tag}`, fullName: 'T221 Real', email: `t221-${tag}@example.test`, accountStatus: 'ACTIVE' },
   })).id;
