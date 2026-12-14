@@ -79,7 +79,13 @@ export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: 
       side: 'OPERATION',
       role,
       teams,
-      where: { AND: [...openOnly(opts.all), opsTeamProjectWhere(narrow), ...mine] },
+      // ADR 0096: plus the threads the person kept after a team change (not when narrowed to one team).
+      where: {
+        AND: [
+          ...openOnly(opts.all),
+          opts.teamId ? { AND: [opsTeamProjectWhere(narrow), ...mine] } : { OR: [{ AND: [opsTeamProjectWhere(narrow), ...mine] }, { followers: { some: { userId: actor.id } } }] },
+        ],
+      },
       reminderWhere: {
         status: 'OPEN',
         type: { in: [...OPS_REMINDERS] },
@@ -101,9 +107,10 @@ export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: 
       AND: [
         ...openOnly(opts.all),
         projectWhere(scope),
+        // ADR 0096: a thread the member kept after a team change counts like their own.
         opts.all
-          ? { OR: [{ orders: { some: { assigneeId: scope.userId } } }, { helpers: { some: { userId: scope.userId } } }] }
-          : { orders: { some: { assigneeId: scope.userId, opsStage: { not: 'DONE' } } } },
+          ? { OR: [{ orders: { some: { assigneeId: scope.userId } } }, { helpers: { some: { userId: scope.userId } } }, { followers: { some: { userId: scope.userId! } } }] }
+          : { OR: [{ orders: { some: { assigneeId: scope.userId, opsStage: { not: 'DONE' } } } }, { followers: { some: { userId: scope.userId! } } }] },
       ],
     },
     reminderWhere: {
@@ -232,6 +239,24 @@ export const countThreads = (threads: Thread[]) => {
 };
 
 /**
+ * ADR 0094: the Operation Manager's team table and cards. Per Operation team, the open project threads whose turn is
+ * on Operation (or with an open Client issue) and those whose turn is on Sales. A thread counts for the team of its
+ * current order (Delivered By), else the project's team: the same rule as the Ops thread scope.
+ */
+export const opsWaitingByTeam = async (teams: string[]): Promise<Map<string, { waitingOnOps: number; waitingOnSales: number }>> => {
+  const out = new Map(teams.map((t) => [t, { waitingOnOps: 0, waitingOnSales: 0 }]));
+  if (teams.length === 0) return out;
+  const s: ThreadScope = { side: 'OPERATION', role: 'MANAGER', teams, where: { AND: [...openOnly(), opsTeamProjectWhere(teams)] }, reminderWhere: { id: { in: [] } } };
+  for (const t of await loadThreads(s, { waitingOnly: true })) {
+    const f = out.get(t.currentOrder?.deliveredByTeamId ?? t.teamId ?? '');
+    if (!f) continue;
+    if (t.group === 'WAITING_ON_ME') f.waitingOnOps += 1;
+    else if (t.group === 'WAITING_ON_THEM') f.waitingOnSales += 1;
+  }
+  return out;
+};
+
+/**
  * The team summary's Sales "Open tickets" box: per Sales team, the ids of the open projects whose thread waits on
  * Sales, inside the caller's project rule. The same rule as the Team view of GET /work/my-tickets and of
  * GET /work/sales-desk?teamId= (`salesThreadScope` with a teamId), so the box equals the list and the badge.
@@ -329,12 +354,17 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
     }),
   ]);
   const ids = [turn?.clearedById].filter((x): x is string => !!x);
-  const [names, latest] = await Promise.all([
+  const [names, latest, marks] = await Promise.all([
     ids.length ? prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, fullName: true } }) : Promise.resolve([]),
     turn?.latestItemId ? prisma.workItem.findFirst({ where: { id: turn.latestItemId, ...notHeldWhere }, select: { body: true } }) : Promise.resolve(null),
+    // 2026-12-14: the marks already put on the latest message, so a pressed button is not offered again.
+    turn?.side && turn.latestItemId
+      ? prisma.workEvent.findMany({ where: { projectId: p.id, itemId: turn.latestItemId, type: 'TURN_CLEARED' }, select: { meta: true } })
+      : Promise.resolve([]),
   ]);
+  const marked = [...new Set(marks.map((m) => (m.meta as { how?: string } | null)?.how).filter((h): h is string => !!h && h !== 'CLEARED'))];
   const nameOf = new Map(names.map((n) => [n.id, n.fullName]));
-  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId, salesTeamId: p.profile?.salesTeamId ?? null });
+  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: opsTeamOf({ order: p.currentOrder, project: p }), salesTeamId: p.profile?.salesTeamId ?? null, followerIds: p.followers.map((f) => f.userId) });
   const waitingOn = turn?.side ?? null;
   const preview = firstLine(latest?.body);
   const since = waitingOn ? (turn?.since ?? null) : null;
@@ -353,7 +383,8 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
   }
   const canAct = !!side && !!waitingOn && side === waitingOn;
   // ADR 0073: Clear works for either side, on a waiting thread or one the receiver marked.
-  const canClear = !!side && (!!waitingOn || (!!turn?.clearedHow && ['ACKNOWLEDGED', 'DONE', 'SENT_TO_CLIENT'].includes(turn.clearedHow)));
+  // ADR 0095 §6: Close only while the ticket is open (the thread waits on Operation or Sales), for either side.
+  const canClear = !!side && !!waitingOn;
   return {
     side: waitingOn,
     since,
@@ -365,8 +396,9 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
     line: issue ? `Client issue open · ${shortAge(issue.openedAt, now)}${issueText ? ` — ${issueText}` : ''}` : turnLine,
     turnLine,
     canAct,
+    marked,
     canClear,
-    canSendToClient: canAct && side === 'SALES' && features.clientUpdates,
+    canSendToClient: canAct && side === 'SALES',
     canResolveIssue,
     reopenable: !issue && side === 'SALES' && lastIssue?.closedAt ? { ticketId: lastIssue.id, closedAt: lastIssue.closedAt } : null,
   };

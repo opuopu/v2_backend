@@ -42,7 +42,15 @@ export const LEAD_OWNED_TYPES: ReadonlySet<string> = new Set(['NEW_ORDER_UNASSIG
 const leadOwned = (t: { type?: string | null }) => !!t.type && LEAD_OWNED_TYPES.has(t.type);
 
 /** The team that owns an Operation-side ticket. */
-export const opsTeamOf = (t: { order?: { deliveredByTeamId: string | null } | null; project: { teamId: string | null } }): string | null => t.order?.deliveredByTeamId ?? t.project.teamId ?? null;
+/**
+ * The Operation team that works a thread: its current order's Delivered By team, else the project's team. 2026-12-14
+ * (corner case): once the current order is Delivered or Done, the project's own team counts, so after a team change
+ * the new team acts on it and the old team does not.
+ */
+export const opsTeamOf = (t: { order?: { deliveredByTeamId: string | null; opsStage?: string | null } | null; project: { teamId: string | null } }): string | null =>
+  t.order?.opsStage === 'DELIVERED' || t.order?.opsStage === 'DONE'
+    ? (t.project.teamId ?? t.order.deliveredByTeamId ?? null)
+    : (t.order?.deliveredByTeamId ?? t.project.teamId ?? null);
 
 type Person = { id: string; fullName: string };
 

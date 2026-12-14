@@ -71,6 +71,8 @@ const { db, fake, hook } = vi.hoisted(() => {
           isActive: u.isActive,
         })),
     },
+    // ADR 0097 §10: block and delete drop the person's followed threads.
+    projectFollower: { deleteMany: async () => ({ count: 0 }) },
     auditLog: {
       create: async ({ data }: Row) => {
         db.audits.push(data);

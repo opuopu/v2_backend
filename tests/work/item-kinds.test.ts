@@ -18,6 +18,7 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueue
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { POST_RATE } from '../../src/modules/Work/work.actions';
 import { linkOpsMembers } from '../helpers/opsLink';
 import { dropHolds, holdProfile } from '../helpers/hold';
 import { sendProjectMeetingReminders } from '../../src/modules/Work/work.extras';
@@ -59,6 +60,8 @@ const itemOf = async (as: U, itemId: string) => (await view(as)).items.find((i: 
 
 const holdShifts: string[] = [];
 beforeAll(async () => {
+  // These cases post many messages in a row; the 10-a-minute limit has its own test (whose-turn).
+  POST_RATE.max = 1000;
   [rakib, sumaiya, imran, mona, nadia, tanvir, lina, outsider, admin, viewer] = await Promise.all([
     mk('Rakib'), mk('Sumaiya'), mk('Imran'), mk('Mona'), mk('Nadia'), mk('Tanvir'), mk('Lina'), mk('Outsider'),
     mk('Admin', { systemRole: 'SUPER_ADMIN' }), mk('Viewer', { systemRole: 'VIEWER' }),
@@ -244,7 +247,7 @@ describe('T-289 · Daily log progress', () => {
 
 describe('T-289 · Meeting', () => {
   it('refuses a meeting with no time, a past time, a bad link, or meeting fields on another type', async () => {
-    expect(msgOf(await send(nadia, { kind: 'MEETING', body: 'Call' }))).toBe('Pick a date and time for the meeting.');
+    expect(msgOf(await send(nadia, { kind: 'MEETING', body: 'Call soon' }))).toBe('Pick a date and time for the meeting.');
     expect(msgOf(await send(nadia, { kind: 'MEETING', meeting: { scheduledAt: 'tomorrow' } }))).toBe('Pick a date and time for the meeting.');
     expect(msgOf(await send(nadia, { kind: 'MEETING', meeting: { scheduledAt: soon(-5) } }))).toBe('Pick a time in the future');
     expect((await send(nadia, { kind: 'MEETING', meeting: { scheduledAt: soon(60), link: 'javascript:alert(1)' } })).status).toBe(400);
@@ -364,7 +367,7 @@ describe('T-308 · Sales Message, Client title and Request info text', () => {
     expect(item.body).toBe('Which logo did the client pick?');
     expect((await send(rakib, { kind: 'ASK_FEEDBACK' })).status).toBe(200);
     // Client wants update still keeps no text.
-    const cwu = await send(nadia, { kind: 'CLIENT_WANTS_UPDATE', body: 'ignored' });
+    const cwu = await send(nadia, { kind: 'CLIENT_WANTS_UPDATE', body: 'ignored text' });
     expect((cwu.body.data.items as Item[]).find((i) => i.id === cwu.body.data.itemId)!.body).toBe('');
   });
 

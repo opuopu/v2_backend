@@ -3,7 +3,6 @@ import { z } from 'zod';
 import type { Prisma } from '../../../generated/prisma/client';
 import type { Actor, OrgTree } from '../../authz/types';
 import { TURN_TIMERS } from '../../config/turn';
-import { requireFeature } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -14,6 +13,7 @@ import { notify } from '../Notification/notification.service';
 import { opsLeadsOf, opsTeamOf, salesLeadsOf } from '../Ticket/ticket.owner';
 import { actingSide, otherSide, workScope, type Side } from './work.access';
 import { announceWorkChange } from './work.notify';
+import { requireThreadOpen } from './work.archive';
 import { loadProject, NOT_FOUND, sidesOf } from './work.service';
 import { requestInfoClosed, requestInfoOpened, type Announce } from './work.stage';
 import { turnView } from './work.threads';
@@ -24,10 +24,9 @@ import { turnView } from './work.threads';
 //                row from the same side keep one waiting period (`since` stays at the first one). Runs in the posting
 //                transaction. An Operation Request info also puts the order in Waiting on Sales until the turn leaves
 //                Sales (ADR 0070 §8).
-//   turnAction   the buttons (ADR 0073): the receiver's Acknowledged and Done mark the thread (no waiting side, so in
-//                nobody's My tickets until the next message), Sent to client (Sales only, FEATURE_CLIENT_UPDATES) does
-//                the same; Clear (either side) clears it into both sides' Clear tab for 24 h. Each writes one grey
-//                line; the thread history is never deleted. On it and Noted are gone (ADR 0070 §3 amended).
+//   turnAction   the buttons (ADR 0073, client rule 2026-12-14): the receiver's Acknowledged and Done, and Sent to client
+//                (Sales only, FEATURE_CLIENT_UPDATES), only write a line under the latest message; the thread keeps
+//                waiting. Only Close (either side, the ⋯ menu) ends the ticket. The thread history is never deleted.
 //   runTurnTimers  the minute job: the reminder and the escalation of each waiting period, once each, to the person
 //                the thread waits on at that moment (worked out now, never stored: ADR 0070 §10).
 
@@ -36,6 +35,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
 export const NOTHING_WAITING = 'Nothing is waiting on you in this thread.';
+export const ALREADY_MARKED = 'This message is already marked that way.';
 // ADR 0085: the action is shown as "Close": it ends the ticket; the thread stays in Projects.
 export const NOTHING_TO_CLEAR = 'There is no open ticket to close in this thread.';
 export const ONLY_SALES_SENDS = 'Only Sales can mark a message sent to the client.';
@@ -79,6 +79,20 @@ export const moveTurn = async (
         ...(answered ? { clearedAt: at, clearedById: post.actorId ?? null, clearedHow: 'REPLY' as const } : {}),
       },
     });
+    // 2026-12-14: a thread that waited on nobody (new, or closed) opens a ticket: a log line both sides see.
+    if (!cur.side) {
+      await tx.workEvent.create({
+        data: {
+          projectId: post.projectId,
+          itemId: post.itemId,
+          orderId: post.orderId ?? null,
+          type: 'TICKET_OPENED',
+          actorId: post.actorId ?? null,
+          meta: { type: 'THREAD', side: waitOn, line: `Ticket opened · waiting on ${waitOn === 'OPERATION' ? 'Operation' : 'Sales'}` },
+          createdAt: at,
+        },
+      });
+    }
     // The turn left Sales: an order held in Waiting on Sales goes back to its stage.
     if (cur.side === 'SALES' && cur.holdOrderId) {
       const back = await requestInfoClosed(tx, cur.holdOrderId, at);
@@ -114,18 +128,39 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
   if (actor.systemRole === 'VIEWER') throw new AppError(403, VIEW_ONLY);
   const side = actingSide(actor, scope, sidesOf(p));
   if (!side) throw new AppError(403, READ_ONLY);
-  // T-337: Sent to client is part of the client updates feature.
-  if (action === 'SENT_TO_CLIENT') requireFeature('clientUpdates');
+  // ADR 0097 §3: a read-only (archived) thread takes no marks or Close, so they cannot move its lock date.
+  await requireThreadOpen(p, now);
+  // ADR 0095 §5: Sent to client is always offered to Sales, whatever FEATURE_CLIENT_UPDATES says.
   if (action === 'SENT_TO_CLIENT' && side !== 'SALES') throw new AppError(403, ONLY_SALES_SENDS);
   const later: Announce[] = [];
+  const afterClose: (() => Promise<void>)[] = [];
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT 1 FROM "thread_turns" WHERE "projectId" = ${projectId}::uuid FOR UPDATE`;
     const cur = await tx.threadTurn.findUnique({ where: { projectId } });
     if (action === 'CLEAR') {
       // Either side: a waiting thread, or one the receiver marked. A cleared or never-used thread has nothing to clear.
-      if (!cur || !(cur.side || (cur.clearedHow && MARKED_HOWS.includes(cur.clearedHow)))) throw new AppError(409, NOTHING_TO_CLEAR);
+      // ADR 0095 §6: only an open ticket (the thread waits on a side) can be closed.
+      if (!cur || !cur.side) throw new AppError(409, NOTHING_TO_CLEAR);
     } else if (!cur || cur.side !== side) throw new AppError(409, NOTHING_WAITING);
     const how = HOW_OF[action];
+    const by = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
+    // 2026-12-14 client rule: Acknowledged, Done and Sent to client never close the ticket. They only write a line
+    // under the latest message; the thread keeps waiting until someone presses Close ticket.
+    if (action !== 'CLEAR') {
+      const already = await tx.workEvent.findFirst({
+        where: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { path: ['how'], equals: how } },
+        select: { id: true },
+      });
+      if (already) throw new AppError(409, ALREADY_MARKED);
+      const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `${how === 'ACKNOWLEDGED' ? 'Acknowledged' : 'Done'} by ${by} · ${dhakaTime(now)}`;
+      await tx.workEvent.create({
+        data: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line, marked: true }, createdAt: now },
+      });
+      await tx.threadTurn.update({ where: { projectId }, data: { activityAt: now } });
+      await tx.project.update({ where: { id: projectId }, data: { workActivityAt: now } });
+      await writeAudit(tx, { entity: 'PROJECT', entityId: projectId, action: 'STATUS_CHANGE', actorId: actor.id, meta: { turn: how, side } });
+      return;
+    }
     await tx.threadTurn.update({
       where: { projectId },
       data: { side: null, since: null, onItById: null, onItUntil: null, remindedAt: null, escalatedAt: null, holdOrderId: null, clearedAt: now, clearedById: actor.id, clearedHow: how },
@@ -134,8 +169,12 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
       const back = await requestInfoClosed(tx, cur!.holdOrderId, now);
       if (back) later.push(back);
     }
-    const by = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
-    const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `✓ ${how === 'ACKNOWLEDGED' ? 'Acknowledged' : how === 'DONE' ? 'Done' : 'Ticket closed'} by ${by}`;
+    // ADR 0097 §6: Close also closes the thread's person tickets (Request info, Request delivery, Client wants update),
+    // so their reminders and escalations stop. A Client issue stays open until Resolve with proof.
+    const { closeTicketsByCause } = await import('../Ticket/ticket.service');
+    const personal = await tx.ticket.findMany({ where: { projectId, status: 'OPEN', type: { in: ['REQUEST_INFO', 'REQUEST_DELIVERY', 'CLIENT_WANTS_UPDATE'] } }, select: { id: true } });
+    afterClose.push(...(await closeTicketsByCause(tx, personal.map((t) => t.id), actor.id, side, now)));
+    const line = '✓ Ticket closed by ' + by;
     await tx.workEvent.create({
       data: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line }, createdAt: now },
     });
@@ -143,6 +182,7 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
     await writeAudit(tx, { entity: 'PROJECT', entityId: projectId, action: 'STATUS_CHANGE', actorId: actor.id, meta: { turn: how, side } });
   });
   for (const a of later) await a.publish();
+  for (const a of afterClose) await a();
   await announceWorkChange(tree, p, actor.id);
   return { turn: await turnView(actor, tree, p, now) };
 };
@@ -166,6 +206,7 @@ const timerSelect = {
   projectId: true,
   side: true,
   since: true,
+  latestItemId: true,
   remindedAt: true,
   escalatedAt: true,
   project: {
@@ -175,7 +216,7 @@ const timerSelect = {
       teamId: true,
       profileId: true,
       profile: { select: { salesTeamId: true } },
-      currentOrder: { select: { assigneeId: true, deliveredByTeamId: true } },
+      currentOrder: { select: { assigneeId: true, deliveredByTeamId: true, opsStage: true } },
     },
   },
 } as const satisfies Prisma.ThreadTurnSelect;
@@ -225,8 +266,16 @@ export const runTurnTimers = async (now: Date = new Date(), opts: { projectIds?:
   });
   if (turns.length === 0) return { fired: 0 };
   const owners = await turnOwnersOf(prisma, turns, now);
+  // ADR 0097 §5: the receiver marked the latest message (Acknowledged, Done, Sent to client): no reminder or escalation.
+  const latest = turns.map((t) => t.latestItemId).filter((x): x is string => !!x);
+  const marked = new Set(
+    latest.length
+      ? (await prisma.workEvent.findMany({ where: { itemId: { in: latest }, type: 'TURN_CLEARED', meta: { path: ['marked'], equals: true } }, select: { itemId: true } })).map((e) => e.itemId)
+      : [],
+  );
   let fired = 0;
   for (const t of turns) {
+    if (t.latestItemId && marked.has(t.latestItemId)) continue;
     const age = now.getTime() - t.since!.getTime();
     const who = owners.get(t.projectId) ?? { ownerId: null, leadId: null };
     const steps: ('REMINDER' | 'ESCALATION')[] = [];
@@ -235,6 +284,8 @@ export const runTurnTimers = async (now: Date = new Date(), opts: { projectIds?:
     for (const step of steps) {
       const reminder = step === 'REMINDER';
       const to = reminder ? who.ownerId : (who.leadId ?? who.ownerId);
+      // ADR 0097 §4: with nobody to tell, the step is not used up; it fires once someone can receive it.
+      if (!to) continue;
       const sent = await prisma.$transaction(async (tx) => {
         const { count } = await tx.threadTurn.updateMany({
           where: { projectId: t.projectId, side: t.side, since: t.since, ...(reminder ? { remindedAt: null } : { escalatedAt: null }) },

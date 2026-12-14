@@ -16,7 +16,8 @@ export const changePositionBodySchema = z.object({ position });
 
 export const moveMemberBodySchema = z.object({ unitId: id });
 
-export const candidateQuerySchema = z.object({ q: z.string().trim().min(2).max(80) });
+// `teamId` (optional): picking that team's Lead, so its own members are offered too.
+export const candidateQuerySchema = z.object({ q: z.string().trim().min(2).max(80), teamId: z.string().uuid().optional() });
 
 export type AddMemberInput = z.infer<typeof addMemberBodySchema>;
 export type ChangePositionInput = z.infer<typeof changePositionBodySchema>;

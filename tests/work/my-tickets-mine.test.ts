@@ -193,30 +193,30 @@ describe('T-339 · My tickets: only mine', () => {
     expect(await inList(nadia, 'Follow', 'WAITING_ON_THEM')).toBe(false);
   });
 
-  it('case 2: Acknowledged takes it off my list, writes the grey line, and keeps it in Projects (ADR 0085)', async () => {
+  it('case 2 (2026-12-14): Acknowledged writes a line under the message and keeps the ticket open', async () => {
     await say(nadia, 'Ack', 'CLIENT_MESSAGE', 'Can you check the font?');
     const before = await meCount(rafi);
-    expect((await stage(rafi, 'Ack')).turn).toMatchObject({ canAct: true, canClear: true });
+    expect((await stage(rafi, 'Ack')).turn).toMatchObject({ canAct: true, canClear: true, marked: [] });
     const res = await turn(rafi, 'Ack', 'ACKNOWLEDGED');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.data.turn.cleared).toMatchObject({ how: 'ACKNOWLEDGED', byName: 'Rafi' });
-    expect(await meCount(rafi)).toBe(before - 1);
-    expect(await lineOf('Ack')).toBe('✓ Acknowledged by Rafi');
-    for (const who of [rafi, nadia]) {
-      expect(await inList(who, 'Ack')).toBe(false);
-      expect(await inList(who, 'Ack', 'PROJECTS')).toBe(true);
-    }
+    expect(res.body.data.turn).toMatchObject({ side: 'OPERATION', cleared: null, marked: ['ACKNOWLEDGED'] });
+    expect(await meCount(rafi)).toBe(before);
+    expect(await lineOf('Ack')).toMatch(/^Acknowledged by Rafi · /);
+    expect(await inList(rafi, 'Ack')).toBe(true);
+    expect(await inList(rafi, 'Ack', 'PROJECTS')).toBe(true);
     // Only the receiver marks it; the other side cannot Acknowledge a thread that does not wait on them.
     await say(rafi, 'Ack', 'WORK_UPDATE', 'Checked, all fine');
     expect((await turn(rafi, 'Ack', 'ACKNOWLEDGED')).status).toBe(409);
   });
 
-  it('case 3: Done does the same, with "✓ Done by" the name', async () => {
+  it('case 3: Done does the same; only Close takes it off the list', async () => {
     await say(nadia, 'Done', 'CLIENT_MESSAGE', 'The client liked it');
     const before = await meCount(rafi);
     expect((await turn(rafi, 'Done', 'DONE')).status).toBe(200);
+    expect(await meCount(rafi)).toBe(before);
+    expect(await lineOf('Done')).toMatch(/^Done by Rafi · /);
+    expect((await turn(rafi, 'Done', 'CLEAR')).status).toBe(200);
     expect(await meCount(rafi)).toBe(before - 1);
-    expect(await lineOf('Done')).toBe('✓ Done by Rafi');
     for (const who of [rafi, nadia]) {
       expect(await inList(who, 'Done')).toBe(false);
       expect(await inList(who, 'Done', 'PROJECTS')).toBe(true);

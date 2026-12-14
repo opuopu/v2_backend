@@ -6,7 +6,7 @@ import { stripTags } from '../../lib/sanitize';
 import { parseKey } from '../File/file.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { closeTicketsByCause, closeTicketsOnReply, openTicketForItem } from '../Ticket/ticket.service';
-import { actingSide, canTakeOver, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
+import { actingSide, canTakeOver, follows, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
 import { KIND_SIDE, MEETING_LINK_MAX, MIN_TEXT, NO_TEXT_KINDS, PROGRESS_STEP, QUICK_PHRASE_ACTIONS, REAL_KINDS, REQUEST_KINDS, sendsKind, TICKET_KINDS, UNDO_WINDOW_MS, type PostKind, type UpdateType } from './work.constant';
 import { eventSelect, eventView, getProject, itemFor, itemSelect, loadProject, NOT_FOUND, sidesOf, withJoinNames, type ProjectRow } from './work.service';
 import { keepNotHeld } from './work.holding';
@@ -191,12 +191,22 @@ const checkMeeting = (kind: PostKind, m: PostBody['meeting'], now: Date): Meetin
 };
 
 /** `noticeType` replaces the usual notification (ADR 0040: a new maintenance project sends one notice, not two). */
+/** ADR 0095 §4 (2026-12-14): one person may post at most 10 messages a minute in one project thread. */
+export const POST_RATE: { max: number; windowMs: number } = { max: 10, windowMs: 60_000 };
+export const FOLLOWER_MESSAGES_ONLY = 'This project moved to another team. You can send messages here; its new team handles the work.';
+export const TOO_FAST = 'You can send up to 10 messages a minute. Wait a moment and try again.';
+const requirePostRate = async (projectId: string, actorId: string) => {
+  const recent = await prisma.workItem.count({ where: { projectId, createdById: actorId, createdAt: { gte: new Date(Date.now() - POST_RATE.windowMs) } } });
+  if (recent >= POST_RATE.max) throw new AppError(429, TOO_FAST);
+};
+
 export const post = async (actor: Actor, tree: OrgTree, projectId: string, body: PostInput, opts: { noticeType?: NotificationType } = {}) => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId);
   const side = requireSide(actor, tree, p);
   // ADR 0078: no posts 14 days after delivery.
   await requireThreadOpen(p);
+  await requirePostRate(projectId, actor.id);
   // ADR 0059: only a work update can be a Draft or a Delivery.
   const updateType = body.updateType ?? 'UPDATE';
   if (updateType !== 'UPDATE' && body.kind !== 'WORK_UPDATE') throw new AppError(400, 'Only a work update can be a Draft or a Delivery');
@@ -205,6 +215,11 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   if (!sendsKind(body.kind, updateType, side)) throw new AppError(403, `Only ${SIDE_LABEL[KIND_SIDE[body.kind]]} can send this`);
   // T-338: with Daily log turned off, the server refuses Daily log posts.
   if (body.kind === 'DAILY_LOG') requireFeature('dailyLog');
+  // ADR 0097 §11: someone who only kept the thread after a team change (ADR 0096) sends plain messages; the order's
+  // Draft, Delivery, Daily log and Request info belong to the new team.
+  const ownTeam = sidesOf(p).teamId;
+  const followerOnly = side === 'OPERATION' && !(ownTeam && scope.opsTeams.has(ownTeam)) && follows(scope, sidesOf(p));
+  if (followerOnly && !(body.kind === 'WORK_UPDATE' && updateType === 'UPDATE')) throw new AppError(403, FOLLOWER_MESSAGES_ONLY);
   // T-325: the order the post is about, checked against the caller; none named means the project's current order.
   const chosenOrder = body.orderId ? await orderForPost(actor, tree, projectId, side, body.orderId) : null;
   const holdOrderId = side === 'OPERATION' && updateType !== 'UPDATE' ? (chosenOrder ?? (await prisma.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } }))?.currentOrderId ?? null) : null;
@@ -402,6 +417,8 @@ export const quick = async (actor: Actor, tree: OrgTree, projectId: string, phra
   await requireThreadOpen(p);
   const def = QUICK_PHRASE_ACTIONS[side][phrase];
   if (!def) throw new AppError(400, 'Pick one of the quick updates');
+  // ADR 0095 §4: quick replies count toward the same 10 a minute.
+  await requirePostRate(projectId, actor.id);
   const chosen = orderId
     ? await orderForPost(actor, tree, projectId, side, orderId)
     : ((await prisma.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } }))?.currentOrderId ?? null);
@@ -569,12 +586,12 @@ export const cancel = async (actor: Actor, tree: OrgTree, id: string) => {
   // T-326: a Daily log already moved the order's progress; it is edited (15 minutes), never deleted.
   if (item.kind === 'DAILY_LOG') throw new AppError(409, 'A Daily log cannot be deleted. You can edit it for 15 minutes.');
   if (item.kind === 'MEETING') throw new AppError(409, 'Cancel the meeting instead.');
-  // ADR 0079: the author deletes any of their messages for 24 hours (a New one at any time), except one in QC.
+  // ADR 0079 / ADR 0097 §8: the author deletes their message for 20 minutes after sending, except one in QC.
   const now = new Date();
   if (!canDeleteItem(actor.id, { ...item, createdBy: { id: item.createdById } }, now.getTime())) {
     if (item.cancelledAt) throw new AppError(409, 'This message was already deleted');
     if (inQc(item.qcState)) throw new AppError(409, 'This is waiting for QC. Ask your Lead to send it back first.');
-    throw new AppError(409, 'A message can be deleted for 24 hours after sending.');
+    throw new AppError(409, 'A message can be deleted for 20 minutes after sending.');
   }
   await requireThreadOpen(p, now);
   const after: (() => Promise<void>)[] = [];
@@ -585,17 +602,42 @@ export const cancel = async (actor: Actor, tree: OrgTree, id: string) => {
     // ADR 0079: the tickets this message opened close with it.
     const tickets = await tx.ticket.findMany({ where: { itemId: id, status: 'OPEN' }, select: { id: true } });
     after.push(...(await closeTicketsByCause(tx, tickets.map((t) => t.id), actor.id, side, now)));
-    // The thread no longer waits on a deleted message: point at the sender's previous unanswered one, or clear it.
-    const turn = await tx.threadTurn.findUnique({ where: { projectId: p.id }, select: { latestItemId: true, since: true } });
+    // The thread no longer waits on a deleted message: point at the sender's previous unanswered one. ADR 0097 §2:
+    // when the deleted message was the reply that answered the other side, their question waits again, from the
+    // first message of their run (unless the ticket was closed after it).
+    const turn = await tx.threadTurn.findUnique({ where: { projectId: p.id }, select: { latestItemId: true, since: true, clearedAt: true, clearedHow: true } });
     if (turn?.latestItemId === id) {
+      const live = { projectId: p.id, cancelledAt: null, ...notHeldWhere };
       const prev = turn.since
         ? await tx.workItem.findFirst({
-            where: { projectId: p.id, fromSide: item.fromSide, cancelledAt: null, createdAt: { gte: turn.since }, ...notHeldWhere },
+            where: { ...live, fromSide: item.fromSide, createdAt: { gte: turn.since } },
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             select: { id: true },
           })
         : null;
-      await tx.threadTurn.update({ where: { projectId: p.id }, data: prev ? { latestItemId: prev.id } : { side: null, since: null, latestItemId: null } });
+      if (prev) await tx.threadTurn.update({ where: { projectId: p.id }, data: { latestItemId: prev.id } });
+      else {
+        const last = await tx.workItem.findFirst({ where: live, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true, fromSide: true, createdAt: true } });
+        const closedAfter = !!last && turn.clearedHow === 'CLEARED' && !!turn.clearedAt && turn.clearedAt >= last.createdAt;
+        if (!last || closedAfter) await tx.threadTurn.update({ where: { projectId: p.id }, data: { side: null, since: null, latestItemId: null } });
+        else {
+          // The other side's run: back to the newest message of theirs from the side that is not theirs.
+          const before = await tx.workItem.findFirst({
+            where: { ...live, fromSide: { not: last.fromSide }, createdAt: { lte: last.createdAt } },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: { createdAt: true },
+          });
+          const first = await tx.workItem.findFirst({
+            where: { ...live, fromSide: last.fromSide, ...(before ? { createdAt: { gt: before.createdAt } } : {}) },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            select: { createdAt: true },
+          });
+          await tx.threadTurn.update({
+            where: { projectId: p.id },
+            data: { side: otherSide(last.fromSide), since: first?.createdAt ?? last.createdAt, latestItemId: last.id, remindedAt: null, escalatedAt: null },
+          });
+        }
+      }
     }
   });
   for (const a of after) await a();

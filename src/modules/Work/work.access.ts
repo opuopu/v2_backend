@@ -135,7 +135,12 @@ export type ProjectSides = {
    * Needed on a Sales team the person reaches only as a member; left out, the check fails closed.
    */
   salesHeld?: boolean;
+  /** ADR 0096: the people who kept this project's thread after it moved to another Operation team. */
+  followerIds?: string[];
 };
+
+/** ADR 0096: the person kept this thread after a team change (and has not left it). */
+export const follows = (scope: WorkScope, p: ProjectSides): boolean => !!scope.userId && !!p.followerIds?.includes(scope.userId);
 
 /** T-294: the project's Operation team counts for this person (led team, or member-only team with a link). */
 const reachesOps = (scope: WorkScope, p: ProjectSides): boolean =>
@@ -151,7 +156,8 @@ const reachesSales = (scope: WorkScope, p: ProjectSides): boolean =>
  * side here is the team test only.
  */
 export const sideOn = (scope: WorkScope, p: ProjectSides): Side | null => {
-  const ops = !!p.teamId && scope.opsTeams.has(p.teamId);
+  // ADR 0096: a follower acts for Operation, as they did before the project changed team.
+  const ops = (!!p.teamId && scope.opsTeams.has(p.teamId)) || follows(scope, p);
   const sales = !!p.salesTeamId && scope.salesTeams.has(p.salesTeamId);
   if (ops && !sales) return 'OPERATION';
   if (sales && !ops) return 'SALES';
@@ -165,6 +171,7 @@ export const sideOn = (scope: WorkScope, p: ProjectSides): Side | null => {
 export const canSeeWorkProject = (scope: WorkScope, p: ProjectSides, opts: { noTeam?: boolean } = {}): boolean =>
   scope.all ||
   reachesOps(scope, p) ||
+  follows(scope, p) ||
   reachesSales(scope, p) ||
   (!!opts.noTeam && scope.opsManager && !p.teamId);
 
@@ -256,6 +263,8 @@ export const projectWhere = (scope: WorkScope, opts: { noTeam?: boolean } = {}):
         OR: [
           ...opsWhere(scope),
           ...salesWhere(scope),
+          // ADR 0096: the threads the person kept after their project changed team.
+          ...(scope.userId ? [{ followers: { some: { userId: scope.userId } } }] : []),
           ...(opts.noTeam && scope.opsManager ? [{ teamId: null }] : []),
         ],
       };

@@ -419,6 +419,7 @@ model User {
   ticketsClosed       Ticket[]           @relation("TicketClosedBy")
   projectHelping      ProjectHelper[]    @relation("HelperUser")
   helpersAdded        ProjectHelper[]    @relation("HelperAddedBy")
+  projectFollowing    ProjectFollower[]
   leadBackupsAsLead   LeadBackup[]       @relation("BackupLead")
   leadBackupsAsBackup LeadBackup[]       @relation("BackupUser")
   leadBackupsCreated  LeadBackup[]       @relation("BackupCreatedBy")
@@ -731,6 +732,7 @@ model Project {
   tickets    Ticket[]
   threadTurn ThreadTurn? // ADR 0070
   helpers    ProjectHelper[]
+  followers  ProjectFollower[]
 
   // ADR 0063
   aiCalls   AiCall[]
@@ -1484,6 +1486,7 @@ enum WorkEventType {
   QC_SENT_BACK // meta { orderId, notes }
   CLIENT_UPDATED // T-310 / ADR 0063: Sales marked the client updated; meta { orderId, byName, line }
   TURN_CLEARED // ADR 0070: Noted or Sent to client; meta { how, by, line }
+  THREAD_LEFT // ADR 0096: a follower left the thread after a team change; meta { name, line }
 }
 
 /// One thing one side sent the other on a project. Quick updates have no status.
@@ -1818,6 +1821,22 @@ model TicketStep {
 }
 
 /// Another team member who may see and post in one project.
+/// ADR 0096: the old team's people on a project that moved to another Operation team. They keep the thread (see it,
+/// post for Operation, get its notices) until they press Leave thread.
+model ProjectFollower {
+  id         String   @id @default(uuid()) @db.Uuid
+  projectId  String   @db.Uuid
+  project    Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId     String   @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fromTeamId String?  @db.Uuid
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([projectId, userId])
+  @@index([userId])
+  @@map("project_followers")
+}
+
 model ProjectHelper {
   id        String   @id @default(uuid()) @db.Uuid
   projectId String   @db.Uuid

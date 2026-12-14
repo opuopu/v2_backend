@@ -1,14 +1,14 @@
 import { EDIT_WINDOW_MS } from './work.constant';
 
-// ADR 0079 (amends T-326): who may edit or delete a thread message.
+// ADR 0079 (amends T-326), ADR 0097 §8 (2026-12-14): who may edit or delete a thread message.
 //
-//   Edit    its author, for 24 hours after sending; a Daily log for 15 minutes (it moves the order's progress).
+//   Edit    its author, for 20 minutes after sending; a Daily log for 15 minutes (it moves the order's progress).
 //           Not Client wants update (no text) and not a cancelled message.
-//   Delete  its author: while it is New as before, and otherwise for 24 hours after sending. Never a Daily log
+//   Delete  its author, for 20 minutes after sending (no longer "any time while New"). Never a Daily log
 //           (edit it instead), a Meeting (cancel the meeting), the Portal Bot's Request delivery, or a Draft or
 //           Delivery waiting in QC. Deleting closes the tickets the message opened.
 
-export const MESSAGE_EDIT_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const MESSAGE_EDIT_WINDOW_MS = 20 * 60 * 1000;
 export const NO_EDIT_KINDS: readonly string[] = ['CLIENT_WANTS_UPDATE', 'REQUEST_DELIVERY'];
 export const NO_DELETE_KINDS: readonly string[] = ['DAILY_LOG', 'MEETING', 'REQUEST_DELIVERY'];
 
@@ -26,4 +26,4 @@ export const canDeleteItem = (actorId: string, i: RuleItem, now: number = Date.n
   !i.cancelledAt &&
   !NO_DELETE_KINDS.includes(i.kind) &&
   !inQc(i.qcState) &&
-  (i.status === 'NEW' || now - i.createdAt.getTime() <= MESSAGE_EDIT_WINDOW_MS);
+  now - i.createdAt.getTime() <= MESSAGE_EDIT_WINDOW_MS;

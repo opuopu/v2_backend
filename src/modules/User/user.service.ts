@@ -138,6 +138,8 @@ const apply = async (
           : { deletedAt: new Date(), sessionVersion: { increment: 1 } };
     const res = await tx.user.updateMany({ where: { id, deletedAt: null, ...guard }, data });
     if (res.count !== 1) throw new AppError(409, 'The account changed, try again');
+    // ADR 0097 §10: a blocked or deleted account keeps no thread from an old team (ADR 0096).
+    if (kind !== 'UNBLOCK') await tx.projectFollower.deleteMany({ where: { userId: id } });
     await writeAudit(tx, {
       entity: 'USER',
       entityId: id,
