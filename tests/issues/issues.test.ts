@@ -173,6 +173,8 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
           .map((a) => ({ ...a, actor: safe(a.actorId) })),
     },
     issueAttachment: { createMany: async ({ data }: Row) => ({ count: (data as unknown[]).length }) },
+    // ADR 0096: Operation notices also go to people who kept the thread after a team change.
+    projectFollower: { findMany: async () => [] },
     auditLog: {
       create: async ({ data }: Row) => {
         db.audits.push(data);

@@ -214,10 +214,10 @@ describe('role by route matrix', () => {
   });
 
   it('posting: the assignee and the helper post; an unlinked member gets 404', async () => {
-    expect((await send(hasan, 'post', `/work/projects/${P.h}/items`, { kind: 'WORK_UPDATE', body: 'Helping' })).status).toBe(200);
-    expect((await send(hasan, 'post', `/work/projects/${P.a}/items`, { kind: 'WORK_UPDATE', body: 'x' })).status).toBe(404);
+    expect((await send(hasan, 'post', `/work/projects/${P.h}/items`, { kind: 'WORK_UPDATE', body: 'Helping out' })).status).toBe(200);
+    expect((await send(hasan, 'post', `/work/projects/${P.a}/items`, { kind: 'WORK_UPDATE', body: 'x y' })).status).toBe(404);
     expect((await send(rafi, 'post', `/work/projects/${P.none}/quick`, { phrase: 0 })).status).toBe(404);
-    expect((await send(nusrat, 'post', `/work/projects/${P.other}/items`, { kind: 'WORK_UPDATE', body: 'x' })).status).toBe(404);
+    expect((await send(nusrat, 'post', `/work/projects/${P.other}/items`, { kind: 'WORK_UPDATE', body: 'x y' })).status).toBe(404);
   });
 
   it('file links follow the project: assignee, Lead and Manager get a link, others 404', async () => {

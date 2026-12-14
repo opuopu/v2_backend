@@ -172,7 +172,7 @@ describe('T-334 · a Sales member opens only the profiles they hold', () => {
     fileKey = key;
     // An item sent to Operation, for the item status route.
     itemId = res.body.data.itemId;
-    expectNotHeld(await request(app).post(`/api/v1/work/projects/${P.held}/items`).set(auth(plain.id)).send({ kind: 'CLIENT_MESSAGE', body: 'x' }), 'post', `Holder ${tag}`);
+    expectNotHeld(await request(app).post(`/api/v1/work/projects/${P.held}/items`).set(auth(plain.id)).send({ kind: 'CLIENT_MESSAGE', body: 'x y' }), 'post', `Holder ${tag}`);
     expectNotHeld(await itemStatus(plain), 'item status', `Holder ${tag}`);
   });
 

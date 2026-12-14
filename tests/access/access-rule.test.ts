@@ -215,9 +215,9 @@ describe('open, items, files: held profile allowed, rest of the team 403, other 
     });
     expect(res.status).toBe(200);
     fileKey = key;
-    expect((await post(plain, `/projects/${P.held}/items`, { kind: 'CLIENT_MESSAGE', body: 'x' })).status).toBe(403);
-    expect((await post(plain, `/projects/${P.other}/items`, { kind: 'CLIENT_MESSAGE', body: 'x' })).status).toBe(404);
-    expect((await post(memberB, `/projects/${P.team}/items`, { kind: 'CLIENT_MESSAGE', body: 'x' })).status).toBe(404);
+    expect((await post(plain, `/projects/${P.held}/items`, { kind: 'CLIENT_MESSAGE', body: 'x y' })).status).toBe(403);
+    expect((await post(plain, `/projects/${P.other}/items`, { kind: 'CLIENT_MESSAGE', body: 'x y' })).status).toBe(404);
+    expect((await post(memberB, `/projects/${P.team}/items`, { kind: 'CLIENT_MESSAGE', body: 'x y' })).status).toBe(404);
     expect((await post(viewer, `/projects/${P.team}/quick`, { phrase: 0 })).status).toBe(403);
     // The Lead sees the item.
     const items = (await get(leadA, `/projects/${P.held}?peek=1`)).body.data.items as { id: string }[];

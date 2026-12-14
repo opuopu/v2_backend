@@ -24,6 +24,7 @@ vi.mock('../../src/lib/realtime', () => {
 vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async (n: string, d: unknown) => (await import('../helpers/fanoutInline')).enqueueInline(n, d) }));
 
 import app from '../../src/app';
+import { POST_RATE } from '../../src/modules/Work/work.actions';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
 import { linkOpsMembers } from '../helpers/opsLink';
@@ -63,6 +64,7 @@ const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: strin
 };
 
 beforeAll(async () => {
+  POST_RATE.max = 1000; // this file posts more than 10 messages a minute on purpose
   [rakib, sumaiya, imran, nadia, tanvir, lina, outsider, otherHead, admin, viewer] = await Promise.all([
     mk('Rakib'), mk('Sumaiya'), mk('Imran'), mk('Nadia'), mk('Tanvir'), mk('Lina'), mk('Outsider'), mk('Otherhead'),
     mk('Admin', { systemRole: 'SUPER_ADMIN' }), mk('Viewer', { systemRole: 'VIEWER' }),
@@ -189,7 +191,7 @@ describe('T-290 · opening', () => {
     expect(ci).toMatchObject({ type: 'CLIENT_ISSUE', ownerSide: 'OPERATION', profileId: null, orderId: currentOrder, status: 'OPEN', openedById: nadia.id });
     // ADR 0070 §7: the Client issue reminder comes from the turn config, not sla.*.
     expect(ci.dueAt!.getTime() - ci.openedAt.getTime()).toBe(TURN_TIMERS.clientIssue.reminderHours * 3600_000);
-    const ev = await prisma.workEvent.findFirstOrThrow({ where: { projectId: harbor, type: 'TICKET_OPENED', itemId: ci.itemId } });
+    const ev = await prisma.workEvent.findFirstOrThrow({ where: { projectId: harbor, type: 'TICKET_OPENED', itemId: ci.itemId, meta: { path: ['ticketId'], equals: ci.id } } });
     expect(ev.meta).toMatchObject({ ticketId: ci.id, type: 'CLIENT_ISSUE', ownerSide: 'OPERATION' });
     expect(await prisma.auditLog.count({ where: { entity: 'TICKET', entityId: ci.id, action: 'CREATE' } })).toBe(1);
 
