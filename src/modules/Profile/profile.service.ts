@@ -1,6 +1,6 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
-import { canChangeProfile, canEditProfiles, salesProfileLimit } from '../../authz/rules';
+import { canChangeProfile, canEditProfiles, canManageUnassignedProfiles, salesProfileLimit } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -39,7 +39,8 @@ export const listProfiles = async (actor: Actor, tree: OrgTree, includeInactive:
 };
 
 export const createProfile = async (actor: Actor, tree: OrgTree, input: CreateProfileInput): Promise<ProfileView> => {
-  requireEditor(actor, tree);
+  // ADR 0098: BDT adds profiles too, like Super Admin.
+  if (!canEditProfiles(actor, tree) && !canManageUnassignedProfiles(actor, tree)) throw new AppError(403, FORBIDDEN);
   if (await isNameTaken(prisma, input.name)) throw new AppError(409, NAME_TAKEN);
   return prisma
     .$transaction(async (tx) => {

@@ -29,10 +29,10 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
     select: { id: true },
   });
 
-let admin: U, manager: U, leadA: U, leadB: U;
+let admin: U, manager: U, leadA: U, leadB: U, member: U, bdt: U;
 let salesDept: string, teamA: string, teamB: string, sourceId: string;
 const units: string[] = [];
-const unit = async (name: string, type: 'DEPARTMENT' | 'TEAM', parentId: string | null, kind?: 'SALES') => {
+const unit = async (name: string, type: 'DEPARTMENT' | 'TEAM', parentId: string | null, kind?: 'SALES' | 'BDT') => {
   const id = (await prisma.orgUnit.create({ data: { name: `${name} ${tag}`, type, parentId, departmentKind: kind ?? null }, select: { id: true } })).id;
   units.push(id);
   return id;
@@ -50,10 +50,13 @@ const project = (profileName: string, profileId: string | null) =>
 const get = (as: U, path: string) => request(app).get(`/api/v1${path}`).set(auth(as.id));
 
 beforeAll(async () => {
-  [admin, manager, leadA, leadB] = await Promise.all([mk('admin', { systemRole: 'SUPER_ADMIN' }), mk('manager'), mk('leadA'), mk('leadB')]);
+  [admin, manager, leadA, leadB, member, bdt] = await Promise.all([mk('admin', { systemRole: 'SUPER_ADMIN' }), mk('manager'), mk('leadA'), mk('leadB'), mk('member'), mk('bdt')]);
   salesDept =
     (await prisma.orgUnit.findFirst({ where: { departmentKind: 'SALES', type: 'DEPARTMENT' }, select: { id: true } }))?.id ??
     (await unit('Sales', 'DEPARTMENT', null, 'SALES'));
+  const bdtDept =
+    (await prisma.orgUnit.findFirst({ where: { departmentKind: 'BDT', type: 'DEPARTMENT' }, select: { id: true } }))?.id ??
+    (await unit('BDT', 'DEPARTMENT', null, 'BDT'));
   teamA = await unit('PM Team A', 'TEAM', salesDept);
   teamB = await unit('PM Team B', 'TEAM', salesDept);
   await prisma.membership.createMany({
@@ -61,6 +64,8 @@ beforeAll(async () => {
       { userId: manager.id, unitId: salesDept, position: 'MANAGER' },
       { userId: leadA.id, unitId: teamA, position: 'HEAD' },
       { userId: leadB.id, unitId: teamB, position: 'HEAD' },
+      { userId: member.id, unitId: teamA, position: 'MEMBER' },
+      { userId: bdt.id, unitId: bdtDept, position: 'MEMBER' },
     ],
   });
   invalidateOrgTree();
@@ -115,8 +120,45 @@ describe('move and assign', () => {
 });
 
 describe('Profiles page list', () => {
-  it('is for Super Admin and Sales Managers only', async () => {
-    expect((await get(leadA, '/profiles/manage')).status).toBe(403);
+  it('ADR 0098: a Lead sees and adds to the own team only; a member and an outsider are refused', async () => {
+    const own = await profile(p('lead_own'), teamA);
+    const other = await profile(p('lead_other'), teamB);
+    const free = await profile(p('lead_free'));
+    const res = await get(leadA, `/profiles/manage?limit=100&q=pm_${tag}_lead_`);
+    expect(res.status).toBe(200);
+    const ids = res.body.data.map((r: { id: string }) => r.id);
+    expect(ids).toContain(own);
+    expect(ids).not.toContain(other);
+    expect(ids).not.toContain(free);
+    expect(res.body.data[0].canMove).toBe(false);
+
+    const opt = (await get(leadA, '/profiles/options')).body.data;
+    expect(opt.teams.map((t: U) => t.id)).toEqual([teamA]);
+    expect(opt).toMatchObject({ moveTeams: [], canAddWithoutTeam: false, canSetOpsTeam: false });
+    expect(opt.unassigned.map((x: U) => x.id)).toContain(free);
+
+    const add = (team: string) => request(app).post(`/api/v1/teams/${team}/profiles`).set(auth(leadA.id)).send({ names: p('lead_new') });
+    expect((await add(teamB)).status).toBe(403);
+    expect((await add(teamA)).status).toBe(200);
+    expect((await request(app).post('/api/v1/profiles').set(auth(leadA.id)).send({ name: p('lead_noteam') })).status).toBe(403);
+    expect((await get(member, '/profiles/manage')).status).toBe(403);
+    expect((await get(member, '/profiles/options')).status).toBe(403);
+  });
+
+  it('ADR 0098: anyone in BDT manages every profile like Super Admin', async () => {
+    const id = await profile(p('bdt_x'), teamB);
+    const post = (path: string, body: object) => request(app).post(`/api/v1${path}`).set(auth(bdt.id)).send(body);
+    const row = (await get(bdt, `/profiles/manage?q=${p('bdt_x')}`)).body.data[0];
+    expect(row).toMatchObject({ id, canMove: true });
+    expect((await get(bdt, '/profiles/options')).body.data).toMatchObject({ canAddWithoutTeam: true, canSetOpsTeam: true });
+    expect((await post('/profiles', { name: p('bdt_new') })).status).toBe(201);
+    expect((await post('/profiles/assign', { teamId: teamA, profileIds: [id] })).status).toBe(200);
+    expect((await prisma.profile.findUniqueOrThrow({ where: { id } })).salesTeamId).toBe(teamA);
+    expect((await request(app).patch(`/api/v1/profiles/${id}`).set(auth(bdt.id)).send({ name: p('bdt_y') })).status).toBe(200);
+    expect((await request(app).get('/api/v1/auth/me/access').set(auth(bdt.id))).body.data.capabilities.canManageProfiles).toBe(true);
+  });
+
+  it('lists for a Sales Manager', async () => {
     expect((await get(manager, '/profiles/manage')).status).toBe(200);
   });
 
@@ -164,7 +206,10 @@ describe('log', () => {
     expect(renamed).toMatchObject({ fromName: p('log_a'), toName: p('log_a2'), teamName: `PM Team A ${tag}`, actorName: 'PM leadA' });
 
     expect((await get(leadA, `/profiles/log?teamId=${teamB}`)).status).toBe(403);
-    expect((await get(leadA, '/profiles/log')).status).toBe(403);
+    // ADR 0098: a Lead's log without a team is the own teams' log.
+    const own = await get(leadA, '/profiles/log?limit=100');
+    expect(own.status).toBe(200);
+    expect(own.body.data.map((r: { name: string }) => r.name)).not.toContain(p('log_b'));
     const all = await get(manager, '/profiles/log?limit=100');
     expect(all.body.data.map((r: { name: string }) => r.name)).toEqual(expect.arrayContaining([p('log_a2'), p('log_b')]));
   });

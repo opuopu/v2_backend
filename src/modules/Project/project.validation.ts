@@ -11,10 +11,18 @@ const flag = z
   .default('false')
   .transform((v) => v === 'true');
 
+/** ADR 0098: comma-separated team ids of one side. */
+const idList = z.preprocess(
+  (v) => (typeof v === 'string' ? v.split(',').map((s) => s.trim()).filter(Boolean) : v),
+  z.array(z.string().uuid()).max(100).optional(),
+);
+
 // Shared by the list and the status counts, so both show the same set.
 const filters = {
   search: z.string().trim().min(1).max(100).optional(),
   teamId: z.string().uuid().optional(),
+  opsTeamIds: idList,
+  salesTeamIds: idList,
   mine: flag,
   includeGone: flag,
   // ADR 0048: "No team" projects.
@@ -23,6 +31,10 @@ const filters = {
   operationTeam: z.enum(['none']).optional(),
   // ADR 0088: "Missing amount" moved here from My Work's WIP list (projects with no Total Project Value).
   missingAmount: flag,
+  // ADR 0098: open projects past the sheet deadline, or due in the next 2 days.
+  due: z.enum(['late', 'soon']).optional(),
+  // ADR 0098: projects whose thread waits on one side.
+  waiting: z.enum(['ops', 'sales']).optional(),
 };
 
 export const listProjectsQuery = paginationQuery.extend({ ...filters, status: status.or(z.literal('open')).optional() });

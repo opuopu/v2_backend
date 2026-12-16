@@ -644,6 +644,9 @@ export const isSalesTeam = (tree: OrgTree, teamId: string): boolean => {
   return !!u && u.type === 'TEAM' && u.isActive && departmentKindOf(tree, teamId) === 'SALES';
 };
 
+/** ADR 0099: only a team of the Sales department may have several leaders, open or closed. */
+export const mayHaveSeveralLeaders = (tree: OrgTree, unitId: string): boolean => tree.get(unitId)?.type === 'TEAM' && departmentKindOf(tree, unitId) === 'SALES';
+
 /** Super Admin, the Sales Head, or the Lead (Head) of this exact team. No active check on the team. */
 const runsSalesTeam = (actor: Actor, tree: OrgTree, teamId: string): boolean =>
   isWriter(actor) &&
@@ -684,9 +687,17 @@ const isSalesManagerOf = (actor: Actor, tree: OrgTree, teamId: string): boolean 
     return m.position === 'HEAD' && u.type === 'SERVICE_LINE' && departmentKindOf(tree, u.id) === 'SALES';
   });
 
-/** ADR 0036: move profiles into a Sales team. Super Admin, or a Sales department Manager. */
+/** ADR 0098: anyone in the BDT department, whatever their position. */
+export const isBdtMember = (actor: Actor, tree: OrgTree): boolean =>
+  actor.memberships.some((m) => departmentKindOf(tree, m.unitId) === 'BDT');
+
+/** ADR 0098: Super Admin and everyone in BDT manage every Sales profile. */
+export const canManageAllProfiles = (actor: Actor, tree: OrgTree): boolean =>
+  isWriter(actor) && (isSuperAdmin(actor) || isBdtMember(actor, tree));
+
+/** ADR 0036: move profiles into a Sales team. Super Admin, BDT (ADR 0098), or a Sales department Manager. */
 export const canMoveTeamProfiles = (actor: Actor, tree: OrgTree, teamId: string): boolean =>
-  isWriter(actor) && isSalesTeam(tree, teamId) && (isSuperAdmin(actor) || isSalesManagerOf(actor, tree, teamId));
+  isWriter(actor) && isSalesTeam(tree, teamId) && (canManageAllProfiles(actor, tree) || isSalesManagerOf(actor, tree, teamId));
 
 /** ADR 0036: add, list and remove a Sales team's profiles. The above, or the team's own Lead. */
 export const canEditTeamProfiles = (actor: Actor, tree: OrgTree, teamId: string): boolean =>
@@ -706,11 +717,21 @@ export const salesManagerTeamIds = (actor: Actor, tree: OrgTree): string[] =>
 
 /** ADR 0048: profiles with no sales team, the Profiles page and "Add to team…". Super Admin or any Sales department Manager. */
 export const canManageUnassignedProfiles = (actor: Actor, tree: OrgTree): boolean =>
-  isWriter(actor) && (isSuperAdmin(actor) || isSalesDepartmentManager(actor, tree));
+  isWriter(actor) && (canManageAllProfiles(actor, tree) || isSalesDepartmentManager(actor, tree));
+
+/** ADR 0098: the Sales teams whose profiles this person may add, rename and remove; null means every team. */
+export const profileTeamIds = (actor: Actor, tree: OrgTree): string[] | null =>
+  canManageAllProfiles(actor, tree) ? null : [...tree.values()].filter((n) => canEditTeamProfiles(actor, tree, n.id)).map((n) => n.id);
+
+/** ADR 0098: may open More → Profiles: the ones above and every Sales team Lead (own teams only). */
+export const canOpenProfilesPage = (actor: Actor, tree: OrgTree): boolean => {
+  const teams = profileTeamIds(actor, tree);
+  return teams === null || teams.length > 0 || canManageUnassignedProfiles(actor, tree);
+};
 
 /** ADR 0048: take a profile out of the team that holds it, as part of a move. No active check on that team. */
 export const canMoveProfileFrom = (actor: Actor, tree: OrgTree, fromTeamId: string): boolean =>
-  isWriter(actor) && (isSuperAdmin(actor) || isSalesManagerOf(actor, tree, fromTeamId));
+  isWriter(actor) && (canManageAllProfiles(actor, tree) || isSalesManagerOf(actor, tree, fromTeamId));
 
 /** ADR 0048: projects with no sales team ("No team" filter). Super Admin, the Sales Head or a Sales Manager. */
 export const canSeeNoTeamProjects = (actor: Actor, tree: OrgTree): boolean =>

@@ -168,7 +168,7 @@ export const openTicketForItem = async (
     meta: { projectId: item.projectId, itemId: item.id, orderId, type: def.type, ownerSide: def.ownerSide, profileId: ticket.profileId, hours },
   });
   const stage = def.type === 'REQUEST_INFO' ? await ticketStageHooks.requestInfoOpened(tx, orderId) : null;
-  const event = queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, ticket.id, item.projectId, [owner.userId, actorId]);
+  const event = queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, ticket.id, item.projectId, [...owner.userIds, actorId]);
   return {
     ticketId: ticket.id,
     publish: async () => {
@@ -268,7 +268,7 @@ export const closeTicketsOnReply = async (
   const owners = await ownersOf(tx, open);
   const publish: AfterCommit[] = [...byCause];
   for (const t of open) {
-    if (owners.get(t.id)?.userId !== post.actorId) continue;
+    if (!owners.get(t.id)?.userIds.includes(post.actorId)) continue;
     const done = await closeTicket(tx, t, post.actorId, post.side, 'REPLY', post.at, post.itemId);
     if (done) publish.push(done);
   }
@@ -341,7 +341,7 @@ export const openOrderTicket = async (
     actorId: o.actorId,
     meta: { projectId: o.projectId, orderId: o.orderId, type: o.type, ownerSide, profileId: ticket.profileId, dueAt: due?.toISOString() ?? null },
   });
-  return { ticketId: ticket.id, created: true, owner, publish: queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, ticket.id, o.projectId, [owner.userId, o.actorId, ...(o.extra ?? [])], o.type === 'QC_WAITING' ? ['OPERATION'] : undefined) };
+  return { ticketId: ticket.id, created: true, owner, publish: queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, ticket.id, o.projectId, [...owner.userIds, o.actorId, ...(o.extra ?? [])], o.type === 'QC_WAITING' ? ['OPERATION'] : undefined) };
 };
 
 /**
@@ -398,7 +398,7 @@ export const openEscalationTicket = async (
     actorId: o.actorId,
     meta: { projectId: o.projectId, orderId: o.orderId, type: 'ESCALATION', ownerSide: 'OPERATION', ownerId: owner.userId },
   });
-  return { ticketId: ticket.id, owner, publish: queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, ticket.id, o.projectId, [owner.userId, o.actorId]) };
+  return { ticketId: ticket.id, owner, publish: queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, ticket.id, o.projectId, [...owner.userIds, o.actorId]) };
 };
 
 // ───────────────────────── System tickets the minute job opens (T-298) ─────────────────────────
@@ -443,7 +443,7 @@ export const openSystemTicket = async (
     actorId: null,
     meta: { projectId: o.projectId, orderId: o.orderId, type: o.type, ownerSide, profileId: ticket.profileId, openedAt: o.openedAt.toISOString(), dueAt: due?.toISOString() ?? null, system: true },
   });
-  return { ticketId: id, owner, publish: queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, id, o.projectId, [owner.userId]) };
+  return { ticketId: id, owner, publish: queueTicketEvent(REALTIME_EVENT.TICKET_OPENED, id, o.projectId, owner.userIds) };
 };
 
 /** T-298: closes these open tickets because their cause ended. A null actor is the Portal Bot (the minute job). */
@@ -481,7 +481,7 @@ const view = (t: TicketRow, owner: TicketOwner | undefined, now: Date) => {
     minutesLeft,
     late: minutesLeft !== null && minutesLeft < 0,
     closedAt: t.closedAt,
-    owner: owner ? { userId: owner.userId, name: owner.name, via: owner.via } : null,
+    owner: owner ? { userId: owner.userId, userIds: owner.userIds, name: owner.name, via: owner.via } : null,
     ownerLine: owner?.line ?? null,
   };
 };
@@ -522,7 +522,7 @@ export const listMine = async (actor: Actor) => {
   const all = await views(rows);
   const headSet = new Set(heads);
   const teamOf = (t: TicketRow) => (t.ownerSide === 'SALES' ? (t.profile?.salesTeamId ?? null) : opsTeamOf(t));
-  const mine = all.filter((t) => t.owner?.userId === actor.id);
+  const mine = all.filter((t) => t.owner?.userIds.includes(actor.id));
   const team = rows.filter((t) => {
     const id = teamOf(t);
     return !!id && headSet.has(id);
@@ -548,7 +548,7 @@ export const resolve = async (actor: Actor, tree: OrgTree, ticketId: string) => 
     // T-325 / ADR 0068 §7: an escalation is closed by the Operation Manager it waits on, or the Super Admin.
     if (t.type === 'ESCALATION') {
       if (actor.systemRole !== 'SUPER_ADMIN' && (!owner.userId || owner.userId !== actor.id)) throw new AppError(403, ONLY_MANAGER);
-    } else if (!owner.userId || owner.userId !== actor.id) {
+    } else if (!owner.userIds.includes(actor.id)) {
       // ADR 0070 §4: the Lead of the order's team may also resolve a Client issue.
       if (t.type !== 'CLIENT_ISSUE' || !(await canLeadTeam(actor, tree, opsTeamOf(t), now))) throw new AppError(403, ONLY_OWNER);
     }

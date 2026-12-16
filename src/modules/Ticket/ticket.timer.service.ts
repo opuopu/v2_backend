@@ -90,15 +90,14 @@ const fireStep = async (tree: OrgTree, ticketId: string, p: Pending, nextAt: Dat
     if (reminder) {
       const owner = await ownerOf(tx, t);
       if (p.immediate && owner.via !== 'SALES_LEAD') return 'skipped' as const;
-      if (owner.userId) to.add(owner.userId);
+      for (const id of owner.userIds) to.add(id);
       label = owner.name ?? (owner.via === 'SALES_LEAD' ? 'Sales Lead' : 'Ops Lead');
     } else {
       const salesTeam = t.profile?.salesTeamId ?? null;
       const opsTeam = opsTeamOf(t);
       for (const target of p.def.to as Exclude<StepTarget, 'OWNER'>[]) {
         if (target === 'SALES_LEAD') {
-          const lead = salesTeam ? (await salesLeadsOf(tx, [salesTeam])).get(salesTeam) : undefined;
-          if (lead) to.add(lead.id);
+          for (const lead of salesTeam ? ((await salesLeadsOf(tx, [salesTeam])).get(salesTeam) ?? []) : []) to.add(lead.id);
         } else if (target === 'OPS_MANAGER') {
           for (const id of await opsManagersOf(tx, tree, opsTeam)) to.add(id);
         } else {

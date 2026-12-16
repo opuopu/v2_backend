@@ -306,11 +306,14 @@ export const managedTeamIds = (actor: Actor, tree: OrgTree): string[] => {
 export const workFilterWhere = async (
   db: Pick<Prisma.TransactionClient, 'profile'>,
   scope: WorkScope,
-  f: { teamIds?: string[]; profileIds?: string[] },
+  f: { teamIds?: string[]; profileIds?: string[]; opsTeamIds?: string[]; salesTeamIds?: string[] },
 ): Promise<Prisma.ProjectWhereInput> => {
   const and: Prisma.ProjectWhereInput[] = [];
   const teams = (f.teamIds ?? []).filter((id) => scope.all || scope.opsTeams.has(id) || scope.salesTeams.has(id));
   if (teams.length) and.push({ OR: [{ teamId: { in: teams } }, { profile: { salesTeamId: { in: teams } } }] });
+  // ADR 0098: one filter per side. Teams of a side are joined with OR, the two sides with AND. The caller's scope is applied next to this.
+  if (f.opsTeamIds?.length) and.push({ teamId: { in: f.opsTeamIds } });
+  if (f.salesTeamIds?.length) and.push({ profile: { salesTeamId: { in: f.salesTeamIds } } });
   if (f.profileIds?.length) {
     const rows = await db.profile.findMany({
       where: { id: { in: f.profileIds }, ...(scope.all ? {} : { salesTeamId: { in: [...scope.salesTeams] } }) },

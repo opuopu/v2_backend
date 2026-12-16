@@ -16,7 +16,10 @@ export const createTeamBodySchema = z.object({ name, parentId: z.string().uuid()
 
 export const changeLeadBodySchema = z.object({ userId: z.string().uuid() });
 
+export const moveTeamBodySchema = z.object({ parentId: z.string().uuid() });
+
 export type CreateUnitInput = z.infer<typeof createUnitBodySchema>;
 export type RenameUnitInput = z.infer<typeof renameUnitBodySchema>;
 export type CreateTeamInput = z.infer<typeof createTeamBodySchema>;
+export type MoveTeamInput = z.infer<typeof moveTeamBodySchema>;
 export type ChangeLeadInput = z.infer<typeof changeLeadBodySchema>;

@@ -13,6 +13,7 @@ import { opsLeadsOf } from '../Ticket/ticket.owner';
 import { isWriter } from '../../authz/rules';
 import { isAwayBackupToday } from '../OpsTeam/opsTeam.service';
 import { canAssignInTeam, canLeadTeam } from './work.assign';
+import { filterQuerySchema } from './work.validation';
 
 // T-295 / ADR 0060 §6.5: the Ops stage of an order. setOpsStage is the one writer of opsStage and
 // stageBeforeWaiting (the KAM copy writes Delivered/Cancelled itself and reports it through recordKamStage).
@@ -298,13 +299,38 @@ export const boardTeamsOf = async (actor: Actor, tree: OrgTree, now: Date = new 
   return [...led, ...mine.filter((_, i) => standIn[i])];
 };
 
-export const board = async (actor: Actor, tree: OrgTree, teamId?: string, now: Date = new Date()) => {
-  let teams = await boardTeamsOf(actor, tree, now);
-  if (teamId) teams = teams.filter((t) => t === teamId);
+/**
+ * ADR 0098: what narrows the desk lists. One team id (a Manager opened that team), or the Super Admin's Operation and
+ * Sales teams. `teams` never grows past the caller's own desk, whatever is asked for.
+ */
+export type DeskFilter = string | { opsTeamIds?: string[]; salesTeamIds?: string[] };
+export const deskTeamsOf = async (actor: Actor, tree: OrgTree, filter: DeskFilter | undefined, now: Date): Promise<{ teams: string[]; sales: Prisma.OrderWhereInput }> => {
+  const all = await boardTeamsOf(actor, tree, now);
+  if (typeof filter === 'string') return { teams: all.filter((t) => t === filter), sales: {} };
+  return {
+    teams: filter?.opsTeamIds?.length ? all.filter((t) => filter.opsTeamIds!.includes(t)) : all,
+    sales: filter?.salesTeamIds?.length ? { project: { profile: { salesTeamId: { in: filter.salesTeamIds } } } } : {},
+  };
+};
+/** Reads the desk filter of a request; a bad id is refused with the list's own sentence. */
+export const deskFilterOf = (query: Request['query'], refused: string): DeskFilter | undefined => {
+  if (typeof query.teamId === 'string') {
+    const team = z.string().uuid().safeParse(query.teamId);
+    if (!team.success) throw new AppError(403, refused);
+    return team.data;
+  }
+  const sides = filterQuerySchema.pick({ opsTeamIds: true, salesTeamIds: true }).safeParse(query);
+  if (!sides.success) throw new AppError(403, refused);
+  return sides.data;
+};
+
+export const board = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, now: Date = new Date()) => {
+  const { teams, sales } = await deskTeamsOf(actor, tree, filter, now);
   if (teams.length === 0) throw new AppError(403, BOARD_NOT_ALLOWED);
   const rows = await prisma.order.findMany({
     where: {
       opsStage: { in: [...BOARD_STAGES] },
+      AND: [sales],
       OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }],
     },
     orderBy: [{ deadlineAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }],
@@ -357,9 +383,7 @@ const caller = (req: Request) => {
 /** GET /work/board?teamId= */
 export const boardHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = caller(req);
-  const team = typeof req.query.teamId === 'string' ? idSchema.safeParse(req.query.teamId) : null;
-  if (team && !team.success) throw new AppError(403, BOARD_NOT_ALLOWED);
-  const data = await board(actor, tree, team?.data);
+  const data = await board(actor, tree, deskFilterOf(req.query, BOARD_NOT_ALLOWED));
   sendResponse(res, { statusCode: 200, success: true, message: 'Board', data });
 });
 

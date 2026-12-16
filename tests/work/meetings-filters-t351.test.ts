@@ -34,6 +34,7 @@ const list = async (as: U, qs: string) => {
   return (res.body.data.items as { id: string }[]).map((m) => m.id);
 };
 
+let salesTeam = '', opsA = '', opsB = '';
 let admin: U, rakib: U, outsider: U;
 let projA = '', projB = '';
 let mLate = '', mEarly = '', mB = '';
@@ -71,6 +72,13 @@ beforeAll(async () => {
   projB = await project('b', otherOps);
   await linkOpsMembers(prisma, { orderNumber: `MF-${tag}-a` }, [rakib.id], true);
   await linkOpsMembers(prisma, { orderNumber: `MF-${tag}-b` }, [outsider.id], true);
+  // ADR 0098: both projects belong to one Sales team, through their profile.
+  opsA = crafters;
+  opsB = otherOps;
+  salesTeam = await unit('MF Sales', 'TEAM', await dept('SALES'));
+  const prof = await prisma.profile.create({ data: { name: `mf_${tag}`, salesTeamId: salesTeam }, select: { id: true } });
+  await prisma.project.updateMany({ where: { id: projA }, data: { profileId: prof.id } });
+  invalidateOrgTree();
   const meet = async (projectId: string, at: string) => (await prisma.updateMeeting.create({ data: { projectId, scheduledAt: new Date(at), createdById: admin.id }, select: { id: true } })).id;
   // 2026-01-10 23:59 Dhaka, 2026-01-11 00:00 Dhaka, and 2026-01-10 18:00 Dhaka on the other project.
   mEarly = await meet(projA, '2026-01-10T17:59:00Z');
@@ -84,6 +92,7 @@ afterAll(async () => {
   await prisma.order.deleteMany({ where: { projectId: { in: [projA, projB].filter(Boolean) } } });
   await prisma.project.deleteMany({ where: { orderNumber: { startsWith: `MF-${tag}-` } } });
   await prisma.sheetSource.deleteMany({ where: { id: { in: made.sources } } });
+  await prisma.profile.deleteMany({ where: { name: `mf_${tag}` } });
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
   for (const id of [...made.units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
@@ -118,5 +127,20 @@ describe('T-351 · meetings list filters', () => {
     expect(await list(rakib, `when=past&projectId=${projB}`)).toEqual([]);
     expect((await list(rakib, `when=past&projectId=${projA}`)).sort()).toEqual([mEarly, mLate].sort());
     expect(await list(outsider, `when=past&projectId=${projA}`)).toEqual([]);
+  });
+
+  it('ADR 0098: teams of one side are joined with OR, the Operation and Sales filters with AND', async () => {
+    expect((await list(admin, `when=past&opsTeamIds=${opsA},${opsB}`)).sort()).toEqual([mEarly, mLate, mB].sort());
+    expect((await list(admin, `when=past&salesTeamIds=${salesTeam}`)).sort()).toEqual([mEarly, mLate].sort());
+    expect((await list(admin, `when=past&opsTeamIds=${opsA}&salesTeamIds=${salesTeam}`)).sort()).toEqual([mEarly, mLate].sort());
+    expect(await list(admin, `when=past&opsTeamIds=${opsB}&salesTeamIds=${salesTeam}`)).toEqual([]);
+    // It only narrows: someone else's team gives nothing.
+    expect(await list(rakib, `when=past&opsTeamIds=${opsB}`)).toEqual([]);
+  });
+
+  it('ADR 0098: the People list filters by unit on the server', async () => {
+    const res = await request(app).get(`/api/v1/users?unitId=${opsA}&limit=100`).set(auth(admin.id));
+    expect(res.status).toBe(200);
+    expect(res.body.data.map((u: U) => u.id)).toEqual([rakib.id]);
   });
 });

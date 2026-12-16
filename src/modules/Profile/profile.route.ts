@@ -7,6 +7,7 @@ const router = Router();
 
 router.get('/', requireActor(), ProfileController.list);
 router.get('/manage', requireActor(), ProfileController.manage);
+router.get('/options', requireActor(), ProfileController.options);
 router.get('/log', requireActor(), ProfileController.log);
 router.post('/assign', requireActor(), ProfileController.assign);
 router.post('/', requireActor(), ProfileController.create);

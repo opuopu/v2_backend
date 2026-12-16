@@ -198,8 +198,9 @@ describe('add member', () => {
     expect(byId.body.message).toBe(`Already used by ${memberA.fullName}`);
   });
 
-  it('refuses a unit that is not a team and a body without the required fields', async () => {
-    expect((await addMember(admin, line, newMemberBody('line'))).status).toBe(404);
+  it('ADR 0099: takes any unit, refuses an unknown one and a body without the required fields', async () => {
+    expect((await addMember(admin, line, newMemberBody('line'))).status).toBe(201);
+    expect((await addMember(admin, '00000000-0000-4000-8000-000000000000', newMemberBody('none'))).status).toBe(404);
     expect((await addMember(admin, teamA, { fullName: 'No email' })).status).toBe(400);
   });
 });

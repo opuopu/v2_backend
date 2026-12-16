@@ -169,15 +169,24 @@ describe('structure refusals', () => {
     for (const parentId of [lineA, sales, bdt]) expect((await createTeam(admin, parentId, (await free()).id)).status).toBe(201);
   });
 
-  it('allows MANAGER only on the BDT department, and more than one; Sales has none (ADR 0075)', async () => {
+  it('allows MANAGER only on the BDT department, one at a time (ADR 0099); Sales has none (ADR 0075)', async () => {
     for (const unitId of [ops, lineA, teamA1]) {
       expect((await addMember(admin, unitId, (await free()).id, 'MANAGER')).status).toBe(400);
     }
     const refused = await addMember(admin, sales, salesMgr2.id, 'MANAGER');
     expect(refused.status).toBe(400);
     expect(refused.body.message).toBe('Sales has no Manager. The Super Admin manages Sales; give the person a team as Lead or member.');
+    // The dev database's own BDT Manager and the one of this file get their post back, whatever happens.
+    const managers = (await prisma.membership.findMany({ where: { unitId: bdt, position: 'MANAGER' }, select: { id: true } })).map((m) => m.id);
+    const second = await free();
+    try {
     expect((await addMember(admin, bdt, (await free()).id, 'MANAGER')).status).toBe(201);
-    expect((await addMember(admin, bdt, (await free()).id, 'MANAGER')).status).toBe(201);
+    expect((await addMember(admin, bdt, second.id, 'MANAGER')).status).toBe(201);
+    expect((await prisma.membership.findMany({ where: { unitId: bdt, position: 'MANAGER' }, select: { userId: true } })).map((m) => m.userId)).toEqual([second.id]);
+    } finally {
+      await prisma.membership.updateMany({ where: { id: { in: managers } }, data: { position: 'MANAGER' } });
+      invalidateOrgTree();
+    }
     expect(await prisma.membership.count({ where: { unitId: sales, position: 'MANAGER', userId: salesMgr2.id } })).toBe(0);
   });
 
@@ -253,7 +262,8 @@ describe('create a team in one step', () => {
     await prisma.membership.create({ data: { userId: next.id, unitId: sales, position: 'MEMBER' } });
     invalidateOrgTree();
     expect((await changeLead(admin, res.body.data.id, next.id)).status).toBe(200);
-    expect(await headOf(res.body.data.id)).toEqual([next.id]);
+    // ADR 0099: on a Sales team the first Lead stays.
+    expect(await headOf(res.body.data.id)).toContain(next.id);
   });
 
   it('adding a plain department member to a team moves them, never two units', async () => {
@@ -285,7 +295,7 @@ describe('create a team in one step', () => {
 
 describe('change the Lead', () => {
   it('Super Admin changes a Lead; the old Lead stays as a member; audited as LEAD_CHANGE', async () => {
-    const t = (await createTeam(admin, sales, (await free()).id)).body.data;
+    const t = (await createTeam(admin, lineA, (await free()).id)).body.data;
     const next = await free();
     const res = await changeLead(admin, t.id, next.id);
     expect(res.status).toBe(200);
@@ -308,7 +318,8 @@ describe('change the Lead', () => {
   it('a Sales Manager changes Leads in Sales only', async () => {
     const next = await free();
     expect((await changeLead(salesMgr, salesTeam, next.id)).status).toBe(200);
-    expect(await headOf(salesTeam)).toEqual([next.id]);
+    // ADR 0099: a Sales team keeps its old Lead too.
+    expect((await headOf(salesTeam)).sort()).toEqual([tlSales.id, next.id].sort());
     expect((await changeLead(salesMgr, bdtTeam, (await free()).id)).status).toBe(403);
     expect((await changeLead(salesMgr, teamA1, (await free()).id)).status).toBe(403);
   });

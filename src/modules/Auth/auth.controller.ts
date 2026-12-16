@@ -9,7 +9,7 @@ import {
   canReadAuditLog,
   canRegisterSheetTab,
   canSeeSalesTeam,
-  canManageUnassignedProfiles,
+  canOpenProfilesPage,
   canSeeNoTeamProjects,
   canSyncNow,
   canSyncStatus,
@@ -81,7 +81,7 @@ const access = catchAsync(async (req, res) => {
             canMapTeamNames: [...tree.values()].some((n) => n.type === 'TEAM' && canMapTeamAlias(req.actor!, tree, n.id)),
             canOpenStations: [...tree.values()].some((n) => canSeeSalesTeam(req.actor!, tree, n.id)),
             // ADR 0048: the Profiles page (with Unassigned) and the "No team" project filter.
-            canManageProfiles: canManageUnassignedProfiles(req.actor, tree),
+            canManageProfiles: canOpenProfilesPage(req.actor, tree),
             canSeeNoTeamProjects: canSeeNoTeamProjects(req.actor, tree),
             // T-283 / ADR 0060: shift screens. The shift routes check the same rules again.
             canHoldProfiles: canHoldProfiles(req.actor, tree),

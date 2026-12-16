@@ -58,7 +58,7 @@ const idList = z.preprocess(
   (v) => (typeof v === 'string' ? v.split(',').map((s) => s.trim()).filter(Boolean) : v),
   z.array(z.string().uuid()).max(100).optional(),
 );
-export const filterQuerySchema = z.object({ teamIds: idList, profileIds: idList });
+export const filterQuerySchema = z.object({ teamIds: idList, profileIds: idList, opsTeamIds: idList, salesTeamIds: idList });
 export type FilterQuery = z.infer<typeof filterQuerySchema>;
 
 const flag = z.preprocess((v) => v === '1' || v === 'true', z.boolean());
