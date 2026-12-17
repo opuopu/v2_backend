@@ -30,7 +30,7 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
   prisma.user.create({ data: { employeeId: `R99-${tag}-${name}`, fullName: name, email: `r99-${tag}-${name.toLowerCase()}@example.test`, accountStatus: 'ACTIVE', ...over }, select: { id: true } });
 const free = () => mk(`F${randomUUID().slice(0, 6)}`);
 const made: string[] = [];
-const dept = async (kind: 'SALES' | 'OPERATION' | 'BDT') => (await prisma.orgUnit.findFirstOrThrow({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } })).id;
+const dept = async (kind: 'SALES' | 'OPERATION' | 'BDT') => (await prisma.orgUnit.upsert({ where: { departmentKind: kind }, update: {}, create: { name: kind, type: 'DEPARTMENT', departmentKind: kind }, select: { id: true } })).id;
 const unit = async (name: string, type: 'SERVICE_LINE' | 'TEAM', parentId: string) => {
   const id = (await prisma.orgUnit.create({ data: { name: `${name} ${tag}`, type, parentId }, select: { id: true } })).id;
   made.push(id);
@@ -116,6 +116,15 @@ describe('several leaders, Sales teams only', () => {
     const both = await Promise.allSettled([join((await free()).id, empty, 'HEAD'), join((await free()).id, empty, 'HEAD')]);
     expect(both.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     expect(await headsOf(empty)).toHaveLength(1);
+  });
+
+  it('saving the present leader again is not a second leader', async () => {
+    const person = await free();
+    const team = await unit('Again', 'TEAM', opsA);
+    const save = () => prisma.membership.upsert({ where: { userId_unitId: { userId: person.id, unitId: team } }, create: { userId: person.id, unitId: team, position: 'HEAD' }, update: { position: 'HEAD' } });
+    await save();
+    await save();
+    expect(await headsOf(team)).toEqual([person.id]);
   });
 
   it('everything waiting on the Sales leader reaches every leader', async () => {
