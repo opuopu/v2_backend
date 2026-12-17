@@ -13,7 +13,7 @@ import { dhakaDay, opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
 import { projectWhere, workScope } from './work.access';
 import { canLeadTeam, dhakaToday } from './work.assign';
 import { needsAttention, REASON_LABEL } from './work.attention';
-import { BOARD_STAGES, boardTeamsOf, CLOSED_STAGES, STAGE_LABEL } from './work.stage';
+import { BOARD_STAGES, boardTeamsOf, CLOSED_STAGES, deskFilterOf, deskTeamsOf, STAGE_LABEL, type DeskFilter } from './work.stage';
 import { dueDateOf, isLateOrder, orderLate, type DueRow } from './work.late';
 import { salesRequestWhere, salesTicketScope, ticketScope, type SalesTicketRow } from './work.tickets';
 import { loadThreads, opsWaitingThreads, salesThreadScope, turnView } from './work.threads';
@@ -127,12 +127,11 @@ export const isOpsMember = (actor: Actor, tree: OrgTree) => {
   return Boolean(scope.userId) && scope.opsTeams.size > 0;
 };
 
-export const opsDesk = async (actor: Actor, tree: OrgTree, teamId?: string, now: Date = new Date()) => {
-  let teams = await boardTeamsOf(actor, tree, now);
-  if (teamId) teams = teams.filter((t) => t === teamId);
+export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, now: Date = new Date()) => {
+  const { teams, sales } = await deskTeamsOf(actor, tree, filter, now);
   if (teams.length === 0) throw new AppError(403, DESK_NOT_ALLOWED);
   const byTeam = teamOrderWhere(teams);
-  const newOrderWhere = opsDeskNewOrderWhere(teams);
+  const newOrderWhere: Prisma.OrderWhereInput = { AND: [opsDeskNewOrderWhere(teams), sales] };
   const day = dhakaDay(now);
   const [newRows, qcCount, attention, threads, memberRows, standIn] = await Promise.all([
     prisma.order.findMany({
@@ -154,8 +153,8 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, teamId?: string, now:
         project: { select: { teamId: true, name: true, clientUserId: true, profileName: true, instructionUrl: true } },
       },
     }),
-    prisma.order.count({ where: { opsStage: 'QC', ...byTeam } }),
-    needsAttention(actor, tree, teamId, now),
+    prisma.order.count({ where: { opsStage: 'QC', AND: [sales], ...byTeam } }),
+    needsAttention(actor, tree, filter, now),
     // T-337 / ADR 0070 §5-6: the threads waiting on Operation, the same count as the badge. QC waiting and the other
     // reminders have their own boxes and are never in it.
     opsWaitingThreads(teams),
@@ -486,9 +485,7 @@ const caller = (req: Request) => {
 /** GET /work/ops-desk?teamId= */
 export const opsDeskHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = caller(req);
-  const team = typeof req.query.teamId === 'string' ? idSchema.safeParse(req.query.teamId) : null;
-  if (team && !team.success) throw new AppError(403, DESK_NOT_ALLOWED);
-  sendResponse(res, { statusCode: 200, success: true, message: 'Ops desk', data: await opsDesk(actor, tree, team?.data) });
+  sendResponse(res, { statusCode: 200, success: true, message: 'Ops desk', data: await opsDesk(actor, tree, deskFilterOf(req.query, DESK_NOT_ALLOWED)) });
 });
 
 /** GET /work/my-tasks */

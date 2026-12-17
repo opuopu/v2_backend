@@ -379,7 +379,7 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
   let canResolveIssue = false;
   if (issue && side === 'OPERATION') {
     const owner = await ownerOf(prisma, issue);
-    canResolveIssue = owner.userId === actor.id || (await canLeadTeam(actor, tree, opsTeamOf(issue), now));
+    canResolveIssue = owner.userIds.includes(actor.id) || (await canLeadTeam(actor, tree, opsTeamOf(issue), now));
   }
   const canAct = !!side && !!waitingOn && side === waitingOn;
   // ADR 0073: Clear works for either side, on a waiting thread or one the receiver marked.

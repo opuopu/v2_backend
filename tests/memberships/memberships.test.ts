@@ -3,7 +3,7 @@ import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // An in-memory stand-in for the Prisma calls of requireActor and the membership routes.
-// It also enforces the real database rule: one HEAD per unit.
+// It also enforces the real database rule: one HEAD per unit, except a Sales team (ADR 0099).
 const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
   type Row = Record<string, any>;
   const db = {
@@ -33,7 +33,9 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
   const checkHeads = () => {
     const seen = new Set<string>();
     for (const m of db.memberships) {
-      if (m.position !== 'HEAD') continue;
+      const unit = db.units.find((u) => u.id === m.unitId);
+      const parent = db.units.find((u) => u.id === unit?.parentId);
+      if (m.position !== 'HEAD' || (unit?.type === 'TEAM' && parent?.departmentKind === 'SALES')) continue;
       if (seen.has(m.unitId)) throw new Error('memberships_one_head violated');
       seen.add(m.unitId);
     }
@@ -88,6 +90,7 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
         const m = db.memberships.find((x) => matches(x, where));
         return m ? pickM(m) : null;
       },
+      findMany: async ({ where }: Row) => db.memberships.filter((x) => matches(x, where)).map(pickM),
       create: async ({ data }: Row) => {
         if (db.memberships.some((m) => m.userId === data.userId && m.unitId === data.unitId))
           throw new Error('unique violated');
@@ -353,9 +356,9 @@ describe('Heads and Deputies', () => {
     expect(db.memberships).toEqual(before);
   });
 
-  it('P-040: Super Admin appoints a Sales Team Lead', async () => {
+  it('P-040: Super Admin appoints a Sales Team Lead; the first one stays (ADR 0099)', async () => {
     expect((await setPos(SA, mid(SMEMBER, SALES_TEAM), 'HEAD')).status).toBe(200);
-    expect(heads(SALES_TEAM)).toHaveLength(1);
+    expect(heads(SALES_TEAM)).toHaveLength(2);
   });
 
   it('P-042 and P-043 (ADR 0018): a Sales Team Lead and the Ops Head do not appoint a Sales Team Lead', async () => {

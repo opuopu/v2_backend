@@ -9,6 +9,7 @@ import {
   canRemoveMember,
   isSuperAdmin,
   isWriter,
+  mayHaveSeveralLeaders,
   positionProblem,
 } from '../../authz/rules';
 import type { Actor, OrgTree, Person, Position } from '../../authz/types';
@@ -66,27 +67,34 @@ const load = async (id: string): Promise<{ membership: MembershipView; target: P
   return { membership, target: toPerson(user) };
 };
 
-/** Makes room for a new Head: the current Head of the unit becomes a plain member. Runs inside the transaction. */
-const demoteCurrentHead = async (
+/**
+ * Makes room for a new leader: the unit's current Head (or, on BDT, its Manager) becomes a plain member. ADR 0099: a
+ * Sales team may have several leaders, so nobody is moved there. Runs inside the transaction.
+ */
+export const makeRoomForLeader = async (
   tx: Prisma.TransactionClient,
   actor: Actor,
+  tree: OrgTree,
   unitId: string,
-  exceptMembershipId: string | null,
+  position: Position,
+  exceptMembershipId: string | null = null,
 ): Promise<void> => {
-  const current = await tx.membership.findFirst({
-    where: { unitId, position: 'HEAD', ...(exceptMembershipId ? { NOT: { id: exceptMembershipId } } : {}) },
+  if ((position !== 'HEAD' && position !== 'MANAGER') || mayHaveSeveralLeaders(tree, unitId)) return;
+  const current = await tx.membership.findMany({
+    where: { unitId, position, ...(exceptMembershipId ? { NOT: { id: exceptMembershipId } } : {}) },
     select: membershipSelect,
   });
-  if (!current) return;
-  await tx.membership.update({ where: { id: current.id }, data: { position: 'MEMBER' } });
-  await writeAudit(tx, {
-    entity: 'MEMBERSHIP',
-    entityId: current.id,
-    action: 'UPDATE',
-    actorId: actor.id,
-    changes: { before: { position: 'HEAD' }, after: { position: 'MEMBER' } },
-    meta: { userId: current.userId, unitId, reason: 'REPLACED_BY_NEW_HEAD' },
-  });
+  for (const m of current) {
+    await tx.membership.update({ where: { id: m.id }, data: { position: 'MEMBER' } });
+    await writeAudit(tx, {
+      entity: 'MEMBERSHIP',
+      entityId: m.id,
+      action: 'UPDATE',
+      actorId: actor.id,
+      changes: { before: { position }, after: { position: 'MEMBER' } },
+      meta: { userId: m.userId, unitId, reason: 'REPLACED_BY_NEW_HEAD' },
+    });
+  }
 };
 
 export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInput): Promise<MembershipView> => {
@@ -155,7 +163,7 @@ export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInp
         meta: { userId: input.userId, reason: 'MOVED_TO_TEAM', teamId: input.unitId },
       });
     }
-    if (input.position === 'HEAD') await demoteCurrentHead(tx, actor, input.unitId, null);
+    await makeRoomForLeader(tx, actor, tree, input.unitId, input.position);
     const row = await tx.membership.create({
       data: { userId: input.userId, unitId: input.unitId, position: input.position, addedById: actor.id },
       select: membershipSelect,
@@ -187,7 +195,7 @@ export const changePosition = async (
   if (!canChangePosition(actor, tree, target, membership, position)) throw new AppError(403, FORBIDDEN);
 
   const updated = await prisma.$transaction(async (tx) => {
-    if (position === 'HEAD') await demoteCurrentHead(tx, actor, membership.unitId, membership.id);
+    await makeRoomForLeader(tx, actor, tree, membership.unitId, position, membership.id);
     const row = await tx.membership.update({ where: { id }, data: { position }, select: membershipSelect });
     await writeAudit(tx, {
       entity: 'MEMBERSHIP',

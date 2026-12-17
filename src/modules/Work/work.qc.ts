@@ -14,7 +14,7 @@ import { notify } from '../Notification/notification.service';
 import { opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
 import { closeOrderTickets, closeTicketsOnReply, openOrderTicket } from '../Ticket/ticket.service';
 import { canLeadTeam } from './work.assign';
-import { afterCommit, boardTeamsOf, canMoveStage, setOpsStage, STAGE_LABEL } from './work.stage';
+import { afterCommit, canMoveStage, deskFilterOf, deskTeamsOf, type DeskFilter, setOpsStage, STAGE_LABEL } from './work.stage';
 import { moveTurn } from './work.turn';
 import { noticeProjectSelect, projectNotice, announceWorkChange } from './work.notify';
 import { postToGroup } from './work.group';
@@ -351,12 +351,11 @@ export const sendBack = async (actor: Actor, tree: OrgTree, orderId: string, bod
 // ───────────────────────── QC list ─────────────────────────
 
 /** Orders in QC for the teams the caller leads, manages or stands in for today; oldest submit first. */
-export const qcList = async (actor: Actor, tree: OrgTree, teamId?: string, now: Date = new Date()) => {
-  let teams = await boardTeamsOf(actor, tree, now);
-  if (teamId) teams = teams.filter((t) => t === teamId);
+export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, now: Date = new Date()) => {
+  const { teams, sales } = await deskTeamsOf(actor, tree, filter, now);
   if (teams.length === 0) throw new AppError(403, QC_LIST_NOT_ALLOWED);
   const rows = await prisma.order.findMany({
-    where: { opsStage: 'QC', OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }] },
+    where: { opsStage: 'QC', AND: [sales], OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }] },
     select: {
       ...orderSelect,
       deadlineAt: true,
@@ -423,8 +422,6 @@ export const sendBackHandler = catchAsync(async (req: Request, res) => {
 /** GET /work/qc?teamId= */
 export const qcListHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = caller(req);
-  const team = typeof req.query.teamId === 'string' ? idSchema.safeParse(req.query.teamId) : null;
-  if (team && !team.success) throw new AppError(403, QC_LIST_NOT_ALLOWED);
-  const data = await qcList(actor, tree, team?.data);
+  const data = await qcList(actor, tree, deskFilterOf(req.query, QC_LIST_NOT_ALLOWED));
   sendResponse(res, { statusCode: 200, success: true, message: 'QC', data });
 });

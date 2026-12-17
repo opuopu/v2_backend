@@ -193,6 +193,9 @@ describe('GET /org-units/team (T-130)', () => {
     expect(ids(res)).toEqual([TEAM]);
     expect(res.body.data.units[0].parentId).toBeNull();
     expect(res.body.data.units[0].members.map((m: any) => m.position)).toEqual(['HEAD', 'MEMBER']);
+    // ADR 0099: the department is outside the Lead's view, but its side is still sent.
+    expect(res.body.data.units[0]).toMatchObject({ departmentKind: null, side: db.units.find((u: any) => u.id === DEPT)!.departmentKind });
+    expect(res.body.data.units[0].side).toBeTruthy();
   });
 
   it('refuses a plain member and a blocked account', async () => {

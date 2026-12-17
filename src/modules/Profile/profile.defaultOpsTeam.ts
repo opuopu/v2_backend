@@ -1,6 +1,6 @@
 import type { Request } from 'express';
 import { z } from 'zod';
-import { departmentKindOf, headsAbove, isWriter } from '../../authz/rules';
+import { canManageAllProfiles, departmentKindOf, headsAbove, isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
@@ -28,7 +28,7 @@ export const setDefaultOpsTeam = async (actor: Actor, tree: OrgTree, profileId: 
   if (!p) throw new AppError(404, PROFILE_NOT_FOUND);
   if (!isWriter(actor)) throw new AppError(403, NOT_ALLOWED);
   const allowed =
-    actor.systemRole === 'SUPER_ADMIN' ||
+    canManageAllProfiles(actor, tree) ||
     (!!p.salesTeamId && headsAbove(actor, tree, p.salesTeamId)) ||
     (!!teamId && headsAbove(actor, tree, teamId)) ||
     (!!p.defaultOpsTeamId && headsAbove(actor, tree, p.defaultOpsTeamId));

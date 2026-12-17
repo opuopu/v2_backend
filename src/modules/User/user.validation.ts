@@ -8,6 +8,8 @@ export const listUsersQuerySchema = z.object({
   q: z.string().trim().min(1).max(80).optional(),
   status: z.enum(['ACTIVE', 'BLOCKED']).optional(),
   deleted: flag.optional(),
+  // ADR 0098: people of this unit and everything below it.
+  unitId: z.string().uuid().optional(),
   page: z.coerce.number().int().min(1).max(100000).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
@@ -16,7 +18,8 @@ export type ListUsersQuery = z.infer<typeof listUsersQuerySchema>;
 
 export const addTeamMemberBodySchema = z.object({
   fullName: z.string().trim().min(1).max(200),
-  email: z.string().trim().toLowerCase().email().max(254),
+  // ADR 0099: optional. An empty box counts as none.
+  email: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? null : v), z.string().trim().toLowerCase().email().max(254).nullish()),
   employeeId: z
     .string()
     .trim()
@@ -26,6 +29,8 @@ export const addTeamMemberBodySchema = z.object({
     .refine((v) => !v.includes('@'), 'Employee ID cannot contain @')
     .refine((v) => !v.toLowerCase().startsWith('deleted-'), 'This employee ID is reserved'),
   designationId: z.string().uuid().nullish(),
+  /** ADR 0099: add the person as the unit's leader straight away (MANAGER on BDT). */
+  position: z.enum(['MEMBER', 'HEAD', 'MANAGER']).default('MEMBER'),
 });
 
 export type AddTeamMemberInput = z.infer<typeof addTeamMemberBodySchema>;

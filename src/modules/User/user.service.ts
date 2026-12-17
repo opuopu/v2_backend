@@ -14,6 +14,7 @@ import {
   isAtOrBelow,
   isLive,
   isSuperAdmin,
+  positionProblem,
 } from '../../authz/rules';
 import type { Actor, OrgTree, Person, Position } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
@@ -22,6 +23,7 @@ import { disconnect } from '../../lib/realtime';
 import { generateTempPassword, TEMP_PASSWORD_TTL_MS } from '../Auth/auth.utils';
 import { safeUserSelect, toSafeUser, type SafeUser } from '../../lib/safeUser';
 import { buildMeta, getPagination } from '../../utils/pagination';
+import { makeRoomForLeader } from '../Membership/membership.service';
 import { disconnectUser } from './user.hooks';
 import type { AddTeamMemberInput, ListUsersQuery } from './user.validation';
 
@@ -84,6 +86,7 @@ export const listUsers = async (
     deletedAt: query.deleted ? { not: null } : null,
     ...(query.status ? { accountStatus: query.status } : {}),
     ...(scope ? { memberships: { some: { unitId: { in: scope } } } } : {}),
+    ...(query.unitId ? { AND: [{ memberships: { some: { unitId: { in: [...tree.values()].filter((n) => isAtOrBelow(tree, n.id, query.unitId!)).map((n) => n.id) } } } }] } : {}),
     ...(query.q
       ? {
           OR: [
@@ -204,9 +207,9 @@ const tempPassword = async () => {
 };
 
 /** 409 "Already used by <name>" when the email or employee ID belongs to someone else. */
-const assertUnused = async (email: string, employeeId: string): Promise<void> => {
+const assertUnused = async (email: string | null, employeeId: string): Promise<void> => {
   const existing = await prisma.user.findFirst({
-    where: { OR: [{ email }, { employeeId: { equals: employeeId, mode: 'insensitive' } }] },
+    where: { OR: [...(email ? [{ email }] : []), { employeeId: { equals: employeeId, mode: 'insensitive' } }] },
     select: { fullName: true },
   });
   if (existing) throw new AppError(409, `Already used by ${existing.fullName}`);
@@ -215,8 +218,8 @@ const assertUnused = async (email: string, employeeId: string): Promise<void> =>
 export type AddTeamMemberResult = { user: SafeUser; temporaryPassword: string; tempPasswordExpiresAt: Date };
 
 /**
- * Adds a new person to a team with a temporary password, shown once. Allowed for the team's Lead, a
- * Manager above the team and Super Admin. Only the hash is stored.
+ * Adds a new person to a unit with a temporary password, shown once. ADR 0099: any open unit, not only a team, with or
+ * without an email, as a member or as its leader. Allowed for whoever may add that position there (`canAddMember`). Only the hash is stored.
  */
 export const addTeamMember = async (
   actor: Actor,
@@ -225,9 +228,11 @@ export const addTeamMember = async (
   input: AddTeamMemberInput,
 ): Promise<AddTeamMemberResult> => {
   const team = tree.get(teamId);
-  if (!team || team.type !== 'TEAM') throw new AppError(404, 'Team not found');
+  const problem = team ? positionProblem(tree, teamId, input.position) : null;
+  if (!team) throw new AppError(404, 'Team not found');
+  if (problem) throw new AppError(400, problem);
   // Scope first, so a caller outside the team learns nothing about people or designations.
-  if (!canAddMember(actor, tree, { unitId: teamId, target: null, position: 'MEMBER', designationValid: true })) {
+  if (!canAddMember(actor, tree, { unitId: teamId, target: null, position: input.position, designationValid: true })) {
     throw new AppError(403, FORBIDDEN);
   }
   if (input.designationId) {
@@ -237,7 +242,8 @@ export const addTeamMember = async (
     });
     if (!designation) throw new AppError(400, 'Choose an active designation');
   }
-  await assertUnused(input.email, input.employeeId);
+  const email = input.email ?? null;
+  await assertUnused(email, input.employeeId);
 
   const temp = await tempPassword();
   const now = new Date();
@@ -246,18 +252,19 @@ export const addTeamMember = async (
       data: {
         employeeId: input.employeeId,
         fullName: input.fullName,
-        email: input.email,
+        email,
         designationId: input.designationId ?? null,
         accountStatus: 'ACTIVE',
-        emailVerifiedAt: now,
+        emailVerifiedAt: email ? now : null,
         passwordHash: temp.passwordHash,
         mustChangePassword: true,
         tempPasswordExpiresAt: temp.expiresAt,
       },
       select: { id: true },
     });
+    await makeRoomForLeader(tx, actor, tree, teamId, input.position);
     const membership = await tx.membership.create({
-      data: { userId: user.id, unitId: teamId, position: 'MEMBER', addedById: actor.id },
+      data: { userId: user.id, unitId: teamId, position: input.position, addedById: actor.id },
       select: { id: true },
     });
     await writeAudit(tx, {
@@ -272,7 +279,7 @@ export const addTeamMember = async (
       entityId: membership.id,
       action: 'CREATE',
       actorId: actor.id,
-      meta: { userId: user.id, unitId: teamId, teamId, position: 'MEMBER', via: 'ADD_MEMBER' },
+      meta: { userId: user.id, unitId: teamId, teamId, position: input.position, via: 'ADD_MEMBER' },
     });
     return tx.user.findUniqueOrThrow({ where: { id: user.id }, select: safeUserSelect });
   });

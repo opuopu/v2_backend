@@ -12,6 +12,7 @@ import { qcListHandler, qcPassHandler, sendBackHandler, submitQcHandler } from '
 import { projectOrdersHandler } from './work.orderView';
 import { askSalesHandler, searchGroupsHandler } from './work.search';
 import { askSalesOrderHandler, escalateManagerHandler, escalateSalesHandler, needsAttentionHandler } from './work.attention';
+import { adminDashboardHandler } from './work.adminDashboard';
 import { dashboardHandler } from './work.dashboard';
 import { myTasksHandler, opsDeskHandler, salesDeskHandler, workStageHandler } from './work.desk';
 import { myDeskHandler } from './work.mydesk';
@@ -27,6 +28,8 @@ const router = Router();
 router.get('/counts', requireActor(), C.counts);
 // T-322: the team dashboard for Team Leads, Managers and Super Admin.
 router.get('/dashboard', requireActor(), dashboardHandler);
+// ADR 0098: the Super Admin's dashboard.
+router.get('/admin-dashboard', requireActor(), adminDashboardHandler);
 router.get('/tab-counts', requireActor(), C.tabCounts);
 router.get('/me', requireActor(), C.me);
 router.get('/quick-phrases', requireActor(), C.phrases);

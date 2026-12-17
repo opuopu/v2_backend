@@ -54,6 +54,7 @@ const ipKey = (ip: string) => `login:ip:${ip}`;
 const credentialSelect = {
   ...safeUserSelect,
   passwordHash: true,
+  email: true,
   emailVerifiedAt: true,
   accountStatus: true,
   deletedAt: true,
@@ -67,6 +68,9 @@ const credentialSelect = {
 let dummyHash: Promise<string> | null = null;
 const getDummyHash = () =>
   (dummyHash ??= bcrypt.hash(crypto.randomBytes(16).toString('hex'), config.bcrypt_salt_rounds));
+
+/** An email must be verified before the account can be used. ADR 0099: an account without an email has nothing to verify. */
+const emailSettled = (u: { email: string | null; emailVerifiedAt: Date | null }): boolean => u.email === null || u.emailVerifiedAt !== null;
 
 /** ADR 0036: the login field holds an email (it has an @) or an employee ID. */
 const loginWhere = (login: string) => (login.includes('@') ? { email: login.toLowerCase() } : { employeeId: login });
@@ -82,7 +86,7 @@ export const verifyCredentials = async (login: string, password: string) => {
     !user ||
     !user.passwordHash ||
     !passwordOk ||
-    !user.emailVerifiedAt ||
+    !emailSettled(user) ||
     user.accountStatus !== 'ACTIVE' ||
     user.deletedAt !== null
   ) {
@@ -142,13 +146,13 @@ export const refresh = async (refreshToken: string | undefined): Promise<{ acces
 
   const user = await prisma.user.findUnique({
     where: { id: payload.userId },
-    select: { id: true, accountStatus: true, deletedAt: true, emailVerifiedAt: true, sessionVersion: true },
+    select: { id: true, accountStatus: true, deletedAt: true, email: true, emailVerifiedAt: true, sessionVersion: true },
   });
   if (
     !user ||
     user.deletedAt !== null ||
     user.accountStatus !== 'ACTIVE' ||
-    !user.emailVerifiedAt ||
+    !emailSettled(user) ||
     user.sessionVersion !== payload.sessionVersion
   ) {
     throw new AppError(401, NO_SESSION);
@@ -240,7 +244,7 @@ export const requestPasswordReset = async (email: string | null, ip: string): Pr
 
   const user = await prisma.user.findUnique({
     where: { email },
-    select: { id: true, fullName: true, email: true, accountStatus: true, deletedAt: true, emailVerifiedAt: true },
+    select: { id: true, fullName: true, accountStatus: true, deletedAt: true, emailVerifiedAt: true },
   });
   if (!user || user.accountStatus !== 'ACTIVE' || user.deletedAt !== null || !user.emailVerifiedAt) return;
 
@@ -265,7 +269,7 @@ export const requestPasswordReset = async (email: string | null, ip: string): Pr
 
   // Not awaited, so a slow or failed send cannot show whether the account exists.
   getMailer()
-    .send(resetEmail(user.email, user.fullName, token))
+    .send(resetEmail(email, user.fullName, token))
     .catch(() => {
       // eslint-disable-next-line no-console
       console.warn('[mail] a password reset email could not be sent');

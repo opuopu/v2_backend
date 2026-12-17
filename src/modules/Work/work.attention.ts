@@ -19,7 +19,7 @@ import { openEscalationTicket, SYSTEM_TICKET_TYPES } from '../Ticket/ticket.serv
 import { canLeadTeam } from './work.assign';
 import { dueDateOf, isLateOrder } from './work.late';
 import { currentHolderId } from './work.notify';
-import { BOARD_STAGES, boardTeamsOf } from './work.stage';
+import { BOARD_STAGES, deskFilterOf, deskTeamsOf, type DeskFilter } from './work.stage';
 import { moveTurn } from './work.turn';
 
 // T-298 / ADR 0060 §6.2, v4 UI wording 3.8: the Ops Lead's Needs attention list, and its two actions. The list reads
@@ -78,18 +78,19 @@ const SYSTEM = new Set<string>(SYSTEM_TICKET_TYPES);
 
 const label = (o: { orderNumber: string | null; orderKey: string }) => o.orderNumber ?? o.orderKey;
 const age = (from: Date, now: Date) => Math.max(0, Math.round((now.getTime() - from.getTime()) / MINUTE));
+/** "5 h", and from two days "4 d". */
+const waitText = (minutes: number) => (minutes >= 48 * 60 ? `${Math.floor(minutes / (24 * 60))} d` : minutes >= 60 ? `${Math.floor(minutes / 60)} h` : durationText(minutes));
 const teamWhere = (teams: string[]): Prisma.OrderWhereInput => ({ OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }] });
 
 // ───────────────────────── The list ─────────────────────────
 
-export const needsAttention = async (actor: Actor, tree: OrgTree, teamId?: string, now: Date = new Date()) => {
-  let teams = await boardTeamsOf(actor, tree, now);
-  if (teamId) teams = teams.filter((t) => t === teamId);
+export const needsAttention = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, now: Date = new Date()) => {
+  const { teams, sales } = await deskTeamsOf(actor, tree, filter, now);
   if (teams.length === 0) throw new AppError(403, ATTENTION_NOT_ALLOWED);
   const hours = await readHours();
   const h = (key: string) => hours.get(key)! * HOUR;
   const rows = await prisma.order.findMany({
-    where: { opsStage: { in: [...BOARD_STAGES] }, ...teamWhere(teams) },
+    where: { opsStage: { in: [...BOARD_STAGES] }, AND: [sales], ...teamWhere(teams) },
     select: {
       id: true,
       projectId: true,
@@ -149,6 +150,9 @@ export const needsAttention = async (actor: Actor, tree: OrgTree, teamId?: strin
       deadlineAt: r.deadlineAt,
       internalDeadlineAt: r.internalDeadlineAt,
       lastLogAt: r.lastLogAt,
+      // ADR 0098: how long nobody has been assigned, and how long QC has waited, for the Super Admin's desk.
+      unassignedText: r.assigneeId === null ? waitText(age(r.createdAt, now)) : null,
+      qcWaitText: r.opsStage === 'QC' ? waitText(age(r.tickets.find((t) => t.type === 'QC_WAITING')?.openedAt ?? r.updatedAt, now)) : null,
     };
     for (const t of tickets) if (t.system) systemTickets.push({ ...t, orderId: r.id, projectId: r.projectId, orderNumber: base.orderNumber, client: base.client });
     if (reasons.length) orders.push({ ...base, reasons: reasons.map((code) => ({ code, label: REASON_LABEL[code] })), tickets });
@@ -183,9 +187,10 @@ const loadForLead = async (actor: Actor, tree: OrgTree, orderId: string, now: Da
 
 const nameOf = async (tx: Prisma.TransactionClient, id: string) => (await tx.user.findUnique({ where: { id }, select: { fullName: true } }))?.fullName ?? 'Someone';
 
-const salesLeadOf = async (db: Prisma.TransactionClient, o: ActRow) => {
+/** ADR 0099: every Lead of the profile's Sales team. */
+const salesLeadsOfOrder = async (db: Prisma.TransactionClient, o: ActRow) => {
   const team = o.project.profile?.salesTeamId ?? null;
-  return team ? ((await salesLeadsOf(db, [team])).get(team) ?? null) : null;
+  return team ? ((await salesLeadsOf(db, [team])).get(team) ?? []) : [];
 };
 
 export const escalateToSalesLead = async (actor: Actor, tree: OrgTree, orderId: string, now: Date = new Date()) => {
@@ -200,26 +205,27 @@ export const escalateToSalesLead = async (actor: Actor, tree: OrgTree, orderId: 
       select: { createdAt: true },
     });
     if (last) throw new AppError(429, escalatedRecently(Math.max(1, ESCALATE_EVERY_MINUTES - age(last.createdAt, now))));
-    const lead = await salesLeadOf(tx, o);
-    if (!lead) throw new AppError(409, NO_SALES_LEAD);
+    const leads = await salesLeadsOfOrder(tx, o);
+    if (leads.length === 0) throw new AppError(409, NO_SALES_LEAD);
     const byName = await nameOf(tx, actor.id);
     const client = o.project.clientUserId;
-    const line = `Escalated to ${lead.fullName} by ${byName}`;
+    const line = `Escalated to ${leads.map((l) => l.fullName).join(', ')} by ${byName}`;
+    const leadIds = leads.map((l) => l.id);
     await tx.workEvent.create({
-      data: { projectId: o.projectId, orderId, type: 'TICKET_ESCALATED', actorId: actor.id, meta: { side: 'OPERATION', orderId, orderNumber: label(o), manual: true, toRole: 'SALES_LEAD', toUserIds: [lead.id], byName, line }, createdAt: now },
+      data: { projectId: o.projectId, orderId, type: 'TICKET_ESCALATED', actorId: actor.id, meta: { side: 'OPERATION', orderId, orderNumber: label(o), manual: true, toRole: 'SALES_LEAD', toUserIds: leadIds, byName, line }, createdAt: now },
     });
     await tx.project.update({ where: { id: o.projectId }, data: { workActivityAt: now } });
-    await writeAudit(tx, { entity: 'ORDER', entityId: orderId, action: 'ESCALATE', actorId: actor.id, meta: { projectId: o.projectId, orderNumber: label(o), toRole: 'SALES_LEAD', toUserIds: [lead.id] } });
+    await writeAudit(tx, { entity: 'ORDER', entityId: orderId, action: 'ESCALATE', actorId: actor.id, meta: { projectId: o.projectId, orderNumber: label(o), toRole: 'SALES_LEAD', toUserIds: leadIds } });
     const text = `${byName} needs an answer on ${client}`;
     const title = `Escalated · ${client}`;
     const sent = await notify(
       tx,
-      [lead.id],
+      leadIds,
       NOTIFICATION_TYPE.TICKET_ESCALATED,
       { projectId: o.projectId, orderId, orderNumber: label(o), text, title, projectName: o.project.name, clientName: client, byId: actor.id, actorName: byName, manual: true, time: now.toISOString() },
-      { push: { userIds: [lead.id], notice: { title, body: text, tag: `escalate-${orderId}`, url: `/my-work?project=${o.projectId}`, type: NOTIFICATION_TYPE.TICKET_ESCALATED } }, eventType: 'sla.alert' },
+      { push: { userIds: leadIds, notice: { title, body: text, tag: `escalate-${orderId}`, url: `/my-work?project=${o.projectId}`, type: NOTIFICATION_TYPE.TICKET_ESCALATED } }, eventType: 'sla.alert' },
     );
-    return { sent, leadId: lead.id };
+    return { sent, leadId: leadIds[0] };
   });
   try {
     await out.sent.publish();
@@ -248,8 +254,8 @@ export const askSalesAboutOrder = async (actor: Actor, tree: OrgTree, orderId: s
     // T-333 / ADR 0070 §2: a Lead posting as Operation moves the turn to Sales.
     const moved = await moveTurn(tx, { projectId: o.projectId, side: 'OPERATION', itemId: item.id, kind: 'WORK_UPDATE', orderId, actorId: actor.id, at: now });
     await writeAudit(tx, { entity: 'ORDER', entityId: orderId, action: 'CREATE', actorId: actor.id, meta: { projectId: o.projectId, itemId: item.id, orderNumber: label(o), via: 'ASK_SALES' } });
-    const [holder, lead] = await Promise.all([currentHolderId(tx, { ...o.project, orderNumber: null }), salesLeadOf(tx, o)]);
-    const to = [...new Set([holder, lead?.id].filter((x): x is string => !!x && x !== actor.id))];
+    const [holder, leads] = await Promise.all([currentHolderId(tx, { ...o.project, orderNumber: null }), salesLeadsOfOrder(tx, o)]);
+    const to = [...new Set([holder, ...leads.map((l) => l.id)].filter((x): x is string => !!x && x !== actor.id))];
     const client = o.project.clientUserId;
     const words = text.length > FIRST_WORDS ? `${text.slice(0, FIRST_WORDS).trimEnd()}…` : text;
     const line = `${byName} asks about order #${label(o)} on ${client}: ${words}`;
@@ -308,9 +314,7 @@ const caller = (req: Request) => {
 /** GET /work/needs-attention?teamId= */
 export const needsAttentionHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = caller(req);
-  const team = typeof req.query.teamId === 'string' ? idSchema.safeParse(req.query.teamId) : null;
-  if (team && !team.success) throw new AppError(403, ATTENTION_NOT_ALLOWED);
-  const data = await needsAttention(actor, tree, team?.data);
+  const data = await needsAttention(actor, tree, deskFilterOf(req.query, ATTENTION_NOT_ALLOWED));
   sendResponse(res, { statusCode: 200, success: true, message: 'Needs attention', data });
 });
 

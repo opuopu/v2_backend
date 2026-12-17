@@ -522,3 +522,88 @@ describe('each figure equals the list its box opens', () => {
     expect(gone.body.meta.total).toBe(row(d, s1)!.openProjects + 1);
   });
 });
+
+// ADR 0098: the Super Admin's own dashboard. The point of these tests: a number equals the list it opens.
+describe('GET /work/admin-dashboard', () => {
+  const get = (as: U, path: string) => request(app).get(`/api/v1${path}`).set(auth(as.id));
+  type Row = Record<string, number> & { teamId: string };
+  const read = async (qs = '') => {
+    const res = await get(admin, `/work/admin-dashboard${qs}`);
+    expect(res.status).toBe(200);
+    return res.body.data as { totals: Record<string, number>; operation: Row[]; sales: Row[]; noOperationTeam: number; noSalesTeam: number };
+  };
+  const total = async (path: string) => {
+    const res = await get(admin, path);
+    expect(res.status).toBe(200);
+    return res.body.meta.total as number;
+  };
+  const LISTS: [string, (f: string) => string][] = [
+    ['running', (f) => `/projects?status=open&${f}`],
+    ['delivered', (f) => `/projects?status=DELIVERED&${f}`],
+    ['late', (f) => `/projects?due=late&${f}`],
+    ['atRisk', (f) => `/projects?due=soon&${f}`],
+    ['waitingOnOps', (f) => `/projects?waiting=ops&${f}`],
+    ['waitingOnSales', (f) => `/projects?waiting=sales&${f}`],
+    ['openIssues', (f) => `/work/issues?filter=open&page=1&limit=1&${f}`],
+  ];
+
+  it('is for Super Admin only', async () => {
+    for (const u of [omar, sara, oscar, viewer, pat]) expect((await get(u, '/work/admin-dashboard')).status).toBe(403);
+  });
+
+  it('every number of a team equals the list it opens, and one project counts once per side', async () => {
+    const hour = 3_600_000;
+    await prisma.project.update({ where: { id: ids.pA }, data: { deadlineAt: new Date(Date.now() - hour) } });
+    await prisma.project.update({ where: { id: ids.pD }, data: { deadlineAt: new Date(Date.now() + 5 * hour) } });
+    await prisma.project.update({ where: { id: ids.pB }, data: { deadlineAt: new Date(Date.now() - hour) } }); // delivered: never late
+    const d = await read();
+    const one = d.operation.find((r) => r.teamId === o1)!;
+    const two = d.operation.find((r) => r.teamId === o2)!;
+    const s = d.sales.find((r) => r.teamId === s1)!;
+    expect(one).toMatchObject({ running: 1, delivered: 2, late: 1, atRisk: 0, openIssues: 2, waitingOnOps: 1, waitingOnSales: 1 });
+    expect(two).toMatchObject({ running: 1, delivered: 0, late: 0, atRisk: 1, openIssues: 1, waitingOnSales: 0 }); // pD waits, but its thread is closed
+    expect(s).toMatchObject({ running: 3, delivered: 1, late: 1, atRisk: 1, openIssues: 3, waitingOnOps: 2, waitingOnSales: 1 });
+    expect(s.needsSomeone).toBe(1); // the profile is free and a thread waits on Sales
+    expect(d.operation.some((r) => r.teamId === oDead)).toBe(false);
+
+    for (const [key, path] of LISTS) {
+      expect([key, await total(path(`opsTeamIds=${o1}`))]).toEqual([key, one[key]]);
+      expect([key, await total(path(`salesTeamIds=${s1}`))]).toEqual([key, s[key]]);
+    }
+  });
+
+  it('both filters narrow both tables and the totals', async () => {
+    const d = await read(`?opsTeamIds=${o1}&salesTeamIds=${s2}`);
+    expect(d.operation.map((r) => r.teamId)).toEqual([o1]);
+    expect(d.sales.map((r) => r.teamId)).toEqual([s2]);
+    expect(d.totals).toMatchObject({ running: 0, delivered: 1, openIssues: 0, qcWaiting: 0 });
+    for (const [key, path] of LISTS) expect([key, await total(path(`opsTeamIds=${o1}&salesTeamIds=${s2}`))]).toEqual([key, d.totals[key]]);
+    const ops = await read(`?opsTeamIds=${o1},${o2}`);
+    expect(ops.totals.running).toBe(2);
+    expect(ops.noOperationTeam).toBe(0);
+  });
+
+  it('counts QC by the team of the order', async () => {
+    const before = (await read()).operation.find((r) => r.teamId === o2)!.qcWaiting;
+    await order(ids.pD, { opsStage: 'QC' });
+    const d = await read();
+    expect(d.operation.find((r) => r.teamId === o2)!.qcWaiting).toBe(before + 1);
+    const list = await get(admin, `/work/qc?teamId=${o2}`);
+    expect(list.body.data.orders).toHaveLength(before + 1);
+  });
+
+  it('the desk lists take the same two filters, and QC waiting equals the QC list for every mix', async () => {
+    await order(ids.pA, { opsStage: 'QC' });
+    const mixes = ['', `?opsTeamIds=${o1}`, `?opsTeamIds=${o1},${o2}`, `?salesTeamIds=${s1}`, `?salesTeamIds=${s2}`, `?opsTeamIds=${o1}&salesTeamIds=${s1}`, `?opsTeamIds=${o2}&salesTeamIds=${s2}`];
+    for (const qs of mixes) {
+      const [d, list, desk] = await Promise.all([read(qs), get(admin, `/work/qc${qs}`), get(admin, `/work/ops-desk${qs}`)]);
+      expect([qs, list.body.data.orders.length, desk.body.data.counts.qcWaiting]).toEqual([qs, d.totals.qcWaiting, d.totals.qcWaiting]);
+      const [att, board] = await Promise.all([get(admin, `/work/needs-attention${qs}`), get(admin, `/work/board${qs}`)]);
+      expect([att.status, board.status]).toEqual([200, 200]);
+      expect(desk.body.data.counts.atRisk).toBe(att.body.data.orders.length);
+    }
+    // A Lead never sees past their own desk, whatever they ask for.
+    expect((await get(olive, `/work/qc?opsTeamIds=${o2}`)).status).toBe(403);
+    expect((await get(admin, '/work/qc?opsTeamIds=nope')).status).toBe(403);
+  });
+});

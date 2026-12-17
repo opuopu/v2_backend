@@ -324,7 +324,7 @@ model User {
   designationId         String?       @db.Uuid
   designation           Designation?  @relation("UserDesignation", fields: [designationId], references: [id], onDelete: Restrict)
   // Login only
-  email                 String        @unique // stored lower-case
+  email                 String?       @unique // ADR 0099: optional; stored lower-case
   passwordHash          String? // null until an invite is accepted
   emailVerifiedAt       DateTime?     @db.Timestamptz(3)
   systemRole            SystemRole    @default(USER)

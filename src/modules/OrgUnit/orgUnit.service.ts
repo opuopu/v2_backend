@@ -19,6 +19,8 @@ import {
   isLive,
   isSuperAdmin,
   isWriter,
+  departmentKindOf,
+  mayHaveSeveralLeaders,
   manages,
   teamScope,
   unitParentProblem,
@@ -28,13 +30,17 @@ import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { mustChangePasswordNow } from '../../lib/testAccounts';
-import type { ChangeLeadInput, CreateTeamInput, CreateUnitInput, RenameUnitInput } from './orgUnit.validation';
+import { listBaseWhere, OPEN_PROJECT_WHERE } from '../Project/project.service';
+import { normaliseAliasText } from '../TeamAlias/teamAlias.utils';
+import type { ChangeLeadInput, CreateTeamInput, CreateUnitInput, MoveTeamInput, RenameUnitInput } from './orgUnit.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
 const NAME_TAKEN = 'A unit with this name already exists here';
 /** ADR 0081: the KAM sheet's Delivered By is matched to a team by name, so a team name is used once in the portal. */
 export const TEAM_NAME_TAKEN = 'A team with this name already exists. Each team name is used once, so the KAM sheet matches one team.';
 /** Closing a unit that still has active members or open child units is not specified: refused until decided. */
+export const CLOSE_HAS_PROJECTS = (n: number) => `This unit still has ${n} running ${n === 1 ? 'project' : 'projects'}. Finish or move them first.`;
+export const CLOSE_DEPARTMENT = 'Sales, Operation and BDT cannot be closed.';
 export const CLOSE_BLOCKED = 'This unit still has active members or open units below it';
 
 const unitSelect = {
@@ -73,6 +79,16 @@ const teamNameTaken = async (name: string, exceptId?: string): Promise<boolean> 
 };
 
 /**
+ * ADR 0099: the sync looks in the saved name mappings before it compares team names, so an Operation team may not take a
+ * name that a mapping already sends to another team: its orders would go to that other team.
+ */
+export const nameIsMapped = (team: string) => `The KAM sheet name you typed already goes to ${team}. Change that name mapping first.`;
+const assertNotMapped = async (db: Pick<Prisma.TransactionClient, 'teamAlias'>, name: string, exceptId?: string): Promise<void> => {
+  const alias = await db.teamAlias.findUnique({ where: { text: normaliseAliasText(name) }, select: { teamId: true, team: { select: { name: true } } } });
+  if (alias && alias.teamId !== exceptId) throw new AppError(409, nameIsMapped(alias.team.name));
+};
+
+/**
  * The parent shape the tree allows (ADR 0036, 0081): a sub-department under Operation or Sales; a team under a
  * sub-department or directly under Sales or BDT.
  */
@@ -97,6 +113,7 @@ export const createUnit = async (actor: Actor, tree: OrgTree, input: CreateUnitI
   }
   if (await nameTaken(parentId, input.name)) throw new AppError(409, NAME_TAKEN);
   if (input.type === 'TEAM' && (await teamNameTaken(input.name))) throw new AppError(409, TEAM_NAME_TAKEN);
+  if (input.type === 'TEAM' && departmentKindOf(tree, input.parentId) === 'OPERATION') await assertNotMapped(prisma, input.name);
 
   const unit = await prisma.$transaction(async (tx) => {
     const created = await tx.orgUnit.create({
@@ -162,6 +179,7 @@ export const createTeam = async (actor: Actor, tree: OrgTree, input: CreateTeamI
   if (!canCreateTeam(actor, tree, input.parentId)) throw new AppError(403, FORBIDDEN);
   if (await nameTaken(input.parentId, input.name)) throw new AppError(409, NAME_TAKEN);
   if (await teamNameTaken(input.name)) throw new AppError(409, TEAM_NAME_TAKEN);
+  if (departmentKindOf(tree, input.parentId) === 'OPERATION') await assertNotMapped(prisma, input.name);
 
   const result = await prisma.$transaction(async (tx) => {
     await loadLead(tx, input.leadUserId);
@@ -196,7 +214,8 @@ export const createTeam = async (actor: Actor, tree: OrgTree, input: CreateTeamI
 };
 
 /**
- * Makes `userId` the team's Lead. The old Lead stays in the team as a member. The new Lead is either a member of
+ * Makes `userId` the team's Lead. The old Lead stays in the team as a member; on a Sales team (ADR 0099) the old Leads
+ * stay Leads and this person becomes one more. The new Lead is either a member of
  * this team already or someone with no unit at all (one unit per person).
  */
 export const changeLead = async (
@@ -220,10 +239,12 @@ export const changeLead = async (
     if (own.length > 0 && !here) await moveUpFromAbove(tx, tree, actor.id, input.userId, team.parentId);
     if (here?.position === 'HEAD') throw new AppError(400, 'This person is already the Lead');
 
-    const current = await tx.membership.findFirst({
-      where: { unitId: teamId, position: 'HEAD' },
-      select: { id: true, userId: true },
-    });
+    const current = mayHaveSeveralLeaders(tree, teamId)
+      ? null
+      : await tx.membership.findFirst({
+          where: { unitId: teamId, position: 'HEAD' },
+          select: { id: true, userId: true },
+        });
     if (current) await tx.membership.update({ where: { id: current.id }, data: { position: 'MEMBER' } });
     const lead = here
       ? await tx.membership.update({ where: { id: here.id }, data: { position: 'HEAD' }, select: { id: true, userId: true } })
@@ -267,6 +288,8 @@ export const renameUnit = async (
   if (before.name === input.name) return before;
   if (await nameTaken(before.parentId, input.name, id)) throw new AppError(409, NAME_TAKEN);
   if (before.type === 'TEAM' && (await teamNameTaken(input.name, id))) throw new AppError(409, TEAM_NAME_TAKEN);
+  const opsTeam = before.type === 'TEAM' && departmentKindOf(tree, id) === 'OPERATION';
+  if (opsTeam) await assertNotMapped(prisma, input.name, id);
 
   const unit = await prisma.$transaction(async (tx) => {
     const updated = await tx.orgUnit.update({ where: { id }, data: { name: input.name }, select: unitSelect });
@@ -277,6 +300,12 @@ export const renameUnit = async (
       actorId: actor.id,
       changes: { before: { name: before.name }, after: { name: updated.name } },
     });
+    // ADR 0099: the KAM sheet may keep the old name for a while, so it keeps matching this team.
+    const oldText = normaliseAliasText(before.name);
+    if (opsTeam && oldText !== normaliseAliasText(input.name) && !(await tx.teamAlias.findUnique({ where: { text: oldText }, select: { id: true } }))) {
+      const alias = await tx.teamAlias.create({ data: { text: oldText, teamId: id, createdById: actor.id }, select: { id: true } });
+      await writeAudit(tx, { entity: 'TEAM_ALIAS', entityId: alias.id, action: 'CREATE', actorId: actor.id, changes: { text: oldText, teamId: id }, meta: { reason: 'TEAM_RENAMED' } });
+    }
     return updated;
   });
   invalidateOrgTree();
@@ -286,6 +315,7 @@ export const renameUnit = async (
 export const closeUnit = async (actor: Actor, tree: OrgTree, id: string): Promise<UnitView> => {
   const before = await loadForEdit(actor, tree, id);
   if (!before.isActive) throw new AppError(400, 'This unit is already closed');
+  if (before.type === 'DEPARTMENT') throw new AppError(400, CLOSE_DEPARTMENT);
 
   const unit = await prisma.$transaction(async (tx) => {
     // Checked inside the transaction so a member or child added meanwhile is not missed.
@@ -294,6 +324,9 @@ export const closeUnit = async (actor: Actor, tree: OrgTree, id: string): Promis
       tx.orgUnit.count({ where: { parentId: id, isActive: true } }),
     ]);
     if (members > 0 || children > 0) throw new AppError(409, CLOSE_BLOCKED);
+    // ADR 0099: running projects of the current KAM tab, the same set as the Projects list.
+    const projects = before.type === 'TEAM' ? await tx.project.count({ where: { AND: [listBaseWhere(), OPEN_PROJECT_WHERE, { OR: [{ teamId: id }, { profile: { salesTeamId: id } }] }] } }) : 0;
+    if (projects > 0) throw new AppError(409, CLOSE_HAS_PROJECTS(projects));
 
     const updated = await tx.orgUnit.update({ where: { id }, data: { isActive: false }, select: unitSelect });
     await writeAudit(tx, {
@@ -307,6 +340,77 @@ export const closeUnit = async (actor: Actor, tree: OrgTree, id: string): Promis
   });
   invalidateOrgTree();
   return unit;
+};
+
+// ───────────────────────── Move a team, reopen a unit (ADR 0099) ─────────────────────────
+
+export const MOVE_SAME_DEPARTMENT = 'A team can only move inside its own department.';
+
+/** Super Admin moves a team to another sub-department of its department, or directly under it. People and projects stay with it. */
+export const moveTeam = async (actor: Actor, tree: OrgTree, id: string, input: MoveTeamInput): Promise<UnitView> => {
+  if (!isSuperAdmin(actor)) throw new AppError(403, FORBIDDEN);
+  const before = await prisma.orgUnit.findUnique({ where: { id }, select: unitSelect });
+  if (!before || before.type !== 'TEAM') throw new AppError(404, 'Team not found');
+  if (!before.isActive) throw new AppError(400, 'This team is closed');
+  const problem = unitParentProblem(tree, 'TEAM', input.parentId);
+  if (problem) throw new AppError(400, problem);
+  if (departmentKindOf(tree, input.parentId) !== departmentKindOf(tree, id)) throw new AppError(400, MOVE_SAME_DEPARTMENT);
+  if (before.parentId === input.parentId) throw new AppError(400, 'The team is already there');
+  if (await nameTaken(input.parentId, before.name, id)) throw new AppError(409, NAME_TAKEN);
+
+  const unit = await prisma.$transaction(async (tx) => {
+    const updated = await tx.orgUnit.update({ where: { id }, data: { parentId: input.parentId }, select: unitSelect });
+    await writeAudit(tx, {
+      entity: 'ORG_UNIT',
+      entityId: id,
+      action: 'UPDATE',
+      actorId: actor.id,
+      changes: { before: { parentId: before.parentId }, after: { parentId: input.parentId } },
+      meta: { kind: 'MOVE', teamId: id },
+    });
+    return updated;
+  });
+  invalidateOrgTree();
+  return unit;
+};
+
+/** Super Admin opens a closed unit again, as it was. Its parent must be open. */
+export const reopenUnit = async (actor: Actor, tree: OrgTree, id: string): Promise<UnitView> => {
+  if (!isSuperAdmin(actor)) throw new AppError(403, FORBIDDEN);
+  const before = await prisma.orgUnit.findUnique({ where: { id }, select: unitSelect });
+  if (!before) throw new AppError(404, 'Unit not found');
+  if (before.isActive) throw new AppError(400, 'This unit is already open');
+  const problem = unitParentProblem(tree, before.type, before.parentId);
+  if (problem) throw new AppError(400, problem);
+  if (before.type === 'TEAM' && (await teamNameTaken(before.name, id))) throw new AppError(409, TEAM_NAME_TAKEN);
+  if (before.type === 'TEAM' && departmentKindOf(tree, id) === 'OPERATION') await assertNotMapped(prisma, before.name, id);
+
+  const unit = await prisma.$transaction(async (tx) => {
+    const updated = await tx.orgUnit.update({ where: { id }, data: { isActive: true }, select: unitSelect });
+    await writeAudit(tx, {
+      entity: 'ORG_UNIT',
+      entityId: id,
+      action: 'STATUS_CHANGE',
+      actorId: actor.id,
+      changes: { before: { isActive: false }, after: { isActive: true } },
+    });
+    return updated;
+  });
+  invalidateOrgTree();
+  return unit;
+};
+
+export type ClosedUnit = { id: string; name: string; type: UnitView['type']; parentId: string | null; parentName: string | null; canReopen: boolean };
+
+/** The closed units, for the Super Admin's Reopen list. `canReopen` is false while the parent is closed too. */
+export const listClosedUnits = async (actor: Actor): Promise<ClosedUnit[]> => {
+  if (!isSuperAdmin(actor)) throw new AppError(403, FORBIDDEN);
+  const rows = await prisma.orgUnit.findMany({
+    where: { isActive: false },
+    select: { id: true, name: true, type: true, parentId: true, parent: { select: { name: true, isActive: true } } },
+    orderBy: { name: 'asc' },
+  });
+  return rows.map(({ parent, ...u }) => ({ ...u, parentName: parent?.name ?? null, canReopen: !parent || parent.isActive }));
 };
 
 // ───────────────────────── Tree with members ─────────────────────────
@@ -328,6 +432,8 @@ export type TreeMember = {
 };
 
 export type TreeUnit = UnitView & {
+  /** ADR 0099: the department this unit sits in, also when that department is outside the caller's view. */
+  side: UnitView['departmentKind'];
   canManage: boolean;
   /** Add a team under this sub-department. */
   canAddTeam: boolean;
@@ -339,6 +445,12 @@ export type TreeUnit = UnitView & {
   canAppointHead: boolean;
   /** Change this team's Lead with the one-step route (ADR 0036). */
   canChangeLead: boolean;
+  /** ADR 0099: a Sales team may have several leaders. */
+  severalLeaders: boolean;
+  /** ADR 0099: move this team to another sub-department (Super Admin). */
+  canMove: boolean;
+  /** ADR 0099: close this unit. The three departments never close. */
+  canClose: boolean;
   /** Remove people from, or move people out of, this unit. */
   canRemoveMembers: boolean;
   /** ADR 0077: the actor leads this team, so may remove its plain members (not move them). */
@@ -414,6 +526,7 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
   const rank = { MANAGER: 0, HEAD: 0, DEPUTY: 1, MEMBER: 2 } as const;
   const units: TreeUnit[] = rows.map(({ memberships, ...unit }) => ({
     ...unit,
+    side: departmentKindOf(tree, unit.id),
     canManage: manages(actor, tree, unit.id),
     canAddTeam: unit.type !== 'TEAM' && canCreateTeam(actor, tree, unit.id),
     canAddSubDepartment:
@@ -422,6 +535,9 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
     canEdit: canEdit(actor, tree, unit),
     canAppointHead: canAppointHead(actor, tree, unit.id),
     canChangeLead: canChangeLead(actor, tree, unit.id),
+    severalLeaders: mayHaveSeveralLeaders(tree, unit.id),
+    canMove: unit.type === 'TEAM' && isSuperAdmin(actor),
+    canClose: unit.type !== 'DEPARTMENT' && canEdit(actor, tree, unit),
     canRemoveMembers: headsAbove(actor, tree, unit.id),
     canRemoveTeamMembers: unit.type === 'TEAM' && leadsTeam(actor, tree, unit.id),
     canMoveProfiles: unit.type === 'TEAM' && canMoveTeamProfiles(actor, tree, unit.id),

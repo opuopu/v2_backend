@@ -3,7 +3,7 @@ import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import * as ProfileService from './profile.service';
-import { listManagedProfiles, profileLog } from './profile.manage';
+import { listManagedProfiles, profileLog, profileOptions } from './profile.manage';
 import { moveTeamProfiles } from '../TeamProfile/teamProfile.service';
 import {
   assignBodySchema,
@@ -62,6 +62,12 @@ const manage = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Profiles retrieved', data, meta: { limit: q.limit, nextCursor } });
 });
 
+/** ADR 0098: teams and free KAM names for the Add box. */
+const options = catchAsync(async (req, res) => {
+  const data = await profileOptions(actorOf(req), treeOf(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profile options', data });
+});
+
 const log = catchAsync(async (req, res) => {
   const q = logQuerySchema.parse(req.query);
   const { data, nextCursor } = await profileLog(actorOf(req), treeOf(req), q);
@@ -75,4 +81,4 @@ const assign = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Profiles assigned', data });
 });
 
-export const ProfileController = { list, create, update, remove, manage, log, assign };
+export const ProfileController = { list, create, update, remove, manage, log, assign, options };

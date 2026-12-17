@@ -25,6 +25,7 @@ export const UserRoutes = router;
 
 // ADR 0036: POST /teams/:id/members adds a new person to a team with a temporary password.
 const teamRouter = Router();
+// ADR 0099: the id may be any open unit, BDT and sub-departments included.
 teamRouter.post('/:id/members', requireActor(), UserController.addTeamMember);
 
 export const TeamMemberRoutes = teamRouter;

@@ -3,9 +3,13 @@ import AppError from '../../errors/AppError';
 import {
   canChangeProfile,
   canEditTeamProfiles,
+  canManageAllProfiles,
   canManageUnassignedProfiles,
-  isSuperAdmin,
-  salesManagerTeamIds,
+  canMoveProfileFrom,
+  canMoveTeamProfiles,
+  canOpenProfilesPage,
+  isSalesTeam,
+  profileTeamIds,
 } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { decodeCursor, encodeCursor } from '../../lib/cursor';
@@ -16,10 +20,10 @@ import type { ManageQuery, LogQuery } from './profile.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
 
-/** Teams whose profiles this person manages on the Profiles page; null means every team (Super Admin). */
+/** Teams whose profiles this person manages on the Profiles page; null means every team (Super Admin and BDT, ADR 0098). */
 const manageScope = (actor: Actor, tree: OrgTree): string[] | null => {
-  if (!canManageUnassignedProfiles(actor, tree)) throw new AppError(403, FORBIDDEN);
-  return isSuperAdmin(actor) ? null : salesManagerTeamIds(actor, tree);
+  if (!canOpenProfilesPage(actor, tree)) throw new AppError(403, FORBIDDEN);
+  return profileTeamIds(actor, tree);
 };
 
 const afterCreated = (cursor: string | undefined) => {
@@ -42,15 +46,19 @@ export type ManagedProfile = {
   createdAt: Date;
   updatedAt: Date;
   canDelete: boolean;
+  /** ADR 0098: may take it out of its team into another one. */
+  canMove: boolean;
 };
 
 /** Profiles of the person's teams plus the unassigned ones, newest first, 50 a page. */
 export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: ManageQuery) => {
   const teams = manageScope(actor, tree);
+  // A Lead sees the own team only; unassigned profiles are offered by name in the Add box (profileOptions).
+  const unassigned = canManageUnassignedProfiles(actor, tree);
   if (q.teamId && teams !== null && !teams.includes(q.teamId)) return { data: [] as ManagedProfile[], nextCursor: null };
   const where: Prisma.ProfileWhereInput = {
     AND: [
-      teams === null ? {} : { OR: [{ salesTeamId: null }, { salesTeamId: { in: teams } }] },
+      teams === null ? {} : { OR: [...(unassigned ? [{ salesTeamId: null }] : []), { salesTeamId: { in: teams } }] },
       q.teamId ? { salesTeamId: q.teamId } : {},
       q.unassigned ? { salesTeamId: null } : {},
       q.noProjects ? { projects: { none: {} } } : {},
@@ -91,8 +99,46 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
     canDelete: r._count.projects === 0 && r._count.updateEntries === 0 && canChangeProfile(actor, tree, r.salesTeamId),
+    canMove: r.salesTeamId === null ? unassigned : canMoveProfileFrom(actor, tree, r.salesTeamId),
   }));
   return { data, nextCursor };
+};
+
+export type ProfileOptions = {
+  teams: { id: string; name: string }[];
+  /** Teams a profile may be assigned or moved to; empty for a Lead. */
+  moveTeams: { id: string; name: string }[];
+  /** May add a profile with no team yet and see the unassigned ones in the list. */
+  canAddWithoutTeam: boolean;
+  canSetOpsTeam: boolean;
+  /** Names the KAM sync found that no team has yet, most projects first. */
+  unassigned: { id: string; name: string; projectCount: number }[];
+};
+
+const MAX_OPTIONS = 500;
+
+/** ADR 0098: what the Add box and the team menus offer this person. */
+export const profileOptions = async (actor: Actor, tree: OrgTree): Promise<ProfileOptions> => {
+  const ids = manageScope(actor, tree);
+  const teams = [...tree.values()].filter((n) => isSalesTeam(tree, n.id) && (ids === null || ids.includes(n.id)));
+  const [names, free] = await Promise.all([
+    teams.length
+      ? prisma.orgUnit.findMany({ where: { id: { in: teams.map((t) => t.id) } }, select: { id: true, name: true }, orderBy: { name: 'asc' } })
+      : [],
+    prisma.profile.findMany({
+      where: { salesTeamId: null, isActive: true },
+      select: { id: true, name: true, _count: { select: { projects: true } } },
+      orderBy: [{ projects: { _count: 'desc' } }, { name: 'asc' }],
+      take: MAX_OPTIONS,
+    }),
+  ]);
+  return {
+    teams: names,
+    moveTeams: names.filter((t) => canMoveTeamProfiles(actor, tree, t.id)),
+    canAddWithoutTeam: canManageUnassignedProfiles(actor, tree),
+    canSetOpsTeam: canManageUnassignedProfiles(actor, tree),
+    unassigned: free.map((p) => ({ id: p.id, name: p.name, projectCount: p._count.projects })),
+  };
 };
 
 type LogRow = {
@@ -119,14 +165,16 @@ export const profileLog = async (actor: Actor, tree: OrgTree, q: LogQuery) => {
   const touches = (ids: string[]) =>
     Prisma.sql`(a."meta"->>'teamId' = ANY(${ids}::text[]) OR a."meta"->>'fromTeamId' = ANY(${ids}::text[]) OR a."meta"->>'toTeamId' = ANY(${ids}::text[]))`;
   if (q.teamId) {
-    if (!isSuperAdmin(actor) && !canEditTeamProfiles(actor, tree, q.teamId)) throw new AppError(403, FORBIDDEN);
+    if (!canManageAllProfiles(actor, tree) && !canEditTeamProfiles(actor, tree, q.teamId)) throw new AppError(403, FORBIDDEN);
     scope = touches([q.teamId]);
   } else {
     const teams = manageScope(actor, tree);
     scope =
       teams === null
         ? Prisma.sql`TRUE`
-        : Prisma.sql`(${touches(teams.length ? teams : ['-'])} OR (coalesce(a."meta"->>'teamId', '') = '' AND coalesce(a."meta"->>'toTeamId', '') = ''))`;
+        : canManageUnassignedProfiles(actor, tree)
+          ? Prisma.sql`(${touches(teams.length ? teams : ['-'])} OR (coalesce(a."meta"->>'teamId', '') = '' AND coalesce(a."meta"->>'toTeamId', '') = ''))`
+          : touches(teams.length ? teams : ['-']);
   }
   const c = decodeCursor(q.cursor);
   if (c && !/^\d{1,18}$/.test(c.id)) throw new AppError(400, 'Invalid cursor');

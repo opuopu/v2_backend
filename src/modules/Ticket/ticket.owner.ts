@@ -14,6 +14,8 @@ type Db = Pick<Prisma.TransactionClient, 'profileHold' | 'membership' | 'leadBac
 export type OwnerVia = 'HOLDER' | 'SALES_LEAD' | 'ASSIGNEE' | 'OPS_LEAD' | 'OPS_MANAGER';
 export type TicketOwner = {
   userId: string | null;
+  /** ADR 0099: everyone who owns it. More than one only when it waits on a Sales team with several leaders. */
+  userIds: string[];
   name: string | null;
   via: OwnerVia;
   /** The team whose Lead stands behind the ticket (Sales team or Operation team); null when none is known. */
@@ -54,8 +56,8 @@ export const opsTeamOf = (t: { order?: { deliveredByTeamId: string | null; opsSt
 
 type Person = { id: string; fullName: string };
 
-/** The active Head of each team, by team id (one per team; the oldest membership wins when there are two). */
-const headsOf = async (db: Pick<Db, 'membership'>, teamIds: string[]): Promise<Map<string, Person>> => {
+/** Every active Head of each team, by team id, the oldest membership first. Only a Sales team has more than one (ADR 0099). */
+const allHeadsOf = async (db: Pick<Db, 'membership'>, teamIds: string[]): Promise<Map<string, Person[]>> => {
   const ids = [...new Set(teamIds)];
   if (ids.length === 0) return new Map();
   const rows = await db.membership.findMany({
@@ -63,10 +65,14 @@ const headsOf = async (db: Pick<Db, 'membership'>, teamIds: string[]): Promise<M
     select: { unitId: true, user: { select: { id: true, fullName: true } } },
     orderBy: [{ createdAt: 'asc' }, { userId: 'asc' }],
   });
-  const out = new Map<string, Person>();
-  for (const r of rows) if (!out.has(r.unitId)) out.set(r.unitId, r.user);
+  const out = new Map<string, Person[]>();
+  for (const r of rows) out.set(r.unitId, [...(out.get(r.unitId) ?? []), r.user]);
   return out;
 };
+
+/** The active Head of each unit that has one leader: an Operation team or a service line. */
+const headsOf = async (db: Pick<Db, 'membership'>, teamIds: string[]): Promise<Map<string, Person>> =>
+  new Map([...(await allHeadsOf(db, teamIds))].map(([id, people]) => [id, people[0]]));
 
 /**
  * T-325 / ADR 0068 §7: the Operation Manager of each team: the Head of the service line above it (the first service
@@ -96,8 +102,8 @@ export const lineHeadsOf = async (db: Pick<Db, 'orgUnit' | 'membership'>, teamId
   return out;
 };
 
-/** The Sales Lead of each Sales team. */
-export const salesLeadsOf = (db: Db, teamIds: string[]) => headsOf(db, teamIds);
+/** ADR 0099: every leader of each Sales team. Teams with none are absent from the map. */
+export const salesLeadsOf = (db: Db, teamIds: string[]) => allHeadsOf(db, teamIds);
 
 /** Today in Asia/Dhaka (UTC+6, no daylight saving), as a `@db.Date` column stores it. */
 export const dhakaDay = (now: Date = new Date()): Date => new Date(`${new Date(now.getTime() + 6 * 60 * 60 * 1000).toISOString().slice(0, 10)}T00:00:00.000Z`);
@@ -188,33 +194,33 @@ export const ownersOf = async (db: Db, tickets: OwnerInput[]): Promise<Map<strin
     const teamId = t.profile?.salesTeamId ?? null;
     const holder = t.profileId ? holderOf.get(t.profileId) : undefined;
     if (holder) {
-      out.set(t.id, { userId: holder.id, name: holder.fullName, via: 'HOLDER', teamId, line: `Owner: ${holder.fullName}` });
+      out.set(t.id, { userId: holder.id, userIds: [holder.id], name: holder.fullName, via: 'HOLDER', teamId, line: `Owner: ${holder.fullName}` });
       continue;
     }
-    const lead = teamId ? salesLeads.get(teamId) : undefined;
+    const leads = (teamId ? salesLeads.get(teamId) : undefined) ?? [];
     const profile = t.profile?.name ?? 'the profile';
-    out.set(t.id, { userId: lead?.id ?? null, name: lead?.fullName ?? null, via: 'SALES_LEAD', teamId, line: `Owner: Sales Lead · nobody holds ${profile}` });
+    out.set(t.id, { userId: leads[0]?.id ?? null, userIds: leads.map((l) => l.id), name: leads.map((l) => l.fullName).join(', ') || null, via: 'SALES_LEAD', teamId, line: `Owner: Sales Lead · nobody holds ${profile}` });
   }
   for (const t of ops) {
     const teamId = opsTeamOf(t);
     // T-325: an escalation waits on the Operation Manager of the order's team, whoever the assignee is.
     if (t.type === 'ESCALATION') {
       const m = teamId ? managers.get(teamId) : undefined;
-      out.set(t.id, { userId: m?.id ?? null, name: m?.fullName ?? null, via: 'OPS_MANAGER', teamId, line: `Owner: ${m?.fullName ?? 'Operation Manager'}` });
+      out.set(t.id, { userId: m?.id ?? null, userIds: m ? [m.id] : [], name: m?.fullName ?? null, via: 'OPS_MANAGER', teamId, line: `Owner: ${m?.fullName ?? 'Operation Manager'}` });
       continue;
     }
     if (leadOwned(t)) {
       const lead = teamId ? opsLeads.get(teamId) : undefined;
-      out.set(t.id, { userId: lead?.id ?? null, name: lead?.fullName ?? null, via: 'OPS_LEAD', teamId, line: t.type === 'NEW_ORDER_UNASSIGNED' ? 'Owner: Ops Lead · not assigned' : `Owner: ${lead?.fullName ?? 'Ops Lead'}` });
+      out.set(t.id, { userId: lead?.id ?? null, userIds: lead ? [lead.id] : [], name: lead?.fullName ?? null, via: 'OPS_LEAD', teamId, line: t.type === 'NEW_ORDER_UNASSIGNED' ? 'Owner: Ops Lead · not assigned' : `Owner: ${lead?.fullName ?? 'Ops Lead'}` });
       continue;
     }
     if (t.order?.assigneeId) {
       const name = t.order.assignee?.fullName ?? null;
-      out.set(t.id, { userId: t.order.assigneeId, name, via: 'ASSIGNEE', teamId, line: `Owner: ${name ?? 'assignee'}` });
+      out.set(t.id, { userId: t.order.assigneeId, userIds: [t.order.assigneeId], name, via: 'ASSIGNEE', teamId, line: `Owner: ${name ?? 'assignee'}` });
       continue;
     }
     const lead = teamId ? opsLeads.get(teamId) : undefined;
-    out.set(t.id, { userId: lead?.id ?? null, name: lead?.fullName ?? null, via: 'OPS_LEAD', teamId, line: 'Owner: Ops Lead · not assigned' });
+    out.set(t.id, { userId: lead?.id ?? null, userIds: lead ? [lead.id] : [], name: lead?.fullName ?? null, via: 'OPS_LEAD', teamId, line: 'Owner: Ops Lead · not assigned' });
   }
   return out;
 };

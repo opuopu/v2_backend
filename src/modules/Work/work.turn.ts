@@ -224,25 +224,27 @@ type TimerTurn = Prisma.ThreadTurnGetPayload<{ select: typeof timerSelect }>;
 
 /**
  * The person a waiting thread belongs to now, and their Lead. Operation: the current order's assignee, else the Ops
- * Lead of the order's team. Sales: whoever holds the profile now, else the Sales Lead of the profile's team.
+ * Lead of the order's team. Sales: whoever holds the profile now, else every Lead of the profile's team (ADR 0099).
  */
-export const turnOwnersOf = async (db: Tx | typeof prisma, turns: TimerTurn[], now: Date): Promise<Map<string, { ownerId: string | null; leadId: string | null }>> => {
+export const turnOwnersOf = async (db: Tx | typeof prisma, turns: TimerTurn[], now: Date): Promise<Map<string, { ownerIds: string[]; leadIds: string[] }>> => {
   const salesProfiles = turns.filter((t) => t.side === 'SALES' && t.project.profileId).map((t) => t.project.profileId!);
   const holds = salesProfiles.length ? await db.profileHold.findMany({ where: { profileId: { in: salesProfiles }, endedAt: null }, select: { profileId: true, userId: true } }) : [];
   const holderOf = new Map(holds.map((h) => [h.profileId, h.userId]));
   const salesTeams = turns.filter((t) => t.side === 'SALES').map((t) => t.project.profile?.salesTeamId).filter((x): x is string => !!x);
   const opsTeams = turns.filter((t) => t.side === 'OPERATION').map((t) => opsTeamOf({ order: t.project.currentOrder, project: t.project })).filter((x): x is string => !!x);
   const [sl, ol] = await Promise.all([salesLeadsOf(db, salesTeams), opsLeadsOf(db, opsTeams, now)]);
-  const out = new Map<string, { ownerId: string | null; leadId: string | null }>();
+  const out = new Map<string, { ownerIds: string[]; leadIds: string[] }>();
   for (const t of turns) {
     if (t.side === 'SALES') {
       const team = t.project.profile?.salesTeamId ?? null;
-      const lead = team ? (sl.get(team)?.id ?? null) : null;
-      out.set(t.projectId, { ownerId: (t.project.profileId ? holderOf.get(t.project.profileId) : undefined) ?? lead, leadId: lead });
+      const leads = (team ? (sl.get(team) ?? []) : []).map((l) => l.id);
+      const holder = t.project.profileId ? holderOf.get(t.project.profileId) : undefined;
+      out.set(t.projectId, { ownerIds: holder ? [holder] : leads, leadIds: leads });
     } else {
       const team = opsTeamOf({ order: t.project.currentOrder, project: t.project });
-      const lead = team ? (ol.get(team)?.id ?? null) : null;
-      out.set(t.projectId, { ownerId: t.project.currentOrder?.assigneeId ?? lead, leadId: lead });
+      const lead = team ? ol.get(team)?.id : undefined;
+      const leads = lead ? [lead] : [];
+      out.set(t.projectId, { ownerIds: t.project.currentOrder?.assigneeId ? [t.project.currentOrder.assigneeId] : leads, leadIds: leads });
     }
   }
   return out;
@@ -277,21 +279,21 @@ export const runTurnTimers = async (now: Date = new Date(), opts: { projectIds?:
   for (const t of turns) {
     if (t.latestItemId && marked.has(t.latestItemId)) continue;
     const age = now.getTime() - t.since!.getTime();
-    const who = owners.get(t.projectId) ?? { ownerId: null, leadId: null };
+    const who = owners.get(t.projectId) ?? { ownerIds: [], leadIds: [] };
     const steps: ('REMINDER' | 'ESCALATION')[] = [];
     if (!t.remindedAt) steps.push('REMINDER');
     if (!t.escalatedAt && age >= TURN_TIMERS.waiting.escalationHours * HOUR) steps.push('ESCALATION');
     for (const step of steps) {
       const reminder = step === 'REMINDER';
-      const to = reminder ? who.ownerId : (who.leadId ?? who.ownerId);
+      const to = reminder || who.leadIds.length === 0 ? who.ownerIds : who.leadIds;
       // ADR 0097 §4: with nobody to tell, the step is not used up; it fires once someone can receive it.
-      if (!to) continue;
+      if (to.length === 0) continue;
       const sent = await prisma.$transaction(async (tx) => {
         const { count } = await tx.threadTurn.updateMany({
           where: { projectId: t.projectId, side: t.side, since: t.since, ...(reminder ? { remindedAt: null } : { escalatedAt: null }) },
           data: reminder ? { remindedAt: now } : { escalatedAt: now },
         });
-        if (count !== 1 || !to) return null;
+        if (count !== 1) return null;
         const client = t.project.clientUserId;
         const hours = reminder ? TURN_TIMERS.waiting.reminderHours : TURN_TIMERS.waiting.escalationHours;
         const sideWord = t.side === 'SALES' ? 'Sales' : 'Ops';
@@ -300,10 +302,10 @@ export const runTurnTimers = async (now: Date = new Date(), opts: { projectIds?:
         const type = reminder ? NOTIFICATION_TYPE.TICKET_REMINDER : NOTIFICATION_TYPE.TICKET_ESCALATED;
         return notify(
           tx,
-          [to],
+          to,
           type,
           { projectId: t.projectId, turn: true, step, hours, text, title, projectName: t.project.name, clientName: client, time: now.toISOString() },
-          { push: { userIds: [to], notice: { title, body: text, tag: `turn-${t.projectId}-${step}`, url: `/my-work?project=${t.projectId}`, type } }, eventType: 'sla.alert' },
+          { push: { userIds: to, notice: { title, body: text, tag: `turn-${t.projectId}-${step}`, url: `/my-work?project=${t.projectId}`, type } }, eventType: 'sla.alert' },
         );
       });
       if (!sent) continue;

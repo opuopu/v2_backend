@@ -7,6 +7,7 @@ import {
   changeLeadBodySchema,
   createTeamBodySchema,
   createUnitBodySchema,
+  moveTeamBodySchema,
   renameUnitBodySchema,
   unitIdSchema,
 } from './orgUnit.validation';
@@ -70,4 +71,23 @@ const changeLead = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Lead changed', data });
 });
 
-export const OrgUnitController = { tree: orgTreeView, team: teamView, create, createTeam, rename, changeLead, close };
+const move = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  const id = unitId(req);
+  const data = await OrgUnitService.moveTeam(actor, tree, id, moveTeamBodySchema.parse(req.body));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Team moved', data });
+});
+
+const reopen = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  const data = await OrgUnitService.reopenUnit(actor, tree, unitId(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Unit opened', data });
+});
+
+const closed = catchAsync(async (req, res) => {
+  const { actor } = caller(req);
+  const data = await OrgUnitService.listClosedUnits(actor);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Closed units', data });
+});
+
+export const OrgUnitController = { tree: orgTreeView, team: teamView, create, createTeam, rename, changeLead, close, move, reopen, closed };

@@ -59,6 +59,9 @@ const { db, fake } = vi.hoisted(() => {
       count: async ({ where }: Row) => db.units.filter((u) => matches(u, where)).length,
     },
     membership: { count: async ({ where }: Row) => db.memberships.filter((m) => matches(m, where)).length },
+    // ADR 0099: name mappings and running projects; the real-database cases are in tests/org/org-rules-0099.test.ts.
+    teamAlias: { findUnique: async () => null, create: async () => ({ id: id() }) },
+    project: { count: async () => 0 },
     auditLog: {
       create: async ({ data }: Row) => {
         db.audits.push({ id: id(), ...data });
@@ -336,11 +339,13 @@ describe('audit and cache', () => {
     expect(db.audits.map((a) => [a.entity, a.action, a.entityId, a.actorId])).toEqual([
       ['ORG_UNIT', 'CREATE', id, SLM],
       ['ORG_UNIT', 'UPDATE', id, SLM],
+      // ADR 0099: the old name stays a KAM sheet mapping.
+      ['TEAM_ALIAS', 'CREATE', expect.any(String), SLM],
       ['ORG_UNIT', 'STATUS_CHANGE', id, SLM],
     ]);
     expect(db.audits[0].changes).toMatchObject({ before: null, after: { name: 'New Team', parentId: LINE_A } });
     expect(db.audits[1].changes).toEqual({ before: { name: 'New Team' }, after: { name: 'Better' } });
-    expect(db.audits[2].changes).toEqual({ before: { isActive: true }, after: { isActive: false } });
+    expect(db.audits[3].changes).toEqual({ before: { isActive: true }, after: { isActive: false } });
   });
 
   it('refreshes the cached tree after a write', async () => {

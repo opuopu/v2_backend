@@ -139,14 +139,34 @@ export const listBaseWhere = (includeGone = false): Prisma.ProjectWhereInput => 
 /** T-322: the `status=open` filter of the list: every KAM status that is not Delivered or Cancelled. */
 export const OPEN_PROJECT_WHERE: Prisma.ProjectWhereInput = { status: { notIn: ['DELIVERED', 'CANCELLED'] } };
 
+const DUE_SOON_MS = 2 * 24 * 60 * 60 * 1000;
+
+/** ADR 0098: the sheet deadline the list shows. Delivered and Cancelled projects are never late or due. */
+export const projectDueWhere = (due: 'late' | 'soon', now: Date = new Date()): Prisma.ProjectWhereInput => ({
+  AND: [OPEN_PROJECT_WHERE, { deadlineAt: due === 'late' ? { lt: now } : { gte: now, lte: new Date(now.getTime() + DUE_SOON_MS) } }],
+});
+
+const CLIENT_ISSUE_OPEN = { status: 'OPEN', type: 'CLIENT_ISSUE' } as const;
+
+/** ADR 0098: the thread rule of ADR 0070 (`groupOf` in work.threads.ts) as a filter. An open Client issue waits on Operation. */
+export const projectWaitingWhere = (side: 'ops' | 'sales'): Prisma.ProjectWhereInput =>
+  side === 'ops'
+    ? { workOpen: true, OR: [{ threadTurn: { side: 'OPERATION' } }, { tickets: { some: CLIENT_ISSUE_OPEN } }] }
+    : { workOpen: true, threadTurn: { side: 'SALES' }, tickets: { none: CLIENT_ISSUE_OPEN } };
+
 const listWhere = (actor: Actor, tree: OrgTree, f: CountProjectsInput): Prisma.ProjectWhereInput => ({
   AND: [
     scopeWhere(actor, tree, f),
     listBaseWhere(f.includeGone),
     // T-322: a team is the project's Operation team or the Sales team of its profile. Both filters only narrow the scope above.
     f.teamId ? { OR: [{ teamId: f.teamId }, { profile: { salesTeamId: { in: [f.teamId] } } }] } : {},
+    // ADR 0098: the two sides are joined with AND.
+    f.opsTeamIds?.length ? { teamId: { in: f.opsTeamIds } } : {},
+    f.salesTeamIds?.length ? { profile: { salesTeamId: { in: f.salesTeamIds } } } : {},
     f.operationTeam === 'none' ? { teamId: null } : {},
     f.missingAmount ? { totalValueCents: null } : {},
+    f.due ? projectDueWhere(f.due) : {},
+    f.waiting ? projectWaitingWhere(f.waiting) : {},
     f.mine ? { assignees: { some: { userId: actor.id } } } : {},
     f.search
       ? {
