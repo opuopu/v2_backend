@@ -45,7 +45,7 @@ export const raiseIssue = async (actor: Actor, tree: OrgTree, projectId: string,
   requireSales(actor, tree, p);
   const remarks = body.remarks ? stripTags(body.remarks).trim() : '';
   if (body.reason === 'CUSTOM' && !remarks) throw new AppError(400, 'Write remarks for a custom reason');
-  const full = await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { serviceLineId: true, category: true, valueCents: true, instructionUrl: true } });
+  const full = await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { serviceLineId: true, category: true, valueCents: true, instructionUrl: true, currentOrder: { select: { orderNumber: true } } } });
   if (!full.serviceLineId) throw new AppError(409, 'Assign a team to this project before raising an issue');
   checkIssueFiles(actor.id, body.attachments);
   const now = new Date();
@@ -53,7 +53,8 @@ export const raiseIssue = async (actor: Actor, tree: OrgTree, projectId: string,
   const { issueId, publish } = await prisma.$transaction(async (tx) => {
     const created = await tx.issueEntry.create({
       data: {
-        orderNumber: p.orderNumber ?? p.name,
+        // The number of the order people are working on now, not the project's first one.
+        orderNumber: full.currentOrder?.orderNumber ?? p.orderNumber ?? p.name,
         projectId,
         clientName: p.clientUserId,
         profileName: p.profileName,
@@ -91,6 +92,9 @@ const issueListSelect = {
   createdById: true,
   teamId: true,
   serviceLineId: true,
+  orderNumber: true,
+  // What the person wrote with the last status change; shown as "what was done" on a resolved issue.
+  activities: { where: { type: 'STATUS_CHANGE' }, orderBy: { createdAt: 'desc' }, take: 1, select: { note: true } },
   createdBy: person,
   statusChangedBy: person,
   attachments: issueFilesSelect,
@@ -107,6 +111,7 @@ const issueListSelect = {
       team: { select: { name: true } },
       profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } }, holds: { where: { endedAt: null }, select: { userId: true } } } },
       assignees: { select: { userId: true } },
+      currentOrder: { select: { assigneeId: true } },
     },
   },
 } as const;
@@ -204,7 +209,9 @@ export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | '
       raisedBy: r.createdBy,
       resolvedBy: r.status === 'RESOLVED' ? r.statusChangedBy : null,
       resolvedAt: r.status === 'RESOLVED' ? r.statusChangedAt : null,
-      project: r.project ? projectCard(r.project) : null,
+      resolvedNote: r.status === 'RESOLVED' ? (r.activities[0]?.note ?? null) : null,
+      // The number the issue was raised on; a project with no number stores its name there, which is not a number.
+      project: r.project ? { ...projectCard(r.project), orderNumber: r.orderNumber === r.project.name ? r.project.orderNumber : r.orderNumber } : null,
       // ADR 0080: the issue's files; proof ones came with Resolved.
       files: presentFiles(r.attachments),
       statusChoices: statusChoices(actor, tree, r),

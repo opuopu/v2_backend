@@ -371,6 +371,8 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
         internalDeadlineAt: true,
         priority: true,
         tickets: { where: { type: 'QC_WAITING', status: 'OPEN' }, select: { id: true, openedAt: true }, take: 1 },
+        // ADR 0102 §5: the links and uploads the project type asks for, which QC has to open too.
+        files: { orderBy: { createdAt: 'asc' }, select: { label: true, url: true, key: true, name: true } },
         // ADR 0102: the message held for QC (the newest one), with its files, for the Quality check page.
         workItems: {
           where: { qcState: 'PENDING', cancelledAt: null },
@@ -415,6 +417,7 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
       sentBy: r.workItems[0]?.createdBy.fullName ?? null,
       sentAt: r.workItems[0]?.createdAt ?? null,
       files: r.workItems[0]?.attachments ?? [],
+      orderFiles: r.files,
     }))
     .sort((a, b) => (a.submittedAt?.getTime() ?? Infinity) - (b.submittedAt?.getTime() ?? Infinity));
   const checked = results.flatMap((e) =>

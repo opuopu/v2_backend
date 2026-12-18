@@ -20,7 +20,7 @@ import { projectKeyOf, projectName } from '../Sync/project.name';
 import { workScope } from './work.access';
 import { isPlainSales, namedProfilesWhere, NOT_HELD_PLAIN, PROFILE_NOT_HELD } from './work.holding';
 import { projectNotice } from './work.notify';
-import { createImportOrders, orderGroupsOf } from './work.orderSync';
+import { createImportOrders, missingOf as missingOfRow, orderGroupsOf } from './work.orderSync';
 
 // ADR 0058 §1: Sales imports a project from the current KAM tab by Client User ID + Profile. Nothing is created
 // from the sheet any other way.
@@ -151,10 +151,6 @@ const latestRow = (rows: KeyRow[]): KeyRow => {
   return best;
 };
 
-const missingOfRow = (r: KeyRow['row']): ('Amount' | 'Instruction Sheet')[] => [
-  ...(r.totalValueCents === null ? (['Amount'] as const) : []),
-  ...(r.instructionUrl === null ? (['Instruction Sheet'] as const) : []),
-];
 const missingOf = (g: KamGroup) => missingOfRow(g.latest.row);
 
 export const requireImporter = (actor: Actor, tree: OrgTree) => {

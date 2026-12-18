@@ -44,11 +44,18 @@ export const salesOverview = async (actor: Actor, tree: OrgTree, now: Date = new
   const turns = waitingIds.length ? await prisma.threadTurn.findMany({ where: { projectId: { in: waitingIds } }, select: { projectId: true, since: true, latestItemId: true, activityAt: true } }) : [];
   const itemIds = turns.flatMap((t) => (t.latestItemId ? [t.latestItemId] : []));
   // Never a message still held for QC, and never a cancelled one.
-  const items = itemIds.length ? await prisma.workItem.findMany({ where: { AND: [{ id: { in: itemIds }, cancelledAt: null }, notHeldWhere] }, select: { id: true, body: true } }) : [];
+  const items = itemIds.length ? await prisma.workItem.findMany({ where: { AND: [{ id: { in: itemIds }, cancelledAt: null }, notHeldWhere] }, select: { id: true, body: true, updateType: true, kind: true } }) : [];
   const turnOf = new Map(turns.map((t) => [t.projectId, t]));
   const bodyOf = new Map(items.map((i) => [i.id, i.body]));
+  const deliveryItems = new Set(items.filter((i) => i.updateType === 'DELIVERY' || i.kind === 'REQUEST_DELIVERY').map((i) => i.id));
 
-  const [readyRows, waitingRows, myRows] = await Promise.all([buildRows(ctx, ready), buildRows(ctx, waiting), buildRows(ctx, mine)]);
+  const [readyAll, waitingAll, myRows] = await Promise.all([buildRows(ctx, ready), buildRows(ctx, waiting), buildRows(ctx, mine)]);
+  // ADR 0102 §15: a delivery already marked as sent needs nothing more, and one to send is in Ready to send, not twice.
+  const readyRows = readyAll.filter((b) => !b.row.sent);
+  const waitingRows = waitingAll.filter((b) => {
+    const latest = turnOf.get(b.row.projectId)?.latestItemId;
+    return !(b.row.status === 'readyToSend' && latest && deliveryItems.has(latest));
+  });
   const waitingList: (OrderRow & { since: string; preview: string })[] = waitingRows
     .map((b) => {
       const turn = turnOf.get(b.row.projectId);

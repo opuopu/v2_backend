@@ -64,6 +64,9 @@ describe('the step of an order', () => {
   it('SEND: stage Delivery requested', () => {
     expect(flowOf(order({ opsStage: 'DELIVERY_REQUESTED' }))).toMatchObject({ step: 'SEND', status: 'readyToSend', withPerson: sales, nextStep: 'Send the delivery to the client' });
   });
+  it('SEND: already marked as sent to the client, so it is with nobody', () => {
+    expect(flowOf(order({ opsStage: 'DELIVERY_REQUESTED', sent: true }))).toMatchObject({ step: 'SEND', status: 'readyToSend', stepLabel: 'Sent to client', withPerson: null, nextStep: 'Waiting for Delivered in the KAM sheet' });
+  });
   it.each([
     ['stage Delivered', { opsStage: 'DELIVERED' }],
     ['stage Done', { opsStage: 'DONE' }],
@@ -88,6 +91,7 @@ describe('the step of an order', () => {
 
   it('an open issue comes first and is urgent, for the person doing the work', () => {
     expect(flowOf(order({ opsStage: 'QC', openIssue: true }))).toMatchObject({ step: 'QC', status: 'inQc', withPerson: assignee, nextStep: 'Start work on the issue', urgent: true });
+    expect(flowOf(order({ opsStage: 'QC', openIssue: true, issueStarted: true })).nextStep).toBe('Fix the issue');
     expect(flowOf(order({ assigneeId: null, openIssue: true, people: { manager, leader, assignee: null, sales } })).withPerson).toEqual(leader);
   });
 

@@ -346,4 +346,41 @@ describe('assign a team', () => {
     // A delivered order is closed.
     expect((await post(admin, 'delivered', { teamId: tB })).status).toBe(409);
   });
+
+  it('Mark as sent: leaves Ready to send, closes Request delivery, and a new QC pass asks for it again', async () => {
+    const orderId = (await prisma.order.findFirstOrThrow({ where: { projectId: projects.send }, select: { id: true } })).id;
+    const ticket = await prisma.ticket.create({ data: { projectId: projects.send, orderId, type: 'REQUEST_DELIVERY', ownerSide: 'SALES' } });
+    const mark = () => request(app).post(`/api/v1/work/projects/${projects.send}/turn`).set(auth(sMem.id)).send({ action: 'SENT_TO_CLIENT' });
+    const overview = async () => (await request(app).get('/api/v1/flow/sales-overview').set(auth(sMem.id))).body.data;
+    const page = async () => (await request(app).get(`/api/v1/flow/projects/${projects.send}`).set(auth(sMem.id))).body.data;
+    // The last word in the thread is Sales' own, so it waits on Operation: the delivery can still be marked.
+    await prisma.threadTurn.upsert({ where: { projectId: projects.send }, create: { projectId: projects.send, side: 'OPERATION', since: new Date() }, update: { side: 'OPERATION' } });
+    expect(await page()).toMatchObject({ sent: false, yourTurn: true });
+
+    const res = await mark();
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect((await mark()).status).toBe(409);
+    expect((await prisma.ticket.findUniqueOrThrow({ where: { id: ticket.id } })).status).toBe('CLOSED');
+    expect(await page()).toMatchObject({ status: 'readyToSend', sent: true, yourTurn: false, withPerson: null });
+    expect(await overview()).toMatchObject({ readyToSend: 0, readyToSendList: [] });
+
+    await prisma.workEvent.create({ data: { projectId: projects.send, orderId, type: 'QC_PASSED', actorId: leadA.id, meta: {} } });
+    expect(await page()).toMatchObject({ sent: false, yourTurn: true });
+    expect((await overview()).readyToSend).toBe(1);
+  });
+
+  it('the order’s member may start work on its open issue, and only that', async () => {
+    const issue = await prisma.issueEntry.findFirstOrThrow({ where: { projectId: projects.checklist }, select: { id: true, version: true } });
+    const set = (who: { id: string }, status: string) => request(app).post(`/api/v1/issues/${issue.id}/status`).set(auth(who.id)).send({ status, note: 'Started work', version: issue.version, attachments: [] });
+    const choices = async (who: { id: string }) =>
+      (await request(app).get('/api/v1/work/issues?filter=open').set(auth(who.id))).body.data.items.find((i: { id: string }) => i.id === issue.id)?.statusChoices;
+    expect(await choices(memA)).toEqual(['WIP']);
+    expect((await set(memA, 'RESOLVED')).status).toBe(403);
+    expect((await set(memA, 'CANCELLED')).status).toBe(403);
+    const res = await set(memA, 'WIP');
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await choices(memA)).toEqual([]);
+    const page = (await request(app).get(`/api/v1/flow/projects/${projects.checklist}`).set(auth(memA.id))).body.data;
+    expect(page).toMatchObject({ nextStep: 'Fix the issue', yourTurn: true });
+  });
 });

@@ -102,8 +102,10 @@ export const orderGroupsOf = (rows: readonly KeyRow[]): Group[] => {
 };
 
 /** ADR 0058 §1.5 and ADR 0060 §3.4: the same two fields the import checks, on the order's latest row. */
+// ADR 0102 §14: most real rows hold only the Delivered Amount (Total Project Value is for phased projects), so an amount
+// is missing only when both cells are empty. The total itself is never made up from the other.
 export const missingOf = (latest: ParsedRow): Missing[] => [
-  ...(latest.totalValueCents === null ? (['Amount'] as const) : []),
+  ...(latest.totalValueCents === null && latest.valueCents === null ? (['Amount'] as const) : []),
   ...(latest.instructionUrl === null ? (['Instruction Sheet'] as const) : []),
 ];
 

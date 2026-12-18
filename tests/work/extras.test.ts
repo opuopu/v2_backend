@@ -161,7 +161,9 @@ describe('issue status', () => {
   let id = '';
   it('an Operation member is refused, a leader with a note changes it and the history notes it', async () => {
     id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK' })).body.data.issueId;
-    expect((await issueStatus(rakib, id, 'WIP', 'looking', 0)).status).toBe(403);
+    // Rakib has the order, so he could start work (ADR 0102 §16); Sumaiya does not, and neither may resolve it.
+    expect((await issueStatus(rakib, id, 'RESOLVED', 'looking', 0)).status).toBe(403);
+    expect((await issueStatus(sumaiya, id, 'WIP', 'looking', 0)).status).toBe(403);
     expect((await issueStatus(imran, id, 'WIP', '', 0)).status).toBe(400);
     expect((await issueStatus(imran, id, 'WIP', 'On it', 0)).status).toBe(200);
     const ev = (await view(lina)).events.filter((e: { type: string }) => e.type === 'ISSUE_STATUS').at(-1);
@@ -172,7 +174,7 @@ describe('issue status', () => {
     expect((await issueStatus(lina, id, 'RESOLVED', 'Client calm', 1)).status).toBe(200);
     const list = (await get(lina, '/issues?filter=resolved')).body.data;
     const row = list.items.find((i: { id: string }) => i.id === id);
-    expect(row).toMatchObject({ status: 'RESOLVED', resolvedBy: { fullName: 'Lina' }, reasonLabel: 'Deadline at risk' });
+    expect(row).toMatchObject({ status: 'RESOLVED', resolvedBy: { fullName: 'Lina' }, resolvedNote: 'Client calm', reasonLabel: 'Deadline at risk' });
   });
 
   it('a Sales member who raised it may move it to WIP and cancel it (ADR 0046)', async () => {
@@ -190,7 +192,7 @@ describe('issue status', () => {
     if (firstClosed >= 0) expect(statuses.slice(firstClosed).every(closed)).toBe(true);
     expect((await get(outsider, '/issues?filter=all')).body.data.items).toHaveLength(0);
     expect((await get(imran, '/issues?filter=open')).body.data.items[0].canChangeStatus).toBe(true);
-    expect((await get(rakib, '/issues?filter=open')).body.data.items[0].canChangeStatus).toBe(false);
+    expect((await get(sumaiya, '/issues?filter=open')).body.data.items[0].canChangeStatus).toBe(false);
   });
 
   it('the Issues page can be limited to one project', async () => {
@@ -297,7 +299,9 @@ describe('meetings', () => {
 describe('who may change issues and meetings (ADR 0046)', () => {
   it('issue status: each Sales person, the Operation Lead and Manager may; Operation members, Viewer and outsider may not', async () => {
     const id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY' })).body.data.issueId;
-    expect((await issueStatus(rakib, id, 'WIP', 'x', 0)).status).toBe(403);
+    expect((await issueStatus(rakib, id, 'RESOLVED', 'x', 0)).status).toBe(403);
+    expect((await issueStatus(rakib, id, 'DISPUTE', 'x', 0)).status).toBe(403);
+    expect((await issueStatus(sumaiya, id, 'WIP', 'x', 0)).status).toBe(403);
     expect((await issueStatus(sumaiya, id, 'RESOLVED', 'x', 0)).status).toBe(403);
     expect((await issueStatus(viewer, id, 'WIP', 'x', 0)).status).toBe(403);
     expect((await issueStatus(outsider, id, 'WIP', 'x', 0)).status).toBe(404);
@@ -311,7 +315,9 @@ describe('who may change issues and meetings (ADR 0046)', () => {
     const id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE' })).body.data.issueId;
     const flag = async (who: U) => (await get(who, `/issues?filter=open&projectId=${harbor}`)).body.data.items.find((i: { id: string }) => i.id === id)?.canChangeStatus;
     for (const who of [tanvir, lina, salesMgr, imran, mona, admin]) expect(await flag(who)).toBe(true);
-    for (const who of [rakib, sumaiya, viewer]) expect(await flag(who)).toBe(false);
+    // Rakib has the order: Start work is his one choice (ADR 0102 §16).
+    expect(await flag(rakib)).toBe(true);
+    for (const who of [sumaiya, viewer]) expect(await flag(who)).toBe(false);
     expect(await flag(outsider)).toBeUndefined();
   });
 

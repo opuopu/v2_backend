@@ -47,7 +47,9 @@ export const NEXT = {
   waiting: 'Waiting for Sales',
   qc: 'Check the delivery',
   send: 'Send the delivery to the client',
+  sent: 'Waiting for Delivered in the KAM sheet',
   issue: 'Start work on the issue',
+  issueWip: 'Fix the issue',
   delivered: 'Delivered',
   cancelled: 'Cancelled',
 } as const;
@@ -87,8 +89,12 @@ export type FlowTask = { task: string; dueDate: Date | null; doneAt: Date | null
 export type FlowInput = StepInput & {
   /** The checklist rows, in order. */
   tasks: FlowTask[];
+  /** Sales marked the delivery that passed QC last as sent to the client. Read only at step SEND. */
+  sent?: boolean;
   /** An issue is open on the order. */
   openIssue: boolean;
+  /** Every open issue on it is already being worked on. */
+  issueStarted?: boolean;
   /** The real people of the order: the Operations Manager of its service line, the team Leader (or today's backup), the assignee, and the Sales member holding the profile now (else the Sales Leader). */
   people: { manager: Person | null; leader: Person | null; assignee: Person | null; sales: Person | null };
 };
@@ -139,12 +145,16 @@ export const flowOf = (o: FlowInput): Flow => {
   } else if (step === 'QC') {
     withPerson = leader;
     nextStep = NEXT.qc;
+  } else if (step === 'SEND' && o.sent) {
+    // Nobody has anything left to do: the sheet turns it Delivered.
+    nextStep = NEXT.sent;
+    stepLabel = 'Sent to client';
   } else if (step === 'SEND') {
     withPerson = sales;
     nextStep = NEXT.send;
   }
   // An open issue comes first, whatever the step: the person doing the work starts on it.
-  if (o.openIssue) return { ...base, stepLabel, withPerson: assignee ?? leader ?? manager, nextStep: NEXT.issue, urgent: true };
+  if (o.openIssue) return { ...base, stepLabel, withPerson: assignee ?? leader ?? manager, nextStep: o.issueStarted ? NEXT.issueWip : NEXT.issue, urgent: true };
   return { ...base, stepLabel, withPerson, nextStep, urgent: false };
 };
 

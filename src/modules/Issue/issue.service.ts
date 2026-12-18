@@ -78,7 +78,7 @@ export const issueSelect = {
   createdBy: { select: safeUserSelect },
   statusChangedBy: { select: safeUserSelect },
   project: {
-    select: { teamId: true, salesPersonId: true, profile: REF_PROFILE_SELECT, assignees: { select: { userId: true } } },
+    select: { teamId: true, salesPersonId: true, profile: REF_PROFILE_SELECT, assignees: { select: { userId: true } }, currentOrder: { select: { assigneeId: true } } },
   },
 } satisfies Prisma.IssueEntrySelect;
 
@@ -286,6 +286,8 @@ export const mayChangeStatus = (
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (row.createdById === actor.id && row.status === 'OPEN' && (to === undefined || to === 'CANCELLED')) return true;
   if (!row.project) return canChangeIssueStatus(actor, tree, ref, note, row.createdById);
+  // ADR 0102 §16: the order's member may start work on an open issue. Resolving it stays with the people of ADR 0046.
+  if (row.status === 'OPEN' && to === 'WIP' && isWriter(actor) && row.project.currentOrder?.assigneeId === actor.id) return true;
   return changesProjectItems(actor, workScope(actor, tree), { teamId: row.project.teamId, salesTeamId: row.project.profile?.salesTeamId ?? null });
 };
 

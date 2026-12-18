@@ -122,6 +122,19 @@ const dhakaTime = (d: Date) => {
   return `${h % 12 || 12}:${String(t.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
 };
 
+/** ADR 0102 §15: the thread's order that Sales has to send now (the latest message's order first), and its passed Delivery. */
+const orderToSend = async (tx: Tx, projectId: string, latestItemId: string | null): Promise<{ id: string; itemId: string | null } | null> => {
+  const [orders, item, project] = await Promise.all([
+    tx.order.findMany({ where: { projectId, opsStage: 'DELIVERY_REQUESTED' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true } }),
+    latestItemId ? tx.workItem.findUnique({ where: { id: latestItemId }, select: { orderId: true } }) : Promise.resolve(null),
+    tx.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } }),
+  ]);
+  const order = orders.find((o) => o.id === item?.orderId) ?? orders.find((o) => o.id === project?.currentOrderId) ?? orders[0];
+  if (!order) return null;
+  const delivery = await tx.workItem.findFirst({ where: { orderId: order.id, updateType: 'DELIVERY', qcState: 'PASSED', cancelledAt: null }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true } });
+  return { id: order.id, itemId: delivery?.id ?? null };
+};
+
 export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string, action: TurnAction, now: Date = new Date()) => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId);
@@ -141,21 +154,31 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
       // Either side: a waiting thread, or one the receiver marked. A cleared or never-used thread has nothing to clear.
       // ADR 0095 §6: only an open ticket (the thread waits on a side) can be closed.
       if (!cur || !cur.side) throw new AppError(409, NOTHING_TO_CLEAR);
-    } else if (!cur || cur.side !== side) throw new AppError(409, NOTHING_WAITING);
+    }
+    // An order that waits to be sent can be marked whoever wrote last, so a Sales reply does not take the button away.
+    const toSend = action === 'SENT_TO_CLIENT' ? await orderToSend(tx, projectId, cur?.latestItemId ?? null) : null;
+    if (action !== 'CLEAR' && (!cur || (cur.side !== side && !toSend))) throw new AppError(409, NOTHING_WAITING);
     const how = HOW_OF[action];
     const by = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
     // 2026-12-14 client rule: Acknowledged, Done and Sent to client never close the ticket. They only write a line
     // under the latest message; the thread keeps waiting until someone presses Close ticket.
     if (action !== 'CLEAR') {
+      const itemId = toSend?.itemId ?? cur!.latestItemId;
       const already = await tx.workEvent.findFirst({
-        where: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { path: ['how'], equals: how } },
+        where: { projectId, itemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { path: ['how'], equals: how } },
         select: { id: true },
       });
       if (already) throw new AppError(409, ALREADY_MARKED);
       const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `${how === 'ACKNOWLEDGED' ? 'Acknowledged' : 'Done'} by ${by} · ${dhakaTime(now)}`;
       await tx.workEvent.create({
-        data: { projectId, itemId: cur!.latestItemId, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line, marked: true }, createdAt: now },
+        data: { projectId, itemId, orderId: toSend?.id ?? null, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line, marked: true }, createdAt: now },
       });
+      if (toSend) {
+        // Sending it is what Request delivery asked for.
+        const { closeTicketsByCause } = await import('../Ticket/ticket.service');
+        const asked = await tx.ticket.findMany({ where: { orderId: toSend.id, status: 'OPEN', type: 'REQUEST_DELIVERY' }, select: { id: true } });
+        afterClose.push(...(await closeTicketsByCause(tx, asked.map((t) => t.id), actor.id, side, now)));
+      }
       await tx.threadTurn.update({ where: { projectId }, data: { activityAt: now } });
       await tx.project.update({ where: { id: projectId }, data: { workActivityAt: now } });
       await writeAudit(tx, { entity: 'PROJECT', entityId: projectId, action: 'STATUS_CHANGE', actorId: actor.id, meta: { turn: how, side } });

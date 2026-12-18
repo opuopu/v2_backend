@@ -269,9 +269,9 @@ describe('Add order to project', () => {
     const c = client(4);
     const p = await imported(c, { order: num(40), client: c });
     const cases: [Partial<R>, string][] = [
-      [{ total: '' }, 'Amount'],
+      [{ total: '', amount: '' }, 'Amount'],
       [{ sheet: '' }, 'Instruction Sheet'],
-      [{ total: '', sheet: '' }, 'Amount, Instruction Sheet'],
+      [{ total: '', amount: '', sheet: '' }, 'Amount, Instruction Sheet'],
     ];
     for (const [over, missing] of cases) {
       tab = [HEADER, row({ order: num(40), client: c }), row({ order: num(41), client: c, date: '21/12/2026', ...over } as R)];
@@ -281,6 +281,17 @@ describe('Add order to project', () => {
     }
     expect(await ordersOf(p.id)).toHaveLength(1);
     expect(await noticesOf(p.id)).toHaveLength(0);
+  });
+
+  it('adds a row that holds only a Delivered Amount (ADR 0102 §14); the total stays empty', async () => {
+    const c = client(40);
+    const p = await imported(c, { order: num(400), client: c });
+    tab = [HEADER, row({ order: num(400), client: c }), row({ order: num(401), client: c, date: '21/12/2026', total: '', amount: '$200' })];
+    const res = await addOrder(salesLead, c);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const orders = await ordersOf(p.id);
+    expect(orders).toHaveLength(2);
+    expect(orders.find((o) => o.orderKey === num(401))).toMatchObject({ valueCents: BigInt(20000) });
   });
 
   it('refuses an Ops member and a Viewer; no project means no order and no project', async () => {
@@ -392,7 +403,7 @@ describe('the 5-minute job', () => {
   it('skips a row with no Amount and adds it on a later run once filled', async () => {
     const c = client(10);
     const p = await imported(c, { order: num(100), client: c });
-    tab = [HEADER, row({ order: num(100), client: c }), row({ order: num(101), client: c, total: '' })];
+    tab = [HEADER, row({ order: num(100), client: c }), row({ order: num(101), client: c, total: '', amount: '' })];
     const first = await syncOrdersFromTab(sourceId, tab, columns(), new Date());
     expect(first).toMatchObject({ added: 0, blocked: 1 });
     expect(await ordersOf(p.id)).toHaveLength(1);

@@ -384,6 +384,17 @@ describe('ADR 0102 · the QC list carries the held message and the last results'
     expect(JSON.stringify((await list(otherHead)).body)).not.toContain(text);
   });
 
+  it('gives the Lead the order files the project type asks for', async () => {
+    await heldDraft();
+    const file = await prisma.orderFile.create({ data: { orderId: order, label: 'Report', url: 'https://example.com/report', addedById: rakib.id } });
+    try {
+      const row = ((await list(imran)).body.data.orders as (Row & { orderFiles: unknown })[]).find((o) => o.orderId === order);
+      expect(row?.orderFiles).toEqual([{ label: 'Report', url: 'https://example.com/report', key: null, name: null }]);
+    } finally {
+      await prisma.orderFile.delete({ where: { id: file.id } });
+    }
+  });
+
   it('an order in QC with no held message has no message and no files; a send-back shows as SENT_BACK', async () => {
     await prisma.order.update({ where: { id: order }, data: { opsStage: 'QC' } });
     const row = ((await list(imran)).body.data.orders as Row[]).find((o) => o.orderId === order);
