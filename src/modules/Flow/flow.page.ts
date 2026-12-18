@@ -1,0 +1,102 @@
+import type { Request } from 'express';
+import { z } from 'zod';
+import { isWriter } from '../../authz/rules';
+import type { Actor, OrgTree } from '../../authz/types';
+import AppError from '../../errors/AppError';
+import { prisma } from '../../lib/prisma';
+import catchAsync from '../../utils/catchAsync';
+import sendResponse from '../../utils/sendResponse';
+import { canLeadTeam } from '../Work/work.assign';
+import { loadProject } from '../Work/work.service';
+import { buildRows, KAM_STATUS_LABEL, rowSelect, teamOf } from './flow.rows';
+import { callerOf, flowCtx } from './flow.scope';
+import { isOpen, STEP_LABEL, STEPS, type Step } from './flow.step';
+import { mayAssignTeam } from './flow.team';
+import { mayWorkOnOrder } from './flow.files';
+import { isClosedStage } from '../Work/work.stage';
+
+// ADR 0102: the header of the order page (GET /flow/projects/:projectId?orderId=). Opening it is opening the project:
+// the existing rule (`loadProject`) answers first, so nobody reads a header of a project they cannot open. The page
+// shows the project's current order; `orderId` picks another order of the same project. No amounts.
+
+export const ORDER_NOT_FOUND = 'Order not found';
+const uuid = z.string().uuid();
+
+export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, orderId?: string, now: Date = new Date()) => {
+  const ctx = await flowCtx(actor, tree, now);
+  const project = await loadProject(ctx.scope, projectId, { noTeam: true });
+  // The asked order of this project, else its current order; a project that has none set shows its newest.
+  const currentId = orderId ?? (await prisma.project.findUnique({ where: { id: project.id }, select: { currentOrderId: true } }))?.currentOrderId ?? null;
+  const order = await prisma.order.findFirst({
+    where: { projectId: project.id, ...(currentId ? { id: currentId } : {}) },
+    orderBy: [{ startDate: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
+    select: rowSelect,
+  });
+  if (!order) throw new AppError(404, ORDER_NOT_FOUND);
+
+  const [built] = await buildRows(ctx, [order]);
+  const { row, flow, people, siblings } = built;
+  const teamId = teamOf(order);
+  const writer = isWriter(actor);
+  const open = isOpen(order);
+  // The checklist and files flags are the rule of their own endpoints (flow.files.ts).
+  const [leads, assignsTeam, may] = await Promise.all([
+    writer && teamId ? canLeadTeam(actor, tree, teamId, now) : Promise.resolve(false),
+    open ? mayAssignTeam(ctx, order) : Promise.resolve(false),
+    mayWorkOnOrder(actor, tree, order, now),
+  ]);
+  const closed = isClosedStage(order.opsStage);
+  const confirmed = !!order.checklistConfirmedAt;
+  const now_ = flow.status === 'cancelled' ? -1 : STEPS.indexOf(flow.step);
+  const by: Record<Step, string | null> = {
+    RECEIVED: order.project.salesPerson?.fullName ?? people.sales?.name ?? null,
+    TEAM: people.manager?.name ?? null,
+    MEMBER: people.leader?.name ?? null,
+    CHECKLIST: people.assignee?.name ?? null,
+    WORK: people.assignee?.name ?? null,
+    QC: people.leader?.name ?? null,
+    SEND: people.sales?.name ?? null,
+    DELIVERED: null,
+  };
+  const delivered = flow.step === 'DELIVERED' && flow.status !== 'cancelled';
+
+  return {
+    ...row,
+    salesPerson: order.project.salesPerson?.fullName ?? null,
+    rail: STEPS.map((step, i) => ({ step, label: STEP_LABEL[step], by: by[step], state: delivered || i < now_ ? ('done' as const) : i === now_ ? ('now' as const) : ('todo' as const) })),
+    yourTurn: writer && flow.withPerson?.id === actor.id,
+    openIssues: row.openIssue ? order.project.issues.map((i) => ({ issueId: i.id, title: i.summary })) : [],
+    startedAt: (order.checklistConfirmedAt ?? (order.opsStage !== 'TODO' ? order.assignedAt : null))?.toISOString() ?? null,
+    siblings: siblings.map((s, i) => ({
+      orderId: s.id,
+      orderNumber: s.orderNumber,
+      label: `Order ${i + 1} of ${siblings.length}`,
+      status: s.status,
+    })),
+    details: {
+      service: row.service,
+      sheetStatus: KAM_STATUS_LABEL[order.kamStatus],
+      instructionUrl: order.instructionUrl ?? order.project.instructionUrl ?? null,
+      orderLink: order.project.orderLink ?? null,
+      lastSyncedAt: (order.lastSyncedAt ?? order.project.lastSyncedAt)?.toISOString() ?? null,
+    },
+    can: {
+      assignTeam: assignsTeam,
+      assignMember: open && leads,
+      confirmChecklist: may && !confirmed && !closed && !!order.assigneeId,
+      editTasks: may && confirmed && !closed,
+      checkQc: leads && flow.step === 'QC',
+      addFiles: may && !closed,
+    },
+  };
+};
+
+/** GET /flow/projects/:projectId?orderId= */
+export const orderPageHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = callerOf(req);
+  const projectId = uuid.safeParse(req.params.projectId);
+  if (!projectId.success) throw new AppError(404, 'Project not found');
+  const orderId = typeof req.query.orderId === 'string' ? uuid.safeParse(req.query.orderId) : null;
+  if (orderId && !orderId.success) throw new AppError(404, ORDER_NOT_FOUND);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Order', data: await orderPage(actor, tree, projectId.data, orderId?.data) });
+});

@@ -4,7 +4,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { afterKey, decodeCursor, encodeCursor, phasedPage } from '../../lib/cursor';
 import { historyWindow, type HistoryWindow } from './work.history';
-import { holdingOf, notHeldError } from './work.holding';
+import { holdingOf, namedProfilesWhere, notHeldError } from './work.holding';
 import { prisma } from '../../lib/prisma';
 import { LATE_MS, QUICK_PHRASE_ACTIONS, QUICK_PHRASES, TAB_STATUSES, type Tab } from './work.constant';
 import {
@@ -681,7 +681,7 @@ export const me = async (actor: Actor, tree: OrgTree) => {
       : [],
     scope.salesTeams.size
       ? prisma.profile.findMany({
-          where: { isActive: true, salesTeamId: { in: [...scope.salesTeams] } },
+          where: { isActive: true, ...namedProfilesWhere(scope) },
           orderBy: { name: 'asc' },
           select: { id: true, name: true, salesTeamId: true },
         })

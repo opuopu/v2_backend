@@ -179,25 +179,13 @@ describe('adding members (P-055 to P-069)', () => {
     for (const u of tree.keys()) expect(add(sa, u)).toBe(true);
     expect(add(sa, 'T1', { target: null })).toBe(true);
   });
-  it('P-056 Sales Lead adds to the department or any sales team', () => {
-    for (const u of ['S', 'ST1', 'ST2']) expect(add(salesLead, u)).toBe(true);
-  });
-  it('P-057 Ops Head adds to any unit under Operation', () => {
-    for (const u of ['O', 'FSD', 'SMM', 'T1', 'T3']) expect(add(opsHead, u)).toBe(true);
-  });
-  it('P-058 SL Manager adds in own service line; P-059 not in another', () => {
-    expect(add(fsdMgr, 'FSD')).toBe(true);
-    expect(add(fsdMgr, 'T1')).toBe(true);
-    expect(add(fsdMgr, 'T3')).toBe(false);
-  });
-  it('P-060, P-061, P-062 team Heads and Co-leaders add to own team', () => {
-    expect(add(tl1, 'T1')).toBe(true);
-    expect(add(co1, 'T1')).toBe(true);
-    expect(add(stl1, 'ST1')).toBe(true);
-  });
-  it('P-063, P-064 not to another team', () => {
-    expect(add(tl1, 'T2')).toBe(false);
-    expect(add(stl1, 'ST2')).toBe(false);
+  it('ADR 0102 §9 (was P-056 to P-064): no Manager, Leader or Co-leader adds anybody, not even to their own unit', () => {
+    for (const a of [salesLead, opsHead, fsdMgr, smmMgr, tl1, co1, stl1]) {
+      expect(r.canAddPeople(a)).toBe(false);
+      for (const u of tree.keys()) for (const position of ['MEMBER', 'HEAD'] as const) expect(add(a, u, { position })).toBe(false);
+    }
+    expect(r.canAddPeople(sa)).toBe(true);
+    expect(r.canAddPeople(viewer)).toBe(false);
   });
   it('P-065, P-066 members and Viewers add nobody', () => {
     expect(add(salesMember, 'ST1')).toBe(false);
@@ -205,12 +193,11 @@ describe('adding members (P-055 to P-069)', () => {
     expect(add(viewer, 'T1')).toBe(false);
   });
   it('P-067 no designation or one not on the list is refused', () => {
-    expect(add(tl1, 'T1', { designationValid: false })).toBe(false);
     expect(add(sa, 'T1', { designationValid: false })).toBe(false);
   });
   it('P-068 a blocked or deleted user cannot be added', () => {
-    expect(add(tl1, 'T1', { target: person('b', [], { accountStatus: 'BLOCKED' }) })).toBe(false);
-    expect(add(tl1, 'T1', { target: person('d', [], { deleted: true }) })).toBe(false);
+    expect(add(sa, 'T1', { target: person('b', [], { accountStatus: 'BLOCKED' }) })).toBe(false);
+    expect(add(sa, 'T1', { target: person('d', [], { deleted: true }) })).toBe(false);
   });
   it('P-069 a team Head cannot add someone at HEAD position', () => {
     expect(add(tl1, 'T1', { position: 'HEAD' })).toBe(false);
@@ -645,5 +632,20 @@ describe('a Viewer is refused on every write rule', () => {
     expect(r.canAddMember(v, tree, { unitId: 'T1', target: null, position: 'MEMBER', designationValid: true })).toBe(
       false,
     );
+  });
+});
+
+describe('ADR 0102: the role of the version 2 screens', () => {
+  it('gives every role its own value', () => {
+    expect([sa, viewer, opsHead, fsdMgr, tl1, co1, dev1, salesLead, stl1, salesMember, actor('none')].map((a) => r.flowRoleOf(a, tree))).toEqual([
+      'SUPER_ADMIN', 'VIEWER', 'OPS_MANAGER', 'OPS_MANAGER', 'OPS_LEADER', 'OPS_LEADER', 'OPS_MEMBER', 'SALES_LEADER', 'SALES_LEADER', 'SALES_MEMBER', 'NONE',
+    ]);
+    const withBdt = new Map([...tree, ['B', { id: 'B', type: 'DEPARTMENT' as const, parentId: null, departmentKind: 'BDT' as const, isActive: true }]]);
+    for (const position of ['MANAGER', 'MEMBER'] as const) expect(r.flowRoleOf(actor('b', [mem('B', position)]), withBdt)).toBe('BDT');
+  });
+  it('the highest post wins, and a blocked person has none', () => {
+    expect(r.flowRoleOf(actor('x', [mem('T1', 'MEMBER'), mem('ST1', 'HEAD')]), tree)).toBe('SALES_LEADER');
+    expect(r.flowRoleOf(actor('y', [mem('T1', 'HEAD'), mem('FSD', 'HEAD')]), tree)).toBe('OPS_MANAGER');
+    expect(r.flowRoleOf(actor('z', [mem('T1', 'HEAD')], { accountStatus: 'BLOCKED' }), tree)).toBe('NONE');
   });
 });

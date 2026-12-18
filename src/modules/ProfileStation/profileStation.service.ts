@@ -6,7 +6,6 @@ import {
   canSeeSalesTeam,
   canSeeUnassignedProfiles,
   isSalesTeam,
-  salesTeamScope,
 } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
@@ -109,9 +108,8 @@ export const listTeams = async (actor: Actor, tree: OrgTree) => {
   const rows = ids.length
     ? await prisma.orgUnit.findMany({ where: { id: { in: ids } }, select: { id: true, name: true }, orderBy: { name: 'asc' } })
     : [];
-  const scope = salesTeamScope(actor, tree);
   const teams = rows
-    .filter((t) => scope.all || scope.teamIds.includes(t.id))
+    .filter((t) => canSeeSalesTeam(actor, tree, t.id))
     .map((t) => ({ ...t, canManage: canManageSalesTeamProfiles(actor, tree, t.id) }));
   return { teams, allTeams: rows, canSeeUnassigned: canSeeUnassignedProfiles(actor, tree) };
 };

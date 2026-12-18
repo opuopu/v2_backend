@@ -5,6 +5,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { menuFor } from '../../authz/menu';
 import {
+  canAddPeople,
   canMapTeamAlias,
   canReadAuditLog,
   canRegisterSheetTab,
@@ -14,6 +15,7 @@ import {
   canSyncNow,
   canSyncStatus,
   canEditShifts,
+  flowRoleOf,
 } from '../../authz/rules';
 import { canHoldProfiles } from '../Shift/shiftSession.service';
 import { canSeeProfilesBoard, leadsAnySalesTeam } from '../Shift/shiftHold.service';
@@ -67,11 +69,14 @@ const access = catchAsync(async (req, res) => {
   const data = {
     systemRole: req.actor.systemRole,
     menu: menuFor(req.actor, tree),
+    // ADR 0102: which set of screens to show. The routes check their own rules.
+    flowRole: tree ? flowRoleOf(req.actor, tree) : 'NONE',
     toolPermissions: req.actor.toolPermissions,
     // Flags the frontend needs to hide buttons. The routes check the same rules again.
     capabilities: {
       isComplaintManager: req.actor.isComplaintManager,
       canReadAuditLog: canReadAuditLog(req.actor),
+      canAddPeople: canAddPeople(req.actor),
       ...(tree
         ? {
             canRegisterSheet: canRegisterSheetTab(req.actor, tree),

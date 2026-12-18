@@ -216,18 +216,23 @@ describe('create a team in one step', () => {
     expect(logs.map((l) => `${l.entity}:${l.action}`).sort()).toEqual(['MEMBERSHIP:CREATE', 'ORG_UNIT:CREATE']);
   });
 
-  it('lets an Operation sub-department Manager create only in their own sub-department', async () => {
-    expect((await createTeam(lineAMgr, lineA, (await free()).id)).status).toBe(201);
-    expect((await createTeam(lineAMgr, lineB, (await free()).id)).status).toBe(403);
-    expect((await createTeam(lineAMgr, sales, (await free()).id)).status).toBe(403);
-  });
-
-  it('lets a Sales or BDT Manager create only in their own department', async () => {
-    expect((await createTeam(salesMgr, sales, (await free()).id)).status).toBe(201);
-    expect((await createTeam(salesMgr, bdt, (await free()).id)).status).toBe(403);
-    expect((await createTeam(salesMgr, lineA, (await free()).id)).status).toBe(403);
-    expect((await createTeam(bdtMgr, bdt, (await free()).id)).status).toBe(201);
-    expect((await createTeam(bdtMgr, sales, (await free()).id)).status).toBe(403);
+  it('ADR 0102: a Manager makes an empty team, moves a member in and makes them the Lead; a new person as Lead is refused', async () => {
+    for (const [as, parentId] of [[lineAMgr, lineA], [salesMgr, sales], [bdtMgr, bdt]] as const) {
+      const res = await createTeam(as, parentId, (await free()).id);
+      expect([res.status, res.body.message]).toEqual([403, 'Only the Super Admin can add new people. Ask the Super Admin.']);
+    }
+    const from = (await createTeam(admin, lineA, (await free()).id)).body.data;
+    const dev = await free();
+    await join(dev.id, from.id);
+    invalidateOrgTree();
+    const empty = await createUnit(lineAMgr, { type: 'TEAM', name: `Empty ${randomUUID().slice(0, 6)} ${tag}`, parentId: lineA });
+    expect(empty.status).toBe(201);
+    made.push(empty.body.data.id);
+    const m = await prisma.membership.findFirstOrThrow({ where: { userId: dev.id } });
+    expect((await request(app).post(`/api/v1/memberships/${m.id}/move`).set(auth(lineAMgr.id)).send({ unitId: empty.body.data.id })).status).toBe(200);
+    expect((await changeLead(lineAMgr, empty.body.data.id, dev.id)).status).toBe(200);
+    expect(await headOf(empty.body.data.id)).toEqual([dev.id]);
+    expect((await createUnit(lineAMgr, { type: 'TEAM', name: `No ${tag}`, parentId: lineB })).status).toBe(403);
   });
 
   it('refuses Leads, members, the Operation department Deputy and Viewers', async () => {
@@ -317,6 +322,11 @@ describe('change the Lead', () => {
 
   it('a Sales Manager changes Leads in Sales only', async () => {
     const next = await free();
+    // ADR 0102: a new person is refused; a member of the team is fine.
+    expect((await changeLead(salesMgr, salesTeam, next.id)).status).toBe(403);
+    expect(await prisma.membership.count({ where: { userId: next.id } })).toBe(0);
+    await join(next.id, salesTeam);
+    invalidateOrgTree();
     expect((await changeLead(salesMgr, salesTeam, next.id)).status).toBe(200);
     // ADR 0099: a Sales team keeps its old Lead too.
     expect((await headOf(salesTeam)).sort()).toEqual([tlSales.id, next.id].sort());
@@ -325,8 +335,12 @@ describe('change the Lead', () => {
   });
 
   it('an Operation sub-department Manager changes Leads in their own sub-department only', async () => {
-    const t = (await createTeam(lineAMgr, lineA, (await free()).id)).body.data;
-    expect((await changeLead(lineAMgr, t.id, (await free()).id)).status).toBe(200);
+    const t = (await createTeam(admin, lineA, (await free()).id)).body.data;
+    const dev = await free();
+    await join(dev.id, t.id);
+    invalidateOrgTree();
+    expect((await changeLead(lineAMgr, t.id, (await free()).id)).status).toBe(403);
+    expect((await changeLead(lineAMgr, t.id, dev.id)).status).toBe(200);
     expect((await changeLead(lineAMgr, teamB1, (await free()).id)).status).toBe(403);
   });
 

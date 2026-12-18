@@ -351,7 +351,9 @@ describe('T-333 · whose turn', () => {
   it('case 10: the Live profiles board reads the turn model; a free profile with 2 waiting threads tops Needs someone, red', async () => {
     await say(sumon, 'FreeB', 'WORK_UPDATE', 'Second question for Sales');
     await ago('FreeA', 13);
-    for (const who of [nadia, nila, sara]) {
+    // ADR 0102 §8: a plain Sales member has no profile list.
+    expect((await get(nila, '/shifts/live')).status).toBe(403);
+    for (const who of [sara]) {
       const res = await get(who, '/shifts/live');
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       const rows = (res.body.data.profiles as { profileId: string; holder: unknown; waiting: number; oldestWaitAt: string | null }[]).filter((p) => [profP, profQ, profFree].includes(p.profileId));

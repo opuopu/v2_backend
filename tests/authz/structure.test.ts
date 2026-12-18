@@ -60,15 +60,15 @@ describe('who sets up the structure', () => {
     expect(r.canCreateTeam(salesMgr, tree, 'S')).toBe(false);
     expect(r.canMoveTeamProfiles(salesMgr, tree, 'ST3')).toBe(true);
     expect(r.canMoveTeamProfiles(salesMgr, tree, 'ST1')).toBe(false);
-    expect(r.canAddMember(salesMgr, tree, { unitId: 'ST3', target: null, position: 'MEMBER', designationValid: true })).toBe(true);
+    expect(r.canAddMember(salesMgr, tree, { unitId: 'ST3', target: null, position: 'MEMBER', designationValid: true })).toBe(false);
   });
-  it('ADR 0081: who adds a member to a team: Super Admin, the team Lead (Sales or Operation) and the Manager above', () => {
+  it('ADR 0102: only the Super Admin adds a member to a team, not its Lead or the Manager above', () => {
     const add = (a: typeof sa, unitId: string) => r.canAddMember(a, tree, { unitId, target: null, position: 'MEMBER', designationValid: true });
     expect(add(sa, 'ST1')).toBe(true);
-    expect(add(stl1, 'ST1')).toBe(true);
+    expect(add(stl1, 'ST1')).toBe(false);
     expect(add(stl1, 'ST2')).toBe(false);
-    expect(add(tl1, 'T1')).toBe(true);
-    expect(add(fsdMgr, 'T1')).toBe(true);
+    expect(add(tl1, 'T1')).toBe(false);
+    expect(add(fsdMgr, 'T1')).toBe(false);
     expect(add(fsdMgr, 'T3')).toBe(false);
     expect(add(dev1, 'T1')).toBe(false);
   });

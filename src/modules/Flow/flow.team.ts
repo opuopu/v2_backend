@@ -1,0 +1,123 @@
+import type { Request } from 'express';
+import { z } from 'zod';
+import { isWriter } from '../../authz/rules';
+import type { Actor, OrgTree } from '../../authz/types';
+import AppError from '../../errors/AppError';
+import { writeAudit } from '../../lib/audit';
+import { prisma } from '../../lib/prisma';
+import catchAsync from '../../utils/catchAsync';
+import sendResponse from '../../utils/sendResponse';
+import { changeTeam, teamChoices } from '../Work/work.team';
+import { teamOf } from './flow.rows';
+import { callerOf, flowCtx, type FlowCtx } from './flow.scope';
+import { isOpen } from './flow.step';
+
+// ADR 0102: "Assign a team" (GET /flow/team-choices?orderId=, POST /flow/orders/:orderId/team).
+//
+// Who: the Super Admin, or the Operations Manager above the order's team. While the order has no team: an Operations
+// Manager whose service line is the order's, or any Operations Manager when the line cannot be known (flow.scope.ts).
+// A Manager picks only among the teams under their own service lines. Team Leaders, members, Sales and Viewers never.
+//
+// The change itself is the existing change-team action (work.team.ts): the same notices, followers, audit lines and
+// the same standing against the next KAM sync. The project type is saved on the order after it.
+
+export const ORDER_NOT_FOUND = 'Order not found';
+export const TEAM_NOT_ALLOWED = 'Only the Operations Manager of this service line can assign a team.';
+export const TEAM_NOT_YOURS = 'Pick one of your own teams.';
+export const ORDER_CLOSED = 'This order is closed.';
+export const TYPE_NOT_FOUND = 'Project type not found';
+
+const orderSelect = {
+  id: true,
+  projectId: true,
+  kamStatus: true,
+  opsStage: true,
+  deliveredByTeamId: true,
+  projectTypeId: true,
+  project: { select: { teamId: true, serviceLineId: true, category: true } },
+} as const;
+
+/** The order, when the caller may open its project; 404 otherwise, as for an id that does not exist. */
+const loadOrder = async (ctx: FlowCtx, orderId: string) => {
+  const o = await prisma.order.findFirst({ where: { AND: [{ id: orderId }, ctx.scopeWhere] }, select: orderSelect });
+  if (!o) throw new AppError(404, ORDER_NOT_FOUND);
+  return o;
+};
+
+/** Whether the caller may give this order a team. Checked on the server for the choices, the action and the page flag. */
+export const mayAssignTeam = async (ctx: FlowCtx, o: { deliveredByTeamId: string | null; project: { teamId: string | null; serviceLineId: string | null; category: string | null } }): Promise<boolean> => {
+  if (!isWriter(ctx.actor)) return false;
+  if (ctx.actor.systemRole === 'SUPER_ADMIN') return true;
+  const teamId = teamOf(o);
+  if (teamId) return ctx.scope.opsManagedTeams.has(teamId);
+  if (!ctx.scope.opsManager) return false;
+  const line = (await ctx.matcher()).lineOf(o.project);
+  return !line || ctx.lines.includes(line);
+};
+
+/** The teams the caller may pick: every active Operation team for the Super Admin, a Manager's own teams otherwise. */
+const choicesFor = async (ctx: FlowCtx) => {
+  const all = await teamChoices(ctx.tree);
+  return ctx.actor.systemRole === 'SUPER_ADMIN' ? all : all.filter((t) => ctx.scope.opsManagedTeams.has(t.id));
+};
+
+export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: string) => {
+  const ctx = await flowCtx(actor, tree);
+  const o = await loadOrder(ctx, orderId);
+  if (!(await mayAssignTeam(ctx, o))) throw new AppError(403, TEAM_NOT_ALLOWED);
+  return (await choicesFor(ctx)).map((t) => ({ id: t.id, name: t.name }));
+};
+
+export const assignTeamSchema = z.object({ teamId: z.string().uuid(), projectTypeId: z.string().uuid().nullish() }).strict();
+
+export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, raw: unknown) => {
+  const body = assignTeamSchema.parse(raw);
+  const ctx = await flowCtx(actor, tree);
+  const o = await loadOrder(ctx, orderId);
+  if (!(await mayAssignTeam(ctx, o))) throw new AppError(403, TEAM_NOT_ALLOWED);
+  if (!isOpen(o)) throw new AppError(409, ORDER_CLOSED);
+  const team = (await choicesFor(ctx)).find((t) => t.id === body.teamId);
+  if (!team) throw new AppError(403, TEAM_NOT_YOURS);
+  if (body.projectTypeId) {
+    const type = await prisma.projectType.findFirst({ where: { id: body.projectTypeId, isActive: true }, select: { id: true } });
+    if (!type) throw new AppError(400, TYPE_NOT_FOUND);
+  }
+
+  const sameTeam = o.project.teamId === team.id && teamOf(o) === team.id;
+  const typeChanges = !!body.projectTypeId && body.projectTypeId !== o.projectTypeId;
+  if (sameTeam && !typeChanges) throw new AppError(400, 'The order is already with this team');
+  if (!sameTeam) await changeTeam(actor, tree, o.projectId, team.id);
+  if (typeChanges) {
+    await prisma.$transaction(async (tx) => {
+      await tx.order.update({ where: { id: o.id }, data: { projectTypeId: body.projectTypeId } });
+      await writeAudit(tx, {
+        entity: 'ORDER',
+        entityId: o.id,
+        action: 'UPDATE',
+        actorId: actor.id,
+        changes: { projectTypeId: { from: o.projectTypeId, to: body.projectTypeId } },
+        meta: { projectId: o.projectId, reason: 'project type chosen with the team' },
+      });
+    });
+  }
+  return { orderId: o.id, projectId: o.projectId, team: { id: team.id, name: team.name }, projectTypeId: body.projectTypeId ?? o.projectTypeId };
+};
+
+const idOf = (raw: unknown): string => {
+  const id = z.string().uuid().safeParse(raw);
+  if (!id.success) throw new AppError(404, ORDER_NOT_FOUND);
+  return id.data;
+};
+
+/** GET /flow/team-choices?orderId= */
+export const teamChoicesHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = callerOf(req);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Teams', data: await teamChoicesFor(actor, tree, idOf(req.query.orderId)) });
+});
+
+/** POST /flow/orders/:orderId/team { teamId, projectTypeId? } */
+export const assignTeamHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = callerOf(req);
+  const data = await assignTeam(actor, tree, idOf(req.params.orderId), req.body);
+  sendResponse(res, { statusCode: 200, success: true, message: `Assigned to ${data.team.name}.`, data });
+});

@@ -1,3 +1,4 @@
+import { FlowRoutes } from '../modules/Flow/flow.route';
 import { Router } from 'express';
 import { AnnouncementRoutes } from '../modules/Announcement/announcement.route';
 import { AuditLogRoutes } from '../modules/AuditLog/auditLog.route';
@@ -68,6 +69,7 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/complaints', route: ComplaintRoutes },
   { path: '/update-sheet', route: UpdateSheetRoutes },
   { path: '/work', route: WorkRoutes },
+  { path: '/flow', route: FlowRoutes }, // ADR 0102
   { path: '/ops-teams', route: OpsTeamRoutes },
   { path: '/announcements', route: AnnouncementRoutes },
   { path: '/profiles', route: ProfileRoutes },

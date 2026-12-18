@@ -282,7 +282,7 @@ describe('T-323 · the Lead’s desk stays closed to a member', () => {
   });
 
   it('answers 403 on assign, board moves, QC pass and send back, and changes nothing', async () => {
-    const all = { matchesInstructionSheet: true, meetingActionItemsDone: true, filesAttached: true };
+    const all = { matchesRequest: true, linksWork: true, checkedDevices: true, messageClear: true };
     const tries: [string, object][] = [
       [`/work/orders/${orders.Sumon}/assign`, { assigneeId: rakib.id }],
       [`/work/orders/${orders.Mine}/assign`, { assigneeId: sumon.id }],

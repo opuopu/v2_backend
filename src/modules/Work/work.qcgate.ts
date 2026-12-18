@@ -2,7 +2,7 @@ import type { Prisma, WorkQcState } from '../../../generated/prisma/client';
 import type { Actor } from '../../authz/types';
 import type { ProjectSides, WorkScope } from './work.access';
 
-// T-338 / ADR 0072: an Operation member's Draft or Delivery is held for QC. While it is PENDING or FAILED it never
+// T-338 / ADR 0072: an Operation member's Delivery is held for QC (ADR 0102: a Draft no longer is; one held earlier stays held). While it is PENDING or FAILED it never
 // reaches Sales: not in the thread, history, changes, log, search, counts, notices, realtime events or AI context.
 // Every read that a Sales reader can reach goes through one of the filters below. A held item also has no status
 // (null) until QC passes, so every "waiting" count and timer, which all filter on status, leaves it out too.

@@ -23,6 +23,7 @@ import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
 import { linkOpsMembers } from '../helpers/opsLink';
+import { dropHolds, holdProfile } from '../helpers/hold';
 import { findHeaders } from '../../src/lib/google/headers';
 import { refreshMirrorSafely } from '../../src/modules/Sync/kam.mirror';
 import { kamSheet, resetLiveMissRead } from '../../src/modules/Work/work.kamImport';
@@ -36,7 +37,8 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
     select: { id: true },
   });
 
-let salesA: U, salesB: U, salesLead: U, opsMember: U, admin: U, viewer: U;
+const holdShifts: string[] = [];
+let salesA: U, salesA2: U, salesB: U, salesLead: U, opsMember: U, admin: U, viewer: U;
 const units: string[] = [];
 let sourceId = '';
 let squad = '';
@@ -74,6 +76,7 @@ const byClient = (c: string) => prisma.project.findMany({ where: { clientUserId:
 
 beforeAll(async () => {
   [salesA, salesB, salesLead, opsMember] = await Promise.all(['SalesA', 'SalesB', 'SalesLead', 'Ops'].map((n) => mk(n)));
+  salesA2 = await mk('SalesA2');
   admin = await mk('Admin', { systemRole: 'SUPER_ADMIN' });
   viewer = await mk('Viewer', { systemRole: 'VIEWER' });
   const opsLine = await unit(`KI ops line ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
@@ -84,12 +87,15 @@ beforeAll(async () => {
   await prisma.membership.createMany({
     data: [
       { userId: salesA.id, unitId: teamA },
+      { userId: salesA2.id, unitId: teamA },
       { userId: salesB.id, unitId: teamB },
       { userId: opsMember.id, unitId: squad },
       { userId: salesLead.id, unitId: salesLine, position: 'HEAD' },
     ],
   });
-  await prisma.profile.create({ data: { name: alpha, salesTeamId: teamA } });
+  const alphaId = (await prisma.profile.create({ data: { name: alpha, salesTeamId: teamA }, select: { id: true } })).id;
+  // ADR 0102 §8: a plain member imports only on the profiles they hold now.
+  holdShifts.push(await holdProfile(prisma, salesA.id, alphaId));
   invalidateOrgTree();
   sourceId = (
     await prisma.sheetSource.create({
@@ -108,6 +114,7 @@ beforeEach(() => {
 
 afterAll(async () => {
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `KI-${tag}-` } }, select: { id: true } })).map((u) => u.id);
+  await dropHolds(prisma, userIds, holdShifts);
   const ids = (await prisma.project.findMany({ where: { clientUserId: { startsWith: `KI${tag}-` } }, select: { id: true } })).map((p) => p.id);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   const convs = (await prisma.conversation.findMany({ where: { projectId: { in: ids } }, select: { id: true } })).map((c) => c.id);
@@ -136,7 +143,7 @@ describe('search', () => {
       row({ client: client(1), profile: 'Ghost Profile', team: '' }),
       row({ client: `${client(1)}0` }),
     ];
-    const res = await get(salesA, client(1).toUpperCase());
+    const res = await get(salesLead, client(1).toUpperCase());
     expect(res.status).toBe(200);
     const rows = res.body.data.rows;
     expect(rows).toHaveLength(2);
@@ -156,15 +163,38 @@ describe('search', () => {
     expect(rows[1]).toMatchObject({ profileName: 'Ghost Profile', profileKnown: false, profileId: null, teamId: null, deliveredBy: null, sheetRows: [4] });
   });
 
-  it("hides another Sales team's profile from cards and counts (ADR 0060); unknown profiles stay", async () => {
-    tab = [HEADER, row({ client: client(1) }), row({ client: client(1), profile: 'Ghost Profile', team: '' })];
-    const other = (await get(salesB, client(1))).body.data.rows;
-    expect(other).toHaveLength(1);
-    expect(other[0]).toMatchObject({ profileName: 'Ghost Profile', profileKnown: false });
-    for (const who of [salesA, salesLead, admin]) {
-      const rows = (await get(who, client(1))).body.data.rows;
+  it("hides another Sales team's profile from cards and counts (ADR 0060); Leaders and Super Admin still see unknown profiles", async () => {
+    tab = [HEADER, row({ client: client(1) })];
+    expect((await get(salesB, client(1))).body.data).toEqual({ rows: [], notHeld: 0, notHeldText: null });
+    tab = [...tab, row({ client: client(1), profile: 'Ghost Profile', team: '' })];
+    for (const who of [salesLead, admin]) {
+      const { rows, notHeld } = (await get(who, client(1))).body.data;
       expect(rows.map((r: { profileName: string }) => r.profileName)).toEqual([alpha, 'Ghost Profile']);
+      expect(notHeld).toBe(0);
     }
+  });
+
+  it('ADR 0102: a plain member gets held profiles only, and a count with no name for the rest', async () => {
+    tab = [HEADER, row({ client: client(1) }), row({ client: client(1), profile: 'Ghost Profile', team: '' })];
+    const held = await get(salesA, client(1));
+    expect(held.body.data.rows.map((r: { profileName: string }) => r.profileName)).toEqual([alpha]);
+    expect(held.body.data).toMatchObject({ notHeld: 1, notHeldText: 'This client is on a profile you do not hold' });
+    expect(JSON.stringify(held.body)).not.toContain('Ghost');
+    const none = await get(salesA2, client(1));
+    expect(none.body.data).toEqual({ rows: [], notHeld: 2, notHeldText: 'This client is on a profile you do not hold' });
+  });
+
+  it('ADR 0102: importing on a profile they do not hold is refused, new or already in the portal, with no name', async () => {
+    tab = [HEADER, row({ client: client(12) })];
+    const refused = async () => {
+      const res = await create(salesA2, client(12));
+      expect([res.status, res.body.code, res.body.message]).toEqual([403, 'PROFILE_NOT_HELD', 'This client is on a profile you do not hold']);
+      expect(JSON.stringify(res.body)).not.toContain(alpha);
+    };
+    await refused();
+    expect(await byClient(client(12))).toHaveLength(0);
+    expect((await create(salesA, client(12))).status).toBe(201);
+    await refused();
   });
 
   it('is for Sales and Super Admin only', async () => {

@@ -16,7 +16,7 @@ import { notify } from '../Notification/notification.service';
 import { projectKeyOf } from '../Sync/project.name';
 import { listScope, projectListWhere, projectWhere, type WorkScope } from './work.access';
 import { tabOf } from './work.constant';
-import { holdersOf } from './work.holding';
+import { holdersOf, NOT_HELD_PLAIN } from './work.holding';
 import { importableProfiles, kamSheet } from './work.kamImport';
 import { projectHead, projectSelect, searchWhere, type ProjectRow } from './work.service';
 
@@ -84,7 +84,7 @@ const groupWhere = (scope: WorkScope, key: Exclude<GroupKey, 'kam'>, q: string):
   return team ? { AND: [{ workOpen: true }, team, text] } : null;
 };
 
-type GroupPage = { key: GroupKey; label: string; rows: unknown[]; nextCursor: string | null; hasMore: boolean };
+type GroupPage = { key: GroupKey; label: string; rows: unknown[]; nextCursor: string | null; hasMore: boolean; notHeld?: number; notHeldText?: string | null };
 
 /** Latest activity first, then projects with no activity; keyset paged in two phases (ADR 0041). */
 const projectPage = async (where: Prisma.ProjectWhereInput, cursor: string | undefined) => {
@@ -146,14 +146,20 @@ const decodeKam = (s: string | undefined): string | null => {
 /** Sales only: a writer with a Sales team. Super Admin and Viewer, who sit in no team, do not get this group. */
 const mayKam = (actor: Actor, scope: WorkScope) => isWriter(actor) && scope.salesTeams.size > 0;
 
-/** Profile name keys the person may import (the profiles of their own Sales teams, through `importableProfiles`). */
-const ownProfileKeys = async (actor: Actor, tree: OrgTree, scope: WorkScope): Promise<Map<string, string>> => {
+/**
+ * Profile name keys of the person's Sales teams: `own` are the profiles they may import (`importableProfiles`), `other`
+ * the ones a plain member does not hold now (ADR 0102 §8).
+ */
+const ownProfileKeys = async (actor: Actor, tree: OrgTree, scope: WorkScope): Promise<{ own: Map<string, string>; other: string[] }> => {
   const names = await prisma.profileName.findMany({
     where: { profile: { salesTeamId: { in: [...scope.salesTeams] }, isActive: true } },
     select: { key: true, profileId: true },
   });
   const allowed = await importableProfiles(prisma, actor, tree, names.map((n) => n.profileId));
-  return new Map(names.filter((n) => allowed.has(n.profileId)).map((n) => [n.key, n.profileId]));
+  return {
+    own: new Map(names.filter((n) => allowed.has(n.profileId)).map((n) => [n.key, n.profileId])),
+    other: names.filter((n) => !allowed.has(n.profileId)).map((n) => n.key),
+  };
 };
 
 const likeOf = (q: string) => `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
@@ -161,18 +167,36 @@ const likeOf = (q: string) => `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 type KamHit = { projectKey: string; clientUserId: string; profileName: string; orderNumbers: string[]; rowCount: number };
 
 /**
- * Mirror rows of the current tab (kam_rows) that match the text, on the person's own team's profiles, whose Client
+ * How many clients match on profiles the member does not hold. The text is matched on Client User ID and Order ID only:
+ * a count on the profile name would let someone spell out a hidden name letter by letter.
+ */
+const countNotHeld = async (sourceId: string, keys: string[], like: string): Promise<number> => {
+  if (keys.length === 0) return 0;
+  const [r] = await prisma.$queryRaw<{ n: number }[]>`
+    select count(distinct k."projectKey")::int as n
+      from kam_rows k
+     where k."sourceId" = ${sourceId}::uuid
+       and (k."clientUserId" ilike ${like} or (k."orderKey" ilike ${like} and position('|' in k."orderKey") = 0))
+       and lower(regexp_replace(btrim(k."profileName"), '\\s+', ' ', 'g')) = any(${keys}::text[])
+       and not exists (select 1 from projects p where p."projectKey" = k."projectKey")`;
+  return r?.n ?? 0;
+};
+
+/**
+ * Mirror rows of the current tab (kam_rows) that match the text, on the profiles the person may import, whose Client
  * User ID + Profile is not yet a portal project. One result per client and profile, ordered by that key.
  */
 const kamGroup = async (actor: Actor, tree: OrgTree, scope: WorkScope, q: string, cursor?: string): Promise<GroupPage | null> => {
   if (!mayKam(actor, scope)) return null;
-  const empty: GroupPage = { key: 'kam', label: GROUP_LABEL.kam, rows: [], nextCursor: null, hasMore: false };
+  const empty: GroupPage = { key: 'kam', label: GROUP_LABEL.kam, rows: [], nextCursor: null, hasMore: false, notHeld: 0, notHeldText: null };
   const source = await kamSheet.currentSource();
   if (!source) return empty;
-  const keys = await ownProfileKeys(actor, tree, scope);
-  if (keys.size === 0) return empty;
+  const { own: keys, other } = await ownProfileKeys(actor, tree, scope);
   const after = decodeKam(cursor);
   const like = likeOf(q);
+  const notHeld = await countNotHeld(source.id, other, like);
+  const hidden = { notHeld, notHeldText: notHeld > 0 ? NOT_HELD_PLAIN : null };
+  if (keys.size === 0) return { ...empty, ...hidden };
   const hits = await prisma.$queryRaw<KamHit[]>`
     select k."projectKey" as "projectKey",
            min(k."clientUserId") as "clientUserId",
@@ -205,6 +229,7 @@ const kamGroup = async (actor: Actor, tree: OrgTree, scope: WorkScope, q: string
     })),
     nextCursor: more && last ? encodeKam(last.projectKey) : null,
     hasMore: more,
+    ...hidden,
   };
 };
 

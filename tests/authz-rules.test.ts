@@ -293,31 +293,17 @@ describe('Adding and inviting members', () => {
     expect(R.canAddMember(sa, tree, designated('T1', fresh)) && R.canAddMember(sa, tree, designated('ST1', null))).toBe(
       true,
     ));
-  it('P-056 Sales Lead adds to the department or any sales team', () =>
+  it('ADR 0102 §9 (was P-056 to P-064): Managers, Leaders and Co-leaders may not add to their own units', () =>
     expect(
-      R.canAddMember(salesLead, tree, designated('SALES', fresh)) &&
-        R.canAddMember(salesLead, tree, designated('ST2', null)),
-    ).toBe(true));
-  it('P-057 Ops Head adds to any unit under Operation', () =>
-    expect(
-      R.canAddMember(opsHead, tree, designated('FSD', fresh)) && R.canAddMember(opsHead, tree, designated('T3', null)),
-    ).toBe(true));
-  it('P-058 SL Manager adds to own line or its sub-teams', () =>
-    expect(
-      R.canAddMember(fsdMgr, tree, designated('FSD', fresh)) && R.canAddMember(fsdMgr, tree, designated('T1', null)),
-    ).toBe(true));
-  it('P-059 SL Manager may not add to another line', () =>
-    expect(R.canAddMember(fsdMgr, tree, designated('T3', fresh))).toBe(false));
-  it('P-060 Team Leader adds to own team', () =>
-    expect(R.canAddMember(tl1, tree, designated('T1', fresh))).toBe(true));
-  it('P-061 Co-leader adds to own team', () =>
-    expect(R.canAddMember(co1, tree, designated('T1', null))).toBe(true));
-  it('P-062 Sales Team Lead adds to own team', () =>
-    expect(R.canAddMember(stl1, tree, designated('ST1', fresh))).toBe(true));
-  it('P-063 Team Leader may not add to another team', () =>
-    expect(R.canAddMember(tl1, tree, designated('T2', fresh))).toBe(false));
-  it('P-064 Sales Team Lead may not add to another sales team', () =>
-    expect(R.canAddMember(stl1, tree, designated('ST2', fresh))).toBe(false));
+      [
+        R.canAddMember(salesLead, tree, designated('SALES', fresh)),
+        R.canAddMember(opsHead, tree, designated('FSD', fresh)),
+        R.canAddMember(fsdMgr, tree, designated('T1', null)),
+        R.canAddMember(tl1, tree, designated('T1', fresh)),
+        R.canAddMember(co1, tree, designated('T1', null)),
+        R.canAddMember(stl1, tree, designated('ST1', fresh)),
+      ].some(Boolean),
+    ).toBe(false));
   it('P-065 members may not add', () =>
     expect(R.canAddMember(sm1, tree, designated('ST1', fresh)) || R.canAddMember(dev1, tree, designated('T1', fresh))).toBe(
       false,
@@ -325,7 +311,7 @@ describe('Adding and inviting members', () => {
   it('P-066 Viewer may not add', () =>
     expect(R.canAddMember(viewer, tree, designated('T1', fresh))).toBe(false));
   it('P-067 no designation, or one not on the list, is refused', () =>
-    expect(R.canAddMember(tl1, tree, { ...designated('T1', fresh), designationValid: false })).toBe(false));
+    expect(R.canAddMember(sa, tree, { ...designated('T1', fresh), designationValid: false })).toBe(false));
   it('P-068 a blocked or deleted user may not be added', () =>
     expect(
       R.canAddMember(sa, tree, designated('T1', blockedUser)) || R.canAddMember(sa, tree, designated('T1', deletedUser)),

@@ -147,7 +147,7 @@ const create = (as: U, n: number, over: Record<string, unknown> = {}) =>
   post(as, '/maintenance', { clientUserId: newClient(n), profileId, teamId, body: 'Client wants a new banner', ...over });
 
 beforeAll(async () => {
-  const opts = (await get(nadia, '/maintenance/options')).body.data;
+  const opts = (await get(lina, '/maintenance/options')).body.data; // the Leader; Nadia holds nothing yet
   profileId = opts.profiles.find((p: { name: string }) => p.name === `wm_${tag}_a`).id;
   // ADR 0060 §5.3: a Sales member sees and posts on the projects of profiles they hold now.
   holdShifts.push(await holdProfile(prisma, nadia.id, profileId));
@@ -174,6 +174,21 @@ describe('who may add', () => {
     expect((await create(nadia, 1, { teamId: salesTeam })).status).toBe(400);
     expect((await create(nadia, 1, { body: '' })).status).toBe(400);
     expect(await prisma.project.count({ where: { clientUserId: newClient(1) } })).toBe(0);
+  });
+});
+
+describe('ADR 0102: profiles the member does not hold', () => {
+  it('options list held profiles only; the Leader gets the team', async () => {
+    const names = async (as: U) => (await get(as, '/maintenance/options')).body.data.profiles.map((p: { name: string }) => p.name);
+    expect(await names(nadia)).toEqual([`wm_${tag}_a`]);
+    expect(await names(tanvir)).toEqual([]);
+    expect(await names(lina)).toEqual([`wm_${tag}_a`]);
+  });
+
+  it('lookup is refused on such a profile, with no name', async () => {
+    const res = await get(tanvir, `/maintenance/lookup?clientUserId=${encodeURIComponent(`harbor ${tag}`)}&profileId=${profileId}`);
+    expect([res.status, res.body.code]).toEqual([403, 'PROFILE_NOT_HELD']);
+    expect(JSON.stringify(res.body)).not.toMatch(new RegExp(`wm_${tag}_a|Nadia`));
   });
 });
 
@@ -239,7 +254,14 @@ describe('create', () => {
   it('a Sales member who does not hold the profile is refused before anything is created', async () => {
     const res = await create(tanvir, 9);
     expect(res.status).toBe(403);
-    expect(res.body.message).toMatch(/take the profile to add a project/);
+    expect(res.body.message).toBe('You do not hold this profile. Take the profile to add a project.');
+    expect(res.body.code).toBe('PROFILE_NOT_HELD');
+    expect(JSON.stringify(res.body)).not.toMatch(new RegExp(`wm_${tag}_a|Nadia`));
+    // The same words when nobody holds it.
+    await prisma.profileHold.updateMany({ where: { userId: nadia.id, profileId }, data: { endedAt: new Date(), endedReason: 'END_SHIFT' } });
+    const free = await create(tanvir, 9);
+    await prisma.profileHold.updateMany({ where: { userId: nadia.id, profileId }, data: { endedAt: null, endedReason: null } });
+    expect([free.status, free.body.message]).toEqual([403, res.body.message]);
     expect(await prisma.project.count({ where: { clientUserId: newClient(9) } })).toBe(0);
   });
 

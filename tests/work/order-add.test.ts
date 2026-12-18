@@ -110,7 +110,7 @@ const noticesOf = (projectId: string) =>
 /** A project made by import from the first row, so it has its first order as in production. */
 const imported = async (c: string, first: R) => {
   tab = [HEADER, row(first)];
-  const res = await importIt(salesA, c);
+  const res = await importIt(salesLead, c);
   expect(res.status).toBe(201);
   const p = await projectOf(c);
   await linkOpsMembers(prisma, { id: p.id }, [opsMember.id], true); // T-294: new-order notices go to the assignee
@@ -201,7 +201,7 @@ describe('Add order to project', () => {
     const c = client(2);
     const p = await imported(c, { order: num(20), client: c, date: '14/11/2026' });
     tab = [HEADER, row({ order: num(20), client: c, date: '14/11/2026' }), row({ order: num(21), client: c, date: '13/12/2026', amount: '$250', deadline: '20/12/2026 18:00' })];
-    const res = await addOrder(salesA, c);
+    const res = await addOrder(salesLead, c);
     expect(res.status).toBe(201);
     expect(res.body.message).toBe(`Order #${num(21)} added to ${c}.`);
     const orders = await ordersOf(p.id);
@@ -214,14 +214,14 @@ describe('Add order to project', () => {
 
     const events = await prisma.workEvent.findMany({ where: { projectId: p.id, orderId: added.id }, orderBy: { id: 'asc' } });
     expect(events.map((e) => [e.type, e.actorId])).toEqual([
-      ['ORDER_ADDED', salesA.id],
+      ['ORDER_ADDED', salesLead.id],
       ['INSTRUCTION_SHEET', null],
     ]);
     expect(events[0].meta).toMatchObject({ orderId: added.id, orderNumber: num(21), valueCents: '25000', by: 'import', deadlineAt: '2026-12-20T12:00:00.000Z' });
     expect(events[1].meta).toMatchObject({ url: `https://docs.example/${num(21)}` });
 
     const audit = await prisma.auditLog.findMany({ where: { entity: 'ORDER', entityId: added.id } });
-    expect(audit).toEqual([expect.objectContaining({ action: 'ORDER_ADD', actorId: salesA.id, meta: expect.objectContaining({ projectId: p.id, trigger: 'ADD_ORDER' }) })]);
+    expect(audit).toEqual([expect.objectContaining({ action: 'ORDER_ADD', actorId: salesLead.id, meta: expect.objectContaining({ projectId: p.id, trigger: 'ADD_ORDER' }) })]);
 
     // Both sides (T-281): the Operation team and the profile's holder; never the person who added it, a Sales member
     // who does not hold the profile, a Manager (no escalation) or another Sales team.
@@ -256,7 +256,7 @@ describe('Add order to project', () => {
       row({ order: num(31), client: c, date: '25/12/2026', amount: '$300', status: 'Delivered', deadline: '26/12/2026 10:00', sheet: 'https://docs.example/later' }),
       row({ order: num(31), client: c, date: '22/12/2026', amount: '$200', status: 'WIP', deadline: '24/12/2026 10:00', sheet: 'https://docs.example/first' }),
     ];
-    expect((await addOrder(salesA, c)).status).toBe(201);
+    expect((await addOrder(salesLead, c)).status).toBe(201);
     const orders = await ordersOf(p.id);
     expect(orders).toHaveLength(2);
     expect(orders[1]).toMatchObject({ orderKey: num(31), valueCents: BigInt(50000), kamStatus: 'DELIVERED', opsStage: 'DONE', instructionUrl: 'https://docs.example/later', sheetRow: 3 });
@@ -275,7 +275,7 @@ describe('Add order to project', () => {
     ];
     for (const [over, missing] of cases) {
       tab = [HEADER, row({ order: num(40), client: c }), row({ order: num(41), client: c, date: '21/12/2026', ...over } as R)];
-      const res = await addOrder(salesA, c);
+      const res = await addOrder(salesLead, c);
       expect(res.status).toBe(422);
       expect(res.body.message).toBe(`Fill these in the KAM sheet first, then try again: ${missing}.`);
     }
@@ -293,11 +293,14 @@ describe('Add order to project', () => {
     const other = await addOrder(salesB, c);
     expect(other.status).toBe(403);
     expect(other.body.message).toBe('This profile belongs to another team. Only its own team can import it.');
+    // ADR 0102 §8: nor may a member of the own team who does not hold the profile; the refusal names nothing.
+    const notHeld = await addOrder(salesA, c);
+    expect([notHeld.status, notHeld.body.message]).toEqual([403, 'This client is on a profile you do not hold']);
     expect(await ordersOf((await projectOf(c)).id)).toHaveLength(1);
 
     const none = client(6);
     tab = [HEADER, row({ order: num(60), client: none })];
-    const res = await addOrder(salesA, none);
+    const res = await addOrder(salesLead, none);
     expect(res.status).toBe(404);
     expect(await prisma.project.count({ where: { clientUserId: none } })).toBe(0);
     expect(await prisma.order.count({ where: { orderKey: num(60) } })).toBe(0);
@@ -404,7 +407,7 @@ describe('new rows carry the current order', () => {
     const c = client(11);
     const p = await imported(c, { order: num(110), client: c, date: '15/11/2026' });
     tab = [HEADER, row({ order: num(110), client: c, date: '15/11/2026' }), row({ order: num(111), client: c, date: '21/12/2026' })];
-    expect((await addOrder(salesA, c)).status).toBe(201);
+    expect((await addOrder(salesLead, c)).status).toBe(201);
     const current = (await projectOf(c)).currentOrderId!;
     // T-334 / ADR 0071: posting needs the profile held now; SalesA2 holds it.
     const post = await request(app).post(`/api/v1/work/projects/${p.id}/items`).set(auth(salesA2.id)).send({ kind: 'CLIENT_MESSAGE', body: 'Client says hello', attachments: [] });

@@ -22,6 +22,8 @@ import { requireThreadOpen } from './work.archive';
 import { canDeleteItem, inQc } from './work.itemRules';
 import { notHeldWhere } from './work.qcgate';
 import type { PostBody, StatusBody } from './work.validation';
+import { requireOrderFiles } from '../Flow/flow.files';
+import { requireCleanText } from '../Flow/flow.words';
 
 // ADR 0033: posting and the status moves. Every change writes one WorkEvent carrying the actor's side, and
 // bumps Project.workActivityAt. Status writes are guarded on the old status and owner, so two people tapping at
@@ -96,11 +98,12 @@ export const checkFiles = (actor: Actor, files: PostBody['attachments']) => {
 };
 
 /**
- * T-338 / ADR 0072: an Operation Draft or Delivery is held for QC unless the poster may check QC on the order's team
- * (its Lead, the backup standing in today, a Head or Manager above it, Super Admin), who posts straight to Sales.
+ * T-338 / ADR 0072, changed by ADR 0102 §4: only an Operation Delivery is held for QC, unless the poster may check QC
+ * on the order's team (its Lead, the backup standing in today, a Head or Manager above it, Super Admin), who posts
+ * straight to Sales. A Draft goes straight to Sales for everyone.
  */
 const holdsForQc = async (actor: Actor, tree: OrgTree, side: Side, updateType: UpdateType, orderId: string | null): Promise<boolean> => {
-  if (side !== 'OPERATION' || updateType === 'UPDATE') return false;
+  if (side !== 'OPERATION' || updateType !== 'DELIVERY') return false;
   if (!orderId) throw new AppError(409, NO_ORDER_YET);
   const o = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, select: { deliveredByTeamId: true, project: { select: { teamId: true } } } });
   return !(await canLeadTeam(actor, tree, opsTeamOf({ order: o, project: o.project })));
@@ -228,6 +231,8 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     const o = await loadQcOrder(prisma, holdOrderId!);
     if (o.opsStage === 'QC') throw new AppError(409, ALREADY_IN_QC);
     if (!canEnterQc(o.opsStage)) throw new AppError(409, cannotSubmitFrom(o.opsStage));
+    // ADR 0102 §5: a member's Delivery waits until every file the project type asks for is added.
+    await requireOrderFiles(holdOrderId!);
   }
 
   const now = new Date();
@@ -246,6 +251,8 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     if (!textOptional && text.length < MIN_TEXT && files.length === 0) throw new AppError(400, 'Write at least 3 characters or attach a file');
     checkFiles(actor, files);
   }
+  // ADR 0102 §7: an Operation Draft or Delivery may not carry a restricted word, an email address or a phone number.
+  if (side === 'OPERATION' && updateType !== 'UPDATE') await requireCleanText(text, projectId);
 
   let itemId = '';
   let reopened = false;

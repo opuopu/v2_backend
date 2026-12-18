@@ -64,6 +64,15 @@ export const memberBodySchema = z
 export const allowBodySchema = z
   .object({ profileId: uuid(NOTHING_TICKED) }, { required_error: NOTHING_TICKED, invalid_type_error: NOTHING_TICKED })
   .strict(BAD_INPUT);
+// ADR 0102 §8: the profile search of a Sales member or Leader.
+export const SEARCH_MIN = 5;
+export const SEARCH_SHORT = `Type at least ${SEARCH_MIN} letters of the profile name.`;
+export const profileSearchQuerySchema = z.object({
+  q: z
+    .string({ required_error: SEARCH_SHORT, invalid_type_error: SEARCH_SHORT })
+    .transform((v) => v.trim().replace(/\s+/g, ' '))
+    .pipe(z.string().min(SEARCH_MIN, SEARCH_SHORT).max(100, 'Type a shorter name.')),
+});
 export const liveQuerySchema = z.object({ teamId: z.string().uuid().optional() });
 
 // T-331 / ADR 0069 §4: Start with profiles (none ticked is allowed: the shift still starts).

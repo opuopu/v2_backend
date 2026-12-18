@@ -280,23 +280,10 @@ describe('T-332 · Live profiles · waiting on Sales and the Lead’s cover fiel
     await prisma.ticket.deleteMany({ where: { id: { in: made.map((t) => t.id) } } });
   });
 
-  it('gives a member the same profiles with numbers only: no project, client or thread content', async () => {
-    const lead = await live(lina);
-    const { res, rows, row } = await live(nadia);
-    expect(rows.map((r) => r.profileId)).toEqual(lead.rows.map((r) => r.profileId));
-    const SAFE = ['profileId', 'name', 'teamId', 'holder', 'since', 'openProjects', 'openRequests', 'openTickets', 'waiting', 'oldestWaitAt', 'freeSince', 'notified', 'stationId', 'stationName', 'can'];
-    for (const r of rows) expect(Object.keys(r).every((k) => SAFE.includes(k))).toBe(true);
-    // A profile she does not hold: who holds it, how many wait and (ADR 0077) how many tickets are open; no other count.
-    expect(row('B')).toMatchObject({ holder: null, waiting: 1, openProjects: 0, openTickets: lead.row('B').openTickets });
-    expect(typeof row('B').freeSince).toBe('string');
-    expect(row('B').updatesDue).toBeUndefined();
-    // Her own profile keeps its counts.
-    expect(row('A').openProjects).toBe(2);
-    const text = JSON.stringify(res.body.data);
-    for (const name of ['PA', 'PB', 'PT', 'PD']) expect(text).not.toContain(`${name} ${tag}`);
-    expect(text).not.toContain(`Client ${tag}`);
-    const members = (res.body.data.teams as { members: LiveMember[] }[]).flatMap((t) => t.members);
-    expect(members.every((m) => m.rostered === undefined && m.workedToday === undefined)).toBe(true);
+  it('refuses a plain member (ADR 0102 §8)', async () => {
+    const res = await get(nadia, '/shifts/live');
+    expect(res.status).toBe(403);
+    expect(JSON.stringify(res.body)).not.toContain(tag);
   });
 
   it('adds free since, updates due and the roster for the Lead, and Needs cover equals the dashboard box', async () => {
@@ -332,11 +319,19 @@ describe('T-332 · the 30-minute notice for a free profile with threads waiting'
     await needsSomeoneAlerts(new Date(Date.now() + 3 * HOUR), [teamOne]);
     // A is held, I has nothing waiting. Nadia is on shift; Rima's session is open too (her hold ended, not her shift).
     expect(await notices(lina.id)).toEqual(['B', 'T']);
-    // The board says so, to the member too: "Sales Lead notified".
-    const board = (await get(nadia, '/shifts/live')).body.data.profiles as { profileId: string; notified: boolean }[];
+    // The board says so: "Sales Lead notified".
+    const board = (await get(lina, '/shifts/live')).body.data.profiles as { profileId: string; notified: boolean }[];
     expect(board.filter((r) => r.notified).map((r) => profileKey(r.profileId)).sort()).toEqual(['B', 'T']);
-    expect(await notices(nadia.id)).toEqual(['B', 'T']);
-    expect(await notices(rima.id)).toEqual(['B', 'T']);
+    // ADR 0102 §8: the members are told that a profile waits, with no name and no id.
+    for (const who of [nadia, rima]) {
+      const rows = await prisma.notification.findMany({ where: { recipientId: who.id, type: 'NOBODY_HOLDING' }, select: { payload: true } });
+      expect(rows).toHaveLength(2);
+      for (const r of rows) {
+        expect(r.payload).toMatchObject({ reason: 'NEEDS_SOMEONE', text: 'A free profile has 1 waiting on Sales. Ask your Lead which one to take.' });
+        expect(Object.keys(r.payload as object)).not.toContain('profileId');
+        expect(Object.keys(r.payload as object)).not.toContain('profileName');
+      }
+    }
     expect(await notices(otherLead.id)).toEqual([]);
     const { URGENT_TYPES } = await import('../../src/modules/Notification/notification.constant');
     expect(URGENT_TYPES).toContain('NOBODY_HOLDING');

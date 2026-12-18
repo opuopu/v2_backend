@@ -89,7 +89,19 @@ const opsWhere = (scope: WorkScope): Prisma.ProjectWhereInput[] => {
   // The project's own team or its current order's Delivered By team (the My tickets board rule), so a ticket
   // listed for the team also opens for it.
   const team = (ids: string[]): Prisma.ProjectWhereInput => ({ OR: [{ teamId: { in: ids } }, { currentOrder: { deliveredByTeamId: { in: ids } } }] });
-  return [team(led), ...(member.length ? [{ AND: [team(member), opsLinkWhere(scope.userId)] }] : [])];
+  return [team(led), ...(member.length ? [{ OR: [{ AND: [team(member), opsLinkWhere(scope.userId)] }, standInWhere(scope.userId, member)] }] : [])];
+};
+
+/**
+ * ADR 0102: a member standing in for their team's away Leader reaches every project of that team, as the Leader does,
+ * while a `lead_backups` row covers today (Asia/Dhaka). A database filter read on every request, so the access ends
+ * with the cover. Only teams the person is in; other teams and the Sales side are untouched.
+ */
+const standInWhere = (userId: string | null, teams: string[], now: Date = new Date()): Prisma.ProjectWhereInput => {
+  if (!userId) return { id: { in: [] } };
+  const day = new Date(`${new Date(now.getTime() + 6 * 60 * 60 * 1000).toISOString().slice(0, 10)}T00:00:00.000Z`);
+  const covers = { leadBackups: { some: { backupUserId: userId, awayFrom: { lte: day }, awayTo: { gte: day } } } };
+  return { OR: [{ teamId: { in: teams }, team: covers }, { currentOrder: { deliveredByTeamId: { in: teams }, deliveredByTeam: covers } }] };
 };
 
 /**

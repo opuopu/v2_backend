@@ -148,8 +148,8 @@ afterAll(async () => {
 });
 
 describe('add member', () => {
-  it('lets the team Lead add a member: temporary password once, hash only, flag, 7-day expiry, audit', async () => {
-    const res = await addMember(leadA, teamA, newMemberBody('lead'));
+  it('lets the Super Admin add a member: temporary password once, hash only, flag, 7-day expiry, audit', async () => {
+    const res = await addMember(admin, teamA, newMemberBody('lead'));
     expect(res.status).toBe(201);
     const { user, temporaryPassword, tempPasswordExpiresAt } = res.body.data;
     expect(temporaryPassword.length).toBeGreaterThanOrEqual(12);
@@ -174,12 +174,15 @@ describe('add member', () => {
     expect(new Date(tempPasswordExpiresAt).getTime()).toBe(row.tempPasswordExpiresAt!.getTime());
     expect(row.memberships).toEqual([{ unitId: teamA, position: 'MEMBER' }]);
     const logs = await audit(user.id, 'CREATE');
-    expect(logs).toEqual([expect.objectContaining({ actorId: leadA.id, meta: expect.objectContaining({ via: 'ADD_MEMBER', unitId: teamA }) })]);
+    expect(logs).toEqual([expect.objectContaining({ actorId: admin.id, meta: expect.objectContaining({ via: 'ADD_MEMBER', unitId: teamA }) })]);
   });
 
-  it('lets a service-line Manager, a Sales Manager and Super Admin add; refuses others', async () => {
-    expect((await addMember(opsMgr, teamA, newMemberBody('ops'))).status).toBe(201);
-    expect((await addMember(salesMgr, salesTeam, newMemberBody('sales'))).status).toBe(201);
+  it('refuses every Manager, Leader and member, in their own units too (ADR 0102)', async () => {
+    const refused = await addMember(opsMgr, teamA, newMemberBody('x5'));
+    expect([refused.status, refused.body.message]).toEqual([403, 'Only the Super Admin can add new people. Ask the Super Admin.']);
+    expect((await addMember(salesMgr, salesTeam, newMemberBody('x6'))).status).toBe(403);
+    expect((await addMember(leadA, teamA, newMemberBody('x7'))).status).toBe(403);
+    expect((await addMember(salesLead, salesTeam, newMemberBody('x8'))).status).toBe(403);
     expect((await addMember(admin, teamB, newMemberBody('admin'))).status).toBe(201);
 
     expect((await addMember(memberA, teamA, newMemberBody('x1'))).status).toBe(403);
@@ -190,10 +193,10 @@ describe('add member', () => {
   });
 
   it('refuses a duplicate email or employee ID with 409 "Already used by <name>"', async () => {
-    const byEmail = await addMember(leadA, teamA, newMemberBody('dup1', { email: `ma-${tag}-membera@example.test` }));
+    const byEmail = await addMember(admin, teamA, newMemberBody('dup1', { email: `ma-${tag}-membera@example.test` }));
     expect(byEmail.status).toBe(409);
     expect(byEmail.body.message).toBe(`Already used by ${memberA.fullName}`);
-    const byId = await addMember(leadA, teamA, newMemberBody('dup2', { employeeId: memberA.employeeId.toLowerCase() }));
+    const byId = await addMember(admin, teamA, newMemberBody('dup2', { employeeId: memberA.employeeId.toLowerCase() }));
     expect(byId.status).toBe(409);
     expect(byId.body.message).toBe(`Already used by ${memberA.fullName}`);
   });
@@ -207,7 +210,7 @@ describe('add member', () => {
 
 describe('first login, gate and first password', () => {
   const addAndLogin = async (name: string) => {
-    const added = await addMember(leadA, teamA, newMemberBody(name));
+    const added = await addMember(admin, teamA, newMemberBody(name));
     expect(added.status).toBe(201);
     return { id: added.body.data.user.id as string, temp: added.body.data.temporaryPassword as string };
   };

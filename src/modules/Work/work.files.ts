@@ -16,7 +16,7 @@ registerDownloadCheck('WORK_ATTACHMENT', async (actor, file) => {
   if (row.item.cancelledAt) return actor.id === file.uploaderId;
   // T-279: a file of a project the person cannot open is "not found", like the project itself. T-294: the same
   // database filter as opening the project, so an Operation member needs the assignee or helper link.
-  // T-334 / ADR 0071 §6: a Sales member needs the project's profile held now (403 naming the holder otherwise).
+  // T-334 / ADR 0071 §6: a Sales member needs the project's profile held now (403 otherwise).
   const scope = workScope(actor, await getOrgTree());
   const visible = await prisma.project.count({ where: { AND: [{ id: row.item.projectId }, projectWhere(scope)] } });
   if (visible === 0) throw (await notHeldError(scope, row.item.projectId)) ?? new AppError(404, 'Project not found');

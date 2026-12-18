@@ -6,14 +6,15 @@ import {
   canEditUpdateEntry,
   canMarkSent,
   canTlCheck,
-  salesProfileLimit,
+  salesProfileNames,
+  leadsSalesTeam,
   isWriter,
   sideOf,
   updateScope,
 } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { prisma } from '../../lib/prisma';
-import { salesTeamMemberIds } from '../../lib/salesTeam';
+import { salesSideIds } from '../../lib/salesTeam';
 import { homeUnits } from '../../lib/homeUnits';
 import { operationSideIds } from '../../lib/operationSide';
 import { safeUserSelect, toSafeUser, type SafeUserRow } from '../../lib/safeUser';
@@ -90,13 +91,17 @@ export type EntryView = ReturnType<typeof view>;
 /**
  * ADR 0026: the owning sales team (ADR 0025) and the Operation team the update is for, with its Leader,
  * Manager and Head. Super Admin, Viewer and the Sales Head see all. Always a database filter.
+ * ADR 0102 §8: a plain Sales member sees only the updates of profiles they hold now.
  */
 export const scope = (actor: Actor, tree: OrgTree): Prisma.UpdateSheetEntryWhereInput => {
   const s = updateScope(actor, tree);
   if (s.all) return {};
+  const led = s.salesTeamIds.filter((t) => leadsSalesTeam(actor, tree, t));
+  const member = s.salesTeamIds.filter((t) => !leadsSalesTeam(actor, tree, t));
   return {
     OR: [
-      ...(s.salesTeamIds.length ? [{ profile: { salesTeamId: { in: s.salesTeamIds } } }] : []),
+      ...(led.length ? [{ profile: { salesTeamId: { in: led } } }] : []),
+      ...(member.length ? [{ profile: { salesTeamId: { in: member }, holds: { some: { userId: actor.id, endedAt: null } } } }] : []),
       ...(s.opsTeamIds.length ? [{ teamId: { in: s.opsTeamIds } }] : []),
       ...(s.opsLineIds.length ? [{ teamId: null, serviceLineId: { in: s.opsLineIds } }] : []),
       // Matches nothing, so a person with no scope gets an empty list rather than everything.
@@ -105,11 +110,15 @@ export const scope = (actor: Actor, tree: OrgTree): Prisma.UpdateSheetEntryWhere
   };
 };
 
-/** A Sales person may only write entries on their own sales team's profiles. */
-const mayUseProfile = (actor: Actor, tree: OrgTree, salesTeamId: string | null): boolean => {
-  const limit = salesProfileLimit(actor, tree);
-  return limit === null || (!!salesTeamId && limit.includes(salesTeamId));
+/** A Sales Leader may only write entries on their own sales team's profiles, a plain member on the ones they hold. */
+const mayUseProfile = (actor: Actor, tree: OrgTree, profile: { salesTeamId: string | null; holds: { userId: string }[] }): boolean => {
+  const limit = salesProfileNames(actor, tree);
+  if (limit === null) return true;
+  if (!profile.salesTeamId) return false;
+  return limit.led.includes(profile.salesTeamId) || (limit.member.includes(profile.salesTeamId) && profile.holds.some((h) => h.userId === actor.id));
 };
+
+const openHolders = { where: { endedAt: null }, select: { userId: true } } as const;
 
 /** An entry the person cannot see looks the same as one that does not exist. */
 const loadRef = async (actor: Actor, tree: OrgTree, id: string) => {
@@ -265,7 +274,7 @@ const continueThread = async (actor: Actor, tree: OrgTree, ref: ThreadRef, side:
     // Only the side the update now waits on is told.
     if (next === 'DONE') return null;
     const notifyUnits = side === 'SALES' ? units : await tx.updateSheetEntry.findUniqueOrThrow({ where: { id: ref.id }, select: { teamId: true, serviceLineId: true } });
-    const recipients = next === 'SALES' ? await salesTeamMemberIds(tx, data.profileId) : await operationSideIds(tx, tree, notifyUnits);
+    const recipients = next === 'SALES' ? await salesSideIds(tx, data.profileId) : await operationSideIds(tx, tree, notifyUnits);
     const profile = await tx.profile.findUniqueOrThrow({ where: { id: data.profileId }, select: { name: true } });
     const n = await notify(
       tx,
@@ -297,9 +306,9 @@ export const createEntry = async (actor: Actor, tree: OrgTree, body: EntryBody) 
   const data = cleanBody(actor, body, null);
   const profile = await prisma.profile.findUnique({
     where: { id: data.profileId },
-    select: { id: true, isActive: true, salesTeamId: true },
+    select: { id: true, isActive: true, salesTeamId: true, holds: openHolders },
   });
-  if (!profile || !mayUseProfile(actor, tree, profile.salesTeamId)) throw new AppError(404, 'Profile not found');
+  if (!profile || !mayUseProfile(actor, tree, profile)) throw new AppError(404, 'Profile not found');
   if (!profile.isActive) throw new AppError(400, 'This profile is not active');
 
   // ADR 0026: Operation sends an update (waits on Sales); Sales raises a request (waits on Operation).
@@ -347,7 +356,7 @@ export const createEntry = async (actor: Actor, tree: OrgTree, body: EntryBody) 
     // Only the side the update now waits on is told.
     const n =
       waitingOn === 'SALES'
-        ? await notify(tx, await salesTeamMemberIds(tx, data.profileId), NOTIFICATION_TYPE.UPDATE_SHEET_CREATED, payload)
+        ? await notify(tx, await salesSideIds(tx, data.profileId), NOTIFICATION_TYPE.UPDATE_SHEET_CREATED, payload)
         : await notify(
             tx,
             (await operationSideIds(tx, tree, units)).filter((id) => id !== actor.id),
@@ -368,8 +377,8 @@ export const updateEntry = async (actor: Actor, tree: OrgTree, id: string, body:
   const ref = await loadRef(actor, tree, id);
   if (!canEditUpdateEntry(actor, tree, ref)) throw new AppError(403, FORBIDDEN);
   const data = cleanBody(actor, body, ref.attachments);
-  const profile = await prisma.profile.findUnique({ where: { id: data.profileId }, select: { id: true, salesTeamId: true } });
-  if (!profile || !mayUseProfile(actor, tree, profile.salesTeamId)) throw new AppError(404, 'Profile not found');
+  const profile = await prisma.profile.findUnique({ where: { id: data.profileId }, select: { id: true, salesTeamId: true, holds: openHolders } });
+  if (!profile || !mayUseProfile(actor, tree, profile)) throw new AppError(404, 'Profile not found');
   const entry = await prisma.$transaction(async (tx) => {
     const updated = await tx.updateSheetEntry.update({ where: { id }, data: { ...data, editedAt: new Date() }, select });
     await tx.updateActivity.create({ data: { entryId: id, type: 'ENTRY_UPDATED', actorId: actor.id } });

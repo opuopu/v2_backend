@@ -14,6 +14,7 @@ import { requireThreadOpen } from './work.archive';
 import { MIN_WORDS, TOO_SHORT, wordCount } from './work.validation';
 import { getProject, loadProject, sidesOf } from './work.service';
 import { keepNotHeld } from './work.holding';
+import { requireCleanText } from '../Flow/flow.words';
 
 // T-326, ADR 0079: the author edits their own message. A Daily log: the note and the progress, for 15 minutes (the
 // order's progress follows only while it is still the order's latest Daily log). Any other message: its text, for
@@ -38,7 +39,7 @@ export type EditBody = z.infer<typeof editBodySchema>;
 export const editDailyLog = async (actor: Actor, tree: OrgTree, id: string, body: EditBody, now: Date = new Date()) => {
   const item = await prisma.workItem.findUnique({
     where: { id },
-    select: { id: true, projectId: true, kind: true, orderId: true, createdById: true, createdAt: true, cancelledAt: true, progress: true },
+    select: { id: true, projectId: true, kind: true, orderId: true, createdById: true, createdAt: true, cancelledAt: true, progress: true, fromSide: true, updateType: true },
   });
   if (!item) throw new AppError(404, 'Item not found');
   const scope = workScope(actor, tree);
@@ -57,6 +58,8 @@ export const editDailyLog = async (actor: Actor, tree: OrgTree, id: string, body
   if (!daily && text.length < 1) throw new AppError(400, 'Write the message, or delete it.');
   // ADR 0097 §1: an edit keeps the 2-word rule of a new message (ADR 0095 §3).
   if (wordCount(text) < MIN_WORDS) throw new AppError(400, TOO_SHORT);
+  // ADR 0102 §7: an edited Operation Draft or Delivery keeps the restricted-words rule of a new one.
+  if (item.fromSide === 'OPERATION' && item.updateType !== 'UPDATE') await requireCleanText(text, item.projectId);
   const progress = daily ? (body.progress ?? item.progress ?? 0) : item.progress;
   if (daily && (typeof progress !== 'number' || !Number.isInteger(progress) || progress < 0 || progress > 100 || progress % PROGRESS_STEP !== 0)) {
     throw new AppError(400, 'Pick a progress from 0 to 100%, in steps of 10');

@@ -156,7 +156,7 @@ beforeEach(async () => {
   sent.length = 0;
 });
 
-const ALL = { matchesInstructionSheet: true, meetingActionItemsDone: true, filesAttached: true };
+const ALL = { matchesRequest: true, linksWork: true, checkedDevices: true, messageClear: true };
 const get = (as: U, path: string) => request(app).get(`/api/v1${path}`).set(auth(as.id));
 const post = (as: U, body: object) => request(app).post(`/api/v1/work/projects/${harbor}/items`).set(auth(as.id)).send(body);
 const draft = (as: U, body = `Draft ${randomUUID()}`, updateType: 'DRAFT' | 'DELIVERY' = 'DRAFT') => post(as, { kind: 'WORK_UPDATE', body, updateType, orderId: order });
@@ -168,8 +168,8 @@ const noticesOf = (userIds: string[], type?: string) => prisma.notification.find
 const reachedAny = (userIds: string[]) => sent.filter((s) => userIds.some((u) => JSON.stringify(s.ids).includes(u)));
 const settle = () => new Promise((r) => setTimeout(r, 300));
 
-/** A member's held Draft or Delivery; returns the item id and its text. */
-const heldDraft = async (updateType: 'DRAFT' | 'DELIVERY' = 'DRAFT') => {
+/** A member's held Delivery (ADR 0102: a Draft is no longer held); returns the item id and its text. */
+const heldDraft = async (updateType: 'DRAFT' | 'DELIVERY' = 'DELIVERY') => {
   const text = `Secret ${updateType} ${randomUUID()}`;
   const res = await draft(rakib, text, updateType);
   expect(res.status, JSON.stringify(res.body)).toBe(200);
@@ -178,10 +178,30 @@ const heldDraft = async (updateType: 'DRAFT' | 'DELIVERY' = 'DRAFT') => {
   return { id: res.body.data.itemId as string, text };
 };
 
-describe('T-338 · a member Draft or Delivery is held for QC', () => {
+describe('T-338 / ADR 0102 · only a member Delivery is held for QC', () => {
+  it('a member Draft goes straight to Sales: not held, no QC, the turn moves', async () => {
+    const text = `Member draft ${randomUUID()}`;
+    const res = await draft(rakib, text, 'DRAFT');
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data.held).toBe(false);
+    expect(await prisma.workItem.findUniqueOrThrow({ where: { id: res.body.data.itemId } })).toMatchObject({ qcState: null, status: 'NEW', updateType: 'DRAFT' });
+    expect(await stage()).toBe('IN_PROGRESS');
+    expect(await prisma.ticket.count({ where: { orderId: order, type: 'QC_WAITING', status: 'OPEN' } })).toBe(0);
+    expect((await turn())?.side).toBe('SALES');
+    expect(JSON.stringify((await get(lina, `/work/projects/${harbor}`)).body)).toContain(text);
+  });
+
+  it('a member Draft still posts while a Delivery waits in QC', async () => {
+    await heldDraft();
+    const res = await draft(rakib, `Another draft ${randomUUID()}`, 'DRAFT');
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data.held).toBe(false);
+    expect(await stage()).toBe('QC');
+  });
+
   it('holds it: no status, order in QC, QC waiting for the Lead, grey line, no turn move', async () => {
     const { id } = await heldDraft();
-    expect(await prisma.workItem.findUniqueOrThrow({ where: { id } })).toMatchObject({ qcState: 'PENDING', status: null, updateType: 'DRAFT', orderId: order });
+    expect(await prisma.workItem.findUniqueOrThrow({ where: { id } })).toMatchObject({ qcState: 'PENDING', status: null, updateType: 'DELIVERY', orderId: order });
     expect(await stage()).toBe('QC');
     expect(await prisma.ticket.count({ where: { orderId: order, type: 'QC_WAITING', status: 'OPEN' } })).toBe(1);
     const line = await prisma.workEvent.findFirstOrThrow({ where: { projectId: harbor, type: 'STAGE_CHANGED' }, orderBy: { id: 'desc' } });
@@ -193,7 +213,7 @@ describe('T-338 · a member Draft or Delivery is held for QC', () => {
 
   it('refuses a second held message while the order is in QC', async () => {
     await heldDraft();
-    expect((await draft(rakib)).status).toBe(409);
+    expect((await draft(rakib, undefined, 'DELIVERY')).status).toBe(409);
   });
 
   it('the Ops member sees the held message with its state', async () => {
@@ -264,11 +284,30 @@ describe('T-338 · security: a held message never reaches Sales', () => {
 });
 
 describe('T-338 · QC pass and QC fail on the held message', () => {
-  it('QC pass shows a Draft to Sales with QC passed, moves the turn and tells Sales', async () => {
-    const { id, text } = await heldDraft();
+  it('a Draft held before ADR 0102 can still be passed: it shows to Sales and the order goes back to In progress', async () => {
+    const old = await prisma.workItem.create({
+      data: { projectId: harbor, orderId: order, kind: 'WORK_UPDATE', updateType: 'DRAFT', fromSide: 'OPERATION', body: `Old held draft ${randomUUID()}`, qcState: 'PENDING', createdById: rakib.id },
+      select: { id: true },
+    });
+    await prisma.order.update({ where: { id: order }, data: { opsStage: 'QC' } });
     const res = await pass(imran);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.data.stage).toBe('IN_PROGRESS');
+    expect(await prisma.workItem.findUniqueOrThrow({ where: { id: old.id } })).toMatchObject({ qcState: 'PASSED', status: 'NEW', qcById: imran.id });
+  });
+
+  it('QC pass needs all four checks', async () => {
+    await heldDraft();
+    const res = await request(app).post(`/api/v1/work/orders/${order}/qc-pass`).set(auth(imran.id)).send({ checklist: { ...ALL, checkedDevices: false } });
+    expect(res.status).toBe(422);
+    expect(await stage()).toBe('QC');
+  });
+
+  it('QC pass shows a Delivery to Sales with QC passed, moves the turn and tells Sales', async () => {
+    const { id, text } = await heldDraft();
+    const res = await pass(imran);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data.stage).toBe('DELIVERY_REQUESTED');
     expect(await prisma.workItem.findUniqueOrThrow({ where: { id } })).toMatchObject({ qcState: 'PASSED', status: 'NEW', qcById: imran.id });
     expect(await turn()).toMatchObject({ side: 'SALES', latestItemId: id });
     const seen = await get(lina, `/work/projects/${harbor}`);
@@ -310,6 +349,47 @@ describe('T-338 · QC pass and QC fail on the held message', () => {
   it('a member cannot pass their own held message', async () => {
     await heldDraft();
     expect((await pass(rakib)).status).toBe(403);
+  });
+});
+
+describe('ADR 0102 · the QC list carries the held message and the last results', () => {
+  const list = (as: U) => get(as, '/work/qc');
+  type Row = { orderId: string; message: string | null; updateType: string | null; sentBy: string | null; sentAt: string | null; files: { key: string; name: string; contentType: string; size: number }[] };
+  type Checked = { orderId: string; projectId: string; client: string; orderNumber: string; message: string | null; result: string; by: string; at: string };
+
+  it('gives the Lead the message, its sender and files, then the result; never another team or Sales', async () => {
+    const { id, text } = await heldDraft();
+    const key = buildKey('WORK_ATTACHMENT', rakib.id, 'final.png');
+    await prisma.workItemAttachment.create({ data: { itemId: id, key, name: 'final.png', contentType: 'image/png', size: 10 } });
+    const res = await list(imran);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const row = (res.body.data.orders as Row[]).find((o) => o.orderId === order);
+    expect(row).toMatchObject({ message: text, updateType: 'DELIVERY', sentBy: 'Rakib', files: [{ key, name: 'final.png', contentType: 'image/png', size: 10 }] });
+    expect(row?.sentAt).toBeTruthy();
+    expect((res.body.data.checked as Checked[]).some((c) => c.orderId === order)).toBe(false);
+
+    // Sales, a Viewer and a member get no list; another team's Lead gets a list without this order or its text.
+    for (const who of [lina, nadia, viewer, rakib]) expect((await list(who)).status).toBe(403);
+    const other = await list(otherHead);
+    expect(other.status).toBe(200);
+    expect(JSON.stringify(other.body)).not.toContain(text);
+    expect(JSON.stringify(other.body)).not.toContain(order);
+
+    expect((await pass(imran)).status).toBe(200);
+    const after = await list(imran);
+    expect((after.body.data.orders as Row[]).some((o) => o.orderId === order)).toBe(false);
+    const checked = after.body.data.checked as Checked[];
+    expect(checked.length).toBeLessThanOrEqual(10);
+    expect(checked[0]).toMatchObject({ orderId: order, projectId: harbor, client: `Harbor ${tag}`, orderNumber: `QH-${tag}-1`, message: text, result: 'APPROVED', by: 'Imran' });
+    expect(JSON.stringify((await list(otherHead)).body)).not.toContain(text);
+  });
+
+  it('an order in QC with no held message has no message and no files; a send-back shows as SENT_BACK', async () => {
+    await prisma.order.update({ where: { id: order }, data: { opsStage: 'QC' } });
+    const row = ((await list(imran)).body.data.orders as Row[]).find((o) => o.orderId === order);
+    expect(row).toMatchObject({ message: null, updateType: null, sentBy: null, sentAt: null, files: [] });
+    expect((await sendBack(imran, 'Fix the footer links')).status).toBe(200);
+    expect(((await list(imran)).body.data.checked as Checked[])[0]).toMatchObject({ orderId: order, message: null, result: 'SENT_BACK', by: 'Imran' });
   });
 });
 

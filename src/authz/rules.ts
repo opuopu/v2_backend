@@ -258,7 +258,13 @@ export type AddMemberInput = {
   designationValid: boolean;
 };
 
+/** ADR 0102 §9: only the Super Admin brings in a new person: an invite, a sign-in, or a first place in a team. */
+export const canAddPeople = (actor: Actor): boolean => isSuperAdmin(actor);
+
+export const ADD_PEOPLE_ONLY = 'Only the Super Admin can add new people. Ask the Super Admin.';
+
 export const canAddMember = (actor: Actor, tree: OrgTree, input: AddMemberInput): boolean => {
+  if (!canAddPeople(actor)) return false;
   const unit = tree.get(input.unitId);
   if (!unit || !unit.isActive || !input.designationValid) return false;
   if (positionProblem(tree, input.unitId, input.position)) return false;
@@ -269,7 +275,7 @@ export const canAddMember = (actor: Actor, tree: OrgTree, input: AddMemberInput)
   }
   if (input.position === 'HEAD' || input.position === 'MANAGER') return canAppointHead(actor, tree, input.unitId);
   if (input.position === 'DEPUTY') return canAppointDeputy(actor, tree, input.unitId);
-  return manages(actor, tree, input.unitId);
+  return true;
 };
 
 const holds = (target: Person, m: MembershipRef): boolean =>
@@ -638,6 +644,16 @@ export const salesProfileLimit = (actor: Actor, tree: OrgTree): string[] | null 
   return s.all ? null : s.teamIds;
 };
 
+/**
+ * ADR 0102 §8: whose profile names the person may list. null means every profile. `led` are Sales teams they lead or
+ * manage (every name); `member` are Sales teams where they are a plain member (only the profiles they hold now).
+ */
+export const salesProfileNames = (actor: Actor, tree: OrgTree): { led: string[]; member: string[] } | null => {
+  const limit = salesProfileLimit(actor, tree);
+  if (limit === null) return null;
+  return { led: limit.filter((t) => leadsSalesTeam(actor, tree, t)), member: limit.filter((t) => !leadsSalesTeam(actor, tree, t)) };
+};
+
 /** An active team inside a Sales department. */
 export const isSalesTeam = (tree: OrgTree, teamId: string): boolean => {
   const u = tree.get(teamId);
@@ -654,11 +670,14 @@ const runsSalesTeam = (actor: Actor, tree: OrgTree, teamId: string): boolean =>
     isHeadOfDepartment(actor, tree, 'SALES') ||
     actor.memberships.some((m) => m.unitId === teamId && m.position === 'HEAD'));
 
-/** The team's stations and the Station page (read): everyone whose sales scope covers the team. */
+/**
+ * The team's stations and the Station page (read): everyone whose sales scope covers the team, except its plain
+ * members (ADR 0102 §8: the page lists every profile of the team).
+ */
 export const canSeeSalesTeam = (actor: Actor, tree: OrgTree, teamId: string): boolean => {
   if (!isSalesTeam(tree, teamId)) return false;
   const s = salesTeamScope(actor, tree);
-  return s.all || s.teamIds.includes(teamId);
+  return s.all || (s.teamIds.includes(teamId) && leadsSalesTeam(actor, tree, teamId));
 };
 
 /**
@@ -973,4 +992,28 @@ export const canReadTeamActivity = (actor: Actor, tree: OrgTree, teamId: string)
     const u = unitOf(tree, m);
     return m.position !== 'MEMBER' && (u?.type === 'DEPARTMENT' || u?.type === 'SERVICE_LINE') && isAtOrBelow(tree, teamId, m.unitId);
   });
+};
+
+// ───────────────────────── Role of the version 2 screens (ADR 0102) ─────────────────────────
+
+export type FlowRole = 'SUPER_ADMIN' | 'VIEWER' | 'OPS_MANAGER' | 'OPS_LEADER' | 'OPS_MEMBER' | 'SALES_LEADER' | 'SALES_MEMBER' | 'BDT' | 'NONE';
+
+/**
+ * Which set of screens the person gets. Someone with several posts gets the highest: a leading post first, then a
+ * plain one. It only shapes the screens; every route still checks its own rule.
+ */
+export const flowRoleOf = (actor: Actor, tree: OrgTree): FlowRole => {
+  if (!isLive(actor)) return 'NONE';
+  if (actor.systemRole === 'SUPER_ADMIN') return 'SUPER_ADMIN';
+  if (actor.systemRole === 'VIEWER') return 'VIEWER';
+  const posts = actor.memberships.flatMap((m) => {
+    const unit = tree.get(m.unitId);
+    return unit?.isActive ? [{ kind: departmentKindOf(tree, unit.id), team: unit.type === 'TEAM', leads: m.position !== 'MEMBER' }] : [];
+  });
+  if (posts.some((p) => p.kind === 'OPERATION' && p.leads && !p.team)) return 'OPS_MANAGER';
+  if (posts.some((p) => p.kind === 'OPERATION' && p.leads)) return 'OPS_LEADER';
+  if (posts.some((p) => p.kind === 'SALES' && p.leads)) return 'SALES_LEADER';
+  if (posts.some((p) => p.kind === 'OPERATION')) return 'OPS_MEMBER';
+  if (posts.some((p) => p.kind === 'SALES')) return 'SALES_MEMBER';
+  return posts.some((p) => p.kind === 'BDT') ? 'BDT' : 'NONE';
 };

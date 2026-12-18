@@ -4,7 +4,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // T-334 / ADR 0071 §6: a Sales member opens only projects on profiles they hold now. Every route group that loads a
-// project for a Sales member: holder 200, non-holder 403 (code PROFILE_NOT_HELD, naming the holder), after a shift
+// project for a Sales member: holder 200, non-holder 403 (code PROFILE_NOT_HELD, with no name: ADR 0102), after a shift
 // change the old holder 403 and the new holder 200; the Sales Lead and the Operation Lead are unaffected; a project
 // with no profile is unchanged. Security tests on a real database.
 
@@ -94,11 +94,12 @@ const passesHold = async (res: Promise<request.Response>, label: string) => {
   expect(r.body.code, label).not.toBe('PROFILE_NOT_HELD');
 };
 
-const expectNotHeld = (res: request.Response, label: string, holderName: string | null) => {
+const expectNotHeld = (res: request.Response, label: string) => {
   expect(res.status, label).toBe(403);
   expect(res.body.code, label).toBe('PROFILE_NOT_HELD');
-  expect(res.body.message, label).toContain(holderName ? `Held by ${holderName}` : 'is free');
-  expect(res.body.message, label).toContain('take the profile to open');
+  expect(res.body.message, label).toBe('This client is on a profile you do not hold. Find the profile in My shift to take it.');
+  // Every name in this test carries the tag, so no field of the body (errorSources, err, data) names anyone.
+  expect(JSON.stringify(res.body), label).not.toContain(tag);
 };
 
 beforeAll(async () => {
@@ -162,7 +163,7 @@ afterAll(async () => {
 });
 
 describe('T-334 · a Sales member opens only the profiles they hold', () => {
-  it('items: the holder posts (with a file); a non-holder gets 403 naming the holder', async () => {
+  it('items: the holder posts (with a file); a non-holder gets 403 with no name', async () => {
     const key = `WORK_ATTACHMENT/${holder.id}/${randomUUID()}-shot.png`;
     const res = await request(app)
       .post(`/api/v1/work/projects/${P.held}/items`)
@@ -172,25 +173,25 @@ describe('T-334 · a Sales member opens only the profiles they hold', () => {
     fileKey = key;
     // An item sent to Operation, for the item status route.
     itemId = res.body.data.itemId;
-    expectNotHeld(await request(app).post(`/api/v1/work/projects/${P.held}/items`).set(auth(plain.id)).send({ kind: 'CLIENT_MESSAGE', body: 'x y' }), 'post', `Holder ${tag}`);
-    expectNotHeld(await itemStatus(plain), 'item status', `Holder ${tag}`);
+    expectNotHeld(await request(app).post(`/api/v1/work/projects/${P.held}/items`).set(auth(plain.id)).send({ kind: 'CLIENT_MESSAGE', body: 'x y' }), 'post');
+    expectNotHeld(await itemStatus(plain), 'item status');
   });
 
   it('project, history, orders, tickets and the project record: holder 200, non-holder 403', async () => {
     for (const [label, call] of groups) {
       expect((await call(holder, P.held)).status, label).toBe(200);
-      expectNotHeld(await call(plain, P.held), label, `Holder ${tag}`);
+      expectNotHeld(await call(plain, P.held), label);
     }
   });
 
   it('files: holder gets a link, non-holder 403', async () => {
     expect((await download(holder)).status).toBe(200);
-    expectNotHeld(await download(plain), 'download', `Holder ${tag}`);
+    expectNotHeld(await download(plain), 'download');
   });
 
   it('AI help: the holder passes the project check, a non-holder gets 403', async () => {
     await passesHold(ai(holder, P.held), 'ai as holder');
-    expectNotHeld(await ai(plain, P.held), 'ai', `Holder ${tag}`);
+    expectNotHeld(await ai(plain, P.held), 'ai');
   });
 
   it('search: the holder finds the project, a non-holder does not', async () => {
@@ -216,16 +217,16 @@ describe('T-334 · a Sales member opens only the profiles they hold', () => {
 
   it('after a shift change the old holder gets 403 and the new holder 200', async () => {
     await prisma.profileHold.update({ where: { id: holdId }, data: { endedAt: new Date(), endedReason: 'END_SHIFT' } });
-    // While free: "free — take the profile to open".
-    expectNotHeld(await groups[0][1](holder, P.held), 'free', null);
+    // The same words while nobody holds it.
+    expectNotHeld(await groups[0][1](holder, P.held), 'free');
     await startHold(plain.id);
     for (const [label, call] of groups) {
-      expectNotHeld(await call(holder, P.held), `${label} old holder`, `Plain ${tag}`);
+      expectNotHeld(await call(holder, P.held), `${label} old holder`);
       expect((await call(plain, P.held)).status, `${label} new holder`).toBe(200);
     }
-    expectNotHeld(await download(holder), 'download old holder', `Plain ${tag}`);
+    expectNotHeld(await download(holder), 'download old holder');
     expect((await download(plain)).status).toBe(200);
-    expectNotHeld(await ai(holder, P.held), 'ai old holder', `Plain ${tag}`);
+    expectNotHeld(await ai(holder, P.held), 'ai old holder');
     expect(await searchIds(holder)).not.toContain(P.held);
     expect(await searchIds(plain)).toContain(P.held);
   });

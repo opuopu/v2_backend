@@ -1,7 +1,7 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import { getOrgTree } from '../../authz/orgTree';
-import { departmentKindOf, isWriter } from '../../authz/rules';
+import { departmentKindOf, isWriter, leadsSalesTeam as leadsTeamOrAbove } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -23,6 +23,9 @@ export const NOTHING_TICKED = 'Tick at least one profile.';
 export const NOT_HELD_BY_YOU = 'You do not hold this profile.';
 export const SOMETHING_CHANGED = 'Something changed. Reload and try again.';
 export const notAllowed = (profile: string) => `Your Lead has not given you ${profile}. Ask your Lead.`;
+// ADR 0102 §8: what a plain Sales member reads about a profile they do not hold: no profile name, no holder name.
+export const NOT_ALLOWED_PLAIN = 'Your Lead has not given you this profile. Ask your Lead.';
+export const HELD_PLAIN = 'Someone else holds this profile. Pick another, or take over.';
 export const heldBy = (profile: string, name: string, since: Date) =>
   `${profile} is held by ${name} since ${clock(since)}. Pick another, or take over.`;
 export const justTook = (name: string, profile: string) => `${name} just took ${profile}. Pick another, or take over.`;
@@ -61,23 +64,31 @@ export const requireHolder = async (actor: Actor): Promise<string[]> => {
 export const canHoldProfiles = (actor: Actor, tree: OrgTree): boolean =>
   isWriter(actor) && actor.systemRole !== 'SUPER_ADMIN' && memberSalesTeams(actor, tree).length > 0;
 
+/** ADR 0102 §8: a plain member of the profile's Sales team, so its name is hidden from them while they do not hold it. */
+export const hidesNames = async (actor: Actor, salesTeamId: string | null): Promise<boolean> =>
+  actor.systemRole === 'USER' && !(salesTeamId && leadsTeamOrAbove(actor, await getOrgTree(), salesTeamId));
+
 export type ProfileRow = { id: string; name: string; salesTeamId: string | null };
 
 /** The team profiles the person may hold, and whether a Lead limited them with an allow list. */
-const holdableProfiles = async (db: Tx, userId: string, teams: string[]) => {
+export const holdableProfiles = async (db: Tx, userId: string, teams: string[], narrow: Prisma.ProfileWhereInput = {}, take?: number) => {
   const allows = await db.profileAllow.findMany({ where: { userId }, select: { profileId: true } });
   const limited = allows.length > 0;
   const profiles: ProfileRow[] = await db.profile.findMany({
-    where: { isActive: true, salesTeamId: { in: teams }, ...(limited ? { id: { in: allows.map((a) => a.profileId) } } : {}) },
+    where: { AND: [{ isActive: true, salesTeamId: { in: teams }, ...(limited ? { id: { in: allows.map((a) => a.profileId) } } : {}) }, narrow] },
     select: { id: true, name: true, salesTeamId: true },
     orderBy: { name: 'asc' },
+    ...(take ? { take } : {}),
   });
   return { limited, profiles };
 };
 
-/** Every requested profile must be holdable. Another team's profile is a plain refusal; outside the allow list names it. */
-export const checkRequested = async (db: Tx, userId: string, teams: string[], profileIds: string[]): Promise<ProfileRow[]> => {
-  const { profiles } = await holdableProfiles(db, userId, teams);
+/**
+ * Every requested profile must be holdable. Another team's profile is a plain refusal; outside the allow list says so,
+ * by name only to a Leader of the team.
+ */
+export const checkRequested = async (db: Tx, actor: Actor, teams: string[], profileIds: string[]): Promise<ProfileRow[]> => {
+  const { profiles } = await holdableProfiles(db, actor.id, teams);
   const byId = new Map(profiles.map((p) => [p.id, p]));
   const out: ProfileRow[] = [];
   for (const id of profileIds) {
@@ -87,7 +98,9 @@ export const checkRequested = async (db: Tx, userId: string, teams: string[], pr
       continue;
     }
     const other = await db.profile.findUnique({ where: { id }, select: { name: true, salesTeamId: true, isActive: true } });
-    if (other && other.isActive && other.salesTeamId && teams.includes(other.salesTeamId)) throw new AppError(403, notAllowed(other.name));
+    if (other && other.isActive && other.salesTeamId && teams.includes(other.salesTeamId)) {
+      throw new AppError(403, (await hidesNames(actor, other.salesTeamId)) ? NOT_ALLOWED_PLAIN : notAllowed(other.name));
+    }
     throw new AppError(403, FORBIDDEN);
   }
   return out;
@@ -100,12 +113,13 @@ export const openHolds = (db: Tx, profileIds: string[]) =>
   });
 
 /** Refuses when any of the profiles is held already (by anyone, the caller included). */
-const refuseHeld = async (db: Tx, profiles: ProfileRow[]): Promise<void> => {
+const refuseHeld = async (db: Tx, actor: Actor, profiles: ProfileRow[]): Promise<void> => {
   const held = await openHolds(db, profiles.map((p) => p.id));
   if (held.length === 0) return;
   const h = held[0];
-  const name = profiles.find((p) => p.id === h.profileId)?.name ?? '';
-  throw new AppError(409, heldBy(name, h.user.fullName, h.startedAt));
+  const p = profiles.find((x) => x.id === h.profileId);
+  if (h.userId !== actor.id && (await hidesNames(actor, p?.salesTeamId ?? null))) throw new AppError(409, HELD_PLAIN);
+  throw new AppError(409, heldBy(p?.name ?? '', h.user.fullName, h.startedAt));
 };
 
 /** The next time the shift's end time comes round after now (Asia/Dhaka, whole minutes). */
@@ -159,13 +173,16 @@ export const publishHolderChanges = async (actorId: string | null, changes: Hold
 export const isUniqueConflict = (err: unknown): boolean => (err as { code?: string } | null)?.code === 'P2002';
 
 /** A unique-index conflict on start or add, as a friendly 409: the caller's own open session, or the profile someone just took. */
-export const friendlyConflict = async (userId: string, profiles: ProfileRow[], checkSession: boolean): Promise<never> => {
-  if (checkSession && (await prisma.shiftSession.findFirst({ where: { userId, endedAt: null }, select: { id: true } }))) {
+export const friendlyConflict = async (actor: Actor, profiles: ProfileRow[], checkSession: boolean): Promise<never> => {
+  if (checkSession && (await prisma.shiftSession.findFirst({ where: { userId: actor.id, endedAt: null }, select: { id: true } }))) {
     throw new AppError(409, ALREADY_ON_SHIFT);
   }
   const held = await openHolds(prisma, profiles.map((p) => p.id));
   const h = held[0];
-  if (h) throw new AppError(409, justTook(h.user.fullName, profiles.find((p) => p.id === h.profileId)?.name ?? ''));
+  if (h) {
+    const p = profiles.find((x) => x.id === h.profileId);
+    throw new AppError(409, (await hidesNames(actor, p?.salesTeamId ?? null)) ? HELD_PLAIN : justTook(h.user.fullName, p?.name ?? ''));
+  }
   throw new AppError(409, SOMETHING_CHANGED);
 };
 
@@ -312,7 +329,11 @@ export const myShift = async (actor: Actor) => {
   };
 };
 
-/** Data for the Start shift page: active shifts (the current one marked), my team profiles with counts and holder, the handover. */
+/**
+ * Data for the Start shift page: active shifts (the current one marked), profiles with counts and holder, the handover.
+ * ADR 0102 §8: a Leader gets every profile they may hold; on a team where the person is a plain member, only the
+ * profiles they hold now. They find the others with the profile search.
+ */
 export const startData = async (actor: Actor) => {
   const teams = await requireHolder(actor);
   const now = new Date();
@@ -322,7 +343,10 @@ export const startData = async (actor: Actor) => {
     orderBy: [{ startTime: 'asc' }, { name: 'asc' }],
   });
   const current = currentShiftId(shifts, now);
-  const { limited, profiles } = await holdableProfiles(prisma, actor.id, teams);
+  const tree = await getOrgTree();
+  const { limited, profiles } = await holdableProfiles(prisma, actor.id, teams, {
+    OR: [{ salesTeamId: { in: teams.filter((t) => leadsTeamOrAbove(actor, tree, t)) } }, { holds: { some: { userId: actor.id, endedAt: null } } }],
+  });
   const ids = profiles.map((p) => p.id);
   const [counts, holds] = await Promise.all([countsFor(ids, now), openHolds(prisma, ids)]);
   const holderOf = new Map(holds.map((h) => [h.profileId, h]));
@@ -362,8 +386,8 @@ export const startShift = async (actor: Actor, input: { shiftId: string; profile
   if (await prisma.shiftSession.findFirst({ where: { userId: actor.id, endedAt: null }, select: { id: true } })) {
     throw new AppError(409, ALREADY_ON_SHIFT);
   }
-  const profiles = await checkRequested(prisma, actor.id, teams, profileIds);
-  await refuseHeld(prisma, profiles);
+  const profiles = await checkRequested(prisma, actor, teams, profileIds);
+  await refuseHeld(prisma, actor, profiles);
 
   const now = new Date();
   const changes = await prisma
@@ -386,7 +410,7 @@ export const startShift = async (actor: Actor, input: { shiftId: string; profile
       }
       return out;
     })
-    .catch(async (err) => (isUniqueConflict(err) ? friendlyConflict(actor.id, profiles, true) : Promise.reject(err)));
+    .catch(async (err) => (isUniqueConflict(err) ? friendlyConflict(actor, profiles, true) : Promise.reject(err)));
 
   await publishHolderChanges(actor.id, changes);
   // T-312: the AI handover note for the profiles just taken runs as a job; null keeps the plain count.
@@ -424,12 +448,12 @@ export const addProfile = async (actor: Actor, profileId: string) => {
   const teams = await requireHolder(actor);
   const session = await openSession(actor.id);
   if (!session) throw new AppError(409, NOT_ON_SHIFT);
-  const profiles = await checkRequested(prisma, actor.id, teams, [profileId]);
-  await refuseHeld(prisma, profiles);
+  const profiles = await checkRequested(prisma, actor, teams, [profileId]);
+  await refuseHeld(prisma, actor, profiles);
   const now = new Date();
   await prisma
     .$transaction((tx) => takeHold(tx, actor.id, session, profiles[0], now))
-    .catch(async (err) => (isUniqueConflict(err) ? friendlyConflict(actor.id, profiles, false) : Promise.reject(err)));
+    .catch(async (err) => (isUniqueConflict(err) ? friendlyConflict(actor, profiles, false) : Promise.reject(err)));
   await publishHolderChanges(actor.id, [{ profileId, teamId: profiles[0].salesTeamId, holderId: actor.id, oldHolderId: null }]);
   return myShift(actor);
 };

@@ -206,10 +206,12 @@ describe('handover note (T-312)', () => {
 
   it('with AI off the count stays and nothing is queued', async () => {
     await setAi(false, 1000);
+    // ADR 0102 §8: before the shift a plain member learns nothing about profiles they do not hold.
     const page = await request(app).get('/api/v1/shifts/session/start').set(auth(rahat.id));
-    expect(page.body.data.handover.text).toMatch(/open requests? · \d+ meetings? \d/);
+    expect(page.body.data.handover.text).toBe('Nothing open on these profiles.');
     const res = await start(rahat, [prof.cake]);
     expect(res.status).toBe(201);
+    expect(res.body.data.handoverText).toMatch(/open requests? · \d+ meetings? \d/);
     expect(res.body.data.handoverNote).toBeNull();
     expect(aiJobs()).toHaveLength(0);
   });

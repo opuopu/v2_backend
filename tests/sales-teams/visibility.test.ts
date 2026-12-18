@@ -216,6 +216,35 @@ describe('updates (Update Sheet)', () => {
     expect(await names(s2)).toEqual([`st_${tag}_two`]);
     expect((await names(admin)).length).toBe(3);
   });
+
+  it('ADR 0102: a member who lets go of the profile loses its name, its updates and the right to write one; the Leaders keep them', async () => {
+    const names = (as: U) =>
+      get(as, '/profiles').then((r) => r.body.data.map((p: { name: string }) => p.name).filter((n: string) => n.startsWith(`st_${tag}_`)));
+    const hold = await prisma.profileHold.findFirstOrThrow({ where: { userId: s1.id, profileId: profile1, endedAt: null }, select: { id: true } });
+    await prisma.profileHold.update({ where: { id: hold.id }, data: { endedAt: new Date(), endedReason: 'END_SHIFT' } });
+    try {
+      expect(await names(s1)).toEqual([]);
+      expect((await get(s1, `/update-sheet/${entry1}`)).status).toBe(404);
+      expect(orders((await get(s1, `/update-sheet?orderNumber=ST-${tag}`)).body.data)).toEqual([]);
+      const write = await request(app)
+        .post('/api/v1/update-sheet')
+        .set(auth(s1.id))
+        .send({ clientName: 'c', orderNumber: order('y'), message: '<p>hello</p>', updateTo: 'ORDER_PAGE_UPDATE', profileId: profile1 });
+      expect(write.status).toBe(404);
+      expect((await get(s1, `/profile-stations?teamId=${team1}`)).status).toBe(403);
+      expect((await get(s1, `/teams/${team1}/profiles`)).status).toBe(403);
+      for (const path of ['/profiles/manage', '/profiles/options', '/profiles/log']) expect((await get(s1, path)).status).toBe(403);
+      const { salesSideIds } = await import('../../src/lib/salesTeam');
+      expect(await prisma.$transaction((tx) => salesSideIds(tx, profile1))).toEqual([lead1.id]);
+      for (const as of [lead1, manager]) {
+        expect(await names(as)).toEqual([`st_${tag}_one`]);
+        expect((await get(as, `/update-sheet/${entry1}`)).status).toBe(200);
+        expect((await get(as, `/profile-stations?teamId=${team1}`)).status).toBe(200);
+      }
+    } finally {
+      await prisma.profileHold.update({ where: { id: hold.id }, data: { endedAt: null, endedReason: null } });
+    }
+  });
 });
 
 describe('moving a profile', () => {
