@@ -156,9 +156,20 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     out.assignTeam = built.map((b) => ({ ...b.row, ...facts(b), projectTypeId: b.order.projectTypeId ?? matchProjectType(types, b.order.project.category)?.id ?? null }));
   }
 
+  // ADR 0102 §16: the Leader resolves the issues of the team; a member only sees the ones on their own orders.
+  const openIssuesOf = async (orders: Prisma.OrderWhereInput) =>
+    (
+      await prisma.issueEntry.findMany({
+        where: { status: { in: [...ISSUE_OPEN] }, project: { AND: [projectWhere(ctx.scope), { orders: { some: orders } }] } },
+        orderBy: { createdAt: 'asc' },
+        take: LIST_LIMIT,
+        select: { id: true, projectId: true, summary: true, clientName: true, orderNumber: true, createdAt: true },
+      })
+    ).flatMap((i) => (i.projectId ? [{ issueId: i.id, projectId: i.projectId, title: i.summary, client: i.clientName, orderNumber: i.orderNumber, at: i.createdAt.toISOString() }] : []));
+
   if (role === 'OPS_LEADER') {
     const teamIds = ctx.boardTeams;
-    const [units, people, waiting] = await Promise.all([
+    const [units, people, waiting, issues] = await Promise.all([
       names(teamIds),
       prisma.membership.findMany({
         where: { unitId: { in: teamIds }, user: { deletedAt: null } },
@@ -166,8 +177,10 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
         select: { unitId: true, position: true, user: { select: { id: true, fullName: true, accountStatus: true } } },
       }),
       prisma.order.findMany({ where: { AND: [ctx.where, teamOrderWhere(teamIds), statusWhere('needsMember')] }, orderBy: DUE_FIRST, take: CARD_LIMIT, select: rowSelect }),
+      openIssuesOf({ AND: [teamOrderWhere(teamIds), { currentFor: { some: {} } }] }),
     ]);
     out.scope = units.map((u) => u.name);
+    out.issuesToResolve = issues;
     const seen = new Map<string, MemberRow>();
     for (const m of people) {
       const row = seen.get(m.user.id);
@@ -192,12 +205,7 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     const [units, mine, issues] = await Promise.all([
       names([...ctx.scope.opsTeams]),
       prisma.order.findMany({ where: { AND: [ctx.where, OPEN_WHERE] }, orderBy: DUE_FIRST, take: LIST_LIMIT, select: rowSelect }),
-      prisma.issueEntry.findMany({
-        where: { status: { in: [...ISSUE_OPEN] }, project: { AND: [projectWhere(ctx.scope), { orders: { some: { assigneeId: me } } }] } },
-        orderBy: { createdAt: 'asc' },
-        take: LIST_LIMIT,
-        select: { id: true, projectId: true, summary: true, clientName: true, orderNumber: true, createdAt: true },
-      }),
+      openIssuesOf({ assigneeId: me }),
     ]);
     out.scope = units.map((u) => u.name);
     const built = await buildRows(ctx, mine);
@@ -207,7 +215,7 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
       .map((b) => ({ orderId: b.row.orderId, projectId: b.row.projectId, client: b.row.client, orderNumber: b.row.orderNumber, text: b.flow.nextStep, urgent: b.flow.urgent }))
       .sort((a, b) => Number(b.urgent) - Number(a.urgent))
       .slice(0, LIST_LIMIT);
-    out.issuesToResolve = issues.flatMap((i) => (i.projectId ? [{ issueId: i.id, projectId: i.projectId, title: i.summary, client: i.clientName, orderNumber: i.orderNumber, at: i.createdAt.toISOString() }] : []));
+    out.issuesToResolve = issues;
   }
 
   return out;

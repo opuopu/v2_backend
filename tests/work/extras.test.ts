@@ -170,17 +170,19 @@ describe('issue status', () => {
     expect(ev).toMatchObject({ meta: { issueId: id, from: 'OPEN', to: 'WIP', note: 'On it' } });
   });
 
-  it('the Sales leader may change it too, and the page shows who resolved it', async () => {
-    expect((await issueStatus(lina, id, 'RESOLVED', 'Client calm', 1)).status).toBe(200);
+  it('the Sales leader may not resolve it, the Operation Lead may, and the page shows who resolved it', async () => {
+    expect((await issueStatus(lina, id, 'RESOLVED', 'Client calm', 1)).status).toBe(403);
+    expect((await issueStatus(imran, id, 'RESOLVED', 'Client calm', 1)).status).toBe(200);
     const list = (await get(lina, '/issues?filter=resolved')).body.data;
     const row = list.items.find((i: { id: string }) => i.id === id);
-    expect(row).toMatchObject({ status: 'RESOLVED', resolvedBy: { fullName: 'Lina' }, resolvedNote: 'Client calm', reasonLabel: 'Deadline at risk' });
+    expect(row).toMatchObject({ status: 'RESOLVED', resolvedBy: { fullName: 'Imran' }, resolvedNote: 'Client calm', reasonLabel: 'Deadline at risk' });
   });
 
-  it('a Sales member who raised it may move it to WIP and cancel it (ADR 0046)', async () => {
+  it('a Sales member who raised it may only cancel it while it is Open (ADR 0102 §16)', async () => {
     const other2 = (await post(tanvir, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE' })).body.data.issueId;
-    expect((await issueStatus(tanvir, other2, 'WIP', 'x', 0)).status).toBe(200);
-    expect((await issueStatus(tanvir, other2, 'CANCELLED', 'raised by mistake', 1)).status).toBe(200);
+    expect((await issueStatus(tanvir, other2, 'WIP', 'x', 0)).status).toBe(403);
+    expect((await issueStatus(tanvir, other2, 'RESOLVED', 'x', 0)).status).toBe(403);
+    expect((await issueStatus(tanvir, other2, 'CANCELLED', 'raised by mistake', 0)).status).toBe(200);
   });
 
   it('the Issues page lists open issues first with counts and hides other teams', async () => {
@@ -294,30 +296,31 @@ describe('meetings', () => {
   });
 });
 
-// ADR 0046: issues and meetings on a project are changed by the whole Sales team, the Operation Lead and the
-// Operation Manager. Operation members, Viewers and outsiders are refused.
-describe('who may change issues and meetings (ADR 0046)', () => {
-  it('issue status: each Sales person, the Operation Lead and Manager may; Operation members, Viewer and outsider may not', async () => {
+// ADR 0102 §16: an issue is resolved by the Operation Lead or Manager, or the Super Admin. The assigned member may
+// only start work. The Sales side, Viewers and outsiders are refused.
+describe('who may change issues and meetings', () => {
+  it('issue status: the Operation Lead and Manager may; Sales, other members, Viewer and outsider may not', async () => {
     const id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY' })).body.data.issueId;
     expect((await issueStatus(rakib, id, 'RESOLVED', 'x', 0)).status).toBe(403);
     expect((await issueStatus(rakib, id, 'DISPUTE', 'x', 0)).status).toBe(403);
+    for (const who of [tanvir, salesMgr]) for (const to of ['WIP', 'RESOLVED', 'CANCELLED']) expect((await issueStatus(who, id, to, 'x', 0)).status).toBe(403);
+    expect((await issueStatus(lina, id, 'RESOLVED', 'x', 0)).status).toBe(403);
     expect((await issueStatus(sumaiya, id, 'WIP', 'x', 0)).status).toBe(403);
     expect((await issueStatus(sumaiya, id, 'RESOLVED', 'x', 0)).status).toBe(403);
     expect((await issueStatus(viewer, id, 'WIP', 'x', 0)).status).toBe(403);
     expect((await issueStatus(outsider, id, 'WIP', 'x', 0)).status).toBe(404);
-    const steps: [U, string][] = [[tanvir, 'WIP'], [lina, 'DISPUTE'], [salesMgr, 'WIP'], [imran, 'DISPUTE'], [mona, 'RESOLVED']];
+    const steps: [U, string][] = [[rakib, 'WIP'], [imran, 'DISPUTE'], [mona, 'RESOLVED']];
     for (const [i, [who, to]] of steps.entries()) expect((await issueStatus(who, id, to, 'moving it', i)).status).toBe(200);
     // Super Admin keeps its allowance.
     expect((await issueStatus(admin, id, 'WIP', 'reopened', steps.length)).status).toBe(200);
   });
 
   it('issue flags on the Issues page follow the rule', async () => {
-    const id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE' })).body.data.issueId;
+    const id = (await post(tanvir, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE' })).body.data.issueId;
     const flag = async (who: U) => (await get(who, `/issues?filter=open&projectId=${harbor}`)).body.data.items.find((i: { id: string }) => i.id === id)?.canChangeStatus;
-    for (const who of [tanvir, lina, salesMgr, imran, mona, admin]) expect(await flag(who)).toBe(true);
-    // Rakib has the order: Start work is his one choice (ADR 0102 §16).
-    expect(await flag(rakib)).toBe(true);
-    for (const who of [sumaiya, viewer]) expect(await flag(who)).toBe(false);
+    // Tanvir raised it (may cancel) and Rakib has the order (may start work).
+    for (const who of [tanvir, rakib, imran, mona, admin]) expect(await flag(who)).toBe(true);
+    for (const who of [lina, salesMgr, sumaiya, viewer]) expect(await flag(who)).toBe(false);
     expect(await flag(outsider)).toBeUndefined();
   });
 

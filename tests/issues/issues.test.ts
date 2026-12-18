@@ -40,7 +40,7 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
       ? (() => {
           const p = db.projects.find((x) => x.id === i.projectId)!;
           // T-334: a Sales member sees the project while holding its profile.
-          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, assignees: p.assignees };
+          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, assignees: p.assignees, currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId } : null };
         })()
       : null,
   });
@@ -91,6 +91,11 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
         return p
           ? { ...p, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, name: p.orderNumber, team: null, serviceLine: { name: `Line ${p.serviceLineId}` }, currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId } : null }
           : null;
+      },
+      // ADR 0102 §16: "is this project assigned to the member?", asked only for plain Operation members.
+      count: async ({ where }: Row) => {
+        const asked = JSON.stringify(where);
+        return db.projects.filter((p) => p.id === where.AND[0].id && (p.assignees ?? []).some((a: Row) => asked.includes(`"assigneeId":"${a.userId}"`))).length;
       },
       // ADR 0033: a status change bumps the project's My Work activity time.
       update: async () => ({}),
@@ -360,11 +365,11 @@ describe('raising an issue', () => {
     expect(db.issues).toHaveLength(0);
   });
 
-  it('notifies the Manager and every member of the team, never the person who raised it (ADR 0019)', async () => {
+  it('notifies the Manager, the Leaders and the assigned member, never the person who raised it or an unassigned member (ADR 0102 §16)', async () => {
     await api(SALES_PERSON).post('/', raise);
     expect(db.sent).toHaveLength(1);
     expect(db.sent[0].type).toBe('ISSUE_RAISED');
-    expect(db.sent[0].to).toEqual([MGR_A, TL_A1, CO_A1, DEV_ASSIGNED, DEV_OTHER].sort());
+    expect(db.sent[0].to).toEqual([MGR_A, TL_A1, CO_A1, DEV_ASSIGNED].sort());
 
     db.sent = [];
     await api(TL_A1).post('/', raise);
@@ -392,12 +397,9 @@ describe('changing status (ISS-05, ISS-06)', () => {
     ['Team Leader', TL_A1],
     ['Co-leader', CO_A1],
     ['service line Manager', MGR_A],
-    ['Sales Lead', SALES_LEAD],
     ['Super Admin', ADMIN],
-    // ADR 0046: the whole assigned Sales team, and the Operation Manager above the team.
-    ['sales person of the project (the raiser, moving it to WIP)', SALES_PERSON],
-    ['Sales department Manager', SALES_MGR],
     ['Operation department Manager', OPS_MGR],
+    ['member with the current order, starting work', DEV_ASSIGNED],
   ])('%s can change the status', async (_n, who) => {
     const { id } = await raised();
     const res = await change(who, id, { version: 0, status: 'WIP', note: 'Looking into it' });
@@ -405,14 +407,21 @@ describe('changing status (ISS-05, ISS-06)', () => {
     expect(res.body.data).toMatchObject({ status: 'WIP', version: 1 });
   });
 
-  // ADR 0046 (narrows ADR 0033 and ADR 0024): Operation team members and Viewers never change the status.
+  // ADR 0102 §16: the Sales side and Viewers read it only; nobody but the Leader or Manager resolves it.
   it.each([
-    ['assigned developer', DEV_ASSIGNED],
-    ['team member who is not assigned', DEV_OTHER],
+    ['Sales Lead', SALES_LEAD],
+    ['Sales department Manager', SALES_MGR],
+    ['the Sales member who raised it', SALES_PERSON],
     ['Viewer', VIEWER],
-  ])('%s sees it but cannot change the status (ADR 0046)', async (_n, who) => {
+  ])('%s sees it but cannot change the status', async (_n, who) => {
     const { id } = await raised();
     expect((await change(who, id, { version: 0, status: 'WIP', note: 'Looking into it' })).status).toBe(403);
+  });
+
+  it('the assigned member may not resolve it', async () => {
+    const { id } = await raised();
+    expect((await change(DEV_ASSIGNED, id, { version: 0, status: 'RESOLVED', note: 'Done' })).status).toBe(403);
+    expect(db.issues[0].status).toBe('OPEN');
   });
 
   it('the raiser may cancel it while it is Open (ADR 0033)', async () => {
@@ -422,6 +431,7 @@ describe('changing status (ISS-05, ISS-06)', () => {
 
   it.each([
     ['developer of another service line', DEV_B1],
+    ['team member who is not assigned', DEV_OTHER],
     ['person with no team', OUTSIDER],
     ['member of another sales team', SALES_OTHER],
     ['Head of another department', BDT_HEAD],
@@ -540,8 +550,9 @@ describe('editing a row', () => {
 
   it('refuses someone who neither raised it nor can resolve it', async () => {
     const { id } = await raised();
-    // A team member who is not assigned can resolve and so edit (ADR 0019).
-    expect((await api(DEV_OTHER).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(200);
+    // ADR 0102 §16: the assigned member edits; a team member who is not assigned does not see it.
+    expect((await api(DEV_ASSIGNED).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(200);
+    expect((await api(DEV_OTHER).patch(`/${id}`, { version: 1, summary: 'x' })).status).toBe(404);
     expect((await api(VIEWER).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(403);
     expect((await api(DEV_B1).patch(`/${id}`, { version: 0, summary: 'x' })).status).toBe(404);
   });
@@ -563,10 +574,10 @@ describe('editing a row', () => {
 describe('who sees an issue', () => {
   it('shows a linked issue to the team, its Manager and its sales team, and hides it from others with a 404', async () => {
     const { id } = (await api(SALES_PERSON).post('/', raise)).body.data;
-    const seen = [DEV_ASSIGNED, DEV_OTHER, TL_A1, MGR_A, SALES_PERSON, SALES_LEAD, VIEWER, ADMIN];
+    const seen = [DEV_ASSIGNED, TL_A1, MGR_A, SALES_PERSON, SALES_LEAD, VIEWER, ADMIN];
     for (const who of seen) expect((await api(who).get(`/${id}`)).status).toBe(200);
     // T-334: a Sales member who does not hold the profile sees nothing either.
-    for (const who of [DEV_B1, OUTSIDER, SALES_OTHER, BDT_HEAD, SALES_MATE]) expect((await api(who).get(`/${id}`)).status).toBe(404);
+    for (const who of [DEV_OTHER, DEV_B1, OUTSIDER, SALES_OTHER, BDT_HEAD, SALES_MATE]) expect((await api(who).get(`/${id}`)).status).toBe(404);
     expect((await api(DEV_B1).get('/' + id + '/activities')).status).toBe(404);
   });
 
@@ -592,10 +603,10 @@ describe('who sees an issue', () => {
 describe('comments', () => {
   it('lets anyone who can see the issue comment, except a Viewer', async () => {
     const { id } = (await api(SALES_PERSON).post('/', raise)).body.data;
-    expect((await api(DEV_OTHER).post(`/${id}/comments`, { note: 'Any news?' })).status).toBe(201);
+    expect((await api(DEV_ASSIGNED).post(`/${id}/comments`, { note: 'Any news?' })).status).toBe(201);
     expect((await api(VIEWER).post(`/${id}/comments`, { note: 'x' })).status).toBe(403);
     expect((await api(DEV_B1).post(`/${id}/comments`, { note: 'x' })).status).toBe(404);
-    expect((await api(DEV_OTHER).post(`/${id}/comments`, { note: ' ' })).status).toBe(400);
+    expect((await api(DEV_ASSIGNED).post(`/${id}/comments`, { note: ' ' })).status).toBe(400);
     expect(db.activities.filter((a) => a.type === 'COMMENT')).toHaveLength(1);
   });
 });
@@ -609,7 +620,7 @@ describe('what the row says the person may do', () => {
     };
     expect(await flags(SALES_PERSON)).toEqual({ canEdit: true, canChangeStatus: true });
     expect(await flags(TL_A1)).toEqual({ canEdit: true, canChangeStatus: true });
-    expect(await flags(DEV_OTHER)).toEqual({ canEdit: true, canChangeStatus: false }); // a team member: edits cells (ADR 0019), no status (ADR 0046)
+    expect(await flags(DEV_ASSIGNED)).toEqual({ canEdit: true, canChangeStatus: true }); // may start work only (ADR 0102 §16)
     expect(await flags(OPS_MGR)).toMatchObject({ canChangeStatus: true });
     expect(await flags(VIEWER)).toEqual({ canEdit: false, canChangeStatus: false });
     // ADR 0024: without ISSUE_UPDATE the cells lock; ADR 0033: the status stays with leaders and managers.

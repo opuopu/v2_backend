@@ -30,6 +30,8 @@ const { db, fake } = vi.hoisted(() => {
       if (cond && typeof cond === 'object' && ('gte' in cond || 'lt' in cond))
         return (!cond.gte || i[key] >= cond.gte) && (!cond.lt || i[key] < cond.lt);
       if (cond && typeof cond === 'object' && 'not' in cond) return i[key] !== cond.not;
+      if (cond && typeof cond === 'object' && 'some' in cond) return ((i[key] ?? []) as Row[]).some((x) => matches(x, cond.some));
+      if (cond && typeof cond === 'object' && 'notIn' in cond) return i[key] !== null && !cond.notIn.includes(i[key]);
       if (cond && typeof cond === 'object' && 'in' in cond) return cond.in.includes(i[key]);
       if (cond && typeof cond === 'object' && 'contains' in cond)
         return String(i[key] ?? '').toLowerCase().includes(String(cond.contains).toLowerCase());
@@ -146,7 +148,7 @@ beforeEach(() => {
   db.views = [];
   db.projects = [
     // ADR 0025: PA is on a sales team 1 profile, PB on a sales team 2 profile.
-    { id: PA, teamId: TEAM_A1, profile: { salesTeamId: SALES_TEAM_1 } },
+    { id: PA, teamId: TEAM_A1, orders: [{ assigneeId: DEV_A1 }], profile: { salesTeamId: SALES_TEAM_1 } },
     { id: PB, teamId: TEAM_B1, profile: { salesTeamId: SALES_TEAM_2 } },
   ];
   db.issues = [

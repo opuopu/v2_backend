@@ -195,18 +195,12 @@ export const actingSide = (actor: Actor, scope: WorkScope, p: ProjectSides): Sid
 export const canTakeOver = (scope: WorkScope, receivingTeamId: string | null): boolean =>
   !!receivingTeamId && scope.leads.has(receivingTeamId);
 
-/** Leader or manager of either team on the project (ADR 0033: changes an issue's status). */
+/** The Leader of the project's Operation team or the Operation Manager above it (ADR 0102 §16: resolves an issue). With no team yet, any Operation Manager. */
+export const leadsOperation = (scope: WorkScope, teamId: string | null): boolean => (teamId ? scope.opsTeams.has(teamId) && scope.leads.has(teamId) : scope.opsManager);
+
+/** Leader or manager of either team on the project. */
 export const leadsProject = (scope: WorkScope, p: ProjectSides): boolean =>
   (!!p.teamId && scope.leads.has(p.teamId)) || (!!p.salesTeamId && scope.leads.has(p.salesTeamId));
-
-/**
- * ADR 0046 (narrows ADR 0033): who may change an issue's status or reschedule/cancel a meeting on a project.
- * Viewers never; anyone who acts for the project's Sales team (its members, its Lead, and the leaders and
- * Managers above it); the Lead (Head or Deputy) of the project's Operation team and the Operation Manager above
- * it. Operation team members are not allowed.
- */
-export const changesProjectItems = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean =>
-  isWriter(actor) && ((!!p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) || (!!p.teamId && scope.leads.has(p.teamId)));
 
 /**
  * ADR 0035: who may move the project to another Operation team. Viewers never; Super Admin always; a leader or

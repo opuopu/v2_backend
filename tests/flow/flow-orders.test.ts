@@ -234,6 +234,7 @@ describe('GET /flow/orders', () => {
     expect(mem.myOrders.map((r: Row) => r.projectId).sort()).toEqual([projects.checklist, projects.qc, projects.send].sort());
     expect(mem.nextSteps).toEqual([expect.objectContaining({ orderId: orders.checklist, urgent: true, text: 'Start work on the issue' })]);
     expect(mem.issuesToResolve).toHaveLength(1);
+    expect(lead.issuesToResolve.map((i: { projectId: string }) => i.projectId)).toEqual([projects.checklist]);
   });
 });
 
@@ -369,18 +370,27 @@ describe('assign a team', () => {
     expect((await overview()).readyToSend).toBe(1);
   });
 
-  it('the order’s member may start work on its open issue, and only that', async () => {
+  it('the order’s member may start work on its open issue, but only the Leader resolves it', async () => {
     const issue = await prisma.issueEntry.findFirstOrThrow({ where: { projectId: projects.checklist }, select: { id: true, version: true } });
     const set = (who: { id: string }, status: string) => request(app).post(`/api/v1/issues/${issue.id}/status`).set(auth(who.id)).send({ status, note: 'Started work', version: issue.version, attachments: [] });
     const choices = async (who: { id: string }) =>
       (await request(app).get('/api/v1/work/issues?filter=open').set(auth(who.id))).body.data.items.find((i: { id: string }) => i.id === issue.id)?.statusChoices;
+    for (const who of [memA, sMem, sLead]) expect([403, 404]).toContain((await set(who, 'RESOLVED')).status);
     expect(await choices(memA)).toEqual(['WIP']);
-    expect((await set(memA, 'RESOLVED')).status).toBe(403);
-    expect((await set(memA, 'CANCELLED')).status).toBe(403);
+    expect(await choices(leadA)).toEqual(expect.arrayContaining(['WIP', 'RESOLVED']));
     const res = await set(memA, 'WIP');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const page = async (who: { id: string }) => (await request(app).get(`/api/v1/flow/projects/${projects.checklist}`).set(auth(who.id))).body.data;
     expect(await choices(memA)).toEqual([]);
-    const page = (await request(app).get(`/api/v1/flow/projects/${projects.checklist}`).set(auth(memA.id))).body.data;
-    expect(page).toMatchObject({ nextStep: 'Fix the issue', yourTurn: true });
+    expect(await choices(leadA)).toContain('RESOLVED');
+    expect(await page(memA)).toMatchObject({ nextStep: 'Fix the issue', yourTurn: true });
+
+    // A member sees the issues of their own projects only, open and resolved; a team mate sees none of them.
+    const listed = async (who: { id: string }, filter: string) =>
+      (await request(app).get(`/api/v1/work/issues?filter=${filter}`).set(auth(who.id))).body.data.items.some((i: { id: string }) => i.id === issue.id);
+    expect([await listed(memA, 'open'), await listed(memA2, 'open')]).toEqual([true, false]);
+    expect((await request(app).get(`/api/v1/issues/${issue.id}`).set(auth(memA2.id))).status).toBe(404);
+    await prisma.issueEntry.update({ where: { id: issue.id }, data: { status: 'RESOLVED' } });
+    expect([await listed(memA, 'resolved'), await listed(memA2, 'resolved')]).toEqual([true, false]);
   });
 });

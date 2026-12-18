@@ -106,6 +106,8 @@ export type Flow = {
   withPerson: Person | null;
   nextStep: string;
   urgent: boolean;
+  /** The order's own step, without the open issue: that person can go on with it while someone else handles the issue. */
+  own: { withPerson: Person | null; nextStep: string };
 };
 
 /** The one function from stored data to the step, the status, who has the order and what they do next. Pure. */
@@ -117,7 +119,7 @@ export const flowOf = (o: FlowInput): Flow => {
   const progress = total ? { done, total } : null;
   const { manager, leader, assignee, sales } = o.people;
   const base = { step, status, progress };
-  if (status === 'cancelled') return { ...base, stepLabel: 'Cancelled', withPerson: null, nextStep: NEXT.cancelled, urgent: false };
+  if (status === 'cancelled') return { ...base, stepLabel: 'Cancelled', withPerson: null, nextStep: NEXT.cancelled, urgent: false, own: { withPerson: null, nextStep: NEXT.cancelled } };
 
   let stepLabel: string = STEP_LABEL[step];
   let withPerson: Person | null = null;
@@ -153,9 +155,10 @@ export const flowOf = (o: FlowInput): Flow => {
     withPerson = sales;
     nextStep = NEXT.send;
   }
-  // An open issue comes first, whatever the step: the person doing the work starts on it.
-  if (o.openIssue) return { ...base, stepLabel, withPerson: assignee ?? leader ?? manager, nextStep: o.issueStarted ? NEXT.issueWip : NEXT.issue, urgent: true };
-  return { ...base, stepLabel, withPerson, nextStep, urgent: false };
+  const own = { withPerson, nextStep };
+  // An open issue comes first, whatever the step: the person doing the work starts on it, and their Leader resolves it (ADR 0102 §16).
+  if (o.openIssue) return { ...base, stepLabel, withPerson: assignee ?? leader ?? manager, nextStep: o.issueStarted ? NEXT.issueWip : NEXT.issue, urgent: true, own };
+  return { ...base, stepLabel, withPerson, nextStep, urgent: false, own };
 };
 
 // ───────────────────────── The same rules, for a query ─────────────────────────

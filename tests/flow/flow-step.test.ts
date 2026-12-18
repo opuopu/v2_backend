@@ -89,8 +89,8 @@ describe('the step of an order', () => {
       for (const teamId of ['t', null]) for (const assigneeId of ['a', null]) for (const checklistConfirmedAt of [confirmed, null]) expect(typeof statusOf(order({ opsStage, teamId, assigneeId, checklistConfirmedAt }))).toBe('string');
   });
 
-  it('an open issue comes first and is urgent, for the person doing the work', () => {
-    expect(flowOf(order({ opsStage: 'QC', openIssue: true }))).toMatchObject({ step: 'QC', status: 'inQc', withPerson: assignee, nextStep: 'Start work on the issue', urgent: true });
+  it('an open issue comes first and is urgent, for the person doing the work; the own step stays', () => {
+    expect(flowOf(order({ opsStage: 'QC', openIssue: true }))).toMatchObject({ step: 'QC', status: 'inQc', withPerson: assignee, nextStep: 'Start work on the issue', urgent: true, own: { withPerson: leader } });
     expect(flowOf(order({ opsStage: 'QC', openIssue: true, issueStarted: true })).nextStep).toBe('Fix the issue');
     expect(flowOf(order({ assigneeId: null, openIssue: true, people: { manager, leader, assignee: null, sales } })).withPerson).toEqual(leader);
   });

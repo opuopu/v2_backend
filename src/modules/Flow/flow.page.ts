@@ -59,12 +59,15 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
     DELIVERED: null,
   };
   const delivered = flow.step === 'DELIVERED' && flow.status !== 'cancelled';
+  // With an issue open the order is with its member, but the person whose step it is still sees that step as theirs.
+  const ownTurn = flow.withPerson?.id !== actor.id && flow.own.withPerson?.id === actor.id;
 
   return {
     ...row,
+    ...(ownTurn ? flow.own : {}),
     salesPerson: order.project.salesPerson?.fullName ?? null,
     rail: STEPS.map((step, i) => ({ step, label: STEP_LABEL[step], by: by[step], state: delivered || i < now_ ? ('done' as const) : i === now_ ? ('now' as const) : ('todo' as const) })),
-    yourTurn: writer && flow.withPerson?.id === actor.id,
+    yourTurn: writer && (ownTurn || flow.withPerson?.id === actor.id),
     openIssues: row.openIssue ? order.project.issues.map((i) => ({ issueId: i.id, title: i.summary })) : [],
     startedAt: (order.checklistConfirmedAt ?? (order.opsStage !== 'TODO' ? order.assignedAt : null))?.toISOString() ?? null,
     siblings: siblings.map((s, i) => ({
