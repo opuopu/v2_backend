@@ -92,7 +92,8 @@ export const buildLineMatcher = async (tree: OrgTree): Promise<LineMatcher> => {
         OR: [
           { serviceLineId: { in: mine } },
           ...(own.length ? [{ serviceLineId: null, category: { in: own } }] : []),
-          ...(unknown ? [{ serviceLineId: null, OR: [{ category: null }, ...(known.length ? [{ category: { notIn: known } }] : [{}])] }] : []),
+          // With no known category every such project counts. An empty object inside OR matches nothing in Prisma, so no OR then.
+          ...(unknown ? [known.length ? { serviceLineId: null, OR: [{ category: null }, { category: { notIn: known } }] } : { serviceLineId: null }] : []),
         ],
       };
     },
