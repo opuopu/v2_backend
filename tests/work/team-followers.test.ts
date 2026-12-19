@@ -42,6 +42,7 @@ let crafters = '';
 let otherOps = '';
 let profileId = '';
 let order = '';
+let line = '';
 
 const dept = async (kind: 'SALES' | 'OPERATION') => {
   const found = await prisma.orgUnit.findFirst({ where: { departmentKind: kind, type: 'DEPARTMENT' }, select: { id: true } });
@@ -64,6 +65,7 @@ beforeAll(async () => {
   const ops = await dept('OPERATION');
   const sales = await dept('SALES');
   const opsLine = await unit('Ops line', 'SERVICE_LINE', ops);
+  line = opsLine;
   crafters = await unit('Code Crafters', 'TEAM', opsLine);
   otherOps = await unit('Other ops', 'TEAM', opsLine);
   const salesLine = await unit('Sales line', 'SERVICE_LINE', sales);
@@ -171,6 +173,17 @@ describe('ADR 0096 · the old team keeps the thread after a team change', () => 
     await prisma.notification.deleteMany({ where: { recipientId: sumaiya.id } });
     expect((await say(lina, 'Client asks for the header')).status).toBe(200);
     expect(await prisma.notification.count({ where: { recipientId: sumaiya.id } })).toBeGreaterThan(0);
+  });
+
+  it('ADR 0102 §16: a follower does not see the issues of the moved project; the new Lead does', async () => {
+    const issue = await prisma.issueEntry.create({ data: { orderNumber: `TF-${tag}-1`, projectId: harbor, clientName: 'Harbor', summary: 'Late reply', serviceLineId: line, teamId: otherOps, createdById: lina.id }, select: { id: true } });
+    const seen = async (as: U) => ((await get(as, '/work/issues?filter=open&page=1&limit=50')).body.data.items as { id: string }[]).some((i) => i.id === issue.id);
+    const badge = async (as: U) => (await get(as, '/work/counts')).body.data.openIssues as number;
+    expect(await seen(nusrat)).toBe(false);
+    expect(await badge(nusrat)).toBe(0);
+    expect(await seen(otherHead)).toBe(true);
+    expect(await badge(otherHead)).toBe(1);
+    await prisma.issueEntry.delete({ where: { id: issue.id } });
   });
 
   it('Leave thread: the access goes, the thread says who left, and only a follower can leave', async () => {

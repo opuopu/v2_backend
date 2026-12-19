@@ -76,10 +76,9 @@ export const stepOf = (o: StepInput): Exclude<Step, 'RECEIVED'> => {
   if (!o.teamId) return 'TEAM';
   if (o.opsStage === 'QC') return 'QC';
   if (o.opsStage === 'DELIVERY_REQUESTED') return 'SEND';
-  if (o.opsStage === 'TODO') {
-    if (!o.assigneeId) return 'MEMBER';
-    if (!o.checklistConfirmedAt) return 'CHECKLIST';
-  }
+  // Whatever the stage: after a team change the work waits until the new Leader gives it to someone.
+  if (!o.assigneeId) return 'MEMBER';
+  if (o.opsStage === 'TODO' && !o.checklistConfirmedAt) return 'CHECKLIST';
   return 'WORK';
 };
 
@@ -172,6 +171,8 @@ export const OPEN_WHERE: W = { opsStage: { notIn: ['DELIVERED', 'DONE'] }, kamSt
 const DELIVERED_WHERE: W = { AND: [NOT_CANCELLED, { OR: [{ opsStage: { in: ['DELIVERED', 'DONE'] } }, { kamStatus: 'DELIVERED' }] }] };
 const withTeam = (...and: W[]): W => ({ AND: [OPEN_WHERE, HAS_TEAM, ...and] });
 
+const WORKING = ['IN_PROGRESS', 'WAITING_ON_SALES', 'QC_FAILED', 'REVISION'] as const;
+
 /** The orders `statusOf` puts in this status. */
 export const statusWhere = (status: StatusKey): W => {
   switch (status) {
@@ -182,12 +183,13 @@ export const statusWhere = (status: StatusKey): W => {
     case 'needsTeam':
       return { AND: [OPEN_WHERE, NO_TEAM_WHERE] };
     case 'needsMember':
-      return withTeam({ opsStage: 'TODO', assigneeId: null });
+      return withTeam({ opsStage: { in: ['TODO', ...WORKING] }, assigneeId: null });
     case 'readyToStart':
       return withTeam({ opsStage: 'TODO', assigneeId: { not: null }, checklistConfirmedAt: null });
     case 'inProgress':
       return withTeam({
-        OR: [{ opsStage: { in: ['IN_PROGRESS', 'WAITING_ON_SALES', 'QC_FAILED', 'REVISION'] } }, { opsStage: 'TODO', assigneeId: { not: null }, checklistConfirmedAt: { not: null } }],
+        assigneeId: { not: null },
+        OR: [{ opsStage: { in: [...WORKING] } }, { opsStage: 'TODO', checklistConfirmedAt: { not: null } }],
       });
     case 'inQc':
       return withTeam({ opsStage: 'QC' });

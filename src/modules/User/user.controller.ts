@@ -3,7 +3,7 @@ import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import * as UserService from './user.service';
-import { addTeamMemberBodySchema, listUsersQuerySchema, userIdSchema } from './user.validation';
+import { addTeamMemberBodySchema, listUsersQuerySchema, renameUserBodySchema, userIdSchema } from './user.validation';
 
 const caller = (req: Request) => {
   if (!req.actor || !req.orgTree) throw new AppError(401, 'You are not logged in');
@@ -33,6 +33,13 @@ const unblock = catchAsync(async (req, res) => {
   const { actor, tree } = caller(req);
   await UserService.unblockUser(actor, tree, userId(req));
   sendResponse(res, { statusCode: 200, success: true, message: 'User unblocked', data: null });
+});
+
+const rename = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  const { fullName } = renameUserBodySchema.parse(req.body);
+  const data = await UserService.renameUser(actor, tree, userId(req), fullName);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Name saved', data });
 });
 
 const remove = catchAsync(async (req, res) => {
@@ -68,4 +75,4 @@ const addTeamMember = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 201, success: true, message: 'Member added', data });
 });
 
-export const UserController = { list, block, unblock, remove, restore, resetPassword, purge, addTeamMember };
+export const UserController = { rename, list, block, unblock, remove, restore, resetPassword, purge, addTeamMember };

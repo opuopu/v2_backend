@@ -58,8 +58,9 @@ const remove = catchAsync(async (req, res) => {
 
 const manage = catchAsync(async (req, res) => {
   const q = manageQuerySchema.parse(req.query);
-  const { data, nextCursor } = await listManagedProfiles(actorOf(req), treeOf(req), q);
-  sendResponse(res, { statusCode: 200, success: true, message: 'Profiles retrieved', data, meta: { limit: q.limit, nextCursor } });
+  const { data, nextCursor, total } = await listManagedProfiles(actorOf(req), treeOf(req), q);
+  const meta = q.page ? { page: q.page, limit: q.limit, total: total ?? 0, totalPage: Math.ceil((total ?? 0) / q.limit) } : { limit: q.limit, nextCursor };
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profiles retrieved', data, meta });
 });
 
 /** ADR 0098: teams and free KAM names for the Add box. */

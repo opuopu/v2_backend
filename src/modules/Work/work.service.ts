@@ -28,7 +28,7 @@ import {
   type WorkScope,
   follows,
 } from './work.access';
-import { opsTeamOf } from '../Ticket/ticket.owner';
+import { dhakaDay, opsTeamOf } from '../Ticket/ticket.owner';
 import type { ListQuery, QueueQuery, TabCountQuery } from './work.validation';
 import { salesHomeWhere, salesTicketScope, ticketScope } from './work.tickets';
 import { itemGateFor, notHeldWhere, seesHeld } from './work.qcgate';
@@ -595,6 +595,7 @@ const sideFromMeta = (meta: Prisma.JsonValue): Side | null => {
 /**
  * Main menu counts: (ADR 0059 point 8) the Open tab number, open projects this person can see, and (ADR 0043) upcoming meetings and issues changed by someone else
  * since the person last opened Meetings / Issues. Before the first visit they are the old totals.
+ * ADR 0102 §19: the menu shows `openIssues` (the Open tab of the Issues page) and `meetingsToday` (Asia/Dhaka day, not cancelled).
  * T-325: `myTickets` (= `waitingOnUs`) and `waitingOnSales` are the one ticket count (work.tickets.ts); null for
  * someone outside Operation.
  * T-330 / ADR 0069 §3: `sales` is the Sales side of the same function (the My dashboard boxes); null for someone
@@ -602,36 +603,42 @@ const sideFromMeta = (meta: Prisma.JsonValue): Side | null => {
  * `sales.clientIssues`. For someone on the Sales side only, the meetings count is limited to the same projects, so a
  * member who holds no profile sees 0 on every badge.
  */
-export const counts = async (actor: Actor, tree: OrgTree) => {
+export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()) => {
   const scope = await listScope(prisma, actor, tree);
   const [tickets, sales] = await Promise.all([ticketScope(actor, tree), salesTicketScope(actor, tree)]);
   const visible: Prisma.ProjectWhereInput = sales && !tickets ? { AND: [projectWhere(scope), salesHomeWhere(scope)] } : projectWhere(scope);
   const seen = await prisma.user.findUnique({ where: { id: actor.id }, select: { meetingsSeenAt: true, issuesSeenAt: true } });
   const ms = seen?.meetingsSeenAt ?? null;
+  const issueProjects = projectWhere(scope, { followers: false });
   const is = seen?.issuesSeenAt ?? null;
-  const [myWork, meetings, issues] = await Promise.all([
+  const dayStart = new Date(dhakaDay(now).getTime() - 6 * 3_600_000);
+  const [myWork, openIssues, meetingsToday, meetings, issues] = await Promise.all([
     // ADR 0059 point 8: the menu badge is the Open tab's number (open projects this person can see, no filters).
     // T-279: for a Sales member, only the projects of the profiles they hold now.
     prisma.project.count({ where: { AND: [{ workOpen: true }, projectListWhere(scope)] } }),
+    prisma.issueEntry.count({ where: { status: { in: [...OPEN_ISSUE] }, project: issueProjects } }),
+    prisma.updateMeeting.count({ where: { cancelledAt: null, scheduledAt: { gte: dayStart, lt: new Date(dayStart.getTime() + 86_400_000) }, project: projectWhere(scope) } }),
     prisma.updateMeeting.count({
       where: { cancelledAt: null, scheduledAt: { gte: new Date() }, project: visible, ...(ms ? { updatedAt: { gt: ms }, createdById: { not: actor.id } } : {}) },
     }),
     prisma.issueEntry.count({
       where: is
         ? {
-            project: visible,
+            project: issueProjects,
             OR: [
               { createdAt: { gt: is }, createdById: { not: actor.id } },
               { statusChangedAt: { gt: is }, OR: [{ statusChangedById: null }, { statusChangedById: { not: actor.id } }] },
             ],
           }
-        : { status: { in: [...OPEN_ISSUE] }, project: visible },
+        : { status: { in: [...OPEN_ISSUE] }, project: issueProjects },
     }),
   ]);
   return {
     myWork,
     meetings,
     issues,
+    openIssues,
+    meetingsToday,
     // T-325 / ADR 0068 §3: the one ticket count. The Operation badge shows Waiting on us only.
     myTickets: tickets ? tickets.waitingOnUs : null,
     waitingOnUs: tickets ? tickets.waitingOnUs : null,

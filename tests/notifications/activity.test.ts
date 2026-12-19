@@ -201,6 +201,16 @@ describe('unseen Meetings and Issues counts (T-207)', () => {
     expect((await api(rakib).post('/notifications/seen', { area: 'nope' })).status).toBe(400);
   });
 
+  it('ADR 0102 §19: today\'s meetings stay counted after Meetings was opened', async () => {
+    const today = async (as: U) => (await api(as).get('/work/counts')).body.data.meetingsToday as number;
+    const before = await today(rakib);
+    const { id } = await prisma.updateMeeting.create({ data: { projectId: harbor, scheduledAt: new Date(), createdById: nadia.id }, select: { id: true } });
+    const tomorrow = await prisma.updateMeeting.create({ data: { projectId: harbor, scheduledAt: new Date(Date.now() + 86_400_000), createdById: nadia.id }, select: { id: true } });
+    await api(rakib).post('/notifications/seen', { area: 'meetings' });
+    expect(await today(rakib)).toBe(before + 1);
+    await prisma.updateMeeting.deleteMany({ where: { id: { in: [id, tomorrow.id] } } });
+  });
+
   it('an issue counts when raised or changed by someone else since Issues was last opened', async () => {
     await api(rakib).post('/notifications/seen', { area: 'issues' });
     await api(imran).post('/notifications/seen', { area: 'issues' });

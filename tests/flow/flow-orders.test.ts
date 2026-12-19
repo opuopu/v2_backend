@@ -185,7 +185,7 @@ describe('GET /flow/orders', () => {
   });
 
   it('a status filter lists exactly the rows the step function puts in it, with any tab', async () => {
-    const want = { needsTeam: ['noTeamA', 'noTeamUnknown'], needsMember: ['needMember'], readyToStart: ['checklist'], inProgress: ['teamB', 'work'], inQc: ['qc'], readyToSend: ['send'], delivered: ['delivered'] };
+    const want = { needsTeam: ['noTeamA', 'noTeamUnknown'], needsMember: ['needMember', 'teamB'], readyToStart: ['checklist'], inProgress: ['work'], inQc: ['qc'], readyToSend: ['send'], delivered: ['delivered'] };
     for (const [status, rows] of Object.entries(want)) {
       const got = await list(admin, { tab: 'all', status });
       expect(names(got.data)).toEqual(rows);

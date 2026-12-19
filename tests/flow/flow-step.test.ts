@@ -29,6 +29,9 @@ describe('the step of an order', () => {
     const f = flowOf(order({ assigneeId: null, people: { manager, leader, assignee: null, sales } }));
     expect(f).toMatchObject({ step: 'MEMBER', status: 'needsMember', withPerson: leader, nextStep: 'Assign a team member' });
   });
+  it.each(['IN_PROGRESS', 'WAITING_ON_SALES', 'QC_FAILED', 'REVISION'] as const)('MEMBER: stage %s with nobody on it, after a team change (ADR 0102 §18)', (opsStage) => {
+    expect(flowOf(order({ opsStage, assigneeId: null, checklistConfirmedAt: confirmed, people: { manager, leader, assignee: null, sales } }))).toMatchObject({ step: 'MEMBER', status: 'needsMember', withPerson: leader });
+  });
   it('CHECKLIST: assigned, stage To do, checklist not confirmed', () => {
     expect(flowOf(order())).toMatchObject({ step: 'CHECKLIST', status: 'readyToStart', stepLabel: 'Checklist', withPerson: assignee, nextStep: 'Confirm the checklist and start' });
   });

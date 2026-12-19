@@ -262,15 +262,15 @@ export const canSetRecordingLink = (actor: Actor, scope: WorkScope, p: Pick<Proj
  * lists, search, open, items, files, orders, tickets and counts alike; Leads and Managers keep every project of the
  * teams under them. T-334 / ADR 0071 §6: the same for a Sales member and the profiles they hold now (`salesWhere`).
  */
-export const projectWhere = (scope: WorkScope, opts: { noTeam?: boolean } = {}): Prisma.ProjectWhereInput =>
+export const projectWhere = (scope: WorkScope, opts: { noTeam?: boolean; followers?: boolean } = {}): Prisma.ProjectWhereInput =>
   scope.all
     ? {}
     : {
         OR: [
           ...opsWhere(scope),
           ...salesWhere(scope),
-          // ADR 0096: the threads the person kept after their project changed team.
-          ...(scope.userId ? [{ followers: { some: { userId: scope.userId } } }] : []),
+          // ADR 0096: the threads the person kept after their project changed team. Issues leave them out (ADR 0102 §16).
+          ...(scope.userId && opts.followers !== false ? [{ followers: { some: { userId: scope.userId } } }] : []),
           ...(opts.noTeam && scope.opsManager ? [{ teamId: null }] : []),
         ],
       };

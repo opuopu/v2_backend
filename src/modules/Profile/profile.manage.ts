@@ -14,6 +14,7 @@ import {
 import type { Actor, OrgTree } from '../../authz/types';
 import { decodeCursor, encodeCursor } from '../../lib/cursor';
 import { prisma } from '../../lib/prisma';
+import { profileSheet } from './profile.sheet';
 import type { ManageQuery, LogQuery } from './profile.validation';
 
 // ADR 0048: the Profiles page list and the profile log.
@@ -55,7 +56,7 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
   const teams = manageScope(actor, tree);
   // A Lead sees the own team only; unassigned profiles are offered by name in the Add box (profileOptions).
   const unassigned = canManageUnassignedProfiles(actor, tree);
-  if (q.teamId && teams !== null && !teams.includes(q.teamId)) return { data: [] as ManagedProfile[], nextCursor: null };
+  if (q.teamId && teams !== null && !teams.includes(q.teamId)) return { data: [] as ManagedProfile[], nextCursor: null, total: 0 };
   const where: Prisma.ProfileWhereInput = {
     AND: [
       teams === null ? {} : { OR: [...(unassigned ? [{ salesTeamId: null }] : []), { salesTeamId: { in: teams } }] },
@@ -63,11 +64,12 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
       q.unassigned ? { salesTeamId: null } : {},
       q.noProjects ? { projects: { none: {} } } : {},
       q.q ? { names: { some: { name: { contains: q.q, mode: 'insensitive' } } } } : {},
-      afterCreated(q.cursor),
     ],
   };
+  const total = q.page ? await prisma.profile.count({ where }) : null;
   const rows = await prisma.profile.findMany({
-    where,
+    where: q.page ? where : { AND: [where, afterCreated(q.cursor)] },
+    skip: q.page ? (q.page - 1) * q.limit : 0,
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take: q.limit + 1,
     select: {
@@ -86,7 +88,7 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
   });
   const page = rows.slice(0, q.limit);
   const last = page[page.length - 1];
-  const nextCursor = rows.length > q.limit && last ? encodeCursor({ p: 0, t: last.createdAt.toISOString(), id: last.id }) : null;
+  const nextCursor = !q.page && rows.length > q.limit && last ? encodeCursor({ p: 0, t: last.createdAt.toISOString(), id: last.id }) : null;
   const data: ManagedProfile[] = page.map((r) => ({
     id: r.id,
     name: r.name,
@@ -101,7 +103,7 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
     canDelete: r._count.projects === 0 && r._count.updateEntries === 0 && canChangeProfile(actor, tree, r.salesTeamId),
     canMove: r.salesTeamId === null ? unassigned : canMoveProfileFrom(actor, tree, r.salesTeamId),
   }));
-  return { data, nextCursor };
+  return { data, nextCursor, total };
 };
 
 export type ProfileOptions = {
@@ -113,6 +115,8 @@ export type ProfileOptions = {
   canSetOpsTeam: boolean;
   /** Names the KAM sync found that no team has yet, most projects first. */
   unassigned: { id: string; name: string; projectCount: number }[];
+  /** ADR 0102 §17: names in the current KAM sheet the portal has no profile for yet, most orders first. */
+  newInSheet: { name: string; orderCount: number }[];
 };
 
 const MAX_OPTIONS = 500;
@@ -121,7 +125,7 @@ const MAX_OPTIONS = 500;
 export const profileOptions = async (actor: Actor, tree: OrgTree): Promise<ProfileOptions> => {
   const ids = manageScope(actor, tree);
   const teams = [...tree.values()].filter((n) => isSalesTeam(tree, n.id) && (ids === null || ids.includes(n.id)));
-  const [names, free] = await Promise.all([
+  const [names, free, sheet, taken] = await Promise.all([
     teams.length
       ? prisma.orgUnit.findMany({ where: { id: { in: teams.map((t) => t.id) } }, select: { id: true, name: true }, orderBy: { name: 'asc' } })
       : [],
@@ -131,13 +135,21 @@ export const profileOptions = async (actor: Actor, tree: OrgTree): Promise<Profi
       orderBy: [{ projects: { _count: 'desc' } }, { name: 'asc' }],
       take: MAX_OPTIONS,
     }),
+    profileSheet.saved(),
+    prisma.profileName.findMany({ select: { key: true } }),
   ]);
+  const known = new Set(taken.map((r) => r.key));
   return {
     teams: names,
     moveTeams: names.filter((t) => canMoveTeamProfiles(actor, tree, t.id)),
     canAddWithoutTeam: canManageUnassignedProfiles(actor, tree),
     canSetOpsTeam: canManageUnassignedProfiles(actor, tree),
     unassigned: free.map((p) => ({ id: p.id, name: p.name, projectCount: p._count.projects })),
+    newInSheet: [...sheet]
+      .filter(([key]) => !known.has(key))
+      .map(([, f]) => ({ name: f.name, orderCount: f.orders }))
+      .sort((a, b) => b.orderCount - a.orderCount || a.name.localeCompare(b.name))
+      .slice(0, MAX_OPTIONS),
   };
 };
 

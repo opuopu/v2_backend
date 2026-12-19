@@ -169,6 +169,27 @@ export const unblockUser = (actor: Actor, tree: OrgTree, id: string) =>
 export const deleteUser = (actor: Actor, tree: OrgTree, id: string) =>
   apply(actor, tree, id, 'DELETE', canDeleteUser);
 
+/** ADR 0102 §18: the Super Admin corrects a person's name. Every list, message and log shows the new one. */
+export const renameUser = async (actor: Actor, tree: OrgTree, id: string, fullName: string): Promise<{ id: string; name: string }> => {
+  if (!isSuperAdmin(actor)) throw new AppError(403, FORBIDDEN);
+  return prisma.$transaction(async (tx) => {
+    const row = await tx.user.findUnique({ where: { id }, select: { fullName: true, deletedAt: true, memberships: { select: { unitId: true } } } });
+    if (!row || row.deletedAt !== null) throw new AppError(404, 'User not found');
+    if (row.fullName === fullName) return { id, name: fullName };
+    const res = await tx.user.updateMany({ where: { id, deletedAt: null, fullName: row.fullName }, data: { fullName } });
+    if (res.count !== 1) throw new AppError(409, 'The account changed, try again');
+    await writeAudit(tx, {
+      entity: 'USER',
+      entityId: id,
+      action: 'UPDATE',
+      actorId: actor.id,
+      meta: { teamId: teamIdOf(tree, row.memberships) },
+      changes: { before: { fullName: row.fullName }, after: { fullName } },
+    });
+    return { id, name: fullName };
+  });
+};
+
 /** Super Admin only, within 90 days. Heads restoring is U-11: refused until decided. */
 export const restoreUser = async (actor: Actor, id: string): Promise<void> => {
   if (!isSuperAdmin(actor)) throw new AppError(403, FORBIDDEN);

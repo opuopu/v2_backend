@@ -147,7 +147,7 @@ export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | '
   const narrow = await workFilterWhere(prisma, scope, f);
   const ofSales: Prisma.ProjectWhereInput[] = salesTeamId ? [{ profile: { salesTeamId } }] : [];
   const base: Prisma.IssueEntryWhereInput = {
-    project: { AND: [projectWhere(scope), narrow, ...ofSales, ...(projectId ? [{ id: projectId }] : [])] },
+    project: { AND: [projectWhere(scope, { followers: false }), narrow, ...ofSales, ...(projectId ? [{ id: projectId }] : [])] },
     ...(raised ? { createdAt: raised } : {}),
   };
   const statusWhere: Prisma.IssueEntryWhereInput =

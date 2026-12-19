@@ -5,6 +5,8 @@ import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { isNameTaken, isUniqueViolation, NAME_TAKEN, refreshProjectNames, relinkProjects } from '../../lib/profileNames';
+import { normaliseProfileName } from '../../lib/profileName';
+import { namesInSheet } from './profile.sheet';
 import type { CreateProfileInput, UpdateProfileInput } from './profile.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -42,9 +44,10 @@ export const createProfile = async (actor: Actor, tree: OrgTree, input: CreatePr
   // ADR 0098: BDT adds profiles too, like Super Admin.
   if (!canEditProfiles(actor, tree) && !canManageUnassignedProfiles(actor, tree)) throw new AppError(403, FORBIDDEN);
   if (await isNameTaken(prisma, input.name)) throw new AppError(409, NAME_TAKEN);
+  const name = (await namesInSheet([input.name])).get(normaliseProfileName(input.name)) as string;
   return prisma
     .$transaction(async (tx) => {
-      const created = await tx.profile.create({ data: { name: input.name }, select });
+      const created = await tx.profile.create({ data: { name }, select });
       const linkedProjects = await relinkProjects(tx, created.id);
       await writeAudit(tx, {
         entity: 'PROFILE',
