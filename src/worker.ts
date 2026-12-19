@@ -11,6 +11,7 @@ import './modules/Auth/auth.job';
 import './modules/Work/work.job';
 import './modules/Shift/shift.job';
 import './modules/Ticket/ticket.job';
+import './modules/Issue/issue.reminder';
 import './modules/MeetingRecording/meetingRecording.job';
 import { startRealtimeFanoutWorker } from './modules/Notification/notification.job';
 import { startChatPublishWorker } from './modules/Message/message.job';
