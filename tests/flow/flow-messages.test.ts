@@ -176,4 +176,26 @@ describe('GET /work/messages', () => {
     await prisma.workItem.update({ where: { id: held.id }, data: { qcState: 'PASSED', status: 'NEW', qcById: lead.id, qcAt: new Date() } });
     expect((await messages(lina, 'tab=unread')).rows.find((r) => r.projectId === theirs)).toMatchObject({ unread: 1, last: { text: 'Delivery: Hidden delivery' } });
   });
+
+  it('what one Sales person dealt with is not unread for the next one; what they only read still is', async () => {
+    const unreadOf = async (u: U) => (await messages(u)).rows.find((r) => r.projectId === mine)?.unread;
+    const next = lina;
+    await prisma.workProjectRead.deleteMany({ where: { userId: next.id, projectId: mine } });
+    const ask = await say(mine, rakib, 'OPERATION', 'Which logo?', new Date());
+    await prisma.workProjectRead.create({ data: { userId: mina.id, projectId: mine, lastReadAt: new Date() } });
+    const before = await unreadOf(next);
+    expect(before).toBeGreaterThan(0);
+    // Marked: that message and those before it are done. One that came before the mark was pressed but after it is not.
+    const later = await say(mine, rakib, 'OPERATION', 'And which colour?', new Date());
+    await prisma.workEvent.create({ data: { projectId: mine, itemId: ask.id, type: 'TURN_CLEARED', actorId: mina.id, meta: { side: 'SALES', how: 'ACKNOWLEDGED', marked: true } } });
+    expect(await unreadOf(next)).toBe(1);
+    // A mark by Operation changes nothing for Sales.
+    await prisma.workEvent.create({ data: { projectId: mine, itemId: later.id, type: 'TURN_CLEARED', actorId: lead.id, meta: { side: 'OPERATION', how: 'DONE', marked: true } } });
+    expect(await unreadOf(next)).toBe(1);
+    // A reply by another Sales person answers everything before it, for Sales only.
+    const leadBefore = (await unreadOf(lead)) ?? 0;
+    await say(mine, mina, 'SALES', 'The blue one', new Date());
+    expect(await unreadOf(next)).toBe(0);
+    expect(await unreadOf(lead)).toBe(leadBefore + 1);
+  });
 });
