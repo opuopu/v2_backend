@@ -19,7 +19,7 @@ import { OPEN_ISSUE_WHERE, OPEN_WHERE, statusWhere } from './flow.step';
 export const SALES_ONLY = 'This dashboard is for Sales.';
 const HOUR = 60 * 60 * 1000;
 const PREVIEW = 140;
-const MY_ORDERS = 50;
+const MY_ORDERS = 200;
 
 export const salesOverview = async (actor: Actor, tree: OrgTree, now: Date = new Date()) => {
   const ctx = await flowCtx(actor, tree, now);

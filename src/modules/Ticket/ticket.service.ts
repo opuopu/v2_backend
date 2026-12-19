@@ -217,7 +217,7 @@ const closeTicket = async (tx: Tx, t: TicketRow, actorId: string | null, side: S
       [t.openedById],
       NOTIFICATION_TYPE.TICKET_CLOSED,
       { projectId: t.projectId, itemId: t.itemId, ticketId: t.id, ticketType: t.type, text, projectName: t.project.name, clientName: client, byId: actorId, actorName: byName, time: at.toISOString() },
-      { push: { userIds: [t.openedById], notice: { title: `${client} · Ticket closed`, body: text, tag: `ticket-${t.id}`, url: `/my-work?project=${t.projectId}`, type: NOTIFICATION_TYPE.TICKET_CLOSED } } },
+      { push: { userIds: [t.openedById], notice: { title: `${client} · Ticket closed`, body: text, tag: `ticket-${t.id}`, url: `/my-work?project=${t.projectId}${t.itemId ? `&item=${t.itemId}` : ''}`, type: NOTIFICATION_TYPE.TICKET_CLOSED } } },
     );
   }
   const event = queueTicketEvent(REALTIME_EVENT.TICKET_CLOSED, t.id, t.projectId, [t.openedById, actorId]);

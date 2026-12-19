@@ -102,6 +102,7 @@ afterAll(async () => {
   await prisma.project.updateMany({ where: { id: projects }, data: { currentOrderId: null } });
   await prisma.workItem.deleteMany({ where: { projectId: projects } });
   await prisma.workProjectRead.deleteMany({ where: { userId: userIds } });
+  await prisma.threadArchive.deleteMany({ where: { userId: userIds } });
   await prisma.order.deleteMany({ where: { projectId: projects } });
   await prisma.project.deleteMany({ where: { id: projects } });
   await prisma.profile.deleteMany({ where: { id: profileId } });
@@ -122,12 +123,12 @@ describe('GET /work/messages', () => {
     expect(all.rows[0]).toMatchObject({ unread: 2, last: { text: 'Second from Sales', byName: 'Lina', mine: false, side: 'SALES' } });
     expect(all.rows[1].unread).toBe(0);
     expect(ids(await messages(rakib, 'tab=unread'))).toEqual([mine]);
-    expect(all.meta.tabs).toEqual({ unread: 1, all: 2 });
+    expect(all.meta).toMatchObject({ total: 2, unread: 2, archived: 0, archivedUnread: 0 });
   });
 
   it('the Leader sees the team, another team nothing, and a Sales member who holds no profile nothing', async () => {
     expect(ids(await messages(lead))).toEqual([theirs, mine, old]);
-    expect((await messages(other)).meta).toMatchObject({ total: 0, tabs: { unread: 0, all: 0 } });
+    expect((await messages(other)).meta).toMatchObject({ total: 0, unread: 0 });
     expect(ids(await messages(mina))).toEqual([]);
     expect(ids(await messages(admin))).toEqual([theirs, mine, old]);
   });
@@ -144,6 +145,20 @@ describe('GET /work/messages', () => {
     expect(ids(await messages(mina))).toEqual([]);
   });
 
+  it('a running project nobody wrote on comes after the others, and never under Unread', async () => {
+    await prisma.workItem.updateMany({ where: { projectId: old }, data: { cancelledAt: new Date() } });
+    await prisma.project.update({ where: { id: old }, data: { sourceId: null } });
+    const all = await messages(lead);
+    expect(ids(all)).toEqual([theirs, mine, old]);
+    expect(all.rows[2]).toMatchObject({ unread: 0, last: null });
+    expect(ids(await messages(lead, 'tab=all&limit=2&page=2'))).toEqual([old]);
+    expect(ids(await messages(rakib))).toEqual([mine, old]);
+    expect(ids(await messages(lead, 'tab=unread'))).toEqual([theirs, mine]);
+    expect(ids(await messages(other))).toEqual([]);
+    await prisma.workItem.updateMany({ where: { projectId: old }, data: { cancelledAt: null } });
+    await prisma.project.update({ where: { id: old }, data: { sourceId } });
+  });
+
   it('pages', async () => {
     const second = await messages(lead, 'tab=all&limit=2&page=2');
     expect(ids(second)).toEqual([old]);
@@ -151,9 +166,23 @@ describe('GET /work/messages', () => {
     expect((await get(lead, '/messages?tab=other')).status).toBe(400);
   });
 
-  it('the menu count is the Unread tab, and opening the order marks it read', async () => {
+  it('an archived project is only under Archived, for that person, and its new messages still count', async () => {
+    const archive = (u: U, method: 'put' | 'delete') => request(app)[method](`/api/v1/work/projects/${mine}/archive`).set(auth(u.id));
+    expect((await archive(rakib, 'put')).status).toBe(200);
+    expect((await get(rakib, `/projects/${mine}?peek=1`)).body.data.archivedForMe).toBe(true);
+    const all = await messages(rakib);
+    expect(ids(all)).toEqual([old]);
+    expect(all.meta).toMatchObject({ unread: 2, archived: 1, archivedUnread: 2 });
+    expect(ids(await messages(rakib, 'tab=archived'))).toEqual([mine]);
+    expect(ids(await messages(lead))).toEqual([theirs, mine, old]);
+    expect(ids(await messages(lead, 'tab=archived'))).toEqual([]);
+    expect((await archive(rakib, 'delete')).status).toBe(200);
+    expect(ids(await messages(rakib))).toEqual([mine, old]);
+  });
+
+  it('the menu count is every unread message, and opening the order marks it read', async () => {
     const count = async (u: U) => (await get(u, '/counts')).body.data.unreadMessages;
-    expect(await count(rakib)).toBe(1);
+    expect(await count(rakib)).toBe(2);
     expect(await count(admin)).toBeNull();
     expect((await get(rakib, `/projects/${mine}`)).status).toBe(200);
     expect(await count(rakib)).toBe(0);

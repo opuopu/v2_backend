@@ -158,7 +158,7 @@ const fireStep = async (tree: OrgTree, ticketId: string, p: Pending, nextAt: Dat
       userIds,
       type,
       { projectId: t.projectId, itemId: t.itemId, ticketId, ticketType: t.type, step: p.def.step, hours: p.hours, text, title, projectName: t.project.name, clientName: client, time: now.toISOString() },
-      { push: { userIds, notice: { title, body: text, tag: `ticket-${ticketId}-${p.def.step}`, url: `/my-work?project=${t.projectId}`, type } }, eventType: 'sla.alert' },
+      { push: { userIds, notice: { title, body: text, tag: `ticket-${ticketId}-${p.def.step}`, url: `/my-work?project=${t.projectId}${t.itemId ? `&item=${t.itemId}` : ''}`, type } }, eventType: 'sla.alert' },
     );
   });
   if (typeof done === 'string') return done;

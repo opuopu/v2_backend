@@ -21,7 +21,7 @@ export const OVERVIEW_NOT_ALLOWED = 'This dashboard is for Operation.';
 const OVERVIEW_ROLES: readonly FlowRole[] = ['SUPER_ADMIN', 'VIEWER', 'OPS_MANAGER', 'OPS_LEADER', 'OPS_MEMBER'];
 /** Assign cards on a dashboard; the count above them stays the full number and links to the Orders page. */
 const CARD_LIMIT = 10;
-const LIST_LIMIT = 20;
+const LIST_LIMIT = 200;
 
 export type GroupRow = { id: string; name: string; lead: Person | null; open: number; inProgress: number; issues: number; overdue: number; inQc: number; delivered: number };
 export type MemberRow = Omit<GroupRow, 'lead'> & { isLead: boolean; signIn: 'ACTIVE' | 'INVITED' | 'BLOCKED' };
