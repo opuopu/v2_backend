@@ -6,7 +6,7 @@ import { prisma } from '../../lib/prisma';
 import { safeUserSelect, toSafeUser } from '../../lib/safeUser';
 import type { ListAuditQuery } from './auditLog.validation';
 
-/** Read only: nothing in this module writes, changes or deletes a log row. */
+/** Newest first. Read only: nothing in this module writes, changes or deletes a log row. */
 export const listAuditLog = async (actor: Actor, query: ListAuditQuery) => {
   if (!canReadAuditLog(actor)) throw new AppError(403, 'You are not allowed to do this');
 
@@ -14,13 +14,13 @@ export const listAuditLog = async (actor: Actor, query: ListAuditQuery) => {
     ...(query.entity ? { entity: query.entity } : {}),
     ...(query.entityId ? { entityId: query.entityId } : {}),
     ...(query.actorId ? { actorId: query.actorId } : {}),
-    ...(query.cursor ? { id: { gt: BigInt(query.cursor) } } : {}),
+    ...(query.cursor ? { id: { lt: BigInt(query.cursor) } } : {}),
   };
 
   // One extra row tells whether another page exists.
   const rows = await prisma.auditLog.findMany({
     where,
-    orderBy: { id: 'asc' },
+    orderBy: { id: 'desc' },
     take: query.limit + 1,
     select: {
       id: true,

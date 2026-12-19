@@ -25,8 +25,8 @@ const { db, fake } = vi.hoisted(() => {
           .filter((l) => (where.entity ? l.entity === where.entity : true))
           .filter((l) => (where.entityId ? l.entityId === where.entityId : true))
           .filter((l) => (where.actorId ? l.actorId === where.actorId : true))
-          .filter((l) => (where.id ? l.id > where.id.gt : true))
-          .sort((a, b) => (a.id < b.id ? -1 : 1))
+          .filter((l) => (where.id ? l.id < where.id.lt : true))
+          .sort((a, b) => (a.id < b.id ? 1 : -1))
           .slice(0, take)
           .map((l) => ({
             id: l.id,
@@ -133,7 +133,7 @@ describe('access', () => {
 });
 
 describe('paging and filters', () => {
-  it('returns rows in order with no gaps and no repeats across pages', async () => {
+  it('returns the newest first, with no gaps and no repeats across pages', async () => {
     const seen: string[] = [];
     let cursor: string | null = null;
     for (let i = 0; i < 10; i++) {
@@ -143,15 +143,15 @@ describe('paging and filters', () => {
       cursor = res.body.meta.nextCursor;
       if (!cursor) break;
     }
-    expect(seen).toEqual(['1', '2', '3', '4', '5', '6', '7']);
+    expect(seen).toEqual(['7', '6', '5', '4', '3', '2', '1']);
     expect(cursor).toBeNull();
   });
 
   it('filters by entity, entity id and actor', async () => {
     const byEntity = await read(SA, '?entity=USER');
-    expect(byEntity.body.data.map((r: any) => r.id)).toEqual(['1', '3', '5', '7']);
+    expect(byEntity.body.data.map((r: any) => r.id)).toEqual(['7', '5', '3', '1']);
     const byId = await read(SA, '?entityId=o-1');
-    expect(byId.body.data.map((r: any) => r.id)).toEqual(['2', '4', '6']);
+    expect(byId.body.data.map((r: any) => r.id)).toEqual(['6', '4', '2']);
     const byActor = await read(SA, `?actorId=${SA}`);
     expect(byActor.body.data).toHaveLength(5);
   });
@@ -165,7 +165,7 @@ describe('paging and filters', () => {
 
 describe('response shape', () => {
   it('returns the actor as safeUser: no email, no password hash', async () => {
-    const res = await read(SA, '?limit=1');
+    const res = await read(SA, '?limit=1&cursor=6');
     expect(res.body.data[0].actor).toEqual({
       id: SA,
       name: 'Actor One',
@@ -181,7 +181,7 @@ describe('response shape', () => {
   });
 
   it('a row with no actor gives actor null', async () => {
-    const res = await read(SA, '?cursor=5');
+    const res = await read(SA, '?cursor=7');
     expect(res.body.data[0].actor).toBeNull();
   });
 });

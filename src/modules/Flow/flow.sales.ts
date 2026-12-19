@@ -8,7 +8,7 @@ import { dhakaDay } from '../Ticket/ticket.owner';
 import { projectWhere } from '../Work/work.access';
 import { notHeldWhere } from '../Work/work.qcgate';
 import { buildRows, DUE_FIRST, rowSelect, type OrderRow } from './flow.rows';
-import { callerOf, flowCtx } from './flow.scope';
+import { callerOf, flowCtx, openIssueCount } from './flow.scope';
 import { OPEN_ISSUE_WHERE, OPEN_WHERE, statusWhere } from './flow.step';
 
 // ADR 0102: the Sales dashboard (GET /flow/sales-overview). A member reads the orders of the profiles they hold now,
@@ -29,15 +29,16 @@ export const salesOverview = async (actor: Actor, tree: OrgTree, now: Date = new
   const ledTeams = [...ctx.scope.salesTeams].filter((t) => !ctx.scope.salesMemberTeams.has(t));
   const dayStart = new Date(dhakaDay(now).getTime() - 6 * HOUR);
 
-  const [session, ready, waiting, issues, mine, meetingsToday, teamProfiles] = await Promise.all([
+  const [session, ready, waiting, issues, mine, meetingsToday, teamProfiles, openIssues] = await Promise.all([
     prisma.shiftSession.findFirst({ where: { userId: me, endedAt: null }, orderBy: { startedAt: 'desc' }, select: { plannedEndAt: true, shift: { select: { name: true } } } }),
     prisma.order.findMany({ where: { AND: [ctx.where, statusWhere('readyToSend')] }, orderBy: DUE_FIRST, select: rowSelect }),
     // The thread waits on Sales: shown on the project's current order.
     prisma.order.findMany({ where: { AND: [ctx.where, { currentFor: { some: {} }, project: { threadTurn: { side: 'SALES' } } }] }, orderBy: DUE_FIRST, select: rowSelect }),
     prisma.order.findMany({ where: { AND: [ctx.where, OPEN_ISSUE_WHERE] }, select: { project: { select: { profileId: true } } } }),
     lead ? Promise.resolve([]) : prisma.order.findMany({ where: { AND: [ctx.where, OPEN_WHERE] }, orderBy: DUE_FIRST, take: MY_ORDERS, select: rowSelect }),
-    prisma.updateMeeting.count({ where: { cancelledAt: null, scheduledAt: { gte: dayStart, lt: new Date(dayStart.getTime() + 24 * HOUR) }, project: projectWhere(ctx.scope) } }),
+    prisma.updateMeeting.count({ where: { cancelledAt: null, scheduledAt: { gte: now, lt: new Date(dayStart.getTime() + 24 * HOUR) }, project: projectWhere(ctx.scope) } }),
     lead ? prisma.profile.findMany({ where: { isActive: true, salesTeamId: { in: ledTeams } }, orderBy: { name: 'asc' }, select: { id: true, name: true } }) : Promise.resolve([]),
+    openIssueCount(ctx.scope),
   ]);
 
   const waitingIds = waiting.map((o) => o.projectId);
@@ -104,7 +105,7 @@ export const salesOverview = async (actor: Actor, tree: OrgTree, now: Date = new
     role: ctx.role,
     shift: session ? { name: session.shift.name, endsAt: session.plannedEndAt.toISOString() } : null,
     profilesHeld: holds.length,
-    openIssues: issues.length,
+    openIssues,
     waitingForMe: waitingList.length,
     readyToSend: readyRows.length,
     meetingsToday,

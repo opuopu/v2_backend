@@ -9,7 +9,7 @@ import { opsLeadsOf } from '../Ticket/ticket.owner';
 import { projectWhere } from '../Work/work.access';
 import { matchProjectType } from './flow.projectTypes';
 import { buildRows, DUE_FIRST, hasOpenIssue, KAM_STATUS_LABEL, rowSelect, teamOf, type BuiltRow, type OrderRow, type Unit } from './flow.rows';
-import { callerOf, flowCtx, headsOf, lineOfTeam, opsLines, teamOrderWhere, type FlowRole } from './flow.scope';
+import { callerOf, flowCtx, headsOf, lineOfTeam, openIssueCount, opsLines, teamOrderWhere, type FlowRole } from './flow.scope';
 import { isDueSoon, isOverdue, ISSUE_OPEN, OPEN_WHERE, statusOf, statusWhere, zeroCounts, type FlowCounts, type Person, type StatusKey } from './flow.step';
 
 // ADR 0102: the dashboards of the Super Admin, the Viewer and the three Operation roles (GET /flow/overview).
@@ -111,7 +111,7 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     counts,
     overdue: total.overdue,
     dueSoon,
-    openIssues: total.issues,
+    openIssues: await openIssueCount(ctx.scope),
     whoHasWork: [] as OrderRow[],
     openTotal: total.open,
     serviceLines: [] as GroupRow[],

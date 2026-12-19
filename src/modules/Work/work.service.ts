@@ -597,7 +597,7 @@ const sideFromMeta = (meta: Prisma.JsonValue): Side | null => {
 /**
  * Main menu counts: (ADR 0059 point 8) the Open tab number, open projects this person can see, and (ADR 0043) upcoming meetings and issues changed by someone else
  * since the person last opened Meetings / Issues. Before the first visit they are the old totals.
- * ADR 0102 §19: the menu shows `openIssues` (the Open tab of the Issues page) and `meetingsToday` (Asia/Dhaka day, not cancelled).
+ * ADR 0102 §19: the menu shows `openIssues` (the Open tab of the Issues page) and `meetingsToday` (still to come on this Asia/Dhaka day, not cancelled).
  * ADR 0102 §20: `unreadMessages` is the number on top of the Messages page; null for a Super Admin or Viewer, who follow every project.
  * T-325: `myTickets` (= `waitingOnUs`) and `waitingOnSales` are the one ticket count (work.tickets.ts); null for
  * someone outside Operation.
@@ -620,7 +620,7 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
     // T-279: for a Sales member, only the projects of the profiles they hold now.
     prisma.project.count({ where: { AND: [{ workOpen: true }, projectListWhere(scope)] } }),
     prisma.issueEntry.count({ where: { status: { in: [...OPEN_ISSUE] }, project: issueProjects } }),
-    prisma.updateMeeting.count({ where: { cancelledAt: null, scheduledAt: { gte: dayStart, lt: new Date(dayStart.getTime() + 86_400_000) }, project: projectWhere(scope) } }),
+    prisma.updateMeeting.count({ where: { cancelledAt: null, scheduledAt: { gte: now, lt: new Date(dayStart.getTime() + 86_400_000) }, project: projectWhere(scope) } }),
     scope.all ? null : unreadByProject(actor, scope),
     prisma.updateMeeting.count({
       where: { cancelledAt: null, scheduledAt: { gte: new Date() }, project: visible, ...(ms ? { updatedAt: { gt: ms }, createdById: { not: actor.id } } : {}) },
