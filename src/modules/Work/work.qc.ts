@@ -18,10 +18,11 @@ import { afterCommit, canMoveStage, deskFilterOf, deskTeamsOf, type DeskFilter, 
 import { moveTurn } from './work.turn';
 import { noticeProjectSelect, projectNotice, announceWorkChange } from './work.notify';
 import { postToGroup } from './work.group';
+import { requireOrderFiles } from '../Flow/flow.files';
 
 // T-296 / ADR 0060 §6: Submit for QC, QC pass, Send back. The assignee submits (stage QC, a QC_WAITING ticket for the
 // Ops Lead, or the backup standing in today). The Lead of the order's team, a Head or Manager above it (the Operation
-// Manager), Super Admin or the away backup passes it with all three checklist items ticked (stage Delivery requested,
+// Manager), Super Admin or the away backup passes it with all four checks ticked (ADR 0102) (stage Delivery requested,
 // a REQUEST_DELIVERY ticket for the profile holder) or sends it back with notes (stage QC failed, T-325). The assignee can
 // never pass their own order, so a member never asks Sales to deliver. Delivered still comes only from KAM.
 
@@ -46,12 +47,14 @@ export const sentBackTo = (name: string) => `Sent back to ${name}.`;
 
 const NOTES_MAX = 2000;
 const FIRST_WORDS = 60;
-/** v4 UI wording 3.9: the three items, all required. */
-export const CHECKLIST = ['matchesInstructionSheet', 'meetingActionItemsDone', 'filesAttached'] as const;
+const CHECKED_SHOWN = 10;
+/** ADR 0102 §4: the four checks, all required (they replace the three of v4). */
+export const CHECKLIST = ['matchesRequest', 'linksWork', 'checkedDevices', 'messageClear'] as const;
 export const CHECKLIST_LABEL: Record<(typeof CHECKLIST)[number], string> = {
-  matchesInstructionSheet: 'Matches instruction sheet',
-  meetingActionItemsDone: 'Meeting action items done',
-  filesAttached: 'Files attached',
+  matchesRequest: 'Matches what the client asked for',
+  linksWork: 'Links and files open and work',
+  checkedDevices: 'Checked on mobile and desktop',
+  messageClear: 'Message is clear and easy to understand',
 };
 
 /** T-325: QC failed and Revision go back to QC through a new Submit for QC. */
@@ -193,6 +196,8 @@ export const submitForQc = async (actor: Actor, orderId: string, now: Date = new
   if (!isWriter(actor)) throw new AppError(403, VIEW_ONLY);
   const before = await loadOrder(prisma, orderId);
   if (before.assigneeId !== actor.id) throw new AppError(403, ONLY_ASSIGNEE);
+  // ADR 0102 §5: Submit for QC asks Sales to deliver once it passes, so it needs the required files as a Delivery does.
+  if (SUBMIT_FROM.includes(before.opsStage)) await requireOrderFiles(orderId);
   const later = afterCommit();
   const notices: { publish: () => Promise<void> }[] = [];
   await prisma.$transaction(async (tx) => {
@@ -220,7 +225,7 @@ const requireChecker = async (actor: Actor, tree: OrgTree, o: OrderRow, now: Dat
 };
 
 export const qcPassBodySchema = z
-  .object({ checklist: z.object({ matchesInstructionSheet: z.boolean().optional(), meetingActionItemsDone: z.boolean().optional(), filesAttached: z.boolean().optional() }).strict().optional() })
+  .object({ checklist: z.object({ matchesRequest: z.boolean().optional(), linksWork: z.boolean().optional(), checkedDevices: z.boolean().optional(), messageClear: z.boolean().optional() }).strict().optional() })
   .strict();
 export type QcPassBody = z.infer<typeof qcPassBodySchema>;
 
@@ -354,16 +359,45 @@ export const sendBack = async (actor: Actor, tree: OrgTree, orderId: string, bod
 export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, now: Date = new Date()) => {
   const { teams, sales } = await deskTeamsOf(actor, tree, filter, now);
   if (teams.length === 0) throw new AppError(403, QC_LIST_NOT_ALLOWED);
-  const rows = await prisma.order.findMany({
-    where: { opsStage: 'QC', AND: [sales], OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }] },
-    select: {
-      ...orderSelect,
-      deadlineAt: true,
-      internalDeadlineAt: true,
-      priority: true,
-      tickets: { where: { type: 'QC_WAITING', status: 'OPEN' }, select: { id: true, openedAt: true }, take: 1 },
-    },
-  });
+  // The caller's QC scope: orders of the Operation teams they lead, manage or stand in for. Only such a caller gets
+  // this far, so the held messages below never reach a Sales reader.
+  const inScope: Prisma.OrderWhereInput = { AND: [sales], OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }] };
+  const [rows, results] = await Promise.all([
+    prisma.order.findMany({
+      where: { opsStage: 'QC', ...inScope },
+      select: {
+        ...orderSelect,
+        deadlineAt: true,
+        internalDeadlineAt: true,
+        priority: true,
+        tickets: { where: { type: 'QC_WAITING', status: 'OPEN' }, select: { id: true, openedAt: true }, take: 1 },
+        // ADR 0102 §5: the links and uploads the project type asks for, which QC has to open too.
+        files: { orderBy: { createdAt: 'asc' }, select: { label: true, url: true, key: true, name: true } },
+        // ADR 0102: the message held for QC (the newest one), with its files, for the Quality check page.
+        workItems: {
+          where: { qcState: 'PENDING', cancelledAt: null },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1,
+          select: { body: true, updateType: true, createdAt: true, createdBy: { select: { fullName: true } }, attachments: { orderBy: { createdAt: 'asc' }, select: { key: true, name: true, contentType: true, size: true } } },
+        },
+      },
+    }),
+    // ADR 0102: the last ten QC results in the same scope, newest first.
+    prisma.workEvent.findMany({
+      where: { type: { in: ['QC_PASSED', 'QC_SENT_BACK'] }, order: inScope },
+      orderBy: { id: 'desc' },
+      take: CHECKED_SHOWN,
+      select: {
+        type: true,
+        projectId: true,
+        orderId: true,
+        createdAt: true,
+        actor: { select: { fullName: true } },
+        item: { select: { body: true } },
+        order: { select: { orderNumber: true, orderKey: true, project: { select: { clientUserId: true } } } },
+      },
+    }),
+  ]);
   const orders = rows
     .map((r) => ({
       orderId: r.id,
@@ -378,9 +412,29 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
       internalDeadlineAt: r.internalDeadlineAt,
       ticketId: r.tickets[0]?.id ?? null,
       submittedAt: r.tickets[0]?.openedAt ?? null,
+      message: r.workItems[0]?.body ?? null,
+      updateType: r.workItems[0]?.updateType ?? null,
+      sentBy: r.workItems[0]?.createdBy.fullName ?? null,
+      sentAt: r.workItems[0]?.createdAt ?? null,
+      files: r.workItems[0]?.attachments ?? [],
+      orderFiles: r.files,
     }))
     .sort((a, b) => (a.submittedAt?.getTime() ?? Infinity) - (b.submittedAt?.getTime() ?? Infinity));
-  return { teams, checklist: CHECKLIST.map((key) => ({ key, label: CHECKLIST_LABEL[key] })), orders };
+  const checked = results.flatMap((e) =>
+    e.orderId && e.order
+      ? [{
+          orderId: e.orderId,
+          projectId: e.projectId,
+          client: e.order.project.clientUserId,
+          orderNumber: label(e.order),
+          message: e.item?.body ?? null,
+          result: e.type === 'QC_PASSED' ? ('APPROVED' as const) : ('SENT_BACK' as const),
+          by: e.actor?.fullName ?? null,
+          at: e.createdAt,
+        }]
+      : [],
+  );
+  return { teams, checklist: CHECKLIST.map((key) => ({ key, label: CHECKLIST_LABEL[key] })), orders, checked };
 };
 
 // ───────────────────────── Route handlers ─────────────────────────

@@ -143,7 +143,7 @@ beforeEach(async () => {
 });
 
 const submit = (as: U) => request(app).post(`/api/v1/work/orders/${order}/submit-qc`).set(auth(as.id)).send({});
-const ALL = { matchesInstructionSheet: true, meetingActionItemsDone: true, filesAttached: true };
+const ALL = { matchesRequest: true, linksWork: true, checkedDevices: true, messageClear: true };
 const pass = (as: U, checklist: object = ALL) => request(app).post(`/api/v1/work/orders/${order}/qc-pass`).set(auth(as.id)).send({ checklist });
 const sendBack = (as: U, notes?: string) => request(app).post(`/api/v1/work/orders/${order}/send-back`).set(auth(as.id)).send(notes === undefined ? {} : { notes });
 const move = (as: U, stage: string) => request(app).post(`/api/v1/work/orders/${order}/stage`).set(auth(as.id)).send({ stage });
@@ -238,7 +238,7 @@ describe('T-296 · QC pass', () => {
 
   it('refused with an item unticked, for a member, the assignee, another team Lead, Sales and a Viewer', async () => {
     await inQc();
-    const unticked = await pass(imran, { ...ALL, filesAttached: false });
+    const unticked = await pass(imran, { ...ALL, messageClear: false });
     expect(unticked.status).toBe(422);
     expect(unticked.body.message).toBe('Tick every item, or send it back.');
     expect((await pass(imran, {})).status).toBe(422);
@@ -379,7 +379,7 @@ describe('T-296 · QC list', () => {
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const row = (res.body.data.orders as { orderId: string; ticketId: string | null }[]).find((o) => o.orderId === order);
     expect(row?.ticketId).toBeTruthy();
-    expect(res.body.data.checklist.map((c: { label: string }) => c.label)).toEqual(['Matches instruction sheet', 'Meeting action items done', 'Files attached']);
+    expect(res.body.data.checklist.map((c: { label: string }) => c.label)).toEqual(['Matches what the client asked for', 'Links and files open and work', 'Checked on mobile and desktop', 'Message is clear and easy to understand']);
     expect((await request(app).get('/api/v1/work/qc').set(auth(rakib.id))).status).toBe(403);
   });
 });

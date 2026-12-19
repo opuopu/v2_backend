@@ -1,6 +1,6 @@
 import AppError from '../../errors/AppError';
 import { getOrgTree } from '../../authz/orgTree';
-import { isSalesTeam, isWriter, salesManagerTeamIds } from '../../authz/rules';
+import { ancestorsOf, isSalesTeam, isWriter, leadsSalesTeam as leadsTeamOrAbove, salesManagerTeamIds } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -150,9 +150,38 @@ const actorName = async (id: string): Promise<string> =>
 const notice = (tx: Tx, to: string, type: NotificationType, p: { profileId: string; profileName: string; byId: string; byName: string; text: string; title: string }) =>
   notify(tx, [to], type, { ...p }, { push: { userIds: [to], notice: { title: p.title, body: p.text, tag: `hold-${p.profileId}`, url: '/my-work', type } } });
 
+/**
+ * The notice to the person who just lost the profile. ADR 0102 §8: a plain member no longer holds it, so the notice
+ * does not name it; a Leader of the team still reads the name.
+ */
+const lostNotice = async (
+  tx: Tx,
+  to: string,
+  type: 'HOLD_TAKEN_OVER' | 'HOLD_RELEASED',
+  profile: ProfileRow,
+  by: { id: string; name: string },
+) => {
+  const tree = await getOrgTree();
+  const above = new Set(profile.salesTeamId ? ancestorsOf(tree, profile.salesTeamId).map((u) => u.id) : []);
+  const leads = await tx.membership.findFirst({ where: { userId: to, unitId: { in: [...above] }, position: { not: 'MEMBER' } }, select: { id: true } });
+  const took = type === NOTIFICATION_TYPE.HOLD_TAKEN_OVER;
+  const named = leads ? profile.name : null;
+  const text = took
+    ? `${by.name} took over ${named ?? 'one of your profiles'}. Your open tickets on it moved to them.`
+    : `${by.name} released ${named ?? 'one of your profiles'} from you`;
+  const title = `${named ?? 'Profile'} ${took ? 'taken over' : 'released'}`;
+  return notify(
+    tx,
+    [to],
+    type,
+    { profileId: profile.id, ...(named ? { profileName: named } : {}), byId: by.id, byName: by.name, text, title },
+    { push: { userIds: [to], notice: { title, body: text, tag: `hold-${profile.id}`, url: '/my-work', type } } },
+  );
+};
+
 /** Runs a hold transaction; a unique-index race becomes a friendly 409. */
-const runHoldTx = <T>(profile: ProfileRow, fn: (tx: Tx) => Promise<T>): Promise<T> =>
-  prisma.$transaction(fn).catch(async (err) => (isUniqueConflict(err) ? friendlyConflict('', [profile], false) : Promise.reject(err)));
+const runHoldTx = <T>(actor: Actor, profile: ProfileRow, fn: (tx: Tx) => Promise<T>): Promise<T> =>
+  prisma.$transaction(fn).catch(async (err) => (isUniqueConflict(err) ? friendlyConflict(actor, [profile], false) : Promise.reject(err)));
 
 // ───────────────────────── Take over (member) ─────────────────────────
 
@@ -167,13 +196,13 @@ export const takeOver = async (actor: Actor, profileId: string, shiftId: string 
   const open = await openSession(actor.id);
   if (!open && !shiftId) throw new AppError(409, NOT_ON_SHIFT);
   const shift = open ? null : await activeShift(shiftId as string);
-  const [profile] = await checkRequested(prisma, actor.id, teams, [profileId]);
+  const [profile] = await checkRequested(prisma, actor, teams, [profileId]);
   const old = await currentHold(profileId);
   if (old?.userId === actor.id) throw new AppError(409, youHold(profile.name));
   const now = new Date();
   const byName = await actorName(actor.id);
 
-  const publish = await runHoldTx(profile, async (tx) => {
+  const publish = await runHoldTx(actor, profile, async (tx) => {
     const session = open ?? (await openSessionIn(tx, actor.id, shift!, now, [profileId]));
     // T-290: open tickets on the profile need no update; their owner is the current holder, worked out when read.
     if (old) await endHold(tx, old, 'TAKEN_OVER', actor.id, now);
@@ -186,14 +215,7 @@ export const takeOver = async (actor: Actor, profileId: string, shiftId: string 
       meta: { profileId, shiftSessionId: session.id, fromHoldId: old?.id ?? null, fromUserId: old?.userId ?? null },
     });
     if (!old) return null;
-    return notice(tx, old.userId, NOTIFICATION_TYPE.HOLD_TAKEN_OVER, {
-      profileId,
-      profileName: profile.name,
-      byId: actor.id,
-      byName,
-      text: `${byName} took over ${profile.name}. Your open tickets on it moved to them.`,
-      title: `${profile.name} taken over`,
-    });
+    return lostNotice(tx, old.userId, NOTIFICATION_TYPE.HOLD_TAKEN_OVER, profile, { id: actor.id, name: byName });
   });
   await publish?.publish();
   await publishHolderChanges(actor.id, [{ profileId, teamId: profile.salesTeamId, holderId: actor.id, oldHolderId: old?.userId ?? null }]);
@@ -223,14 +245,7 @@ export const leadRelease = async (actor: Actor, profileId: string) => {
       actorId: actor.id,
       meta: { profileId, userId: old.userId, reason: 'LEAD_RELEASE', isTemporary: old.isTemporary },
     });
-    return notice(tx, old.userId, NOTIFICATION_TYPE.HOLD_RELEASED, {
-      profileId,
-      profileName: profile.name,
-      byId: actor.id,
-      byName,
-      text: `${byName} released ${profile.name} from you`,
-      title: `${profile.name} released`,
-    });
+    return lostNotice(tx, old.userId, NOTIFICATION_TYPE.HOLD_RELEASED, profile, { id: actor.id, name: byName });
   });
   await sent.publish();
   await publishHolderChanges(actor.id, [{ profileId, teamId: profile.salesTeamId, holderId: null, oldHolderId: old.userId }]);
@@ -257,20 +272,11 @@ export const leadGive = async (actor: Actor, profileId: string, userId: string) 
   const byName = await actorName(actor.id);
   const row: ProfileRow = { id: profile.id, name: profile.name, salesTeamId: profile.salesTeamId };
 
-  const publishes = await runHoldTx(row, async (tx) => {
+  const publishes = await runHoldTx(actor, row, async (tx) => {
     const out: { publish: () => Promise<void> }[] = [];
     if (old) {
       await endHold(tx, old, 'LEAD_RELEASE', actor.id, now);
-      out.push(
-        await notice(tx, old.userId, NOTIFICATION_TYPE.HOLD_RELEASED, {
-          profileId,
-          profileName: profile.name,
-          byId: actor.id,
-          byName,
-          text: `${byName} released ${profile.name} from you`,
-          title: `${profile.name} released`,
-        }),
-      );
+      out.push(await lostNotice(tx, old.userId, NOTIFICATION_TYPE.HOLD_RELEASED, row, { id: actor.id, name: byName }));
     }
     const hold = await startHold(tx, actor.id, userId, session, profileId, now, { grantedById: actor.id });
     await writeAudit(tx, {
@@ -310,7 +316,7 @@ export const leadTemporaryAccess = async (actor: Actor, profileId: string, userI
   const byName = await actorName(actor.id);
   const row: ProfileRow = { id: profile.id, name: profile.name, salesTeamId: profile.salesTeamId };
 
-  const sent = await runHoldTx(row, async (tx) => {
+  const sent = await runHoldTx(actor, row, async (tx) => {
     const hold = await startHold(tx, actor.id, userId, session, profileId, now, { isTemporary: true, grantedById: actor.id });
     await writeAudit(tx, {
       entity: 'PROFILE_HOLD',
@@ -429,13 +435,13 @@ const liveProfileRow = async (profileId: string): Promise<LiveRow> => {
 };
 
 /**
- * The Sales teams whose board the person may read (ADR 0067): the teams they lead, and the Sales teams they are a
- * direct member of. Reading only; every action keeps its own check.
+ * The Sales teams whose board the person may read: the ones they lead, in any leading position. ADR 0102 §8 took the
+ * board from plain members (ADR 0067 had given it). Reading only; every action keeps its own check.
  */
 const boardTeams = (actor: Actor, tree: OrgTree): string[] =>
-  isWriter(actor) ? [...new Set([...ledTeams(actor, tree), ...memberSalesTeams(actor, tree)])] : [];
+  isWriter(actor) ? [...new Set([...ledTeams(actor, tree), ...memberSalesTeams(actor, tree).filter((t) => leadsTeamOrAbove(actor, tree, t))])] : [];
 
-/** ADR 0067 flag: may open the Profiles board (a Sales team member, its Lead, a Sales Manager above it, Super Admin). */
+/** May open the Profiles board: a Sales team's Lead, a Sales Manager above it, Super Admin; not a plain member (ADR 0102 §8). */
 export const canSeeProfilesBoard = (actor: Actor, tree: OrgTree): boolean => boardTeams(actor, tree).length > 0;
 
 /**

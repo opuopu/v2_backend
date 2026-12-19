@@ -5,6 +5,7 @@ import { prisma } from '../../lib/prisma';
 import { dhakaDayRange } from '../../utils/dayRange';
 import { buildMeta } from '../../utils/pagination';
 import { visibleWhere } from '../Project/project.service';
+import { projectWhere, workScope } from '../Work/work.access';
 import { issueSelect, present } from './issue.service';
 import type { IssueFilters, ListIssuesInput } from './issue.validation';
 
@@ -22,11 +23,16 @@ export const visible = (actor: Actor, tree: OrgTree): Prisma.IssueEntryWhereInpu
   const managedLines = [...tree.values()]
     .filter((n) => n.type === 'SERVICE_LINE' && canSeeIssue(actor, tree, { ...noProject, serviceLineId: n.id }, ''))
     .map((n) => n.id);
-  const projectWhere = visibleWhere(actor, tree);
+  const scope = workScope(actor, tree);
+  const memberTeams = [...scope.opsMemberTeams];
+  // ADR 0102 §16: on a team where the person is a plain member, only the projects assigned to them.
+  const ofProject: Prisma.ProjectWhereInput = memberTeams.length
+    ? { AND: [visibleWhere(actor, tree), { OR: [{ teamId: null }, { teamId: { notIn: memberTeams } }, projectWhere(scope)] }] }
+    : visibleWhere(actor, tree);
 
   return {
     OR: [
-      { projectId: { not: null }, project: projectWhere },
+      { projectId: { not: null }, project: ofProject },
       seesAllUnlinked
         ? { projectId: null }
         : { projectId: null, OR: [{ createdById: actor.id }, { serviceLineId: { in: managedLines } }] },

@@ -27,6 +27,8 @@ export const manageQuerySchema = z.object({
   noProjects: on,
   q: z.string().trim().min(1).max(120).optional(),
   cursor: z.string().max(400).optional(),
+  /** ADR 0102 §19: a numbered page; `meta` then carries total and totalPage. */
+  page: z.coerce.number().int().min(1).max(10_000).optional(),
   limit: limit(100, 50),
 });
 

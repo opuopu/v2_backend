@@ -21,11 +21,14 @@ import { archiveThreadHandler, myTicketsHandler, unarchiveThreadHandler } from '
 import { salesLeadDeskHandler } from './work.salesLead';
 import { salesBoardHandler } from './work.salesBoard';
 import { editItemHandler } from './work.edit';
+import { messagesHandler } from './work.messages';
 
 // ADR 0033: My Work v2.
 const router = Router();
 
 router.get('/counts', requireActor(), C.counts);
+// ADR 0102 §20: every conversation the person can open, the newest message first.
+router.get('/messages', requireActor(), messagesHandler);
 // T-322: the team dashboard for Team Leads, Managers and Super Admin.
 router.get('/dashboard', requireActor(), dashboardHandler);
 // ADR 0098: the Super Admin's dashboard.

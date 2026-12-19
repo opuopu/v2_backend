@@ -5,6 +5,7 @@ import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { normaliseProfileName } from '../../lib/profileName';
 import { relinkProjects, retryOnNameClash } from '../../lib/profileNames';
+import { namesInSheet } from '../Profile/profile.sheet';
 import { MAX_NAME_LENGTH } from './teamProfile.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -53,6 +54,11 @@ export const addTeamProfiles = async (actor: Actor, tree: OrgTree, teamId: strin
   const typed = parseProfileNames(names);
   if (typed.length === 0) throw new AppError(400, 'Enter at least one profile name');
 
+  // ADR 0102 §17: a name the portal does not know yet must be in the KAM sheet.
+  const keys = typed.map(normaliseProfileName);
+  const have = new Set((await prisma.profileName.findMany({ where: { key: { in: keys } }, select: { key: true } })).map((r) => r.key));
+  const spelling = await namesInSheet(typed.filter((n) => !have.has(normaliseProfileName(n))));
+
   // A concurrent add of the same name fails on the unique key; the retry then sees it as already there.
   return retryOnNameClash(() => prisma.$transaction(async (tx) => {
     // Every current name and alias (ADR 0048), so an old name finds its profile.
@@ -65,7 +71,7 @@ export const addTeamProfiles = async (actor: Actor, tree: OrgTree, teamId: strin
     for (const name of typed) {
       const found = byKey.get(normaliseProfileName(name));
       if (!found) {
-        const created = await tx.profile.create({ data: { name, salesTeamId: teamId }, select: { id: true, name: true } });
+        const created = await tx.profile.create({ data: { name: spelling.get(normaliseProfileName(name)) ?? name, salesTeamId: teamId }, select: { id: true, name: true } });
         result.added.push(created);
         byKey.set(normaliseProfileName(name), { ...created, salesTeamId: teamId, salesTeam: null });
         result.linkedProjects += await relinkProjects(tx, created.id);

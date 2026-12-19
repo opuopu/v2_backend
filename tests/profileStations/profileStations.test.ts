@@ -278,12 +278,13 @@ describe('profile stations', () => {
     expect((await api.create(HEAD, { teamId: T1, name: 'Mobile', category: 'Mobile app' })).status).toBe(201);
   });
 
-  it('shows a board only to people of the team, and unassigned profiles only to a Lead and above', async () => {
+  it('shows a board only to the Lead and above, never to a plain member (ADR 0102)', async () => {
     expect((await api.board(M2, T1)).status).toBe(403);
     expect((await api.board(OP, T1)).status).toBe(403);
-    const mine = await api.board(M1, T1);
-    expect(mine.status).toBe(200);
-    expect(mine.body.data).toMatchObject({ canManage: false, unassigned: [], teamMembers: [] });
+    expect((await api.board(M1, T1)).status).toBe(403);
+    const teams = (as: string) => request(app).get('/api/v1/profile-stations/teams').set('Authorization', auth(as));
+    expect((await teams(M1)).body.data.teams).toEqual([]);
+    expect((await teams(L1)).body.data.teams.map((t: any) => t.id)).toEqual([T1]);
     expect((await api.board(VIEWER, T1)).body.data.canManage).toBe(false);
     const search = await api.board(L1, T1, '&q=GAME_4');
     expect(search.body.data.unassigned.map((p: any) => p.id)).toEqual([prof(4)]);

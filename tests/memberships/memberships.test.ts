@@ -275,11 +275,6 @@ describe('adding a member', () => {
     ['P-060 Team Leader, own team', TL, TEAM_A1],
     ['P-061 Co-leader, own team', CO, TEAM_A1],
     ['P-062 Sales Team Lead, own team', STL, SALES_TEAM],
-  ])('%s: allowed', async (_l, as, unitId) => {
-    expect((await add(as, body(unitId))).status).toBe(201);
-  });
-
-  it.each([
     ['P-059 SL Manager, another service line', SLM, TEAM_B1],
     ['P-063 Team Leader, another team', TL, TEAM_B1],
     ['P-064 Sales Team Lead, another sales team', STL, SALES_TEAM2],
@@ -287,7 +282,9 @@ describe('adding a member', () => {
     ['P-065 Sales member', SMEMBER, SALES_TEAM],
     ['P-066 Viewer', VIEWER, TEAM_A1],
   ])('%s: refused', async (_l, as, unitId) => {
-    expect((await add(as, body(unitId))).status).toBe(403);
+    const res = await add(as, body(unitId));
+    expect(res.status).toBe(403);
+    if (as !== VIEWER) expect(res.body.message).toBe('Only the Super Admin can add new people. Ask the Super Admin.');
     expect(db.memberships.some((m) => m.userId === FREE)).toBe(false);
   });
 
@@ -509,7 +506,7 @@ describe('candidate search', () => {
     request(app).get('/api/v1/memberships/candidates').query(teamId ? { q, teamId } : { q }).set('Authorization', auth(as));
 
   it('finds active users by name or employee ID, without email', async () => {
-    const res = await search(TL, 'Person 011');
+    const res = await search(SA, 'Person 011');
     expect(res.status).toBe(200);
     expect(res.body.data.map((x: any) => x.id)).toEqual([FREE]);
     expect(Object.keys(res.body.data[0]).sort()).toEqual(['employeeId', 'fullName', 'id']);
@@ -518,13 +515,18 @@ describe('candidate search', () => {
   it("offers a team's own members (not its Lead) when picking that team's Lead, and only then", async () => {
     const member = db.memberships.find((m) => m.unitId === TEAM_A1 && m.position === 'MEMBER')!;
     const name = `Person ${member.userId.slice(-3)}`;
-    expect((await search(TL, name)).body.data.map((x: any) => x.id)).not.toContain(member.userId);
-    expect((await search(TL, name, TEAM_A1)).body.data.map((x: any) => x.id)).toContain(member.userId);
+    // ADR 0102: with no team there is nobody to add, so the search is refused; a Leader changes no Lead.
+    expect((await search(SLM, name)).status).toBe(403);
+    expect((await search(TL, name, TEAM_A1)).status).toBe(403);
+    expect((await search(SLM, name, TEAM_B1)).status).toBe(403);
+    // Someone in no team yet is not offered: that is adding a person.
+    expect((await search(SLM, 'Person 011', TEAM_A1)).body.data).toEqual([]);
+    expect((await search(SLM, name, TEAM_A1)).body.data.map((x: any) => x.id)).toContain(member.userId);
     const head = db.memberships.find((m) => m.unitId === TEAM_A1 && m.position === 'HEAD')!;
-    expect((await search(TL, `Person ${head.userId.slice(-3)}`, TEAM_A1)).body.data.map((x: any) => x.id)).not.toContain(head.userId);
+    expect((await search(SLM, `Person ${head.userId.slice(-3)}`, TEAM_A1)).body.data.map((x: any) => x.id)).not.toContain(head.userId);
     // Someone in another team is still left out.
     const other = db.memberships.find((m) => m.unitId === TEAM_B1)!;
-    expect((await search(TL, `Person ${other.userId.slice(-3)}`, TEAM_A1)).body.data.map((x: any) => x.id)).not.toContain(other.userId);
+    expect((await search(SLM, `Person ${other.userId.slice(-3)}`, TEAM_A1)).body.data.map((x: any) => x.id)).not.toContain(other.userId);
   });
 
   it('does not list blocked users', async () => {

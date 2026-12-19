@@ -18,8 +18,9 @@ import { parseRow, type Lookups } from '../Sync/kam.row';
 import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
 import { projectKeyOf, projectName } from '../Sync/project.name';
 import { workScope } from './work.access';
+import { isPlainSales, namedProfilesWhere, NOT_HELD_PLAIN, PROFILE_NOT_HELD } from './work.holding';
 import { projectNotice } from './work.notify';
-import { createImportOrders, orderGroupsOf } from './work.orderSync';
+import { createImportOrders, missingOf as missingOfRow, orderGroupsOf } from './work.orderSync';
 
 // ADR 0058 §1: Sales imports a project from the current KAM tab by Client User ID + Profile. Nothing is created
 // from the sheet any other way.
@@ -150,10 +151,6 @@ const latestRow = (rows: KeyRow[]): KeyRow => {
   return best;
 };
 
-const missingOfRow = (r: KeyRow['row']): ('Amount' | 'Instruction Sheet')[] => [
-  ...(r.totalValueCents === null ? (['Amount'] as const) : []),
-  ...(r.instructionUrl === null ? (['Instruction Sheet'] as const) : []),
-];
 const missingOf = (g: KamGroup) => missingOfRow(g.latest.row);
 
 export const requireImporter = (actor: Actor, tree: OrgTree) => {
@@ -163,8 +160,8 @@ export const requireImporter = (actor: Actor, tree: OrgTree) => {
 
 /**
  * ADR 0060 (spec Part 3, narrows ADR 0058): a Sales user imports only profiles of a Sales team they act for
- * (member, or Lead/Manager above it, as workScope defines). Super Admin may import any. A profile unknown to the
- * portal (null) is not decided here: import refuses it later with PROFILE_UNKNOWN, search still shows it.
+ * (Lead or Manager above it, as workScope defines); ADR 0102 §8: a plain member only the profiles they hold now.
+ * Super Admin may import any. A profile unknown to the portal (null) is not decided here.
  * Returns the profile IDs among `profileIds` the actor may import.
  */
 export const importableProfiles = async (
@@ -175,30 +172,47 @@ export const importableProfiles = async (
 ): Promise<Set<string>> => {
   const ids = [...new Set(profileIds)];
   if (isSuperAdmin(actor)) return new Set(ids);
-  const teams = workScope(actor, tree).salesTeams;
-  if (ids.length === 0 || teams.size === 0) return new Set();
-  const rows = await db.profile.findMany({ where: { id: { in: ids }, salesTeamId: { in: [...teams] } }, select: { id: true } });
+  const scope = workScope(actor, tree);
+  if (ids.length === 0 || scope.salesTeams.size === 0) return new Set();
+  const rows = await db.profile.findMany({ where: { AND: [{ id: { in: ids } }, namedProfilesWhere(scope)] }, select: { id: true } });
   return new Set(rows.map((r) => r.id));
 };
 
-/** 403 unless the actor may import this profile; an unknown profile (null) passes. */
+/** 403 unless the actor may import this profile. An unknown profile (null) passes, except for a plain Sales member: nobody holds it. */
 export const requireOwnProfile = async (db: Pick<Prisma.TransactionClient, 'profile'>, actor: Actor, tree: OrgTree, profileId: string | null | undefined) => {
-  if (!profileId) return;
-  if (!(await importableProfiles(db, actor, tree, [profileId])).has(profileId)) throw new AppError(403, OTHER_TEAM);
+  const scope = workScope(actor, tree);
+  if (!profileId) {
+    if (isPlainSales(scope)) throw new AppError(403, NOT_HELD_PLAIN, '', PROFILE_NOT_HELD);
+    return;
+  }
+  if ((await importableProfiles(db, actor, tree, [profileId])).has(profileId)) return;
+  const own = await db.profile.findFirst({ where: { id: profileId, salesTeamId: { in: [...scope.salesMemberTeams] } }, select: { id: true } });
+  throw own ? new AppError(403, NOT_HELD_PLAIN, '', PROFILE_NOT_HELD) : new AppError(403, OTHER_TEAM);
 };
 
-/** GET /work/kam-import: one card per Client User ID + Profile group whose Client User ID matches exactly, from the mirror. */
+/**
+ * GET /work/kam-import: one card per Client User ID + Profile group whose Client User ID matches exactly, from the mirror.
+ * ADR 0102 §8: a plain Sales member gets cards of held profiles only; `notHeld` counts the rest, with no name.
+ */
 export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamImportQuerySchema>) => {
   requireImporter(actor, tree);
   const mirror = await mirrorRowsFor(q.clientUserId);
-  if (!mirror) return { rows: [] };
+  if (!mirror) return { rows: [], notHeld: 0, notHeldText: null };
   const wanted = q.clientUserId.toLowerCase();
   const [lookups, profiles] = await Promise.all([loadLookups(), loadProfiles(prisma)]);
   const all = groupRows(mirror.rows, mirror.columns, { ...lookups, profiles: profiles.byKey }, (r) => r.clientUserId.trim().toLowerCase() === wanted);
   // ADR 0060: another Sales team's profile is never shown, neither as a card nor in a count.
   const allowed = await importableProfiles(prisma, actor, tree, all.map((g) => g.latest.row.profileId).filter((x): x is string => !!x));
-  const groups = all.filter((g) => !g.latest.row.profileId || allowed.has(g.latest.row.profileId));
-  if (groups.length === 0) return { rows: [] };
+  const scope = workScope(actor, tree);
+  const plain = isPlainSales(scope);
+  const groups = all.filter((g) => (g.latest.row.profileId ? allowed.has(g.latest.row.profileId) : !plain));
+  const refused = all.map((g) => g.latest.row.profileId).filter((x): x is string => !!x && !allowed.has(x));
+  const ownTeam = new Set(
+    refused.length ? (await prisma.profile.findMany({ where: { id: { in: refused }, salesTeamId: { in: [...scope.salesMemberTeams] } }, select: { id: true } })).map((p) => p.id) : [],
+  );
+  const notHeld = all.filter((g) => (g.latest.row.profileId ? ownTeam.has(g.latest.row.profileId) : plain)).length;
+  const hidden = { notHeld, notHeldText: notHeld > 0 ? NOT_HELD_PLAIN : null };
+  if (groups.length === 0) return { rows: [], ...hidden };
   const shown = shownProfile(profiles);
   const teamIds = [...new Set(groups.map((g) => g.latest.row.team?.teamId).filter((x): x is string => !!x))];
   const [existing, teams] = await Promise.all([
@@ -211,6 +225,7 @@ export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamI
   ]);
   const teamName = new Map(teams.map((t) => [t.id, t.name]));
   return {
+    ...hidden,
     rows: groups.map((g) => {
       const r = g.latest.row;
       const found = existing.find((p) => p.projectKey === g.key);
@@ -269,7 +284,8 @@ export const importProject = async (actor: Actor, tree: OrgTree, body: KamImport
       const profiles = await loadProfiles(tx);
       const [g] = groupsOf(tab, { ...lookups, profiles: profiles.byKey }, (r) => r.projectKey === key);
       if (!g) throw new AppError(404, NOT_IN_SHEET);
-      await requireOwnProfile(tx, actor, tree, g.latest.row.profileId);
+      // A profile the portal does not know is refused below with its own message.
+      if (g.latest.row.profileId) await requireOwnProfile(tx, actor, tree, g.latest.row.profileId);
       const missing = missingOf(g);
       if (missing.length > 0) throw new AppError(422, `Fill these in the KAM sheet first, then try again: ${missing.join(', ')}.`);
       const r = g.latest.row;

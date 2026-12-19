@@ -89,7 +89,19 @@ const opsWhere = (scope: WorkScope): Prisma.ProjectWhereInput[] => {
   // The project's own team or its current order's Delivered By team (the My tickets board rule), so a ticket
   // listed for the team also opens for it.
   const team = (ids: string[]): Prisma.ProjectWhereInput => ({ OR: [{ teamId: { in: ids } }, { currentOrder: { deliveredByTeamId: { in: ids } } }] });
-  return [team(led), ...(member.length ? [{ AND: [team(member), opsLinkWhere(scope.userId)] }] : [])];
+  return [team(led), ...(member.length ? [{ OR: [{ AND: [team(member), opsLinkWhere(scope.userId)] }, standInWhere(scope.userId, member)] }] : [])];
+};
+
+/**
+ * ADR 0102: a member standing in for their team's away Leader reaches every project of that team, as the Leader does,
+ * while a `lead_backups` row covers today (Asia/Dhaka). A database filter read on every request, so the access ends
+ * with the cover. Only teams the person is in; other teams and the Sales side are untouched.
+ */
+const standInWhere = (userId: string | null, teams: string[], now: Date = new Date()): Prisma.ProjectWhereInput => {
+  if (!userId) return { id: { in: [] } };
+  const day = new Date(`${new Date(now.getTime() + 6 * 60 * 60 * 1000).toISOString().slice(0, 10)}T00:00:00.000Z`);
+  const covers = { leadBackups: { some: { backupUserId: userId, awayFrom: { lte: day }, awayTo: { gte: day } } } };
+  return { OR: [{ teamId: { in: teams }, team: covers }, { currentOrder: { deliveredByTeamId: { in: teams }, deliveredByTeam: covers } }] };
 };
 
 /**
@@ -183,18 +195,12 @@ export const actingSide = (actor: Actor, scope: WorkScope, p: ProjectSides): Sid
 export const canTakeOver = (scope: WorkScope, receivingTeamId: string | null): boolean =>
   !!receivingTeamId && scope.leads.has(receivingTeamId);
 
-/** Leader or manager of either team on the project (ADR 0033: changes an issue's status). */
+/** The Leader of the project's Operation team or the Operation Manager above it (ADR 0102 §16: resolves an issue). With no team yet, any Operation Manager. */
+export const leadsOperation = (scope: WorkScope, teamId: string | null): boolean => (teamId ? scope.opsTeams.has(teamId) && scope.leads.has(teamId) : scope.opsManager);
+
+/** Leader or manager of either team on the project. */
 export const leadsProject = (scope: WorkScope, p: ProjectSides): boolean =>
   (!!p.teamId && scope.leads.has(p.teamId)) || (!!p.salesTeamId && scope.leads.has(p.salesTeamId));
-
-/**
- * ADR 0046 (narrows ADR 0033): who may change an issue's status or reschedule/cancel a meeting on a project.
- * Viewers never; anyone who acts for the project's Sales team (its members, its Lead, and the leaders and
- * Managers above it); the Lead (Head or Deputy) of the project's Operation team and the Operation Manager above
- * it. Operation team members are not allowed.
- */
-export const changesProjectItems = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean =>
-  isWriter(actor) && ((!!p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) || (!!p.teamId && scope.leads.has(p.teamId)));
 
 /**
  * ADR 0035: who may move the project to another Operation team. Viewers never; Super Admin always; a leader or
@@ -256,15 +262,15 @@ export const canSetRecordingLink = (actor: Actor, scope: WorkScope, p: Pick<Proj
  * lists, search, open, items, files, orders, tickets and counts alike; Leads and Managers keep every project of the
  * teams under them. T-334 / ADR 0071 §6: the same for a Sales member and the profiles they hold now (`salesWhere`).
  */
-export const projectWhere = (scope: WorkScope, opts: { noTeam?: boolean } = {}): Prisma.ProjectWhereInput =>
+export const projectWhere = (scope: WorkScope, opts: { noTeam?: boolean; followers?: boolean } = {}): Prisma.ProjectWhereInput =>
   scope.all
     ? {}
     : {
         OR: [
           ...opsWhere(scope),
           ...salesWhere(scope),
-          // ADR 0096: the threads the person kept after their project changed team.
-          ...(scope.userId ? [{ followers: { some: { userId: scope.userId } } }] : []),
+          // ADR 0096: the threads the person kept after their project changed team. Issues leave them out (ADR 0102 §16).
+          ...(scope.userId && opts.followers !== false ? [{ followers: { some: { userId: scope.userId } } }] : []),
           ...(opts.noTeam && scope.opsManager ? [{ teamId: null }] : []),
         ],
       };

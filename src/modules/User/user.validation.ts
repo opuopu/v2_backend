@@ -33,4 +33,7 @@ export const addTeamMemberBodySchema = z.object({
   position: z.enum(['MEMBER', 'HEAD', 'MANAGER']).default('MEMBER'),
 });
 
+/** ADR 0102 §18: a person's name is the only thing edited here. */
+export const renameUserBodySchema = z.object({ fullName: z.string().transform((v) => v.trim().replace(/\s+/g, ' ')).pipe(z.string().min(1, 'Write the name.').max(200)) }).strict();
+
 export type AddTeamMemberInput = z.infer<typeof addTeamMemberBodySchema>;

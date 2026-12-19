@@ -3,6 +3,8 @@ import AppError from '../../errors/AppError';
 import { invalidateOrgTree } from '../../authz/orgTree';
 import {
   ancestorsOf,
+  ADD_PEOPLE_ONLY,
+  canAddPeople,
   canAppointHead,
   canBlock,
   canChangeLead,
@@ -172,11 +174,16 @@ const moveUpFromAbove = async (tx: Prisma.TransactionClient, tree: OrgTree, acto
   });
 };
 
-/** Creates the team and its Lead (HEAD membership) in one transaction. The one-unit-per-person rule holds. */
+/**
+ * Creates the team and its Lead (HEAD membership) in one transaction. The one-unit-per-person rule holds, so the Lead
+ * is always someone in no team yet: Super Admin only (ADR 0102 §9). A Manager creates the team empty (`createUnit`),
+ * moves a member in and makes them the Lead.
+ */
 export const createTeam = async (actor: Actor, tree: OrgTree, input: CreateTeamInput): Promise<TeamWithLead> => {
   const problem = unitParentProblem(tree, 'TEAM', input.parentId);
   if (problem) throw new AppError(400, problem);
   if (!canCreateTeam(actor, tree, input.parentId)) throw new AppError(403, FORBIDDEN);
+  if (!canAddPeople(actor)) throw new AppError(403, ADD_PEOPLE_ONLY);
   if (await nameTaken(input.parentId, input.name)) throw new AppError(409, NAME_TAKEN);
   if (await teamNameTaken(input.name)) throw new AppError(409, TEAM_NAME_TAKEN);
   if (departmentKindOf(tree, input.parentId) === 'OPERATION') await assertNotMapped(prisma, input.name);
@@ -216,7 +223,7 @@ export const createTeam = async (actor: Actor, tree: OrgTree, input: CreateTeamI
 /**
  * Makes `userId` the team's Lead. The old Lead stays in the team as a member; on a Sales team (ADR 0099) the old Leads
  * stay Leads and this person becomes one more. The new Lead is either a member of
- * this team already or someone with no unit at all (one unit per person).
+ * this team already or, for the Super Admin only (ADR 0102 §9), someone in no team yet (one unit per person).
  */
 export const changeLead = async (
   actor: Actor,
@@ -230,6 +237,10 @@ export const changeLead = async (
   if (!canChangeLead(actor, tree, teamId)) throw new AppError(403, FORBIDDEN);
 
   const result = await prisma.$transaction(async (tx) => {
+    // Before anything about the person is said, so a refused caller learns nothing.
+    if (!canAddPeople(actor) && !(await tx.membership.findFirst({ where: { userId: input.userId, unitId: teamId }, select: { id: true } }))) {
+      throw new AppError(403, ADD_PEOPLE_ONLY);
+    }
     await loadLead(tx, input.userId);
     const own = await tx.membership.findMany({
       where: { userId: input.userId },
@@ -582,7 +593,7 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
     );
   const me: TreeMe = {
     systemRole: actor.systemRole,
-    canInvite: units.some((u) => u.canManage),
+    canInvite: canAddPeople(actor),
     canListUsers: superAdmin || actor.memberships.some((m) => m.position !== 'MEMBER'),
     canBlock: leadsScope && isWriter(actor),
     canGrantTools: leadsScope && isWriter(actor),

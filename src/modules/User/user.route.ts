@@ -19,6 +19,7 @@ router.post('/:id/unblock', requireActor(), UserController.unblock);
 router.post('/:id/restore', requireActor(), UserController.restore);
 router.post('/:id/reset-password', requireActor(), UserController.resetPassword);
 router.post('/:id/purge', requireActor(), UserController.purge);
+router.patch('/:id', requireActor(), UserController.rename);
 router.delete('/:id', requireActor(), UserController.remove);
 
 export const UserRoutes = router;

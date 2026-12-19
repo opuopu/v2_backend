@@ -116,9 +116,9 @@ describe('GET /org-units/tree', () => {
     expect(units.every((u: any) => u.canManage === false)).toBe(true);
   });
 
-  it('lets a team head invite and list users but not block or grant tools', async () => {
+  it('lets a team head list users but not invite (ADR 0102), block or grant tools', async () => {
     const { me, units } = (await get(3)).body.data;
-    expect(me).toMatchObject({ canInvite: true, canListUsers: true, canBlock: false, canGrantTools: false, canRestore: false });
+    expect(me).toMatchObject({ canInvite: false, canListUsers: true, canBlock: false, canGrantTools: false, canRestore: false });
     expect(units.find((u: any) => u.id === TEAM).canManage).toBe(true);
     expect(units.find((u: any) => u.id === DEPT).canManage).toBe(false);
   });

@@ -209,7 +209,7 @@ beforeEach(() => {
     unit(TEAM, 'TEAM', LINE),
     unit(LINE2, 'SERVICE_LINE', OPS),
   ];
-  db.profiles = [{ id: PROFILE, name: 'app_oreo_fiverr', isActive: true, salesTeamId: SALES_TEAM }];
+  db.profiles = [{ id: PROFILE, name: 'app_oreo_fiverr', isActive: true, salesTeamId: SALES_TEAM, holds: [{ userId: SELLER }] }];
   db.users = [WRITER, WRITER2, LEAD, OTHER_LEAD, DONER, SELLER, VIEWER, PLAIN].map((id) =>
     person(id, id === VIEWER ? 'VIEWER' : 'USER'),
   );
@@ -248,6 +248,9 @@ describe('create', () => {
     expect((await api(LEAD).post('/', body())).status).toBe(201);
     // A Sales member needs no grant and no station update (ADR 0026); the entry data is then checked.
     expect((await api(SELLER).post('/', body())).status).toBe(400);
+    // ADR 0102: a profile they do not hold does not exist for them.
+    db.profiles[0].holds = [];
+    expect((await api(SELLER).post('/', body())).status).toBe(404);
   });
 
   it('saves the entry with its team and line, logs the activity and notifies sellers after commit', async () => {

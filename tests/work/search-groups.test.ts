@@ -280,6 +280,18 @@ describe('From KAM', () => {
     expect(readTab).not.toHaveBeenCalled();
   });
 
+  it('ADR 0102: a member who does not hold the profile gets a count with no name, and cannot spell the name out', async () => {
+    type Kam = Group & { notHeld: number; notHeldText: string | null };
+    const kamOf = async (as: U, q: string) => (await groupsOf(as, q)).kam as Kam;
+    const g = await kamOf(rahat, T);
+    expect(g).toMatchObject({ rows: [], notHeld: 1, notHeldText: 'This client is on a profile you do not hold' });
+    expect(JSON.stringify(g)).not.toContain(pname('a1'));
+    expect((await kamOf(rahat, `KO${tag}2`)).notHeld).toBe(1);
+    expect(await kamOf(rahat, pname('a1'))).toMatchObject({ rows: [], notHeld: 0, notHeldText: null });
+    // The holder and the Leader are missing nothing.
+    for (const u of [nadia, lead]) expect(await kamOf(u, T)).toMatchObject({ notHeld: 0, notHeldText: null });
+  });
+
   it('is refused to Ops even when asked for directly', async () => {
     const res = await search(opsMember, T, { group: 'kam' });
     expect(res.status).toBe(200);
@@ -288,16 +300,17 @@ describe('From KAM', () => {
 });
 
 describe('held-by on project open', () => {
-  it('gives the holder their line; a teammate gets 403 naming the holder (T-334); the Lead opens as before', async () => {
+  it('gives the holder their line; a teammate gets 403 with no name (ADR 0102); the Lead opens as before', async () => {
     const mine = await request(app).get(`/api/v1/work/projects/${pid.alpha}`).query({ peek: 1 }).set(auth(nadia.id));
     expect(mine.status).toBe(200);
     expect(mine.body.data.holding).toMatchObject({ profileId: prof.a1, holder: { id: nadia.id, name: `Nadia ${tag}` }, youHold: true, canTakeOver: false });
     const r = await request(app).get(`/api/v1/work/projects/${pid.alpha}`).query({ peek: 1 }).set(auth(rahat.id));
     expect(r.status).toBe(403);
-    expect(r.body).toMatchObject({ code: 'PROFILE_NOT_HELD', message: `Held by Nadia ${tag} — take the profile to open.` });
+    expect(r.body).toMatchObject({ code: 'PROFILE_NOT_HELD', message: 'This client is on a profile you do not hold. Find the profile in My shift to take it.' });
+    expect(JSON.stringify(r.body)).not.toContain(tag);
     const free = await request(app).get(`/api/v1/work/projects/${pid.free}`).query({ peek: 1 }).set(auth(rahat.id));
     expect(free.status).toBe(403);
-    expect(free.body.message).toContain('is free — take the profile to open');
+    expect(free.body).toEqual(r.body); // nothing tells free from held
     const asLead = await request(app).get(`/api/v1/work/projects/${pid.alpha}`).query({ peek: 1 }).set(auth(lead.id));
     expect(asLead.body.data.holding).toMatchObject({ canTakeOver: false, canTakeProfile: false });
   });

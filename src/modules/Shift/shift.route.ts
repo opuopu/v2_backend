@@ -18,6 +18,8 @@ router.post('/holds/:profileId/release', requireActor(), ShiftController.leadRel
 router.post('/holds/:profileId/give', requireActor(), ShiftController.leadGive);
 router.post('/holds/:profileId/temporary', requireActor(), ShiftController.leadTemporary);
 router.get('/live', requireActor(), ShiftController.live);
+// ADR 0102 §8
+router.get('/profile-search', requireActor(), ShiftController.profileSearch);
 // T-331
 router.post('/session/start-with-profiles', requireActor(), ShiftController.startWithProfiles);
 // T-278

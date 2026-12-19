@@ -15,6 +15,7 @@ vi.mock('../../src/lib/realtime', () => {
 });
 vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
 
+vi.mock('../../src/modules/Profile/profile.sheet', async () => (await import('../helpers/profileSheet')).anySheet);
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
@@ -187,6 +188,10 @@ describe('Profiles page list', () => {
     const next = await get(admin, `/profiles/manage?q=${p('pg')}&limit=2&cursor=${first.body.meta.nextCursor}`);
     expect(next.body.data).toHaveLength(1);
     expect(next.body.meta.nextCursor).toBeNull();
+    // ADR 0102 §19: numbered pages for the table.
+    const second = await get(admin, `/profiles/manage?q=${p('pg')}&limit=2&page=2`);
+    expect(second.body.data).toHaveLength(1);
+    expect(second.body.meta).toEqual({ page: 2, limit: 2, total: 3, totalPage: 2 });
   });
 });
 

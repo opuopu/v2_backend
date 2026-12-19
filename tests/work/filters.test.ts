@@ -189,6 +189,15 @@ describe('manager scope and /work/me', () => {
     expect((await get(sara, '/me')).body.data.profiles.map((p: { id: string }) => p.id)).toEqual([p1]);
   });
 
+  it('ADR 0102: a Sales member gets only held profiles in /me; their Leader keeps the whole team', async () => {
+    const extra = (await prisma.profile.create({ data: { name: `wf_${tag}_nothold`, salesTeamId: s1 }, select: { id: true } })).id;
+    const mine = await get(sara, '/me');
+    expect(mine.body.data.profiles.map((p: { id: string }) => p.id)).toEqual([p1]);
+    expect(JSON.stringify(mine.body)).not.toContain(`wf_${tag}_nothold`);
+    expect((await get(sol, '/me')).body.data.profiles.map((p: { id: string }) => p.id).sort()).toEqual([p1, extra].sort());
+    await prisma.profile.delete({ where: { id: extra } });
+  });
+
   it('Super Admin and Viewer get every team, with both sides', async () => {
     for (const u of [admin, viewer]) {
       const me = (await get(u, '/me')).body.data;

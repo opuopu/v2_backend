@@ -1486,6 +1486,10 @@ enum WorkEventType {
   QC_SENT_BACK // meta { orderId, notes }
   CLIENT_UPDATED // T-310 / ADR 0063: Sales marked the client updated; meta { orderId, byName, line }
   TURN_CLEARED // ADR 0070: Noted or Sent to client; meta { how, by, line }
+  CHECKLIST_CONFIRMED // ADR 0102: meta { orderId, count, line }
+  TASK_DONE // ADR 0102: meta { orderId, taskId, task, line }
+  TASK_UNDONE // ADR 0102: meta { orderId, taskId, task, line }
+  ORDER_FILE_ADDED // ADR 0102: meta { orderId, label, line }
   THREAD_LEFT // ADR 0096: a follower left the thread after a team change; meta { name, line }
 }
 
@@ -1658,6 +1662,14 @@ model Order {
   tickets      Ticket[]
   meetingTasks MeetingTask[] // T-316
 
+  // ADR 0102: version 2
+  projectTypeId          String?      @db.Uuid // null: matched from the service name, else the common list
+  projectType            ProjectType? @relation(fields: [projectTypeId], references: [id], onDelete: SetNull)
+  checklistConfirmedAt   DateTime?    @db.Timestamptz(3)
+  checklistConfirmedById String?      @db.Uuid
+  tasks                  OrderTask[]
+  files                  OrderFile[]
+
   @@unique([projectId, orderKey])
   @@index([projectId, startDate])
   @@index([assigneeId, opsStage])
@@ -1665,6 +1677,59 @@ model Order {
   @@index([kamStatus])
   @@index([deadlineAt])
   @@map("orders")
+}
+
+/// ADR 0102: what kind of work an order is. Gives the suggested checklist and the files a Delivery needs.
+model ProjectType {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String   @unique
+  matchWords    String[] // service names in the KAM sheet that mean this type, lower-case
+  tasks         Json // [{ part, task }], in order
+  requiredFiles String[]
+  isCommon      Boolean  @default(false) // the one list used when nothing matches
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(3)
+
+  orders Order[]
+
+  @@map("project_types")
+}
+
+/// ADR 0102: one row of an order's confirmed checklist.
+model OrderTask {
+  id        String    @id @default(uuid()) @db.Uuid
+  orderId   String    @db.Uuid
+  order     Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  part      String
+  task      String
+  dueDate   DateTime? @db.Date
+  position  Int
+  doneAt    DateTime? @db.Timestamptz(3)
+  doneById  String?   @db.Uuid
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@index([orderId, position])
+  @@map("order_tasks")
+}
+
+/// ADR 0102: a file or link given for one of the order's required files.
+model OrderFile {
+  id          String   @id @default(uuid()) @db.Uuid
+  orderId     String   @db.Uuid
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  label       String // the required file's name
+  url         String? // a link, or
+  key         String?  @unique // an upload, purpose ORDER_FILE
+  name        String?
+  contentType String?
+  size        Int?
+  addedById   String   @db.Uuid
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([orderId, label])
+  @@map("order_files")
 }
 
 /// A copy of one row of the current KAM tab. Never a source of truth (ADR 0060 §3).

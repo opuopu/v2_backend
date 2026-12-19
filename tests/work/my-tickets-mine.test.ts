@@ -300,8 +300,8 @@ describe('T-339 · My tickets: only mine', () => {
     // Reminders: Client update due, No daily log, QC waiting.
     await prisma.ticket.create({ data: { projectId: projects.Count, orderId: orders.Count, type: 'CLIENT_UPDATE_DUE', ownerSide: 'SALES', profileId: profP, openedAt: new Date() } });
     await prisma.ticket.create({ data: { projectId: projects.Count, orderId: orders.Count, type: 'NO_DAILY_LOG', ownerSide: 'OPERATION', openedAt: new Date() } });
-    // A Draft from an Ops member is held for QC (ADR 0072): Sales never sees or counts it.
-    const held = await post(rafi, `/work/projects/${projects.Held}/items`, { kind: 'WORK_UPDATE', body: `Held draft ${tag}`, updateType: 'DRAFT' });
+    // A Delivery from an Ops member is held for QC (ADR 0102; a Draft is not): Sales never sees or counts it.
+    const held = await post(rafi, `/work/projects/${projects.Held}/items`, { kind: 'WORK_UPDATE', body: `Held draft ${tag}`, updateType: 'DELIVERY' });
     expect(held.status, JSON.stringify(held.body)).toBe(200);
     expect(held.body.data.held).toBe(true);
     expect(await snapshot()).toEqual(before);

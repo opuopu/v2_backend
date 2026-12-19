@@ -22,6 +22,7 @@ vi.mock('../../src/modules/Push/push.deliver', async (orig) => ({
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
+import { SEARCH_MINUTE_LIMIT } from '../../src/modules/Shift/shiftSearch.service';
 
 const tag = randomUUID().slice(0, 8);
 const token = (id: string) => jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret');
@@ -33,6 +34,7 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
     select: { id: true },
   });
 
+let admin: U, searcher: U;
 let mem: U, holder: U, starter: U, bare: U, lead: U, memB: U, viewer: U, opsUser: U;
 let teamA = '';
 let teamB = '';
@@ -67,13 +69,15 @@ type Row = { profileId: string; name: string; holder: { userId: string; name: st
 beforeAll(async () => {
   [mem, holder, starter, bare, lead, memB, opsUser] = await Promise.all(['Mem', 'Holder', 'Starter', 'Bare', 'Lead', 'MemB', 'Ops'].map((n) => mk(n)));
   viewer = await mk('Viewer', { systemRole: 'VIEWER' });
+  admin = await mk('Admin', { systemRole: 'SUPER_ADMIN' });
+  searcher = await mk('Searcher');
   const salesLine = await unit(`MS sales line ${tag}`, 'SERVICE_LINE', await dept('SALES'));
   teamA = await unit(`MS sales A ${tag}`, 'TEAM', salesLine);
   teamB = await unit(`MS sales B ${tag}`, 'TEAM', salesLine);
   const opsTeam = await unit(`MS ops team ${tag}`, 'TEAM', await unit(`MS ops line ${tag}`, 'SERVICE_LINE', await dept('OPERATION')));
   await prisma.membership.createMany({
     data: [
-      ...[mem, holder, starter, bare].map((u) => ({ userId: u.id, unitId: teamA })),
+      ...[mem, holder, starter, bare, searcher].map((u) => ({ userId: u.id, unitId: teamA })),
       { userId: lead.id, unitId: teamA, position: 'HEAD' as const },
       { userId: memB.id, unitId: teamB },
       { userId: opsUser.id, unitId: opsTeam },
@@ -116,6 +120,7 @@ afterAll(async () => {
   await prisma.auditLog.deleteMany({ where: { actorId: { in: userIds } } });
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.profileAllow.deleteMany({ where: { userId: { in: userIds } } });
+  await prisma.rateLimitCounter.deleteMany({ where: { OR: userIds.map((id) => ({ key: { endsWith: `:${id}` } })) } });
   await prisma.profile.deleteMany({ where: { name: { startsWith: `ms_${tag}_` } } });
   await prisma.shift.deleteMany({ where: { id: shiftId } });
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
@@ -125,21 +130,22 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
-// Client change 2026-12-10: every Sales member reads the whole team board (names, holders, counts), but never the
-// thread or client data of a profile they do not hold, and cannot open its project.
-describe('GET /shifts/live for a Sales member: team board without private data', () => {
-  it('lists the team profiles with holders and counts, but no client name or thread text', async () => {
-    const res = await live(mem);
+// ADR 0102 §8: a plain Sales member has no board; the Leader keeps it.
+describe('GET /shifts/live: refused to a plain Sales member', () => {
+  it('refuses the board with and without a team, holding or not, and gives it to the Leader', async () => {
+    for (const who of [mem, holder, starter, bare]) {
+      for (const qs of ['', `?teamId=${teamA}`]) {
+        const res = await request(app).get(`${base}/live${qs}`).set(auth(who.id));
+        expect(res.status).toBe(403);
+        expect(JSON.stringify(res.body)).not.toContain(`ms_${tag}_`);
+      }
+      expect((await request(app).get(`${base}/nobody-holding`).set(auth(who.id))).status).toBe(403);
+    }
+    const res = await live(lead);
     expect(res.status).toBe(200);
-    const rows = res.body.data.profiles as (Row & { openProjects: number })[];
-    const ids = rows.map((p) => p.profileId);
-    for (const id of [prof.free, prof.held, prof.secret]) expect(ids).toContain(id);
+    const ids = (res.body.data.profiles as Row[]).map((p) => p.profileId);
+    expect(ids).toEqual(expect.arrayContaining([prof.free, prof.held, prof.secret]));
     expect(ids).not.toContain(prof.other);
-    const held = rows.find((p) => p.profileId === prof.held)!;
-    expect(held.holder).toMatchObject({ userId: holder.id, name: `Holder ${tag}` });
-    expect(typeof held.openProjects).toBe('number');
-    const text = JSON.stringify(res.body.data);
-    for (const secret of [CLIENT, PROJECT_NAME, THREAD_TEXT, projectId]) expect(text).not.toContain(secret);
   });
 
   // T-334 / ADR 0071 §6: enforced; every route group is covered in tests/access/held-only.test.ts.
@@ -157,6 +163,60 @@ describe('GET /shifts/live for a Sales member: team board without private data',
   });
 });
 
+describe('GET /shifts/profile-search (ADR 0102 §8)', () => {
+  const search = (as: U, q?: string) => request(app).get(`${base}/profile-search`).query(q === undefined ? {} : { q }).set(auth(as.id));
+  const names = (res: request.Response) => (res.body.data as { name: string }[]).map((p) => p.name).sort();
+
+  it('needs 5 characters after trimming, and reads % and _ as plain letters', async () => {
+    for (const q of [undefined, '', 'ms_', '    ms_    ']) expect((await search(mem, q)).status).toBe(400);
+    for (const q of ['%%%%%', '_____', '\\\\\\\\\\']) {
+      const res = await search(bare, q);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual([]);
+    }
+  });
+
+  it('finds only profiles of the allow list, with a state and no holder', async () => {
+    const res = await search(mem, `  MS_${tag}  `);
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual([
+      { id: prof.free, name: pname('free'), state: 'FREE' },
+      { id: prof.held, name: pname('held'), state: 'TAKEN' },
+    ]);
+    expect((await search(holder, pname('held'))).body.data).toEqual([{ id: prof.held, name: pname('held'), state: 'MINE' }]);
+  });
+
+  it('gives at most 5, only of the own team and active, to a member and to the Leader', async () => {
+    for (const who of [bare, lead]) {
+      const res = await search(who, `ms_${tag}`);
+      expect(res.body.data).toHaveLength(5);
+      expect(names(res)).not.toContain(pname('other'));
+      expect((await search(who, pname('other'))).body.data).toEqual([]);
+    }
+    await prisma.profile.update({ where: { id: prof.secret }, data: { isActive: false } });
+    expect((await search(bare, pname('secret'))).body.data).toEqual([]);
+    await prisma.profile.update({ where: { id: prof.secret }, data: { isActive: true } });
+    expect(names(await search(memB, `ms_${tag}`))).toEqual([pname('other')]);
+  });
+
+  it('matches an old name of a renamed profile', async () => {
+    await prisma.profile.update({ where: { id: prof.secret }, data: { name: pname('renamed') } });
+    expect((await search(bare, pname('secret'))).body.data).toEqual([{ id: prof.secret, name: pname('renamed'), state: 'FREE' }]);
+    await prisma.profile.update({ where: { id: prof.secret }, data: { name: pname('secret') } });
+  });
+
+  it('refuses Ops, Viewer, Super Admin and no session, before reading the text', async () => {
+    for (const who of [opsUser, viewer, admin]) for (const q of ['x', `ms_${tag}`]) expect((await search(who, q)).status).toBe(403);
+    expect((await request(app).get(`${base}/profile-search?q=ms_${tag}`)).status).toBe(401);
+  });
+
+  it('is limited per person', async () => {
+    for (let i = 0; i < SEARCH_MINUTE_LIMIT.max; i += 1) expect((await search(searcher, `ms_${tag}`)).status).toBe(200);
+    expect((await search(searcher, `ms_${tag}`)).status).toBe(429);
+    expect((await search(mem, `ms_${tag}`)).status).toBe(200);
+  });
+});
+
 describe('POST /shifts/session/start-with-profiles', () => {
   it('starts the shift, takes a free profile, takes over a held one, and reports the refused ones', async () => {
     const before = await openHold(prof.sheld);
@@ -167,8 +227,9 @@ describe('POST /shifts/session/start-with-profiles', () => {
     expect(d.taken.map((t: { profileId: string }) => t.profileId).sort()).toEqual([prof.sfree, prof.sheld].sort());
     expect(d.failed).toHaveLength(2);
     const snot = d.failed.find((f: { profileId: string }) => f.profileId === prof.snot);
-    expect(snot.name).toBe(pname('snot'));
-    expect(snot.message).toContain(pname('snot'));
+    // ADR 0102: refused without its name.
+    expect(snot.name).toBeNull();
+    expect(snot.message).not.toContain(pname('snot'));
     // Another team's profile is refused without its name.
     const other = d.failed.find((f: { profileId: string }) => f.profileId === prof.other);
     expect(other.name).toBeNull();

@@ -106,6 +106,9 @@ const TEAM_B = '10000000-0000-4000-8000-000000000004';
 const DESIGNATION = '20000000-0000-4000-8000-000000000001';
 const LEADER = '30000000-0000-4000-8000-000000000001';
 const MEMBER = '30000000-0000-4000-8000-000000000002';
+const ADMIN = '30000000-0000-4000-8000-000000000003';
+const MANAGER = '30000000-0000-4000-8000-000000000004';
+const VIEWER = '30000000-0000-4000-8000-000000000005';
 
 let sent: MailMessage[] = [];
 
@@ -149,7 +152,7 @@ beforeEach(() => {
   inviteRateLimitStore.clear();
   sent = [];
   setMailer({ send: async (m) => void sent.push(m) });
-  db.users = [activeUser(LEADER, 'E1'), activeUser(MEMBER, 'E2')];
+  db.users = [activeUser(LEADER, 'E1'), activeUser(MEMBER, 'E2'), { ...activeUser(ADMIN, 'E3'), systemRole: 'SUPER_ADMIN' }, activeUser(MANAGER, 'E4'), { ...activeUser(VIEWER, 'E5'), systemRole: 'VIEWER' }];
   db.tokens = [];
   db.audits = [];
   db.designations = [{ id: DESIGNATION, name: 'Junior Executive', isActive: true }];
@@ -161,13 +164,14 @@ beforeEach(() => {
   ];
   db.memberships = [
     { id: 'm1', userId: LEADER, unitId: TEAM_A, position: 'HEAD' },
+    { id: 'm3', userId: MANAGER, unitId: LINE, position: 'HEAD' },
     { id: 'm2', userId: MEMBER, unitId: TEAM_A, position: 'MEMBER' },
   ];
 });
 
 describe('POST /invites', () => {
   it('creates an INVITED user with no password, stores only the token hash and audits it', async () => {
-    const res = await invite(LEADER);
+    const res = await invite(ADMIN);
     expect(res.status).toBe(201);
     expect(JSON.stringify(res.body)).not.toMatch(/email|passwordHash/i);
 
@@ -186,54 +190,54 @@ describe('POST /invites', () => {
     const ttl = stored.expiresAt.getTime() - Date.now();
     expect(ttl).toBeGreaterThan(48 * 3600 * 1000 - 60_000);
     expect(ttl).toBeLessThanOrEqual(48 * 3600 * 1000);
-    expect(stored).toMatchObject({ kind: 'INVITE', unitId: TEAM_A, position: 'MEMBER', createdById: LEADER });
+    expect(stored).toMatchObject({ kind: 'INVITE', unitId: TEAM_A, position: 'MEMBER', createdById: ADMIN });
 
     expect(db.audits).toContainEqual(
-      expect.objectContaining({ entity: 'USER', entityId: user.id, action: 'CREATE', actorId: LEADER }),
+      expect.objectContaining({ entity: 'USER', entityId: user.id, action: 'CREATE', actorId: ADMIN }),
     );
   });
 
-  it('refuses an inviter outside the unit scope', async () => {
-    const res = await invite(LEADER, body({ unitId: TEAM_B }));
+  it.each([
+    ['Operations Manager', MANAGER],
+    ['team Leader', LEADER],
+    ['plain member', MEMBER],
+    ['Viewer', VIEWER],
+  ])('refuses a %s, in their own unit too (ADR 0102)', async (_l, who) => {
+    const res = await invite(who);
     expect(res.status).toBe(403);
-    expect(db.users).toHaveLength(2);
+    if (who !== VIEWER) expect(res.body.message).toBe('Only the Super Admin can add new people. Ask the Super Admin.');
+    expect(db.users).toHaveLength(5);
     expect(db.tokens).toHaveLength(0);
     expect(sent).toHaveLength(0);
   });
 
-  it('refuses a plain member', async () => {
-    const res = await invite(MEMBER);
-    expect(res.status).toBe(403);
-    expect(sent).toHaveLength(0);
-  });
-
   it('refuses an existing email or employee ID', async () => {
-    const res = await invite(LEADER, body({ employeeId: 'E2' }));
+    const res = await invite(ADMIN, body({ employeeId: 'E2' }));
     expect(res.status).toBe(409);
   });
 
   it('rolls everything back when the email cannot be sent', async () => {
     setMailer({ send: async () => Promise.reject(new Error('down')) });
-    const res = await invite(LEADER);
+    const res = await invite(ADMIN);
     expect(res.status).toBe(502);
-    expect(db.users).toHaveLength(2);
+    expect(db.users).toHaveLength(5);
     expect(db.tokens).toHaveLength(0);
     expect(db.audits).toHaveLength(0);
   });
 
   it('rate limits invites per inviter', async () => {
     for (let i = 0; i < 20; i += 1) {
-      const res = await invite(LEADER, body({ email: `p${i}@example.com`, employeeId: `P${i}` }));
+      const res = await invite(ADMIN, body({ email: `p${i}@example.com`, employeeId: `P${i}` }));
       expect(res.status).toBe(201);
     }
-    const res = await invite(LEADER, body({ email: 'p99@example.com', employeeId: 'P99' }));
+    const res = await invite(ADMIN, body({ email: 'p99@example.com', employeeId: 'P99' }));
     expect(res.status).toBe(429);
   });
 });
 
 describe('POST /invites/accept', () => {
   const inviteAndGetToken = async () => {
-    const res = await invite(LEADER);
+    const res = await invite(ADMIN);
     expect(res.status).toBe(201);
     return tokenFromMail(sent[0]);
   };
@@ -249,7 +253,7 @@ describe('POST /invites/accept', () => {
     expect(user.designationId).toBe(DESIGNATION);
     expect(await bcrypt.compare('a strong password', user.passwordHash)).toBe(true);
     expect(db.memberships).toContainEqual(
-      expect.objectContaining({ userId: user.id, unitId: TEAM_A, position: 'MEMBER', addedById: LEADER }),
+      expect.objectContaining({ userId: user.id, unitId: TEAM_A, position: 'MEMBER', addedById: ADMIN }),
     );
     expect(db.tokens[0].usedAt).toBeInstanceOf(Date);
     expect(db.audits).toContainEqual(expect.objectContaining({ entity: 'MEMBERSHIP', action: 'CREATE' }));

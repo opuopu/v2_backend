@@ -1,10 +1,12 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
-import { canChangeProfile, canEditProfiles, canManageUnassignedProfiles, salesProfileLimit } from '../../authz/rules';
+import { canChangeProfile, canEditProfiles, canManageUnassignedProfiles, salesProfileNames } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { isNameTaken, isUniqueViolation, NAME_TAKEN, refreshProjectNames, relinkProjects } from '../../lib/profileNames';
+import { normaliseProfileName } from '../../lib/profileName';
+import { namesInSheet } from './profile.sheet';
 import type { CreateProfileInput, UpdateProfileInput } from './profile.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -25,15 +27,15 @@ const nameClash = (err: unknown): never => {
 };
 
 /**
- * Any active user can list. Inactive profiles are only returned to a Super Admin who asks. A Sales person
- * sees only their own sales team's profiles (ADR 0025).
+ * Any active user can list. Inactive profiles are only returned to a Super Admin who asks. A Sales Leader sees only
+ * their own team's profiles (ADR 0025), a plain Sales member only the ones they hold now (ADR 0102 §8).
  */
 export const listProfiles = async (actor: Actor, tree: OrgTree, includeInactive: boolean): Promise<ProfileView[]> => {
   const all = includeInactive && canEditProfiles(actor, tree);
-  const limit = salesProfileLimit(actor, tree);
+  const limit = salesProfileNames(actor, tree);
   const where: Prisma.ProfileWhereInput = {
     ...(all ? {} : { isActive: true }),
-    ...(limit === null ? {} : { salesTeamId: { in: limit } }),
+    ...(limit === null ? {} : { OR: [{ salesTeamId: { in: limit.led } }, { salesTeamId: { in: limit.member }, holds: { some: { userId: actor.id, endedAt: null } } }] }),
   };
   return prisma.profile.findMany({ where, select, orderBy: { name: 'asc' } });
 };
@@ -42,9 +44,10 @@ export const createProfile = async (actor: Actor, tree: OrgTree, input: CreatePr
   // ADR 0098: BDT adds profiles too, like Super Admin.
   if (!canEditProfiles(actor, tree) && !canManageUnassignedProfiles(actor, tree)) throw new AppError(403, FORBIDDEN);
   if (await isNameTaken(prisma, input.name)) throw new AppError(409, NAME_TAKEN);
+  const name = (await namesInSheet([input.name])).get(normaliseProfileName(input.name)) as string;
   return prisma
     .$transaction(async (tx) => {
-      const created = await tx.profile.create({ data: { name: input.name }, select });
+      const created = await tx.profile.create({ data: { name }, select });
       const linkedProjects = await relinkProjects(tx, created.id);
       await writeAudit(tx, {
         entity: 'PROFILE',

@@ -1,0 +1,51 @@
+import AppError from '../../errors/AppError';
+import { prisma } from '../../lib/prisma';
+import { normaliseProfileName } from '../../lib/profileName';
+import { refreshMirrorSafely } from '../Sync/kam.mirror';
+import { kamSheet, readCurrentTab } from '../Work/work.kamImport';
+
+// ADR 0102 §17: a new profile is added only when the current KAM sheet has its name, and it keeps the sheet's spelling.
+
+type Found = { name: string; orders: number };
+
+const mirrorNames = async (sourceId: string): Promise<Map<string, Found>> => {
+  const rows = await prisma.kamRow.groupBy({ by: ['profileName'], where: { sourceId }, _count: { _all: true }, orderBy: { profileName: 'asc' } });
+  const out = new Map<string, Found>();
+  for (const r of rows) {
+    const key = normaliseProfileName(r.profileName);
+    if (!key) continue;
+    const seen = out.get(key);
+    if (!seen) out.set(key, { name: r.profileName.trim().replace(/\s+/g, ' '), orders: r._count._all });
+    else seen.orders += r._count._all;
+  }
+  return out;
+};
+
+/** Tests replace these. `saved` is the copy of the current tab in the database; `live` reads the sheet itself first. */
+export const profileSheet = {
+  saved: async (): Promise<Map<string, Found>> => {
+    const source = await kamSheet.currentSource();
+    return source ? mirrorNames(source.id) : new Map();
+  },
+  live: async (): Promise<Map<string, Found>> => {
+    const tab = await readCurrentTab();
+    await refreshMirrorSafely(tab.source.id, tab.rows, tab.headers.columns);
+    return mirrorNames(tab.source.id);
+  },
+};
+
+export const notInSheet = (names: string[]): string =>
+  `${names.join(', ')} ${names.length === 1 ? 'is' : 'are'} not in the KAM sheet. Check the spelling, or add the order to the sheet first.`;
+
+/**
+ * The sheet's spelling of each name, by name key. The saved copy answers first; a name it does not have is looked up
+ * in the sheet itself, so a row typed a minute ago counts. 400 when the sheet does not have it, 503 when it cannot be read.
+ */
+export const namesInSheet = async (names: string[]): Promise<Map<string, string>> => {
+  if (names.length === 0) return new Map();
+  let known = await profileSheet.saved();
+  const missing = () => names.filter((n) => !known.has(normaliseProfileName(n)));
+  if (missing().length > 0) known = await profileSheet.live();
+  if (missing().length > 0) throw new AppError(400, notInSheet(missing()));
+  return new Map(names.map((n) => [normaliseProfileName(n), known.get(normaliseProfileName(n))!.name]));
+};

@@ -7,12 +7,14 @@ import * as ShiftService from './shift.service';
 import * as SessionService from './shiftSession.service';
 import * as HoldService from './shiftHold.service';
 import * as MemberService from './shiftMember.service';
+import { searchProfiles } from './shiftSearch.service';
 import {
   BAD_INPUT,
   addProfileBodySchema,
   allowBodySchema,
   liveQuerySchema,
   memberBodySchema,
+  profileSearchQuerySchema,
   startWithProfilesBodySchema,
   createShiftBodySchema,
   listShiftsQuerySchema,
@@ -145,6 +147,12 @@ const live = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Live profiles retrieved', data });
 });
 
+const profileSearch = catchAsync(async (req, res) => {
+  const actor = actorOf(req);
+  const data = await searchProfiles(actor, () => parseBody(profileSearchQuerySchema, req.query).q);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profiles found', data });
+});
+
 const startWithProfiles = catchAsync(async (req, res) => {
   const actor = actorOf(req);
   const input = parseBody(startWithProfilesBodySchema, req.body);
@@ -195,6 +203,7 @@ export const ShiftController = {
   leadGive,
   leadTemporary,
   live,
+  profileSearch,
   startWithProfiles,
   nobodyHolding,
   listAllows,

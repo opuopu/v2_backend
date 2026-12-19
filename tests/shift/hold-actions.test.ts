@@ -156,7 +156,9 @@ describe('take over', () => {
     expect(now[0].startedAt.getTime()).toBe(ended.endedAt!.getTime());
     expect(await prisma.auditLog.count({ where: { actorId: rahat.id, action: 'HOLD_TAKE_OVER', entityId: now[0].id } })).toBe(1);
     const n = await prisma.notification.findFirst({ where: { recipientId: nadia.id, type: 'HOLD_TAKEN_OVER' } });
-    expect((n?.payload as any).text).toBe(`Rahat ${tag} took over ha_${tag}_byte. Your open tickets on it moved to them.`);
+    expect((n?.payload as any).text).toBe(`Rahat ${tag} took over one of your profiles. Your open tickets on it moved to them.`);
+    // ADR 0102: she no longer holds it, so nothing in the notice names it.
+    expect(JSON.stringify(n?.payload)).not.toContain(`ha_${tag}_`);
     const types = (await prisma.workEvent.findMany({ where: { projectId }, select: { type: true, meta: true } })).filter(
       (e) => (e.meta as any)?.reason === 'TAKEN_OVER' || (e.type === 'HOLD_STARTED' && (e.meta as any)?.userId === rahat.id),
     );
@@ -203,7 +205,7 @@ describe('take over', () => {
   it('refuses a profile outside the allow list', async () => {
     const res = await takeOver(limited, prof.byte);
     expect(res.status).toBe(403);
-    expect(res.body.message).toBe(`Your Lead has not given you ha_${tag}_byte. Ask your Lead.`);
+    expect(res.body.message).toBe('Your Lead has not given you this profile. Ask your Lead.');
   });
 
   it('refuses Ops and Viewer', async () => {
@@ -240,6 +242,8 @@ describe('Lead release', () => {
       expect(await prisma.auditLog.count({ where: { actorId: who.id, action: 'HOLD_RELEASE', entityId: old!.id } })).toBe(1);
     }
     expect(await prisma.notification.count({ where: { recipientId: nadia.id, type: 'HOLD_RELEASED' } })).toBe(3);
+    const told = await prisma.notification.findMany({ where: { recipientId: nadia.id, type: 'HOLD_RELEASED' }, select: { payload: true } });
+    expect(JSON.stringify(told.map((t) => t.payload))).not.toContain(`ha_${tag}_`);
     expect(holdEvents()[0].data.userIds).toEqual(expect.arrayContaining([lead.id, nadia.id]));
   });
 
@@ -328,7 +332,7 @@ describe('allow list', () => {
     expect((await request(app).post(url).set(auth(lead.id)).send({ profileId: prof.kiwi })).status).toBe(409);
     const refused = await add(temp, prof.allow);
     expect(refused.status).toBe(403);
-    expect(refused.body.message).toBe(`Your Lead has not given you ha_${tag}_allow. Ask your Lead.`);
+    expect(refused.body.message).toBe('Your Lead has not given you this profile. Ask your Lead.');
     const removed = await request(app).delete(`${url}/${prof.kiwi}`).set(auth(lead.id));
     expect(removed.status).toBe(200);
     expect(removed.body.data.limited).toBe(false);
@@ -364,7 +368,7 @@ describe('Live profiles', () => {
     expect(m.status).toBe(200);
   });
 
-  // ADR 0067: every Sales team member reads the board of their own team; actions keep their own rules.
+  // ADR 0102: the board is for Leaders and above; actions keep their own rules.
   type Row = { profileId: string; holder: { userId: string } | null; can: { take: boolean; release: boolean; give: boolean; temporary: boolean } };
   const board = async (who: U) => {
     const res = await request(app).get(`${base}/live`).set(auth(who.id));
@@ -372,31 +376,11 @@ describe('Live profiles', () => {
     return res.body.data as { viewer: { userId: string; canHold: boolean; onShift: boolean }; teams: { teamId: string; name: string; leads: boolean; members: any[] }[]; profiles: Row[] };
   };
 
-  it('a Sales member reads the whole board of their own team, and no other team', async () => {
-    const b = await board(member);
-    expect(b.viewer).toEqual({ userId: member.id, canHold: true, onShift: false });
-    expect(b.teams.map((t) => t.teamId)).toEqual([teamA]);
-    expect(b.teams[0]).toMatchObject({ name: `HA sales A ${tag}`, leads: false });
-    const ids = b.profiles.map((p) => p.profileId);
-    expect(ids).toContain(prof.byte);
-    expect(ids).toContain(prof.free);
-    expect(ids).not.toContain(prof.other);
-    // Held and free profiles are both listed, with who holds them.
-    expect(b.profiles.some((p) => p.holder)).toBe(true);
-    expect(b.profiles.some((p) => !p.holder)).toBe(true);
-    const nadiaRow = b.teams[0].members.find((m) => m.userId === nadia.id);
-    expect(nadiaRow).toMatchObject({ onShift: true, position: 'MEMBER', shift: { name: `HA Evening ${tag}` } });
-    expect(b.teams[0].members.find((m) => m.userId === offShift.id)).toMatchObject({ onShift: false, shift: null });
-    expect((await request(app).get(`${base}/live?teamId=${teamB}`).set(auth(member.id))).status).toBe(403);
-    expect((await request(app).get(`${base}/live?teamId=${teamA}`).set(auth(member.id))).status).toBe(200);
-    const other = await board(memberB);
-    expect(other.profiles.map((p) => p.profileId)).toEqual([prof.other]);
-  });
-
-  it('a member gets no Lead action: the flags say no and the routes still refuse', async () => {
-    const b = await board(member);
-    // Off shift: nothing to take either.
-    for (const p of b.profiles) expect(p.can).toEqual({ take: false, release: false, give: false, temporary: false });
+  it('refuses a plain member, on shift or not, and every Lead action', async () => {
+    for (const who of [member, rahat, limited, memberB]) {
+      for (const qs of ['', `?teamId=${teamA}`, `?teamId=${teamB}`]) expect((await request(app).get(`${base}/live${qs}`).set(auth(who.id))).status).toBe(403);
+    }
+    const b = await board(lead);
     const held = b.profiles.find((p) => p.holder && p.holder.userId !== member.id)!;
     const free = b.profiles.find((p) => !p.holder)!;
     const before = await openHold(held.profileId);
@@ -409,20 +393,12 @@ describe('Live profiles', () => {
     expect(await openHold(free.profileId)).toBeNull();
   });
 
-  it('a member on shift may take, and release only their own profile', async () => {
-    const b = await board(rahat);
-    expect(b.viewer).toMatchObject({ canHold: true, onShift: true });
-    const mine = b.profiles.filter((p) => p.holder?.userId === rahat.id);
-    const others = b.profiles.filter((p) => p.holder?.userId !== rahat.id);
-    expect(mine.length).toBeGreaterThan(0);
-    for (const p of mine) expect(p.can).toEqual({ take: false, release: true, give: false, temporary: false });
-    for (const p of others) expect(p.can).toEqual({ take: true, release: false, give: false, temporary: false });
-    // The allow list counts: a limited member may take only the listed profiles.
-    const allowed = new Set((await prisma.profileAllow.findMany({ where: { userId: limited.id }, select: { profileId: true } })).map((a) => a.profileId));
-    expect(allowed.size).toBeGreaterThan(0);
-    const l = await board(limited);
-    for (const p of l.profiles) expect(p.can.take).toBe(l.viewer.onShift && allowed.has(p.profileId) && p.holder?.userId !== limited.id);
-    expect(l.profiles.filter((p) => !allowed.has(p.profileId)).length).toBeGreaterThan(0);
+  it('a Leader who loses a profile still reads its name in the notice', async () => {
+    const { id } = await prisma.profile.create({ data: { name: `ha_${tag}_leadheld`, salesTeamId: teamA }, select: { id: true } });
+    expect((await start(lead, [id])).status).toBe(201);
+    expect((await takeOver(racer2, id)).status).toBe(200);
+    const n = await prisma.notification.findFirstOrThrow({ where: { recipientId: lead.id, type: 'HOLD_TAKEN_OVER' } });
+    expect((n.payload as any).text).toBe(`RacerTwo ${tag} took over ha_${tag}_leadheld. Your open tickets on it moved to them.`);
   });
 
   it('a Lead keeps Release, Give to and Temporary access on their own team only', async () => {

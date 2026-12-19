@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import config from '../../config';
 import AppError from '../../errors/AppError';
-import { canAddMember } from '../../authz/rules';
+import { ADD_PEOPLE_ONLY, canAddMember, canAddPeople } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { getMailer } from '../../lib/mailer';
@@ -30,6 +30,7 @@ export const createInvite = async (
   tree: OrgTree,
   input: CreateInviteInput,
 ): Promise<CreateInviteResult> => {
+  if (!canAddPeople(actor)) throw new AppError(403, ADD_PEOPLE_ONLY);
   const limit = await inviteLimiter.consume(`invite:actor:${actor.id}`);
   if (!limit.allowed) throw new AppError(429, 'Too many invites. Try again later.');
 

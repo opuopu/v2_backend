@@ -10,7 +10,7 @@ import {
   isWriter,
 } from '../../authz/rules';
 import type { Actor, IssueRef, OrgTree } from '../../authz/types';
-import { changesProjectItems, workScope } from '../Work/work.access';
+import { leadsOperation, workScope } from '../Work/work.access';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { safeUserSelect, toSafeUser } from '../../lib/safeUser';
@@ -78,7 +78,7 @@ export const issueSelect = {
   createdBy: { select: safeUserSelect },
   statusChangedBy: { select: safeUserSelect },
   project: {
-    select: { teamId: true, salesPersonId: true, profile: REF_PROFILE_SELECT, assignees: { select: { userId: true } } },
+    select: { teamId: true, salesPersonId: true, profile: REF_PROFILE_SELECT, assignees: { select: { userId: true } }, currentOrder: { select: { assigneeId: true } } },
   },
 } satisfies Prisma.IssueEntrySelect;
 
@@ -151,8 +151,19 @@ export const recipientsFor = async (
   return [...new Set(all)].filter((id) => id !== actorId);
 };
 
+/**
+ * ADR 0102 §16: a plain member of the project's Operation team sees only the issues of projects assigned to them
+ * (an order of theirs, a helper, or standing in for the Leader). True when the issue must stay hidden from them.
+ */
+const hiddenFromMember = async (actor: Actor, tree: OrgTree, project: { id: string; teamId: string | null } | null): Promise<boolean> => {
+  if (!project?.teamId) return false;
+  const scope = workScope(actor, tree);
+  if (!scope.opsMemberTeams.has(project.teamId)) return false;
+  return (await prisma.project.count({ where: { AND: [{ id: project.id }, projectWhere(scope)] } })) === 0;
+};
+
 /** Drops the recipients who may not see the issue (ADR 0024), so a notification never names a hidden issue. */
-const whoCanSee = async (tree: OrgTree, issue: IssueRef, createdById: string, ids: string[]): Promise<string[]> => {
+const whoCanSee = async (tree: OrgTree, issue: IssueRef, createdById: string, ids: string[], projectId: string | null): Promise<string[]> => {
   if (ids.length === 0) return ids;
   const users = await prisma.user.findMany({
     where: { id: { in: ids } },
@@ -164,16 +175,12 @@ const whoCanSee = async (tree: OrgTree, issue: IssueRef, createdById: string, id
       memberships: { select: { unitId: true, position: true } },
     },
   });
-  return users
-    .filter((u) =>
-      canSeeIssue(
-        { ...u, deleted: u.deletedAt !== null, toolPermissions: [], isComplaintManager: false },
-        tree,
-        issue,
-        createdById,
-      ),
-    )
-    .map((u) => u.id);
+  const actors: Actor[] = users
+    .map((u) => ({ ...u, deleted: u.deletedAt !== null, toolPermissions: [], isComplaintManager: false }))
+    .filter((a) => canSeeIssue(a, tree, issue, createdById));
+  const project = projectId ? { id: projectId, teamId: issue.project?.teamId ?? null } : null;
+  const hidden = await Promise.all(actors.map((a) => hiddenFromMember(a, tree, project)));
+  return actors.filter((_, i) => !hidden[i]).map((a) => a.id);
 };
 
 // ───────────────────────── Reads ─────────────────────────
@@ -181,6 +188,7 @@ const whoCanSee = async (tree: OrgTree, issue: IssueRef, createdById: string, id
 const loadIssue = async (actor: Actor, tree: OrgTree, id: string): Promise<IssueRow> => {
   const row = await prisma.issueEntry.findUnique({ where: { id }, select: issueSelect });
   if (!row || !canSeeIssue(actor, tree, issueRef(row), row.createdById)) throw new AppError(404, NOT_FOUND);
+  if (await hiddenFromMember(actor, tree, row.projectId && row.project ? { id: row.projectId, teamId: row.project.teamId } : null)) throw new AppError(404, NOT_FOUND);
   return row;
 };
 
@@ -235,6 +243,7 @@ export const createIssue = async (actor: Actor, tree: OrgTree, input: CreateIssu
     { teamId: data.teamId, serviceLineId: data.serviceLineId, project: project ? projectRef(project) : null },
     actor.id,
     await recipientsFor(data, project?.assignees.map((a) => a.userId) ?? [], [], actor.id),
+    data.projectId ?? null,
   );
 
   const { row, publish } = await prisma.$transaction(async (tx) => {
@@ -269,9 +278,9 @@ const canEdit = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
  * whether they may edit the cells, and whether they may change the status (given a note).
  */
 /**
- * ADR 0046 (narrows ADR 0033 and ADR 0024): a note, and anyone acting for the project's Sales team, the Lead
- * of its Operation team or the Operation Manager above it, or a Super Admin, or the person who raised it
- * cancelling while it is Open. Operation team members may not. An issue with no project keeps the old rule.
+ * ADR 0102 §16 (narrows ADR 0046): a note, and the Leader of the project's Operation team, the Operation Manager
+ * above it, or a Super Admin. The member who has the current order may only move an Open issue to WIP. The person
+ * who raised it may cancel it while it is Open. Nobody else. An issue with no project keeps the old rule.
  */
 export const mayChangeStatus = (
   actor: Actor,
@@ -286,7 +295,8 @@ export const mayChangeStatus = (
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (row.createdById === actor.id && row.status === 'OPEN' && (to === undefined || to === 'CANCELLED')) return true;
   if (!row.project) return canChangeIssueStatus(actor, tree, ref, note, row.createdById);
-  return changesProjectItems(actor, workScope(actor, tree), { teamId: row.project.teamId, salesTeamId: row.project.profile?.salesTeamId ?? null });
+  if (row.status === 'OPEN' && to === 'WIP' && isWriter(actor) && row.project.currentOrder?.assigneeId === actor.id) return true;
+  return isWriter(actor) && leadsOperation(workScope(actor, tree), row.project.teamId);
 };
 
 const ISSUE_STATUSES = ['OPEN', 'WIP', 'RESOLVED', 'CANCELLED', 'DISPUTE'] as const;
@@ -370,6 +380,7 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
       row.project?.salesPersonId ? [row.project.salesPersonId] : [],
       actor.id,
     ),
+    row.projectId,
   );
 
   const result = await prisma.$transaction(async (tx) => {
@@ -451,7 +462,8 @@ registerDownloadCheck('ISSUE_ATTACHMENT', async (actor, file) => {
   const tree = await getOrgTree();
   const row = await prisma.issueEntry.findUnique({ where: { id: att.issueId }, select: issueSelect });
   if (!row) return false;
-  if (canSeeIssue(actor, tree, issueRef(row), row.createdById)) return true;
+  const project = row.projectId && row.project ? { id: row.projectId, teamId: row.project.teamId } : null;
+  if (canSeeIssue(actor, tree, issueRef(row), row.createdById) && !(await hiddenFromMember(actor, tree, project))) return true;
   if (!row.projectId) return false;
   return (await prisma.project.count({ where: { AND: [{ id: row.projectId }, projectWhere(workScope(actor, tree))] } })) > 0;
 });

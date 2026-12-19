@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { departmentKindOf } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
-import { holdersOf, PROFILE_NOT_HELD } from './work.holding';
+import { holdersOf, namedProfilesWhere, PROFILE_NOT_HELD } from './work.holding';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
@@ -20,6 +20,7 @@ import { postBodySchema } from './work.validation';
 // trimmed, case-insensitive), checked again under the KAM sync's advisory lock so nobody creates it twice.
 
 const SALES_ONLY = 'Only Sales can add a maintenance project';
+export const NOT_HELD_ADD = 'You do not hold this profile. Take the profile to add a project.';
 
 /** The order key of a hand-made maintenance order (no Order Number): unique per project and day. */
 export const maintenanceOrderKey = (at: Date) => `maintenance|${at.toISOString().slice(0, 10)}`;
@@ -48,12 +49,12 @@ const requireSales = (actor: Actor, tree: OrgTree) => {
   return scope;
 };
 
-/** The caller's profiles (their Sales teams; a Manager's are every team under them) and the Operation teams. */
+/** The caller's profiles (a Leader's or Manager's teams; for a plain member the ones they hold now) and the Operation teams. */
 export const options = async (actor: Actor, tree: OrgTree) => {
   const scope = requireSales(actor, tree);
   const opsTeamIds = [...tree.values()].filter((u) => u.type === 'TEAM' && u.isActive && departmentKindOf(tree, u.id) === 'OPERATION').map((u) => u.id);
   const [profiles, teams] = await Promise.all([
-    prisma.profile.findMany({ where: { isActive: true, salesTeamId: { in: [...scope.salesTeams] } }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
+    prisma.profile.findMany({ where: { isActive: true, ...namedProfilesWhere(scope) }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
     prisma.orgUnit.findMany({ where: { id: { in: opsTeamIds } }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
   ]);
   return { profiles, teams };
@@ -63,6 +64,12 @@ const loadProfile = async (scope: ReturnType<typeof workScope>, profileId: strin
   const profile = await prisma.profile.findUnique({ where: { id: profileId }, select: { id: true, name: true, salesTeamId: true, isActive: true } });
   if (!profile || !profile.isActive || !profile.salesTeamId || !scope.salesTeams.has(profile.salesTeamId)) throw new AppError(403, 'Pick one of your own profiles');
   return profile;
+};
+
+/** A Sales member works only on a profile they hold now. ADR 0102 §8: the refusal names neither the profile nor its holder. */
+const requireHeld = async (actor: Actor, scope: ReturnType<typeof workScope>, profile: { id: string; salesTeamId: string | null }) => {
+  if (!profile.salesTeamId || !scope.salesMemberTeams.has(profile.salesTeamId)) return;
+  if ((await holdersOf([profile.id])).get(profile.id)?.id !== actor.id) throw new AppError(403, NOT_HELD_ADD, '', PROFILE_NOT_HELD);
 };
 
 const existingByKey = async (key: string) => {
@@ -85,6 +92,7 @@ export const lookup = async (actor: Actor, tree: OrgTree, q: z.infer<typeof look
   let existing = null;
   if (text && q.profileId) {
     const profile = await loadProfile(scope, q.profileId);
+    await requireHeld(actor, scope, profile);
     existing = await existingByKey(projectKeyOf(text, profile.name));
   }
   return { matches: matches.map((p) => ({ id: p.id, name: p.name, tab: tabOf(p.status) })), existing };
@@ -96,13 +104,7 @@ export const create = async (actor: Actor, tree: OrgTree, body: MaintenanceBody)
   const profile = await loadProfile(scope, body.profileId);
   // ADR 0060 / 0071: a Sales member writes only on a profile they hold. Check before anything is created, so a refused
   // first message never leaves a project behind without it.
-  if (profile.salesTeamId && scope.salesMemberTeams.has(profile.salesTeamId)) {
-    const holder = (await holdersOf([profile.id])).get(profile.id) ?? null;
-    if (holder?.id !== actor.id) {
-      const message = holder ? `Held by ${holder.name} — take the profile to add a project.` : `${profile.name} is free — take the profile to add a project.`;
-      throw new AppError(403, message, '', PROFILE_NOT_HELD);
-    }
-  }
+  await requireHeld(actor, scope, profile);
   const team = tree.get(body.teamId);
   if (!team || team.type !== 'TEAM' || !team.isActive || departmentKindOf(tree, team.id) !== 'OPERATION') throw new AppError(400, 'Pick an Operation team');
   const parent = team.parentId ? tree.get(team.parentId) : undefined;

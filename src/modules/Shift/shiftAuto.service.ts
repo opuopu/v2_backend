@@ -104,13 +104,16 @@ export const nobodyHoldingAlerts = async (now: Date, teamIds?: string[]): Promis
 export const NEEDS_SOMEONE_AFTER_MIN = 30;
 export const NEEDS_SOMEONE_TITLE = 'Needs someone';
 export const needsSomeoneText = (profile: string, waiting: number) => `${profile} is free with ${waiting} waiting on Sales`;
+/** ADR 0102 §8: a plain member is told that a profile waits, never which one. */
+export const needsSomeonePlainText = (waiting: number) => `A free profile has ${waiting} waiting on Sales. Ask your Lead which one to take.`;
 /** The claim is kept this long, so a long free spell does not alert twice. */
 const SPELL_KEEP_MS = 30 * 24 * 60 * MINUTE;
 
 /**
  * (c) A free profile whose threads have waited on Sales for 30 minutes, free all that time: one urgent notice to the
  * team's Lead and the team members on shift now. Once per free spell: the claim key carries the moment the profile
- * became free, so it fires again only after someone held it and let go. Returns how many profile alerts it sent.
+ * became free, so it fires again only after someone held it and let go. Leaders get the profile's name; a plain member's
+ * notice carries neither its name nor its id (ADR 0102 §8). Returns how many profile alerts it sent.
  */
 export const needsSomeoneAlerts = async (now: Date, teamIds?: string[]): Promise<number> => {
   const profiles = await prisma.profile.findMany({
@@ -131,7 +134,7 @@ export const needsSomeoneAlerts = async (now: Date, teamIds?: string[]): Promise
       user: { accountStatus: 'ACTIVE', deletedAt: null },
       OR: [{ position: 'HEAD' }, { user: { shiftSessions: { some: { endedAt: null } } } }],
     },
-    select: { unitId: true, userId: true },
+    select: { unitId: true, userId: true, position: true },
   });
   const mark = now.getTime() - NEEDS_SOMEONE_AFTER_MIN * MINUTE;
   let sentCount = 0;
@@ -140,23 +143,45 @@ export const needsSomeoneAlerts = async (now: Date, teamIds?: string[]): Promise
     const since = freeSince.get(p.id) ?? null;
     // Both must be 30 minutes old: the wait, and the profile being free.
     if (!w.oldestWaitAt || w.oldestWaitAt.getTime() > mark || (since && since.getTime() > mark)) continue;
-    const to = [...new Set(people.filter((m) => m.unitId === p.salesTeamId).map((m) => m.userId))];
-    if (to.length === 0) continue;
+    const team = people.filter((m) => m.unitId === p.salesTeamId);
+    const leaders = team.filter((m) => m.position !== 'MEMBER').map((m) => m.userId);
+    const members = team.filter((m) => m.position === 'MEMBER').map((m) => m.userId);
+    if (team.length === 0) continue;
     const key = needsSomeoneKey(p.id, since);
     const sent = await prisma.$transaction(async (tx) => {
       const claimed = await tx.rateLimitCounter.createMany({ data: [{ key, count: 1, resetAt: new Date(now.getTime() + SPELL_KEEP_MS) }], skipDuplicates: true });
       if (claimed.count === 0) return null;
-      const text = needsSomeoneText(p.name, w.waiting);
-      return notify(
-        tx,
-        to,
-        NOTIFICATION_TYPE.NOBODY_HOLDING,
-        { profileId: p.id, profileName: p.name, teamId: p.salesTeamId, waiting: w.waiting, oldestWaitAt: w.oldestWaitAt, reason: 'NEEDS_SOMEONE', text, title: NEEDS_SOMEONE_TITLE },
-        { push: { userIds: to, notice: { title: NEEDS_SOMEONE_TITLE, body: text, tag: `needs-someone-${p.id}`, url: '/live-profiles', type: NOTIFICATION_TYPE.NOBODY_HOLDING } }, eventType: 'sla.alert' },
-      );
+      const type = NOTIFICATION_TYPE.NOBODY_HOLDING;
+      const shared = { teamId: p.salesTeamId, waiting: w.waiting, oldestWaitAt: w.oldestWaitAt, reason: 'NEEDS_SOMEONE', title: NEEDS_SOMEONE_TITLE };
+      const out: { publish: () => Promise<void> }[] = [];
+      if (leaders.length > 0) {
+        const text = needsSomeoneText(p.name, w.waiting);
+        out.push(
+          await notify(
+            tx,
+            leaders,
+            type,
+            { ...shared, profileId: p.id, profileName: p.name, text },
+            { push: { userIds: leaders, notice: { title: NEEDS_SOMEONE_TITLE, body: text, tag: `needs-someone-${p.id}`, url: '/live-profiles', type } }, eventType: 'sla.alert' },
+          ),
+        );
+      }
+      if (members.length > 0) {
+        const text = needsSomeonePlainText(w.waiting);
+        out.push(
+          await notify(
+            tx,
+            members,
+            type,
+            { ...shared, text },
+            { push: { userIds: members, notice: { title: NEEDS_SOMEONE_TITLE, body: text, tag: 'needs-someone', url: '/my-work', type } }, eventType: 'sla.alert' },
+          ),
+        );
+      }
+      return out;
     });
     if (!sent) continue;
-    await sent.publish();
+    for (const n of sent) await n.publish();
     sentCount += 1;
   }
   return sentCount;

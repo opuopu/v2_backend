@@ -134,8 +134,13 @@ afterAll(async () => {
 });
 
 describe('start shift', () => {
-  it('shows team profiles with counts, holder and the handover note', async () => {
-    const res = await request(app).get(`${api}/start`).set(auth(rahat.id));
+  it('shows a Leader the team profiles with counts, holder and the handover note; a member only what they hold (ADR 0102)', async () => {
+    const plain = await request(app).get(`${api}/start`).set(auth(rahat.id));
+    expect(plain.status).toBe(200);
+    expect(plain.body.data.profiles).toEqual([]);
+    expect(plain.body.data.shifts.length).toBeGreaterThan(0);
+    expect(JSON.stringify(plain.body)).not.toContain(`ss_${tag}_`);
+    const res = await request(app).get(`${api}/start`).set(auth(lead.id));
     expect(res.status).toBe(200);
     const names = res.body.data.profiles.map((p: { name: string }) => p.name);
     expect(names).toContain(`ss_${tag}_cake`);
@@ -166,8 +171,10 @@ describe('start shift', () => {
     const events = sent.filter((s) => s.data.event?.type === 'holder.changed');
     expect(events).toHaveLength(2);
     expect(events[0].data.userIds).toEqual(expect.arrayContaining([rahat.id, lead.id]));
-    // The holder shows on the start page for others.
-    const page = await request(app).get(`${api}/start`).set(auth(mitu.id));
+    const own = await request(app).get(`${api}/start`).set(auth(rahat.id));
+    expect(own.body.data.profiles.map((p: { id: string }) => p.id).sort()).toEqual([prof.cake, prof.oreo].sort());
+    // The holder shows on the Leader's start page.
+    const page = await request(app).get(`${api}/start`).set(auth(lead.id));
     expect(page.body.data.profiles.find((p: { id: string }) => p.id === prof.cake).holder).toMatchObject({ userId: rahat.id, isMe: false });
   });
 
@@ -180,7 +187,11 @@ describe('start shift', () => {
   it('does not take a held profile (that is Take over)', async () => {
     const res = await start(mitu, [prof.cake]);
     expect(res.status).toBe(409);
-    expect(res.body.message).toMatch(new RegExp(`ss_${tag}_cake is held by Rahat ${tag} since \\d{1,2}:\\d{2} [AP]M`));
+    // ADR 0102: a member reads no name; the Leader does.
+    expect(res.body.message).toBe('Someone else holds this profile. Pick another, or take over.');
+    const byLead = await start(lead, [prof.cake]);
+    expect(byLead.status).toBe(409);
+    expect(byLead.body.message).toMatch(new RegExp(`ss_${tag}_cake is held by Rahat ${tag} since \\d{1,2}:\\d{2} [AP]M`));
     expect(await prisma.shiftSession.count({ where: { userId: mitu.id } })).toBe(0);
   });
 
@@ -193,10 +204,10 @@ describe('start shift', () => {
   it('respects the allow list', async () => {
     const page = await request(app).get(`${api}/start`).set(auth(limited.id));
     expect(page.body.data.limited).toBe(true);
-    expect(page.body.data.profiles.map((p: { id: string }) => p.id)).toEqual([prof.kiwi]);
+    expect(page.body.data.profiles.map((p: { id: string }) => p.id)).toEqual([]);
     const refused = await start(limited, [prof.lime]);
     expect(refused.status).toBe(403);
-    expect(refused.body.message).toBe(`Your Lead has not given you ss_${tag}_lime. Ask your Lead.`);
+    expect(refused.body.message).toBe('Your Lead has not given you this profile. Ask your Lead.');
     const ok = await start(limited, [prof.kiwi]);
     expect(ok.status).toBe(201);
     expect((await end(limited)).status).toBe(200);
@@ -215,7 +226,7 @@ describe('start shift', () => {
     const [a, b] = await Promise.all([start(racer1, [prof.race]), start(racer2, [prof.race])]);
     expect([a.status, b.status].sort()).toEqual([201, 409]);
     const loser = a.status === 409 ? a : b;
-    expect(loser.body.message).toMatch(/just took|is held by/);
+    expect(loser.body.message).toMatch(/Someone else holds this profile/);
     expect(loser.body.message).not.toMatch(/Prisma|constraint|P2002/i);
     expect(await prisma.profileHold.count({ where: { profileId: prof.race, endedAt: null } })).toBe(1);
     expect(await prisma.shiftSession.count({ where: { userId: loser === a ? racer1.id : racer2.id } })).toBe(0);

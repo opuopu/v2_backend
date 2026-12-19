@@ -9,6 +9,7 @@ import {
   activeShift,
   addProfile,
   checkRequested,
+  hidesNames,
   isUniqueConflict,
   myShift,
   openHolds,
@@ -27,7 +28,7 @@ type Failed = { profileId: string; name: string | null; message: string };
 
 /**
  * POST /shifts/session/start-with-profiles: opens the shift, then takes each chosen profile in turn (a free one is
- * taken, a held one is taken over, ADR 0064). A refused take is reported by name and the shift stays open.
+ * taken, a held one is taken over, ADR 0064). A refused take is reported and the shift stays open.
  */
 export const startWithProfiles = async (actor: Actor, input: { shiftId: string; profileIds: string[] }) => {
   const teams = await requireHolder(actor);
@@ -55,15 +56,15 @@ export const startWithProfiles = async (actor: Actor, input: { shiftId: string; 
   const failed: Failed[] = [];
   for (const id of ids) {
     try {
-      const [p] = await checkRequested(prisma, actor.id, teams, [id]);
+      const [p] = await checkRequested(prisma, actor, teams, [id]);
       const held = (await openHolds(prisma, [id]))[0];
       if (held) await takeOver(actor, id, null, { quiet: true });
       else await addProfile(actor, id);
       taken.push({ profileId: id, name: p.name });
     } catch (err) {
-      // Only a profile of the caller's own teams is named; another team's stays unnamed.
-      const own = await prisma.profile.findFirst({ where: { id, salesTeamId: { in: teams } }, select: { name: true } });
-      failed.push({ profileId: id, name: own?.name ?? null, message: err instanceof AppError ? err.message : TAKE_FAILED });
+      // Only a profile of a team the caller leads is named (ADR 0102 §8); any other stays unnamed.
+      const own = await prisma.profile.findFirst({ where: { id, salesTeamId: { in: teams } }, select: { name: true, salesTeamId: true } });
+      failed.push({ profileId: id, name: own && !(await hidesNames(actor, own.salesTeamId)) ? own.name : null, message: err instanceof AppError ? err.message : TAKE_FAILED });
     }
   }
   const handoverNote = await queueHandoverNote(actor, taken.map((t) => t.profileId));

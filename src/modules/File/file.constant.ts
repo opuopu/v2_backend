@@ -25,6 +25,8 @@ export const FILE_PURPOSES = {
   WORK_ATTACHMENT: [...IMAGES, 'application/pdf'],
   // ADR 0080: files on an issue and the proof given when it is resolved.
   ISSUE_ATTACHMENT: [...IMAGES, ...DOCUMENTS],
+  // ADR 0102: a file an order's project type asks for before a Delivery (source code, design file, report).
+  ORDER_FILE: [...IMAGES, ...DOCUMENTS, 'application/zip', 'application/x-zip-compressed'],
 } as const satisfies Record<string, readonly string[]>;
 
 export type FilePurpose = keyof typeof FILE_PURPOSES;

@@ -72,6 +72,7 @@ const { db, fake } = vi.hoisted(() => {
 
 vi.mock('../../src/lib/prisma', () => ({ prisma: fake }));
 
+vi.mock('../../src/modules/Profile/profile.sheet', async () => (await import('../helpers/profileSheet')).anySheet);
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 

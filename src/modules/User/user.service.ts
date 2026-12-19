@@ -4,7 +4,9 @@ import config from '../../config';
 import AppError from '../../errors/AppError';
 import { invalidateOrgTree } from '../../authz/orgTree';
 import {
+  ADD_PEOPLE_ONLY,
   canAddMember,
+  canAddPeople,
   canBlock,
   canDeleteUser,
   canPurgeUser,
@@ -167,6 +169,27 @@ export const unblockUser = (actor: Actor, tree: OrgTree, id: string) =>
 export const deleteUser = (actor: Actor, tree: OrgTree, id: string) =>
   apply(actor, tree, id, 'DELETE', canDeleteUser);
 
+/** ADR 0102 §18: the Super Admin corrects a person's name. Every list, message and log shows the new one. */
+export const renameUser = async (actor: Actor, tree: OrgTree, id: string, fullName: string): Promise<{ id: string; name: string }> => {
+  if (!isSuperAdmin(actor)) throw new AppError(403, FORBIDDEN);
+  return prisma.$transaction(async (tx) => {
+    const row = await tx.user.findUnique({ where: { id }, select: { fullName: true, deletedAt: true, memberships: { select: { unitId: true } } } });
+    if (!row || row.deletedAt !== null) throw new AppError(404, 'User not found');
+    if (row.fullName === fullName) return { id, name: fullName };
+    const res = await tx.user.updateMany({ where: { id, deletedAt: null, fullName: row.fullName }, data: { fullName } });
+    if (res.count !== 1) throw new AppError(409, 'The account changed, try again');
+    await writeAudit(tx, {
+      entity: 'USER',
+      entityId: id,
+      action: 'UPDATE',
+      actorId: actor.id,
+      meta: { teamId: teamIdOf(tree, row.memberships) },
+      changes: { before: { fullName: row.fullName }, after: { fullName } },
+    });
+    return { id, name: fullName };
+  });
+};
+
 /** Super Admin only, within 90 days. Heads restoring is U-11: refused until decided. */
 export const restoreUser = async (actor: Actor, id: string): Promise<void> => {
   if (!isSuperAdmin(actor)) throw new AppError(403, FORBIDDEN);
@@ -219,7 +242,7 @@ export type AddTeamMemberResult = { user: SafeUser; temporaryPassword: string; t
 
 /**
  * Adds a new person to a unit with a temporary password, shown once. ADR 0099: any open unit, not only a team, with or
- * without an email, as a member or as its leader. Allowed for whoever may add that position there (`canAddMember`). Only the hash is stored.
+ * without an email, as a member or as its leader. Super Admin only (ADR 0102 §9). Only the hash is stored.
  */
 export const addTeamMember = async (
   actor: Actor,
@@ -227,6 +250,7 @@ export const addTeamMember = async (
   teamId: string,
   input: AddTeamMemberInput,
 ): Promise<AddTeamMemberResult> => {
+  if (!canAddPeople(actor)) throw new AppError(403, ADD_PEOPLE_ONLY);
   const team = tree.get(teamId);
   const problem = team ? positionProblem(tree, teamId, input.position) : null;
   if (!team) throw new AppError(404, 'Team not found');

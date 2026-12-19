@@ -1,0 +1,20 @@
+import { Router } from 'express';
+import { requireActor } from '../../middlewares/requireActor';
+import { ordersHandler } from './flow.orders';
+import { overviewHandler } from './flow.overview';
+import { orderPageHandler } from './flow.page';
+import { salesOverviewHandler } from './flow.sales';
+import { assignTeamHandler, teamChoicesHandler } from './flow.team';
+
+// ADR 0102 / T-383: the version 2 dashboards, the Orders page and the order page header. Each handler works out the
+// caller's scope on the server (flow.scope.ts); nothing here trusts a role or a team sent by the browser.
+const router = Router();
+
+router.get('/overview', requireActor(), overviewHandler);
+router.get('/sales-overview', requireActor(), salesOverviewHandler);
+router.get('/orders', requireActor(), ordersHandler);
+router.get('/projects/:projectId', requireActor(), orderPageHandler);
+router.get('/team-choices', requireActor(), teamChoicesHandler);
+router.post('/orders/:orderId/team', requireActor(), assignTeamHandler);
+
+export const FlowOrderRoutes = router;

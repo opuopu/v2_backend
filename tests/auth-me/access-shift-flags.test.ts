@@ -17,6 +17,8 @@ const { db, fake } = vi.hoisted(() => {
       findMany: async () => [
         { id: 'sales-dept', type: 'DEPARTMENT', departmentKind: 'SALES', parentId: null, isActive: true },
         { id: 'sales-team', type: 'TEAM', departmentKind: null, parentId: 'sales-dept', isActive: true },
+        { id: 'bdt-dept', type: 'DEPARTMENT', departmentKind: 'BDT', parentId: null, isActive: true },
+        { id: 'ops-line', type: 'SERVICE_LINE', departmentKind: null, parentId: 'ops-dept', isActive: true },
         { id: 'ops-dept', type: 'DEPARTMENT', departmentKind: 'OPERATION', parentId: null, isActive: true },
         { id: 'ops-team', type: 'TEAM', departmentKind: null, parentId: 'ops-dept', isActive: true },
       ],
@@ -45,9 +47,9 @@ const flags = async () => {
 beforeEach(() => invalidateOrgTree());
 
 describe('GET /auth/me/access shift flags', () => {
-  it('Sales team member: may hold, nothing else', async () => {
+  it('Sales team member: may hold, nothing else, and no Profiles board (ADR 0102)', async () => {
     as('USER', [{ unitId: 'sales-team', position: 'MEMBER' }]);
-    expect(await flags()).toEqual({ hold: true, edit: false, live: false, lead: false, board: true });
+    expect(await flags()).toEqual({ hold: true, edit: false, live: false, lead: false, board: false });
   });
 
   it('Sales team Lead: holds, sees Live profiles, is a team lead', async () => {
@@ -79,5 +81,25 @@ describe('GET /auth/me/access shift flags', () => {
     as('VIEWER', [{ unitId: 'sales-team', position: 'HEAD' }]);
     const f = await flags();
     expect([f.hold, f.edit, f.live, f.board]).toEqual([false, false, false, false]);
+  });
+});
+
+describe('GET /auth/me/access: role, adding people and the board per role (ADR 0102)', () => {
+  it.each([
+    ['Super Admin', 'SUPER_ADMIN', [], 'SUPER_ADMIN', true, true, true],
+    ['Viewer', 'VIEWER', [], 'VIEWER', false, false, true],
+    ['Ops Manager', 'USER', [{ unitId: 'ops-line', position: 'HEAD' }], 'OPS_MANAGER', false, false, false],
+    ['Ops Leader', 'USER', [{ unitId: 'ops-team', position: 'HEAD' }], 'OPS_LEADER', false, false, false],
+    ['Ops Member', 'USER', [{ unitId: 'ops-team', position: 'MEMBER' }], 'OPS_MEMBER', false, false, false],
+    ['Sales Leader', 'USER', [{ unitId: 'sales-team', position: 'HEAD' }], 'SALES_LEADER', false, true, true],
+    ['Sales Member', 'USER', [{ unitId: 'sales-team', position: 'MEMBER' }], 'SALES_MEMBER', false, false, false],
+    ['BDT Manager', 'USER', [{ unitId: 'bdt-dept', position: 'MANAGER' }], 'BDT', false, false, false],
+    ['nobody', 'USER', [], 'NONE', false, false, false],
+  ])('%s', async (_l, systemRole, memberships, flowRole, add, board, stations) => {
+    as(systemRole, memberships);
+    const res = await request(app).get('/api/v1/auth/me/access').set('Authorization', auth);
+    expect(res.status).toBe(200);
+    const { capabilities: c } = res.body.data;
+    expect([res.body.data.flowRole, c.canAddPeople, c.canSeeProfilesBoard, c.canOpenStations]).toEqual([flowRole, add, board, stations]);
   });
 });

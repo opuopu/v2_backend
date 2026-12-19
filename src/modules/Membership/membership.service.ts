@@ -2,13 +2,14 @@ import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import { invalidateOrgTree } from '../../authz/orgTree';
 import {
+  ADD_PEOPLE_ONLY,
   ancestorsOf,
   canAddMember,
+  canAddPeople,
+  canChangeLead,
   canChangePosition,
   canMoveMember,
   canRemoveMember,
-  isSuperAdmin,
-  isWriter,
   mayHaveSeveralLeaders,
   positionProblem,
 } from '../../authz/rules';
@@ -98,6 +99,7 @@ export const makeRoomForLeader = async (
 };
 
 export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInput): Promise<MembershipView> => {
+  if (!canAddPeople(actor)) throw new AppError(403, ADD_PEOPLE_ONLY);
   // ADR 0036: MANAGER only on Sales or BDT, no Head or Deputy on a department.
   const problem = tree.has(input.unitId) ? positionProblem(tree, input.unitId, input.position) : null;
   if (problem) throw new AppError(400, problem);
@@ -272,20 +274,18 @@ export const moveMember = async (
 
 export type CandidateView = { id: string; employeeId: string; fullName: string };
 
-/** Search of active users for the add-member form. Only people who manage something may use it. */
-export const searchCandidates = async (actor: Actor, q: string, teamId?: string): Promise<CandidateView[]> => {
-  const mayAdd = isSuperAdmin(actor) || (isWriter(actor) && actor.memberships.some((m) => m.position !== 'MEMBER'));
-  if (!mayAdd) throw new AppError(403, FORBIDDEN);
+/**
+ * Search of active users. The Super Admin finds anyone, to add them. ADR 0102 §9: a Manager choosing a team's Lead
+ * (`teamId`) finds only that team's own members; nobody else may search.
+ */
+export const searchCandidates = async (actor: Actor, tree: OrgTree, q: string, teamId?: string): Promise<CandidateView[]> => {
+  if (!canAddPeople(actor) && !(teamId && canChangeLead(actor, tree, teamId))) throw new AppError(403, ADD_PEOPLE_ONLY);
   return prisma.user.findMany({
     where: {
       accountStatus: 'ACTIVE',
       deletedAt: null,
       AND: [
-        // ADR 0077: a Lead or Head adds only people who are in no team yet (one unit per person); Super Admin sees all.
-        // Picking a team's Lead (`teamId`) also offers that team's own members, who move up in place.
-        ...(isSuperAdmin(actor)
-          ? []
-          : [{ OR: [{ memberships: { none: { unit: { type: 'TEAM' as const } } } }, ...(teamId ? [{ memberships: { some: { unitId: teamId, position: { not: 'HEAD' as const } } } }] : [])] }]),
+        ...(canAddPeople(actor) ? [] : [{ memberships: { some: { unitId: teamId, position: { not: 'HEAD' as const } } } }]),
         { OR: [{ fullName: { contains: q, mode: 'insensitive' as const } }, { employeeId: { contains: q, mode: 'insensitive' as const } }] },
       ],
     },

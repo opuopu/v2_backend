@@ -28,6 +28,8 @@ const { db, fake } = vi.hoisted(() => {
       if (key === 'profile') return !!i.profile && matches(i.profile, cond);
       if (cond === null) return i[key] === null;
       if (cond && typeof cond === 'object' && 'not' in cond) return i[key] !== cond.not;
+      if (cond && typeof cond === 'object' && 'some' in cond) return ((i[key] ?? []) as Row[]).some((x) => matches(x, cond.some));
+      if (cond && typeof cond === 'object' && 'notIn' in cond) return i[key] !== null && !cond.notIn.includes(i[key]);
       if (cond && typeof cond === 'object' && 'in' in cond) return cond.in.includes(i[key]);
       if (cond && typeof cond === 'object' && 'contains' in cond)
         return String(i[key] ?? '').toLowerCase().includes(String(cond.contains).toLowerCase());
@@ -105,6 +107,7 @@ const MGR_A = u(4);
 const MGR_B = u(5);
 const DEV_A1 = u(6);
 const DEV_B1 = u(7);
+const DEV_A2 = u(8);
 
 const O = (n: string) => `34000000-0000-4000-8000-0000000000${n}`;
 const SL_A = O('03');
@@ -144,8 +147,8 @@ beforeEach(() => {
   db.views = [];
   db.projects = [
     // ADR 0025: PA is on a sales team 1 profile, PB on a sales team 2 profile.
-    { id: PA, teamId: TEAM_A1, profile: { salesTeamId: SALES_TEAM_1 } },
-    { id: PB, teamId: TEAM_B1, profile: { salesTeamId: SALES_TEAM_2 } },
+    { id: PA, teamId: TEAM_A1, orders: [{ assigneeId: DEV_A1 }], profile: { salesTeamId: SALES_TEAM_1 } },
+    { id: PB, teamId: TEAM_B1, orders: [{ assigneeId: DEV_B1 }], profile: { salesTeamId: SALES_TEAM_2 } },
   ];
   db.issues = [
     issue('I1', { projectId: PA, teamId: TEAM_A1, valueCents: 10000n, riskLevel: 'HIGH' }),
@@ -154,13 +157,14 @@ beforeEach(() => {
     issue('I4', { serviceLineId: SL_A }), // no project, raised by SALES_PERSON
     issue('I5', { projectId: PB, teamId: TEAM_B1, serviceLineId: SL_B, valueCents: 30000n, summary: 'Wrong logo colours' }),
   ];
-  db.users = [person(ADMIN, 'SUPER_ADMIN'), person(VIEWER, 'VIEWER'), person(SALES_PERSON), person(MGR_A), person(MGR_B), person(DEV_A1), person(DEV_B1)];
+  db.users = [person(ADMIN, 'SUPER_ADMIN'), person(VIEWER, 'VIEWER'), person(SALES_PERSON), person(MGR_A), person(MGR_B), person(DEV_A1), person(DEV_B1), person(DEV_A2)];
   db.members = {
     [SALES_PERSON]: [{ unitId: SALES_TEAM_1, position: 'MEMBER' }],
     [MGR_A]: [{ unitId: SL_A, position: 'HEAD' }],
     [MGR_B]: [{ unitId: SL_B, position: 'HEAD' }],
     [DEV_A1]: [{ unitId: TEAM_A1, position: 'MEMBER' }],
     [DEV_B1]: [{ unitId: TEAM_B1, position: 'MEMBER' }],
+    [DEV_A2]: [{ unitId: TEAM_A1, position: 'MEMBER' }],
   };
 });
 
@@ -173,8 +177,9 @@ describe('issue list visibility (ISS-08)', () => {
     ['sales person of team 1 who raised I4', SALES_PERSON, ['I4']],
     ['Manager of service line A (also sees the unlinked issue of A)', MGR_A, ['I1', 'I2', 'I4']],
     ['Manager of service line B (not the unlinked issue of A)', MGR_B, ['I3', 'I5']],
-    ['developer of team A1', DEV_A1, ['I1', 'I2']],
-    ['developer of team B1', DEV_B1, ['I3', 'I5']],
+    ['developer assigned to the project of team A1', DEV_A1, ['I1', 'I2']],
+    ['developer assigned to the project of team B1 (open and resolved)', DEV_B1, ['I3', 'I5']],
+    ['developer of team A1 with no assigned project (ADR 0102 §16)', DEV_A2, []],
   ])('%s sees %j', async (_n, who, expected) => {
     expect(ids(await get(who as string, '/api/v1/issues?sort=orderNumber&dir=asc')).sort()).toEqual(expected);
   });

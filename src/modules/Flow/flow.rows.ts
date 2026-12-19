@@ -1,0 +1,175 @@
+import type { Prisma, ProjectStatus } from '../../../generated/prisma/client';
+import { prisma } from '../../lib/prisma';
+import { opsLeadsOf, salesLeadsOf } from '../Ticket/ticket.owner';
+import { headsOf, lineOfTeam, type FlowCtx } from './flow.scope';
+import { flowOf, isOverdue, ISSUE_OPEN, statusOf, type Flow, type Person, type StatusKey, type Step } from './flow.step';
+
+// ADR 0102: one order as every version 2 list shows it (`OrderRow` of the API contract). `buildRows` reads the people,
+// the checklist and the names for a whole page in a fixed number of queries, never one per row. No amounts.
+
+export type Unit = { id: string; name: string };
+export type OrderRow = {
+  orderId: string;
+  projectId: string;
+  orderNumber: string | null;
+  client: string;
+  profile: string;
+  service: string;
+  phase: string | null;
+  serviceLine: Unit | null;
+  team: Unit | null;
+  assignee: Person | null;
+  dueAt: string | null;
+  overdue: boolean;
+  step: Step;
+  status: StatusKey;
+  /** Ready to send, and Sales already marked it as sent to the client. */
+  sent: boolean;
+  stepLabel: string;
+  progress: { done: number; total: number } | null;
+  openIssue: boolean;
+  withPerson: Person | null;
+  nextStep: string;
+};
+
+export const KAM_STATUS_LABEL: Record<ProjectStatus, string> = { NRA: 'NRA', WIP: 'WIP', DELIVERED: 'Delivered', REVISION: 'Revision', MAINTENANCE: 'Maintenance', ISSUES: 'Issues', CANCELLED: 'Cancelled' };
+
+export const rowSelect = {
+  id: true,
+  projectId: true,
+  orderNumber: true,
+  kamStatus: true,
+  opsStage: true,
+  deliveredByTeamId: true,
+  assigneeId: true,
+  assignedAt: true,
+  deadlineAt: true,
+  checklistConfirmedAt: true,
+  projectTypeId: true,
+  instructionUrl: true,
+  lastSyncedAt: true,
+  sourceId: true,
+  sheetRow: true,
+  assignee: { select: { id: true, fullName: true } },
+  project: {
+    select: {
+      orderNumber: true,
+      clientUserId: true,
+      profileName: true,
+      profileId: true,
+      category: true,
+      teamId: true,
+      serviceLineId: true,
+      currentOrderId: true,
+      instructionUrl: true,
+      orderLink: true,
+      lastSyncedAt: true,
+      salesPerson: { select: { fullName: true } },
+      profile: { select: { salesTeamId: true } },
+      issues: { where: { status: { in: [...ISSUE_OPEN] } }, orderBy: { createdAt: 'asc' }, select: { id: true, summary: true, status: true } },
+    },
+  },
+} as const satisfies Prisma.OrderSelect;
+export type RowOrder = Prisma.OrderGetPayload<{ select: typeof rowSelect }>;
+
+/** The order's Operation team, as the step rule reads it. */
+export const teamOf = (o: { deliveredByTeamId: string | null; project: { teamId: string | null } }): string | null => o.deliveredByTeamId ?? o.project.teamId ?? null;
+export const hasOpenIssue = (o: Pick<RowOrder, 'id' | 'kamStatus'> & { project: { currentOrderId: string | null; issues: unknown[] } }) =>
+  o.kamStatus !== 'CANCELLED' && o.project.currentOrderId === o.id && o.project.issues.length > 0;
+
+/**
+ * ADR 0102 §15: the orders waiting at Send that Sales marked as sent. A mark counts only when it is newer than the last
+ * QC pass, so a corrected delivery has to be sent again.
+ */
+export const sentOrderIds = async (orders: Pick<RowOrder, 'id' | 'opsStage'>[]): Promise<Set<string>> => {
+  const ids = orders.filter((o) => o.opsStage === 'DELIVERY_REQUESTED').map((o) => o.id);
+  if (ids.length === 0) return new Set();
+  const events = await prisma.workEvent.findMany({
+    where: { orderId: { in: ids }, OR: [{ type: 'QC_PASSED' }, { type: 'TURN_CLEARED', meta: { path: ['how'], equals: 'SENT_TO_CLIENT' } }] },
+    orderBy: { id: 'asc' },
+    select: { orderId: true, type: true },
+  });
+  const last = new Map(events.map((e) => [e.orderId!, e.type]));
+  return new Set(ids.filter((id) => last.get(id) === 'TURN_CLEARED'));
+};
+
+export type BuiltRow = { row: OrderRow; flow: Flow; order: RowOrder; people: { manager: Person | null; leader: Person | null; assignee: Person | null; sales: Person | null }; siblings: { id: string; orderNumber: string | null; status: StatusKey }[] };
+
+const person = (u: { id: string; fullName: string } | null | undefined): Person | null => (u ? { id: u.id, name: u.fullName } : null);
+
+export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<BuiltRow[]> => {
+  if (orders.length === 0) return [];
+  const ids = orders.map((o) => o.id);
+  const teamIds = [...new Set(orders.flatMap((o) => (teamOf(o) ? [teamOf(o)!] : [])))];
+  const matcher = orders.some((o) => !teamOf(o)) ? await ctx.matcher() : null;
+  const lineFor = (o: RowOrder): string | null => (teamOf(o) ? (lineOfTeam(ctx.tree, teamOf(o)) ?? o.project.serviceLineId) : (matcher?.lineOf(o.project) ?? null));
+  const lineIds = [...new Set(orders.flatMap((o) => (lineFor(o) ? [lineFor(o)!] : [])))];
+  const profileIds = [...new Set(orders.flatMap((o) => (o.project.profileId ? [o.project.profileId] : [])))];
+  const salesTeams = [...new Set(orders.flatMap((o) => (o.project.profile?.salesTeamId ? [o.project.profile.salesTeamId] : [])))];
+  const projectIds = [...new Set(orders.map((o) => o.projectId))];
+
+  const [tasks, leaders, managers, holds, salesLeads, units, family, sentIds] = await Promise.all([
+    prisma.orderTask.findMany({ where: { orderId: { in: ids } }, orderBy: [{ orderId: 'asc' }, { position: 'asc' }], select: { orderId: true, task: true, dueDate: true, doneAt: true } }),
+    opsLeadsOf(prisma, teamIds, ctx.now),
+    headsOf(lineIds),
+    profileIds.length
+      ? prisma.profileHold.findMany({ where: { profileId: { in: profileIds }, endedAt: null }, orderBy: { startedAt: 'desc' }, select: { profileId: true, user: { select: { id: true, fullName: true } } } })
+      : Promise.resolve([]),
+    salesLeadsOf(prisma, salesTeams),
+    prisma.orgUnit.findMany({ where: { id: { in: [...teamIds, ...lineIds] } }, select: { id: true, name: true } }),
+    prisma.order.findMany({ where: { projectId: { in: projectIds } }, orderBy: [{ startDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }], select: { id: true, projectId: true, orderNumber: true, kamStatus: true, opsStage: true, deliveredByTeamId: true, assigneeId: true, checklistConfirmedAt: true } }),
+    sentOrderIds(orders),
+  ]);
+  const tasksOf = new Map<string, typeof tasks>();
+  for (const t of tasks) tasksOf.set(t.orderId, [...(tasksOf.get(t.orderId) ?? []), t]);
+  const holderOf = new Map<string, Person>();
+  for (const h of holds) if (!holderOf.has(h.profileId)) holderOf.set(h.profileId, { id: h.user.id, name: h.user.fullName });
+  const unit = (id: string | null): Unit | null => {
+    const u = id ? units.find((x) => x.id === id) : undefined;
+    return u ? { id: u.id, name: u.name } : null;
+  };
+  const familyOf = new Map<string, typeof family>();
+  for (const f of family) familyOf.set(f.projectId, [...(familyOf.get(f.projectId) ?? []), f]);
+
+  return orders.map((o) => {
+    const teamId = teamOf(o);
+    const lineId = lineFor(o);
+    const salesTeamId = o.project.profile?.salesTeamId ?? null;
+    const people = {
+      manager: lineId ? (managers.get(lineId) ?? null) : null,
+      leader: teamId ? person(leaders.get(teamId)) : null,
+      assignee: person(o.assignee),
+      sales: (o.project.profileId ? holderOf.get(o.project.profileId) : undefined) ?? person(salesTeamId ? salesLeads.get(salesTeamId)?.[0] : null),
+    };
+    const openIssue = hasOpenIssue(o);
+    const flow = flowOf({ kamStatus: o.kamStatus, opsStage: o.opsStage, teamId, assigneeId: o.assigneeId, checklistConfirmedAt: o.checklistConfirmedAt, tasks: tasksOf.get(o.id) ?? [], sent: sentIds.has(o.id), openIssue, issueStarted: o.project.issues.every((i) => i.status === 'WIP'), people });
+    const siblings = (familyOf.get(o.projectId) ?? []).map((s) => ({ id: s.id, orderNumber: s.orderNumber, status: statusOf({ ...s, teamId: s.deliveredByTeamId ?? o.project.teamId }) }));
+    const at = siblings.findIndex((s) => s.id === o.id);
+    const row: OrderRow = {
+      orderId: o.id,
+      projectId: o.projectId,
+      orderNumber: o.orderNumber ?? o.project.orderNumber ?? null,
+      client: o.project.clientUserId,
+      profile: o.project.profileName,
+      service: o.project.category ?? '',
+      phase: siblings.length > 1 && at >= 0 ? `Order ${at + 1} of ${siblings.length}` : null,
+      serviceLine: unit(lineId),
+      team: unit(teamId),
+      assignee: people.assignee,
+      dueAt: o.deadlineAt ? o.deadlineAt.toISOString() : null,
+      overdue: isOverdue(o, ctx.now),
+      step: flow.step,
+      status: flow.status,
+      sent: flow.status === 'readyToSend' && sentIds.has(o.id),
+      stepLabel: flow.stepLabel,
+      progress: flow.progress,
+      openIssue,
+      withPerson: flow.withPerson,
+      nextStep: flow.nextStep,
+    };
+    return { row, flow, order: o, people, siblings };
+  });
+};
+
+/** Soonest due first; orders with no date last. */
+export const DUE_FIRST: Prisma.OrderOrderByWithRelationInput[] = [{ deadlineAt: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }];
