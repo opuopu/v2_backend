@@ -216,9 +216,14 @@ export const deliveryRecorded = async (tx: Tx, orderId: string | null, actorId: 
   return setOpsStage(tx, { orderId, to: 'DELIVERED', actorId, at });
 };
 
-/** An open Request info moves the order to Waiting on Sales and keeps the stage before (a second one keeps it). */
+/**
+ * An open Request info moves the order to Waiting on Sales and keeps the stage before (a second one keeps it). An order
+ * still waiting for its member or checklist stays there (ADR 0102 §26): the question alone waits on Sales.
+ */
 export const requestInfoOpened = async (tx: Tx, orderId: string | null, at: Date = new Date()): Promise<Announce | null> => {
   if (!orderId) return null;
+  const o = await tx.order.findUnique({ where: { id: orderId }, select: { opsStage: true, assigneeId: true, checklistConfirmedAt: true } });
+  if (!o || (o.opsStage === 'TODO' && !(o.assigneeId && o.checklistConfirmedAt))) return null;
   return setOpsStage(tx, { orderId, to: 'WAITING_ON_SALES', actorId: null, at });
 };
 

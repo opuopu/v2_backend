@@ -93,8 +93,8 @@ const issueListSelect = {
   teamId: true,
   serviceLineId: true,
   orderNumber: true,
-  // What the person wrote with the last status change; shown as "what was done" on a resolved issue.
-  activities: { where: { type: 'STATUS_CHANGE' }, orderBy: { createdAt: 'desc' }, take: 1, select: { note: true } },
+  // The status changes, the newest first. The last note is shown as "what was done" on a resolved issue.
+  activities: { where: { type: 'STATUS_CHANGE' }, orderBy: { createdAt: 'desc' }, take: 20, select: { note: true, meta: true, createdAt: true, actor: person } },
   createdBy: person,
   statusChangedBy: person,
   attachments: issueFilesSelect,
@@ -210,6 +210,8 @@ export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | '
       resolvedBy: r.status === 'RESOLVED' ? r.statusChangedBy : null,
       resolvedAt: r.status === 'RESOLVED' ? r.statusChangedAt : null,
       resolvedNote: r.status === 'RESOLVED' ? (r.activities[0]?.note ?? null) : null,
+      // Who moved it to which status and when, the oldest first.
+      statusChanges: r.activities.map((a) => ({ to: (a.meta as { to?: string } | null)?.to ?? null, by: a.actor, at: a.createdAt })).reverse(),
       // The number the issue was raised on; a project with no number stores its name there, which is not a number.
       project: r.project ? { ...projectCard(r.project), orderNumber: r.orderNumber === r.project.name ? r.project.orderNumber : r.orderNumber } : null,
       // ADR 0080: the issue's files; proof ones came with Resolved.

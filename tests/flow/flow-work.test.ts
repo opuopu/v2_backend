@@ -183,11 +183,11 @@ describe('checklist · read', () => {
     expect(c.suggested.every((t: { dueDate: string }) => t.dueDate <= dueDay && t.dueDate >= dhakaDay(new Date()))).toBe(true);
   });
 
-  it('an overdue order suggests its due date; an order with no due date suggests no dates', async () => {
+  it('an overdue order and an order with no due date suggest no dates', async () => {
     const past = new Date(Date.now() - 3 * DAY);
     await prisma.order.update({ where: { id: order }, data: { deadlineAt: past } });
     const late = (await get(rakib, `/orders/${order}/checklist`)).body.data.suggested;
-    expect(late.map((t: { dueDate: string }) => t.dueDate)).toEqual([dhakaDay(past), dhakaDay(past), dhakaDay(past)]);
+    expect(late.map((t: { dueDate: string }) => t.dueDate)).toEqual([null, null, null]);
     await prisma.order.update({ where: { id: order }, data: { deadlineAt: null } });
     const open = (await get(rakib, `/orders/${order}/checklist`)).body.data.suggested;
     expect(open.map((t: { dueDate: string | null }) => t.dueDate)).toEqual([null, null, null]);
@@ -227,6 +227,14 @@ describe('checklist · confirm', () => {
     expect(late.status).toBe(422);
     expect(late.body.message).toContain(dhakaDay(due));
     expect(await prisma.orderTask.count({ where: { orderId: order } })).toBe(0);
+  });
+
+  it('an overdue order takes dates ahead of today, on the checklist and on a task added later', async () => {
+    await prisma.order.update({ where: { id: order }, data: { deadlineAt: new Date(Date.now() - 3 * DAY) } });
+    const ahead = dhakaDay(new Date(Date.now() + 2 * DAY));
+    expect((await confirm(rakib, [{ part: 'P', task: 'Real date', dueDate: ahead }])).status).toBe(200);
+    expect((await request(app).post(`/api/v1/flow/orders/${order}/tasks`).set(auth(rakib.id)).send({ part: 'P', task: 'Another', dueDate: ahead })).status).toBe(200);
+    expect((await prisma.orderTask.findMany({ where: { orderId: order }, select: { dueDate: true } })).map((t) => t.dueDate?.toISOString().slice(0, 10))).toEqual([ahead, ahead]);
   });
 
   it('the assignee confirms: rows stored, work starts, the line is in the history; a second confirm is refused', async () => {

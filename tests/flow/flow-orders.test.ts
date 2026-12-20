@@ -421,6 +421,8 @@ describe('assign a team', () => {
     expect(await choices(memA)).toEqual([]);
     expect(await choices(leadA)).toContain('RESOLVED');
     expect(await page(memA)).toMatchObject({ nextStep: 'Fix the issue', yourTurn: true });
+    const shown = (await request(app).get('/api/v1/work/issues?filter=open').set(auth(memA.id))).body.data.items.find((i: { id: string }) => i.id === issue.id);
+    expect(shown.statusChanges).toEqual([{ to: 'WIP', by: { id: memA.id, fullName: `MemA ${tag}` }, at: expect.any(String) }]);
 
     // A member sees the issues of their own projects only, open and resolved; a team mate sees none of them.
     const listed = async (who: { id: string }, filter: string) =>

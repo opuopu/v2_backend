@@ -47,10 +47,10 @@ export const dueDayOf = (deadlineAt: Date | null): string | null => (deadlineAt 
 
 /**
  * One date per task, spread evenly from today to the due date; the last task lands on the due date and none is after
- * it. No due date: no dates. Due today or already overdue: every task gets the due date.
+ * it. Due today: every task gets today. No due date, or one already past: no dates, the member picks real ones.
  */
 export const spreadDates = (count: number, today: string, due: string | null): (string | null)[] => {
-  if (!due) return Array.from({ length: count }, () => null);
+  if (!due || due < today) return Array.from({ length: count }, () => null);
   const start = Date.parse(`${today}T00:00:00.000Z`);
   const span = Math.max(0, Math.round((Date.parse(`${due}T00:00:00.000Z`) - start) / DAY));
   if (span === 0) return Array.from({ length: count }, () => due);
@@ -110,9 +110,10 @@ export const taskDraftSchema = z.object({ part: words(80), task: words(200), due
 export const confirmSchema = z.object({ tasks: z.array(taskDraftSchema).max(500) }).strict();
 export const doneSchema = z.object({ done: z.boolean() }).strict();
 
-const checkDates = (tasks: TaskDraft[], order: Pick<FlowOrder, 'deadlineAt'>) => {
+/** No task after the due date, while that date is still ahead. On an overdue order it would only allow dates already past. */
+const checkDates = (tasks: TaskDraft[], order: Pick<FlowOrder, 'deadlineAt'>, now: Date) => {
   const due = dueDayOf(order.deadlineAt);
-  if (due && tasks.some((t) => t.dueDate && t.dueDate > due)) throw new AppError(422, dateAfterDue(due));
+  if (due && due >= isoDay(dhakaToday(now)) && tasks.some((t) => t.dueDate && t.dueDate > due)) throw new AppError(422, dateAfterDue(due));
 };
 const toDate = (d: string | null) => (d ? new Date(`${d}T00:00:00.000Z`) : null);
 
@@ -136,7 +137,7 @@ export const confirmChecklist = async (actor: Actor, tree: OrgTree, orderId: str
     const o = await lockOrder(tx, actor, tree, orderId, now);
     if (o.checklistConfirmedAt) throw new AppError(409, ALREADY_CONFIRMED);
     if (!o.assigneeId) throw new AppError(409, NO_ASSIGNEE);
-    checkDates(tasks, o);
+    checkDates(tasks, o, now);
     await tx.orderTask.createMany({ data: tasks.map((t, i) => ({ orderId, part: t.part, task: t.task, dueDate: toDate(t.dueDate), position: i })) });
     await tx.order.update({ where: { id: orderId }, data: { checklistConfirmedAt: now, checklistConfirmedById: actor.id } });
     const byName = await nameOf(tx, actor.id);
@@ -174,7 +175,7 @@ const auditTask = (tx: Tx, o: FlowOrder, actorId: string, via: 'TASK_ADDED' | 'T
 
 export const addTask = (actor: Actor, tree: OrgTree, orderId: string, draft: TaskDraft, now: Date = new Date()): Promise<Checklist> =>
   change(actor, tree, orderId, now, async (tx, o) => {
-    checkDates([draft], o);
+    checkDates([draft], o, now);
     const have = await tx.orderTask.aggregate({ where: { orderId }, _count: true, _max: { position: true } });
     if (have._count >= MAX_TASKS) throw new AppError(422, TOO_MANY);
     await tx.orderTask.create({ data: { orderId, part: draft.part, task: draft.task, dueDate: toDate(draft.dueDate), position: (have._max.position ?? -1) + 1 } });

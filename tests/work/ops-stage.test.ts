@@ -26,6 +26,7 @@ import { prisma } from '../../src/lib/prisma';
 import { linkOpsMembers } from '../helpers/opsLink';
 import { afterCommit, dailyLogPosted, kamStageChanged, setOpsStage } from '../../src/modules/Work/work.stage';
 import { dropHolds, holdProfile } from '../helpers/hold';
+import { features } from '../../src/config/features';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -135,7 +136,7 @@ beforeEach(async () => {
   await prisma.ticket.updateMany({ where: { projectId: harbor, status: 'OPEN' }, data: { status: 'CLOSED', closedAt: new Date() } });
   await prisma.order.updateMany({
     where: { projectId: harbor },
-    data: { opsStage: 'TODO', stageBeforeWaiting: null, kamStatus: 'WIP', lastLogAt: null, progress: null, assigneeId: null },
+    data: { opsStage: 'TODO', stageBeforeWaiting: null, kamStatus: 'WIP', lastLogAt: null, progress: null, assigneeId: null, checklistConfirmedAt: null },
   });
   await prisma.profileHold.updateMany({ where: { profileId: profile, endedAt: null }, data: { endedAt: new Date(), endedReason: 'TAKEN_OVER' } });
   holdShifts.push(await holdProfile(prisma, nadia.id, profile));
@@ -153,6 +154,9 @@ const row = (id: string) => prisma.order.findUniqueOrThrow({ where: { id } });
 const lastStageLine = (orderId: string) => prisma.workEvent.findFirstOrThrow({ where: { orderId, type: 'STAGE_CHANGED' }, orderBy: { id: 'desc' } });
 const stageEvents = () => sent.filter((s) => s.event.type === 'stage.changed');
 const waitForStageEvent = (n = 1) => vi.waitFor(() => expect(stageEvents().length).toBeGreaterThanOrEqual(n), { timeout: 5000, interval: 50 });
+
+/** The order has its member and a confirmed checklist. */
+const ready = () => prisma.order.update({ where: { id: order }, data: { assigneeId: rakib.id, checklistConfirmedAt: new Date() } });
 
 const askSales = async () => {
   const res = await send(rakib, { kind: 'ASK_FEEDBACK' });
@@ -189,7 +193,21 @@ describe('T-295 · automatic changes', () => {
     await waitForStageEvent();
   });
 
+  it('ADR 0102 §26: a message or a question never takes an order past its member and checklist', async () => {
+    const steps: { assigneeId: string | null; checklistConfirmedAt: Date | null }[] = [{ assigneeId: null, checklistConfirmedAt: null }, { assigneeId: rakib.id, checklistConfirmedAt: null }];
+    for (const data of steps) {
+      await prisma.order.update({ where: { id: order }, data });
+      expect((await send(imran, { kind: 'WORK_UPDATE', updateType: 'UPDATE', body: 'We have received the order' })).status).toBe(200);
+      expect((await send(imran, { kind: 'ASK_FEEDBACK' })).status).toBe(200);
+      expect((await row(order)).opsStage).toBe('TODO');
+    }
+    await ready();
+    expect((await send(imran, { kind: 'WORK_UPDATE', updateType: 'UPDATE', body: 'We are working on it' })).status).toBe(200);
+    expect((await row(order)).opsStage).toBe(features.dailyLog ? 'TODO' : 'IN_PROGRESS');
+  });
+
   it('two Request infos in a row keep one wait on Sales until a Sales reply', async () => {
+    await ready();
     const t0 = new Date();
     await askSales();
     await askSales();
@@ -201,6 +219,7 @@ describe('T-295 · automatic changes', () => {
   });
 
   it('a Daily log while waiting updates the stage to go back to', async () => {
+    await ready();
     await askSales();
     expect(await prisma.$transaction((tx) => dailyLogPosted(tx, order))).toBeNull();
     expect(await row(order)).toMatchObject({ opsStage: 'WAITING_ON_SALES', stageBeforeWaiting: 'IN_PROGRESS' });
