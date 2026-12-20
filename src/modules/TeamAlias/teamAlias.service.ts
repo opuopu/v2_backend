@@ -1,5 +1,5 @@
 import AppError from '../../errors/AppError';
-import { canMapTeamAlias } from '../../authz/rules';
+import { canMapTeamAlias, departmentKindOf } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -20,6 +20,11 @@ const select = {
 export const canManageAnyAlias = (actor: Actor, tree: OrgTree): boolean =>
   [...tree.values()].some((n) => n.type === 'TEAM' && canMapTeamAlias(actor, tree, n.id));
 
+/** Delivered By always names an Operation team. A wrong mapping to another team can still be moved or removed. */
+const requireOperationTeam = (tree: OrgTree, teamId: string): void => {
+  if (departmentKindOf(tree, teamId) !== 'OPERATION') throw new AppError(400, 'Pick an Operation team');
+};
+
 export const listAliases = async (actor: Actor, tree: OrgTree, input: PaginationInput) => {
   if (!canManageAnyAlias(actor, tree)) throw new AppError(403, FORBIDDEN);
   const { page, limit, skip, take } = getPagination(input);
@@ -32,6 +37,7 @@ export const listAliases = async (actor: Actor, tree: OrgTree, input: Pagination
 
 export const createAlias = async (actor: Actor, tree: OrgTree, input: CreateAliasInput) => {
   if (!canMapTeamAlias(actor, tree, input.teamId)) throw new AppError(403, FORBIDDEN);
+  requireOperationTeam(tree, input.teamId);
   const text = normaliseAliasText(input.text);
   return prisma.$transaction(async (tx) => {
     if (await tx.teamAlias.findUnique({ where: { text }, select: { id: true } })) {
@@ -57,6 +63,7 @@ export const updateAlias = async (actor: Actor, tree: OrgTree, id: string, input
     if (!canMapTeamAlias(actor, tree, found.teamId) || !canMapTeamAlias(actor, tree, input.teamId)) {
       throw new AppError(403, FORBIDDEN);
     }
+    requireOperationTeam(tree, input.teamId);
     const row = await tx.teamAlias.update({ where: { id }, data: { teamId: input.teamId }, select });
     await writeAudit(tx, {
       entity: 'TEAM_ALIAS',

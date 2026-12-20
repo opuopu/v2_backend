@@ -151,7 +151,8 @@ beforeEach(() => {
   ];
   db.users = [{ id: 'u-sales', employeeId: 'E100' }];
   db.tree = [
-    { id: 'sl-fsd', type: 'SERVICE_LINE', departmentKind: null, parentId: null, isActive: true },
+    { id: 'ops', type: 'DEPARTMENT', departmentKind: 'OPERATION', parentId: null, isActive: true },
+    { id: 'sl-fsd', type: 'SERVICE_LINE', departmentKind: null, parentId: 'ops', isActive: true },
     { id: 'team-4', type: 'TEAM', departmentKind: null, parentId: 'sl-fsd', isActive: true },
   ];
   db.aliases = [{ text: 'fsd team 4 | rifat', teamId: 'team-4' }];
