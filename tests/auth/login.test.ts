@@ -70,6 +70,7 @@ describe('POST /auth/login', () => {
       employeeId: 'E100',
       designation: 'Developer',
       teamName: 'Team A',
+      serviceLineName: null,
       departmentName: 'Operation',
     });
     const decoded = jwt.verify(res.body.data.accessToken, 'test_access_secret') as Record<string, unknown>;

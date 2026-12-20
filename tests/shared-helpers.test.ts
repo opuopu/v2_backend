@@ -42,6 +42,7 @@ describe('toSafeUser', () => {
       employeeId: 'E-100',
       designation: 'Executive',
       teamName: 'Team A',
+      serviceLineName: 'Line 1',
       departmentName: 'Operation',
     });
   });
@@ -59,6 +60,7 @@ describe('toSafeUser', () => {
       employeeId: 'E-2',
       designation: null,
       teamName: null,
+      serviceLineName: null,
       departmentName: null,
     });
   });

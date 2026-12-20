@@ -1,9 +1,13 @@
 import AppError from '../../errors/AppError';
 import { canRegisterSheetTab } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
+import { OPTIONAL_HEADERS } from '../../lib/google/headers';
 import { prisma } from '../../lib/prisma';
 import { buildMeta, getPagination, type PaginationInput } from '../../utils/pagination';
+import { loadLookups } from '../Sync/kam.create';
+import { teamPartOf } from '../Sync/kam.row';
 import { canManageAnyAlias } from '../TeamAlias/teamAlias.service';
+import { normaliseAliasText } from '../TeamAlias/teamAlias.utils';
 
 export type SyncIssueFilter = PaginationInput & {
   resolved?: boolean;
@@ -78,17 +82,24 @@ export const listSyncIssues = async (actor: Actor, tree: OrgTree, input: SyncIss
   return { data, meta: buildMeta(page, limit, total) };
 };
 
-/** Each unmapped Delivered By text once, with how many rows wait on it (one mapping imports them all). */
+/**
+ * Each Delivered By text of this month's sheet that gives an order no team, once, with how many rows have it. Read from
+ * the copy of the sheet (kam_rows) with the same rule as the import: a mapping, else the team name before the bar.
+ */
 export const listUnmappedTeams = async (actor: Actor, tree: OrgTree) => {
   requireViewer(actor, tree);
-  const rows = await prisma.syncIssue.findMany({
-    where: { source: { isCurrent: true }, resolvedAt: null, reason: 'UNKNOWN_TEAM' },
-    select: { detail: true },
-  });
-  const counts = new Map<string, number>();
+  const [rows, lookups] = await Promise.all([prisma.kamRow.findMany({ where: { source: { isCurrent: true } }, select: { values: true } }), loadLookups()]);
+  const found = new Map<string, { text: string; rowCount: number }>();
   for (const r of rows) {
-    const text = r.detail ?? '';
-    counts.set(text, (counts.get(text) ?? 0) + 1);
+    const cell = (r.values as Record<string, unknown> | null)?.[OPTIONAL_HEADERS.deliveredBy];
+    const text = typeof cell === 'string' ? cell.trim() : '';
+    if (!text) continue;
+    const key = normaliseAliasText(text);
+    const team = lookups.aliases.get(key) ?? lookups.teamNames?.get(teamPartOf(text));
+    if (team && team !== 'AMBIGUOUS' && team.serviceLineId) continue;
+    const seen = found.get(key);
+    if (seen) seen.rowCount++;
+    else found.set(key, { text, rowCount: 1 });
   }
-  return [...counts.entries()].map(([text, rowCount]) => ({ text, rowCount })).sort((a, b) => b.rowCount - a.rowCount);
+  return [...found.values()].sort((a, b) => b.rowCount - a.rowCount || a.text.localeCompare(b.text));
 };

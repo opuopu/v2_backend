@@ -394,7 +394,7 @@ describe('list and search', () => {
     expect(ids).not.toContain(DEL_RECENT);
     for (const item of res.body.data) {
       expect(Object.keys(item).sort()).toEqual(
-        ['departmentName', 'designation', 'employeeId', 'id', 'name', 'teamName'].sort(),
+        ['departmentName', 'designation', 'employeeId', 'id', 'name', 'serviceLineName', 'teamName'].sort(),
       );
     }
     const text = JSON.stringify(res.body);
