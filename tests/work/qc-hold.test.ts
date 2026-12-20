@@ -439,9 +439,9 @@ describe('T-338 · Daily log flag', () => {
     expect((await get(rakib, '/auth/me/access')).body.data.features.dailyLog).toBe(true);
   });
 
-  it('off: the first member post moves To do to In progress', async () => {
+  it('off: a member post moves To do to In progress once the checklist is confirmed (ADR 0102 §26)', async () => {
     features.dailyLog = false;
-    await prisma.order.update({ where: { id: order }, data: { opsStage: 'TODO' } });
+    await prisma.order.update({ where: { id: order }, data: { opsStage: 'TODO', assigneeId: rakib.id, checklistConfirmedAt: new Date() } });
     const res = await post(rakib, { kind: 'WORK_UPDATE', body: 'Started on the layout', orderId: order });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(await stage()).toBe('IN_PROGRESS');

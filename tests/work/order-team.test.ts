@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { betterLink } from '../../src/lib/webUrl';
+import { withBlanksFilled } from '../../src/modules/Sync/kam.plan';
+import type { ParsedRow } from '../../src/modules/Sync/kam.row';
 import { orderTeamId } from '../../src/modules/Work/work.orderTeam';
 import { newOrderTeamId } from '../../src/modules/Work/work.assign';
 import { opsTeamOf } from '../../src/modules/Ticket/ticket.owner';
@@ -35,5 +37,15 @@ describe('the stored instruction sheet', () => {
     expect(betterLink('https://a.test/x', 'https://b.test/y')).toBe(false);
     expect(betterLink('Tip', 'No need')).toBe(false);
     expect(betterLink('Tip', null)).toBe(false);
+  });
+});
+
+describe('an import row', () => {
+  it('takes what the latest row leaves blank from the other rows, and keeps its own values', () => {
+    const base = { salesPersonId: null, salesTeamText: null, totalValueCents: null, valueCents: null, category: null, orderNumber: null, deliveredBy: null };
+    const older = { ...base, salesPersonId: 'sales', totalValueCents: 250000n, category: 'Old', orderNumber: 'FO1', deliveredBy: 'Team A' } as unknown as ParsedRow;
+    const latest = { ...base, category: 'New' } as unknown as ParsedRow;
+    const out = withBlanksFilled(latest, [{ row: older, sheetRow: 2 }, { row: latest, sheetRow: 3 }]);
+    expect(out).toMatchObject({ salesPersonId: 'sales', totalValueCents: 250000n, category: 'New', orderNumber: null, deliveredBy: null });
   });
 });

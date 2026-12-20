@@ -71,10 +71,10 @@ describe('checklist dates', () => {
     expect(many.every((d, i) => d <= '2026-12-04' && d >= '2026-12-01' && (i === 0 || d >= many[i - 1]))).toBe(true);
   });
 
-  it('no due date gives no dates; due today or overdue gives the due date', () => {
+  it('no due date gives no dates; nor does one already past; due today gives today', () => {
     expect(spreadDates(2, '2026-12-01', null)).toEqual([null, null]);
     expect(spreadDates(2, '2026-12-01', '2026-12-01')).toEqual(['2026-12-01', '2026-12-01']);
-    expect(spreadDates(2, '2026-12-10', '2026-12-01')).toEqual(['2026-12-01', '2026-12-01']);
+    expect(spreadDates(2, '2026-12-10', '2026-12-01')).toEqual([null, null]);
   });
 });
 

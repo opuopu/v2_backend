@@ -12,7 +12,7 @@ import { linkIssues } from '../Issue/issue.link';
 import { postSystemMessage } from '../Message/systemMessage';
 import { queueFanout } from '../Notification/notification.fanout';
 import { kamProjectData, loadLookups, loadProfiles, newProjectNotice, shownProfile } from '../Sync/kam.create';
-import { latestStatus, type KeyRow } from '../Sync/kam.plan';
+import { latestStatus, type KeyRow, withBlanksFilled } from '../Sync/kam.plan';
 import { mirrorTabOf, refreshMirrorSafely } from '../Sync/kam.mirror';
 import { parseRow, type Lookups } from '../Sync/kam.row';
 import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
@@ -288,7 +288,7 @@ export const importProject = async (actor: Actor, tree: OrgTree, body: KamImport
       if (g.latest.row.profileId) await requireOwnProfile(tx, actor, tree, g.latest.row.profileId);
       const missing = missingOf(g);
       if (missing.length > 0) throw new AppError(422, `Fill these in the KAM sheet first, then try again: ${missing.join(', ')}.`);
-      const r = g.latest.row;
+      const r = withBlanksFilled(g.latest.row, g.rows);
       if (!r.profileId) throw new AppError(422, PROFILE_UNKNOWN);
 
       // Order Number is unique; a number another project already holds is left empty, as in the sync.

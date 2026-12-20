@@ -109,9 +109,14 @@ const holdsForQc = async (actor: Actor, tree: OrgTree, side: Side, updateType: U
   return !(await canLeadTeam(actor, tree, opsTeamOf({ order: o, project: o.project })));
 };
 
-/** T-338 / ADR 0072: with Daily log off, an Operation post on an order in To do moves it to In progress. */
+/**
+ * T-338 / ADR 0072, narrowed by ADR 0102 §26: with Daily log off, an Operation post on an order in To do moves it to
+ * In progress, but only once somebody has the order and the checklist is confirmed. A message never skips those steps.
+ */
 const firstPostMoves = async (tx: Tx, orderId: string | null, at: Date) => {
   if (features.dailyLog || !orderId) return null;
+  const o = await tx.order.findUnique({ where: { id: orderId }, select: { assigneeId: true, checklistConfirmedAt: true } });
+  if (!o?.assigneeId || !o.checklistConfirmedAt) return null;
   return setOpsStage(tx, { orderId, to: 'IN_PROGRESS', actorId: null, at, onlyFrom: ['TODO'] });
 };
 
@@ -309,7 +314,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
       };
     }
 
-    // T-338: with Daily log off, the first Operation post moves the order from To do to In progress.
+    // T-338: with Daily log off, an Operation post moves an order that is ready for work from To do to In progress.
     if (side === 'OPERATION') {
       const started = await firstPostMoves(tx, item.orderId, now);
       if (started) ticketPublish.push(started.publish);
@@ -458,7 +463,7 @@ export const quick = async (actor: Actor, tree: OrgTree, projectId: string, phra
       select: { id: true, orderId: true },
     });
     await logEvent(tx, { projectId, itemId: item.id, orderId: item.orderId, type: 'POSTED', actorId: actor.id, side }, now);
-    // T-338: with Daily log off, the first Operation post moves the order from To do to In progress.
+    // T-338: with Daily log off, an Operation post moves an order that is ready for work from To do to In progress.
     const started = side === 'OPERATION' ? await firstPostMoves(tx, item.orderId, now) : null;
     const moved = await moveTurn(tx, { projectId, side, itemId: item.id, kind: 'QUICK_UPDATE', orderId: item.orderId, actorId: actor.id, at: now });
     const n = await workNotice(tx, tree, p, { type: NOTIFICATION_TYPE.WORK_QUICK_UPDATE, to: [otherSide(side)], fromSide: side, actorId: actor.id, itemId: item.id, popup: false, kind: 'QUICK_UPDATE', phrase: text }, now);

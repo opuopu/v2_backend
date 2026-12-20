@@ -109,6 +109,16 @@ const firstValue = <T>(rows: KeyRow[], pick: (r: ParsedRow) => T | null): T | nu
   return null;
 };
 
+/** The row an import saves: the latest one, with what it leaves blank taken from the client's other rows, as Sync from KAM does. */
+export const withBlanksFilled = (latest: ParsedRow, rows: KeyRow[]): ParsedRow => {
+  const out: ParsedRow = { ...latest };
+  for (const k of [...FILL_KEYS, 'totalValueCents'] as const) {
+    if (k === 'deliveredBy' || k === 'orderNumber') continue;
+    if (out[k] === null) (out as Record<string, unknown>)[k] = firstValue(rows, (r) => r[k] as never);
+  }
+  return out;
+};
+
 /** Latest Incoming Date among rows with a readable status; a later sheet row wins a tie. */
 export const latestStatus = (rows: KeyRow[]): ProjectStatusValue | null => {
   let best: { at: number; status: ProjectStatusValue } | null = null;
