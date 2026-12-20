@@ -172,6 +172,7 @@ describe('response shape', () => {
       employeeId: 'E-1',
       designation: 'Lead',
       teamName: null,
+      serviceLineName: null,
       departmentName: null,
     });
     const text = JSON.stringify(res.body);

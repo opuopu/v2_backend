@@ -9,11 +9,12 @@ const { db, fake } = vi.hoisted(() => {
     members: {} as Record<string, { unitId: string; position: string }[]>,
     aliases: [] as Row[],
     issues: [] as Row[],
+    kamRows: [] as Row[],
     audits: [] as Row[],
   };
   let seq = 0;
   const id = () => `93000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
-  const view = (r: Row) => ({ id: r.id, text: r.text, createdAt: r.createdAt, team: { id: r.teamId, name: r.teamId } });
+  const view = (r: Row) => ({ id: r.id, text: r.text, createdAt: r.createdAt, teamId: r.teamId, team: { id: r.teamId, name: r.teamId } });
   const matches = (i: Row, where: Row) => {
     const r = where.reason;
     const reasonOk = !r || (typeof r === 'string' ? i.reason === r : r.in ? r.in.includes(i.reason) : !r.notIn.includes(i.reason));
@@ -37,7 +38,7 @@ const { db, fake } = vi.hoisted(() => {
         { id: '30000000-0000-4000-8000-0000000000a2', type: 'DEPARTMENT', departmentKind: 'OPERATION', parentId: null, isActive: true },
         { id: '30000000-0000-4000-8000-0000000000a3', type: 'SERVICE_LINE', departmentKind: null, parentId: '30000000-0000-4000-8000-0000000000a2', isActive: true },
         { id: '30000000-0000-4000-8000-0000000000a4', type: 'SERVICE_LINE', departmentKind: null, parentId: '30000000-0000-4000-8000-0000000000a2', isActive: true },
-        { id: '30000000-0000-4000-8000-0000000000a5', type: 'TEAM', departmentKind: null, parentId: '30000000-0000-4000-8000-0000000000a3', isActive: true },
+        { id: '30000000-0000-4000-8000-0000000000a5', type: 'TEAM', departmentKind: null, parentId: '30000000-0000-4000-8000-0000000000a3', isActive: true, name: 'Code Crafters' },
         { id: '30000000-0000-4000-8000-0000000000a6', type: 'TEAM', departmentKind: null, parentId: '30000000-0000-4000-8000-0000000000a4', isActive: true },
       ],
     },
@@ -67,6 +68,7 @@ const { db, fake } = vi.hoisted(() => {
         db.aliases = db.aliases.filter((a) => a.id !== where.id);
       },
     },
+    kamRow: { findMany: async () => db.kamRows },
     syncIssue: {
       findMany: async ({ where }: Row) => db.issues.filter((i) => matches(i, where)),
       count: async ({ where }: Row) => db.issues.filter((i) => matches(i, where)).length,
@@ -106,6 +108,7 @@ beforeEach(() => {
   invalidateOrgTree();
   db.aliases = [];
   db.issues = [];
+  db.kamRows = [];
   db.audits = [];
   db.users = [
     person(ADMIN, 'SUPER_ADMIN'),
@@ -221,12 +224,18 @@ describe('sync issues', () => {
     for (const r of rows) expect(r).not.toHaveProperty('rawRow');
   });
 
-  it('lists each unmapped text once with its row count', async () => {
-    const res = await get(OPS_HEAD, '/api/v1/sync-issues/unmapped-teams');
-    expect(res.body.data).toEqual([
-      { text: 'Ghost Team', rowCount: 2 },
+  it('lists each team name of the sheet that is no team here, from the sheet copy', async () => {
+    const texts = ['Ghost Team | Sam', 'ghost  team | SAM', 'Other Team', 'Code Crafters | Jusef', 'FSD Team 4 | Rifat', '', '  '];
+    db.kamRows = texts.map((t) => ({ values: { 'Delivered By': t } }));
+    await post(ADMIN, { text: 'FSD Team 4 | Rifat', teamId: TEAM_A });
+    const unmapped = async () => (await get(OPS_HEAD, '/api/v1/sync-issues/unmapped-teams')).body.data;
+    // Found by name (Code Crafters), by mapping (FSD Team 4) and empty cells are not waiting; old sync issues do not count.
+    expect(await unmapped()).toEqual([
+      { text: 'Ghost Team | Sam', rowCount: 2 },
       { text: 'Other Team', rowCount: 1 },
     ]);
+    await post(ADMIN, { text: 'Ghost Team | Sam', teamId: TEAM_A });
+    expect(await unmapped()).toEqual([{ text: 'Other Team', rowCount: 1 }]);
   });
 
   it('is visible to Super Admin, the Sales Head and mapping Heads only', async () => {

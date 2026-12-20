@@ -35,6 +35,8 @@ export type SafeUser = {
   employeeId: string;
   designation: string | null;
   teamName: string | null;
+  /** The service lines of the person's units, by name: an Operation Manager has no team, only this. */
+  serviceLineName: string | null;
   departmentName: string | null;
 };
 
@@ -49,6 +51,15 @@ const findDepartment = (unit: UnitNode | null | undefined): string | null => {
   return null;
 };
 
+const findLine = (unit: UnitNode | null | undefined): string | null => {
+  let current = unit;
+  while (current) {
+    if (current.type === 'SERVICE_LINE') return current.name;
+    current = current.parent;
+  }
+  return null;
+};
+
 export const toSafeUser = (row: SafeUserRow): SafeUser => {
   const units: UnitNode[] = (row.memberships ?? []).map((m) => m.unit as UnitNode);
   const team = units.find((u) => u.type === 'TEAM') ?? null;
@@ -57,6 +68,8 @@ export const toSafeUser = (row: SafeUserRow): SafeUser => {
     units.map(findDepartment).find((name): name is string => name !== null) ??
     null;
 
+  const lines = [...new Set(units.map(findLine).filter((name): name is string => name !== null))].sort((a, b) => a.localeCompare(b));
+
   // Each field is copied by name, so extra properties on the input never reach the output.
   return {
     id: String(row.id),
@@ -64,6 +77,7 @@ export const toSafeUser = (row: SafeUserRow): SafeUser => {
     employeeId: String(row.employeeId),
     designation: row.designation?.name ?? null,
     teamName: team?.name ?? null,
+    serviceLineName: lines.join(', ') || null,
     departmentName,
   };
 };
