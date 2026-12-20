@@ -33,6 +33,7 @@ const lightSelect = {
   kamStatus: true,
   opsStage: true,
   deliveredByTeamId: true,
+  deliveredBy: true,
   assigneeId: true,
   deadlineAt: true,
   checklistConfirmedAt: true,

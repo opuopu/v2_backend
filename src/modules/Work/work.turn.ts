@@ -15,7 +15,7 @@ import { actingSide, otherSide, workScope, type Side } from './work.access';
 import { announceWorkChange } from './work.notify';
 import { requireThreadOpen } from './work.archive';
 import { loadProject, NOT_FOUND, sidesOf } from './work.service';
-import { requestInfoClosed, requestInfoOpened, type Announce } from './work.stage';
+import { requestInfoClosed, requestInfoOpened, setOpsStage, type Announce } from './work.stage';
 import { turnView } from './work.threads';
 
 // T-333 / ADR 0070: whose turn it is in each project thread. One `thread_turns` row per project.
@@ -123,16 +123,17 @@ const dhakaTime = (d: Date) => {
 };
 
 /** ADR 0102 §15: the thread's order that Sales has to send now (the latest message's order first), and its passed Delivery. */
-const orderToSend = async (tx: Tx, projectId: string, latestItemId: string | null): Promise<{ id: string; itemId: string | null } | null> => {
+const orderToSend = async (tx: Tx, projectId: string, latestItemId: string | null): Promise<{ id: string; itemId: string | null; endsHere: boolean } | null> => {
   const [orders, item, project] = await Promise.all([
-    tx.order.findMany({ where: { projectId, opsStage: 'DELIVERY_REQUESTED' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true } }),
+    tx.order.findMany({ where: { projectId, opsStage: 'DELIVERY_REQUESTED' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true, kamStatus: true, sourceId: true } }),
     latestItemId ? tx.workItem.findUnique({ where: { id: latestItemId }, select: { orderId: true } }) : Promise.resolve(null),
     tx.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } }),
   ]);
   const order = orders.find((o) => o.id === item?.orderId) ?? orders.find((o) => o.id === project?.currentOrderId) ?? orders[0];
   if (!order) return null;
   const delivery = await tx.workItem.findFirst({ where: { orderId: order.id, updateType: 'DELIVERY', qcState: 'PASSED', cancelledAt: null }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true } });
-  return { id: order.id, itemId: delivery?.id ?? null };
+  // A maintenance order made in the portal has no sheet row that could ever turn it Delivered.
+  return { id: order.id, itemId: delivery?.id ?? null, endsHere: order.kamStatus === 'MAINTENANCE' && !order.sourceId };
 };
 
 export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string, action: TurnAction, now: Date = new Date()) => {
@@ -178,6 +179,10 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
         const { closeTicketsByCause } = await import('../Ticket/ticket.service');
         const asked = await tx.ticket.findMany({ where: { orderId: toSend.id, status: 'OPEN', type: 'REQUEST_DELIVERY' }, select: { id: true } });
         afterClose.push(...(await closeTicketsByCause(tx, asked.map((t) => t.id), actor.id, side, now)));
+        if (toSend.endsHere) {
+          const moved = await setOpsStage(tx, { orderId: toSend.id, to: 'DELIVERED', actorId: actor.id, byName: by, at: now, onlyFrom: ['DELIVERY_REQUESTED'] });
+          if (moved) later.push(moved);
+        }
       }
       await tx.threadTurn.update({ where: { projectId }, data: { activityAt: now } });
       await tx.project.update({ where: { id: projectId }, data: { workActivityAt: now } });

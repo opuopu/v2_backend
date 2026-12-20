@@ -76,12 +76,13 @@ export const canLeadTeam = async (actor: Actor, tree: OrgTree, teamId: string | 
 };
 
 /**
- * ADR 0060 Q3: the team of a new order. Delivered By wins when it names a team; otherwise the profile's default Ops
- * team; otherwise none (the ticket owner then falls back to the project's team).
+ * ADR 0060 Q3: the team of a new order. Delivered By wins when it names a team. When it names one the
+ * portal does not have, the order has none and waits for a team. Left blank, the profile's default Ops team; otherwise
+ * none (the project's team then counts).
  */
-export const newOrderTeamId = async (db: Pick<Tx, 'profile'>, profileId: string | null | undefined, deliveredByTeamId: string | null | undefined): Promise<string | null> => {
+export const newOrderTeamId = async (db: Pick<Tx, 'profile'>, profileId: string | null | undefined, deliveredByTeamId: string | null | undefined, deliveredBy: string | null): Promise<string | null> => {
   if (deliveredByTeamId) return deliveredByTeamId;
-  if (!profileId) return null;
+  if (deliveredBy || !profileId) return null;
   return (await db.profile.findUnique({ where: { id: profileId }, select: { defaultOpsTeamId: true } }))?.defaultOpsTeamId ?? null;
 };
 
@@ -92,6 +93,7 @@ const orderSelect = {
   orderKey: true,
   deadlineAt: true,
   deliveredByTeamId: true,
+  deliveredBy: true,
   opsStage: true,
   assigneeId: true,
   assignedAt: true,

@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import { z } from 'zod';
+import { orderTeamId, USES_PROJECT_TEAM } from './work.orderTeam';
 import type { OpsStage, Prisma } from '../../../generated/prisma/client';
 import { departmentKindOf } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
@@ -90,12 +91,12 @@ const stageSelect = {
   assigneeId: true,
   lastLogAt: true,
   deliveredByTeamId: true,
+  deliveredBy: true,
   project: { select: { teamId: true } },
 } as const;
 type StageRow = Prisma.OrderGetPayload<{ select: typeof stageSelect }>;
 
-/** The order's Ops team: Delivered By's team, else the project's (as ticket.owner's opsTeamOf). */
-const teamOf = (o: { deliveredByTeamId: string | null; project: { teamId: string | null } }) => o.deliveredByTeamId ?? o.project.teamId ?? null;
+const teamOf = orderTeamId;
 
 const label = (o: { orderNumber: string | null; orderKey: string }) => o.orderNumber ?? o.orderKey;
 
@@ -331,7 +332,7 @@ export const board = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, no
     where: {
       opsStage: { in: [...BOARD_STAGES] },
       AND: [sales],
-      OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }],
+      OR: [{ deliveredByTeamId: { in: teams } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } }],
     },
     orderBy: [{ deadlineAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }],
     select: {

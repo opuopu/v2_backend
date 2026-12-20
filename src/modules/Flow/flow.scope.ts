@@ -6,6 +6,7 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { listBaseWhere } from '../Project/project.service';
 import { projectWhere, workScope, type WorkScope } from '../Work/work.access';
+import { teamOrderWhere } from '../Work/work.orderTeam';
 import { boardTeamsOf } from '../Work/work.stage';
 import { ISSUE_OPEN, NO_TEAM_WHERE } from './flow.step';
 
@@ -17,19 +18,19 @@ import { ISSUE_OPEN, NO_TEAM_WHERE } from './flow.step';
 // A Sales member's rows come from `projectWhere` itself: only the profiles they hold now.
 //
 // Every list and count is inside `baseOrderWhere`: the current KAM tab as every projects list decides it
-// (`listBaseWhere`), no Cancelled order, no Maintenance project.
+// (`listBaseWhere`), no Cancelled order. A Maintenance project is listed like any other.
 
 export type { FlowRole };
 type OW = Prisma.OrderWhereInput;
 type PW = Prisma.ProjectWhereInput;
 
 export const baseOrderWhere = (): OW => ({
-  kamStatus: { notIn: ['CANCELLED', 'MAINTENANCE'] },
-  project: { AND: [listBaseWhere(), { status: { not: 'MAINTENANCE' } }] },
+  kamStatus: { not: 'CANCELLED' },
+  project: listBaseWhere(),
 });
 
-/** The same team rule as the board: the order's Delivered By team, else the project's team. */
-export const teamOrderWhere = (teams: string[]): OW => ({ OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }] });
+/** The same team rule as the board. */
+export { teamOrderWhere };
 
 export const lineOfTeam = (tree: OrgTree, teamId: string | null): string | null => (teamId ? (ancestorsOf(tree, teamId).find((n) => n.type === 'SERVICE_LINE')?.id ?? null) : null);
 
@@ -50,7 +51,7 @@ const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
 export type LineMatcher = {
   /** The service line of a project that has no team, or null when it cannot be known. */
   lineOf: (p: { serviceLineId: string | null; category: string | null }) => string | null;
-  /** Projects with no team that belong to one of these lines; with `unknown`, also those whose line cannot be known. */
+  /** Projects of these lines, for orders with no team (the caller adds `NO_TEAM_WHERE`); with `unknown`, also those whose line cannot be known. */
   where: (lines: string[], unknown: boolean) => PW;
 };
 
@@ -88,7 +89,6 @@ export const buildLineMatcher = async (tree: OrgTree): Promise<LineMatcher> => {
       const own = categories.filter((c) => mine.includes(byCategory.get(c) ?? ''));
       const known = [...byCategory.keys()];
       return {
-        teamId: null,
         OR: [
           { serviceLineId: { in: mine } },
           ...(own.length ? [{ serviceLineId: null, category: { in: own } }] : []),

@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import { z } from 'zod';
+import { USES_PROJECT_TEAM } from './work.orderTeam';
 import type { OpsStage, Prisma } from '../../../generated/prisma/client';
 import { isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
@@ -68,6 +69,7 @@ const orderSelect = {
   opsStage: true,
   assigneeId: true,
   deliveredByTeamId: true,
+  deliveredBy: true,
   assignee: { select: { fullName: true } },
   project: { select: { teamId: true, name: true, clientUserId: true } },
 } as const;
@@ -361,7 +363,7 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
   if (teams.length === 0) throw new AppError(403, QC_LIST_NOT_ALLOWED);
   // The caller's QC scope: orders of the Operation teams they lead, manage or stand in for. Only such a caller gets
   // this far, so the held messages below never reach a Sales reader.
-  const inScope: Prisma.OrderWhereInput = { AND: [sales], OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }] };
+  const inScope: Prisma.OrderWhereInput = { AND: [sales], OR: [{ deliveredByTeamId: { in: teams } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } }] };
   const [rows, results] = await Promise.all([
     prisma.order.findMany({
       where: { opsStage: 'QC', ...inScope },

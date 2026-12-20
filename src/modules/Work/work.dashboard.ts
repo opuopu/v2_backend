@@ -1,4 +1,5 @@
 import type { Request } from 'express';
+import { USES_PROJECT_TEAM } from './work.orderTeam';
 import type { Prisma } from '../../../generated/prisma/client';
 import { departmentKindOf, isLive } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
@@ -145,7 +146,7 @@ const oversightOf = async (
   escalationRows: EscalationRow[],
   now: Date,
 ) => {
-  const byTeam: Prisma.OrderWhereInput = { OR: [{ deliveredByTeamId: { in: ops } }, { deliveredByTeamId: null, project: { teamId: { in: ops } } }] };
+  const byTeam: Prisma.OrderWhereInput = { OR: [{ deliveredByTeamId: { in: ops } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: ops } } }] };
   const day = dhakaToday(now);
   const [orders, members, backups, events, waiting] = await Promise.all([
     prisma.order.findMany({

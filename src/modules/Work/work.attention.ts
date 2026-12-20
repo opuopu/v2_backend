@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import { z } from 'zod';
+import { USES_PROJECT_TEAM } from './work.orderTeam';
 import type { Prisma } from '../../../generated/prisma/client';
 import { isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
@@ -80,7 +81,7 @@ const label = (o: { orderNumber: string | null; orderKey: string }) => o.orderNu
 const age = (from: Date, now: Date) => Math.max(0, Math.round((now.getTime() - from.getTime()) / MINUTE));
 /** "5 h", and from two days "4 d". */
 const waitText = (minutes: number) => (minutes >= 48 * 60 ? `${Math.floor(minutes / (24 * 60))} d` : minutes >= 60 ? `${Math.floor(minutes / 60)} h` : durationText(minutes));
-const teamWhere = (teams: string[]): Prisma.OrderWhereInput => ({ OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }] });
+const teamWhere = (teams: string[]): Prisma.OrderWhereInput => ({ OR: [{ deliveredByTeamId: { in: teams } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } }] });
 
 // ───────────────────────── The list ─────────────────────────
 
@@ -102,6 +103,7 @@ export const needsAttention = async (actor: Actor, tree: OrgTree, filter?: DeskF
       priority: true,
       lastLogAt: true,
       deliveredByTeamId: true,
+  deliveredBy: true,
       assigneeId: true,
       createdAt: true,
       updatedAt: true,
@@ -172,6 +174,7 @@ const actSelect = {
   orderKey: true,
   opsStage: true,
   deliveredByTeamId: true,
+  deliveredBy: true,
   project: { select: { id: true, teamId: true, name: true, clientUserId: true, profileId: true, profile: { select: { salesTeamId: true } } } },
 } as const;
 type ActRow = Prisma.OrderGetPayload<{ select: typeof actSelect }>;

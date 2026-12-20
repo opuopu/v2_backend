@@ -51,6 +51,7 @@ export const flowOrderSelect = {
   opsStage: true,
   assigneeId: true,
   deliveredByTeamId: true,
+  deliveredBy: true,
   deadlineAt: true,
   projectTypeId: true,
   checklistConfirmedAt: true,
@@ -68,7 +69,7 @@ export const loadFlowOrder = async (actor: Actor, tree: OrgTree, orderId: string
 };
 
 /** The order's assignee, or whoever may assign in its team. A Viewer never. Closed orders are the caller's check. */
-export const mayWorkOnOrder = async (actor: Actor, tree: OrgTree, order: Pick<FlowOrder, 'assigneeId' | 'deliveredByTeamId' | 'project'>, now: Date = new Date()): Promise<boolean> => {
+export const mayWorkOnOrder = async (actor: Actor, tree: OrgTree, order: Pick<FlowOrder, 'assigneeId' | 'deliveredByTeamId' | 'deliveredBy' | 'project'>, now: Date = new Date()): Promise<boolean> => {
   if (!isWriter(actor)) return false;
   if (order.assigneeId === actor.id) return true;
   return canLeadTeam(actor, tree, opsTeamOf({ order, project: order.project }), now);

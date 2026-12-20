@@ -164,8 +164,9 @@ export const flowOf = (o: FlowInput): Flow => {
 
 type W = Prisma.OrderWhereInput;
 const NOT_CANCELLED: W = { kamStatus: { not: 'CANCELLED' } };
-export const NO_TEAM_WHERE: W = { deliveredByTeamId: null, project: { teamId: null } };
-const HAS_TEAM: W = { OR: [{ deliveredByTeamId: { not: null } }, { project: { teamId: { not: null } } }] };
+/** No team at all, or Delivered By names a team the portal does not have (work.orderTeam.ts). */
+export const NO_TEAM_WHERE: W = { deliveredByTeamId: null, OR: [{ deliveredBy: { not: null } }, { project: { teamId: null } }] };
+const HAS_TEAM: W = { OR: [{ deliveredByTeamId: { not: null } }, { deliveredBy: null, project: { teamId: { not: null } } }] };
 /** Not delivered and not cancelled. */
 export const OPEN_WHERE: W = { opsStage: { notIn: ['DELIVERED', 'DONE'] }, kamStatus: { notIn: ['DELIVERED', 'CANCELLED'] } };
 const DELIVERED_WHERE: W = { AND: [NOT_CANCELLED, { OR: [{ opsStage: { in: ['DELIVERED', 'DONE'] } }, { kamStatus: 'DELIVERED' }] }] };

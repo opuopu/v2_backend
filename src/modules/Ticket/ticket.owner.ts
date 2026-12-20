@@ -1,3 +1,4 @@
+import { namesUnknownTeam } from '../Work/work.orderTeam';
 import type { Prisma } from '../../../generated/prisma/client';
 
 // T-290 / ADR 0060 §6.1: a ticket stores its side and its profile or order, never a person. The owner is worked out
@@ -47,10 +48,14 @@ const leadOwned = (t: { type?: string | null }) => !!t.type && LEAD_OWNED_TYPES.
 /**
  * The Operation team that works a thread: its current order's Delivered By team, else the project's team. 2026-12-14
  * (corner case): once the current order is Delivered or Done, the project's own team counts, so after a team change
- * the new team acts on it and the old team does not.
+ * the new team acts on it and the old team does not. A caller that reads `deliveredBy` acts on the order itself, and an
+ * order that names an unknown team then has none (work.orderTeam.ts); a thread or an issue leaves it out, so messages
+ * and issues always reach the project's team.
  */
-export const opsTeamOf = (t: { order?: { deliveredByTeamId: string | null; opsStage?: string | null } | null; project: { teamId: string | null } }): string | null =>
-  t.order?.opsStage === 'DELIVERED' || t.order?.opsStage === 'DONE'
+export const opsTeamOf = (t: { order?: { deliveredByTeamId: string | null; deliveredBy?: string | null; opsStage?: string | null } | null; project: { teamId: string | null } }): string | null =>
+  t.order && namesUnknownTeam(t.order)
+    ? null
+    : t.order?.opsStage === 'DELIVERED' || t.order?.opsStage === 'DONE'
     ? (t.project.teamId ?? t.order.deliveredByTeamId ?? null)
     : (t.order?.deliveredByTeamId ?? t.project.teamId ?? null);
 

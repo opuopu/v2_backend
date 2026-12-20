@@ -58,7 +58,7 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
 
   const [cards, lasts] = ids.length
     ? await Promise.all([
-        prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, orderNumber: true, clientUserId: true } }),
+        prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, orderNumber: true, clientUserId: true, currentOrder: { select: { orderNumber: true } } } }),
         prisma.workItem.findMany({
           where: { AND: [where, { projectId: { in: ids } }] },
           orderBy: [{ projectId: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }],
@@ -78,7 +78,8 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
         projectId: id,
         clientName: c.clientUserId,
         name: c.name,
-        orderNumber: c.orderNumber,
+        // The order the chat is on, as its heading says.
+        orderNumber: c.currentOrder?.orderNumber ?? c.orderNumber,
         unread: unread.get(id)?.count ?? 0,
         last: l ? { text: lineText(l.kind, l.body, l.updateType), byName: l.createdBy.fullName, mine: l.createdBy.id === actor.id, side: l.fromSide, at: l.createdAt } : null,
       },
