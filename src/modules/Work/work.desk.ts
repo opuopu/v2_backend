@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import { z } from 'zod';
+import { USES_PROJECT_TEAM } from './work.orderTeam';
 import type { OpsStage, OrderPriority, Prisma } from '../../../generated/prisma/client';
 import type { Actor, OrgTree } from '../../authz/types';
 import { features } from '../../config/features';
@@ -46,7 +47,7 @@ const cents = (v: bigint | null): number | null => (v === null ? null : Number(v
 const minutesBetween = (a: Date, b: Date) => Math.round((b.getTime() - a.getTime()) / MINUTE);
 /** The same team rule as the board, QC and Needs attention lists. */
 export const teamOrderWhere = (teams: string[]): Prisma.OrderWhereInput => ({
-  OR: [{ deliveredByTeamId: { in: teams } }, { deliveredByTeamId: null, project: { teamId: { in: teams } } }],
+  OR: [{ deliveredByTeamId: { in: teams } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } }],
 });
 
 /**

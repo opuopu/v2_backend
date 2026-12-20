@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import { z } from 'zod';
+import { betterLink } from '../../lib/webUrl';
 import type { OpsStage, Prisma } from '../../../generated/prisma/client';
 import { getOrgTree } from '../../authz/orgTree';
 import type { Actor, OrgTree } from '../../authz/types';
@@ -173,7 +174,7 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       data.valueCents = m.valueCents;
       u.filled.push('valueCents');
     }
-    if (o.instructionUrl === null && m.instructionUrl) {
+    if (betterLink(o.instructionUrl, m.instructionUrl)) {
       data.instructionUrl = m.instructionUrl;
       u.filled.push('instructionUrl');
     }
@@ -287,7 +288,7 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
   for (const g of plan.adds.filter(wanted)) {
     const m = g.merged;
     // T-292 / ADR 0060 Q3: Delivered By's team, else the profile's default Ops team.
-    const teamId = await newOrderTeamId(tx, p.profileId, g.latest.team?.teamId);
+    const teamId = await newOrderTeamId(tx, p.profileId, g.latest.team?.teamId, m.deliveredBy);
     const kamStatus = m.status ?? 'WIP';
     const { count } = await tx.order.createMany({
       data: [
@@ -425,7 +426,7 @@ export const createImportOrders = async (tx: Tx, projectId: string, rows: readon
         valueCents: m.valueCents,
         instructionUrl: m.instructionUrl,
         deliveredBy: m.deliveredBy,
-        deliveredByTeamId: await newOrderTeamId(tx, profileId, g.latest.team?.teamId),
+        deliveredByTeamId: await newOrderTeamId(tx, profileId, g.latest.team?.teamId, m.deliveredBy),
         kamStatus,
         opsStage: isClosedStatus(kamStatus) ? 'DONE' : 'TODO',
         sourceId,

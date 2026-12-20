@@ -1,8 +1,11 @@
 import crypto from 'crypto';
 import { z } from 'zod';
+import { isWebUrl } from '../webUrl';
+import { OPTIONAL_HEADERS } from './headers';
 
 // Reads one tab of a Google Sheet with a read-only service account. No Google library: the access
-// token is a signed JWT exchanged at Google's token endpoint, and the data comes from one REST call.
+// token is a signed JWT exchanged at Google's token endpoint, and the data comes from one REST call, plus one for the
+// links hidden behind words in the Instruction Sheet column.
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const SCOPE = 'https://www.googleapis.com/auth/spreadsheets.readonly';
@@ -52,6 +55,20 @@ export type SheetsClient = {
   readTab: (spreadsheetId: string, tabName: string) => Promise<string[][]>;
 };
 
+type LinkCell = {
+  hyperlink?: string;
+  textFormatRuns?: { format?: { link?: { uri?: string } } }[];
+  chipRuns?: { chip?: { richLinkProperties?: { uri?: string } } }[];
+};
+const LINK_FIELDS = 'sheets.data.rowData.values(hyperlink,textFormatRuns.format.link.uri,chipRuns.chip.richLinkProperties.uri)';
+
+/** The address behind a cell's words: a link on the cell, on part of its text, or a file chip. */
+const linkOf = (c: LinkCell | undefined): string | null =>
+  [c?.hyperlink, ...(c?.textFormatRuns ?? []).map((r) => r.format?.link?.uri), ...(c?.chipRuns ?? []).map((r) => r.chip?.richLinkProperties?.uri)].find((u) => isWebUrl(u)) ?? null;
+
+/** 0 is A, 26 is AA. */
+const columnName = (index: number): string => (index < 26 ? '' : columnName(Math.floor(index / 26) - 1)) + String.fromCharCode(65 + (index % 26));
+
 type Deps = { fetchFn?: typeof fetch; now?: () => number };
 
 export const createSheetsClient = (account: ServiceAccount, deps: Deps = {}): SheetsClient => {
@@ -86,7 +103,27 @@ export const createSheetsClient = (account: ServiceAccount, deps: Deps = {}): Sh
       }
       if (!res.ok) throw new SheetsError(`Google Sheets returned ${res.status}`);
       const body = (await res.json()) as { values?: unknown[][] };
-      return (body.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
+      const rows = (body.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
+
+      const at = (rows[0] ?? []).findIndex((h) => h.replace(/\s+/g, ' ').trim().toLowerCase() === OPTIONAL_HEADERS.instructionUrl.toLowerCase());
+      const wordsOnly = (row: string[]) => !!row[at]?.trim() && !isWebUrl(row[at]);
+      if (at < 0 || !rows.slice(1).some(wordsOnly)) return rows;
+      // The words still work without their links, so a failure here never stops the read.
+      try {
+        const column = columnName(at);
+        const ask = new URLSearchParams({ ranges: `'${tabName.replace(/'/g, "''")}'!${column}:${column}`, fields: LINK_FIELDS });
+        const linkRes = await fetchFn(`${SHEETS_URL}/${encodeURIComponent(spreadsheetId)}?${ask}`, { headers: { Authorization: `Bearer ${await accessToken()}` } });
+        if (!linkRes.ok) throw new SheetsError(`Google Sheets returned ${linkRes.status}`);
+        const found = (await linkRes.json()) as { sheets?: { data?: { rowData?: { values?: LinkCell[] }[] }[] }[] };
+        const cells = found.sheets?.[0]?.data?.[0]?.rowData ?? [];
+        rows.forEach((row, i) => {
+          const link = i > 0 && wordsOnly(row) ? linkOf(cells[i]?.values?.[0]) : null;
+          if (link) row[at] = link;
+        });
+      } catch (err) {
+        console.warn('Reading the Instruction Sheet links failed', (err as Error).message);
+      }
+      return rows;
     },
   };
 };

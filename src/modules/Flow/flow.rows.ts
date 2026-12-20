@@ -1,3 +1,4 @@
+import { orderTeamId } from '../Work/work.orderTeam';
 import type { Prisma, ProjectStatus } from '../../../generated/prisma/client';
 import { prisma } from '../../lib/prisma';
 import { opsLeadsOf, salesLeadsOf } from '../Ticket/ticket.owner';
@@ -41,6 +42,7 @@ export const rowSelect = {
   kamStatus: true,
   opsStage: true,
   deliveredByTeamId: true,
+  deliveredBy: true,
   assigneeId: true,
   assignedAt: true,
   deadlineAt: true,
@@ -54,6 +56,7 @@ export const rowSelect = {
   project: {
     select: {
       orderNumber: true,
+      status: true,
       clientUserId: true,
       profileName: true,
       profileId: true,
@@ -65,15 +68,19 @@ export const rowSelect = {
       orderLink: true,
       lastSyncedAt: true,
       salesPerson: { select: { fullName: true } },
-      profile: { select: { salesTeamId: true } },
+      profile: { select: { name: true, salesTeamId: true } },
       issues: { where: { status: { in: [...ISSUE_OPEN] } }, orderBy: { createdAt: 'asc' }, select: { id: true, summary: true, status: true } },
     },
   },
 } as const satisfies Prisma.OrderSelect;
 export type RowOrder = Prisma.OrderGetPayload<{ select: typeof rowSelect }>;
 
+/** The service, with the word Maintenance for maintenance work. */
+const serviceText = (o: Pick<RowOrder, 'kamStatus' | 'project'>): string =>
+  [o.project.category, o.kamStatus === 'MAINTENANCE' || o.project.status === 'MAINTENANCE' ? 'Maintenance' : null].filter(Boolean).join(' · ');
+
 /** The order's Operation team, as the step rule reads it. */
-export const teamOf = (o: { deliveredByTeamId: string | null; project: { teamId: string | null } }): string | null => o.deliveredByTeamId ?? o.project.teamId ?? null;
+export const teamOf = orderTeamId;
 export const hasOpenIssue = (o: Pick<RowOrder, 'id' | 'kamStatus'> & { project: { currentOrderId: string | null; issues: unknown[] } }) =>
   o.kamStatus !== 'CANCELLED' && o.project.currentOrderId === o.id && o.project.issues.length > 0;
 
@@ -117,7 +124,7 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
       : Promise.resolve([]),
     salesLeadsOf(prisma, salesTeams),
     prisma.orgUnit.findMany({ where: { id: { in: [...teamIds, ...lineIds] } }, select: { id: true, name: true } }),
-    prisma.order.findMany({ where: { projectId: { in: projectIds } }, orderBy: [{ startDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }], select: { id: true, projectId: true, orderNumber: true, kamStatus: true, opsStage: true, deliveredByTeamId: true, assigneeId: true, checklistConfirmedAt: true } }),
+    prisma.order.findMany({ where: { projectId: { in: projectIds } }, orderBy: [{ startDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }], select: { id: true, projectId: true, orderNumber: true, kamStatus: true, opsStage: true, deliveredByTeamId: true, deliveredBy: true, assigneeId: true, checklistConfirmedAt: true } }),
     sentOrderIds(orders),
   ]);
   const tasksOf = new Map<string, typeof tasks>();
@@ -143,15 +150,16 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
     };
     const openIssue = hasOpenIssue(o);
     const flow = flowOf({ kamStatus: o.kamStatus, opsStage: o.opsStage, teamId, assigneeId: o.assigneeId, checklistConfirmedAt: o.checklistConfirmedAt, tasks: tasksOf.get(o.id) ?? [], sent: sentIds.has(o.id), openIssue, issueStarted: o.project.issues.every((i) => i.status === 'WIP'), people });
-    const siblings = (familyOf.get(o.projectId) ?? []).map((s) => ({ id: s.id, orderNumber: s.orderNumber, status: statusOf({ ...s, teamId: s.deliveredByTeamId ?? o.project.teamId }) }));
+    const siblings = (familyOf.get(o.projectId) ?? []).map((s) => ({ id: s.id, orderNumber: s.orderNumber, status: statusOf({ ...s, teamId: teamOf({ ...s, project: o.project }) }) }));
     const at = siblings.findIndex((s) => s.id === o.id);
     const row: OrderRow = {
       orderId: o.id,
       projectId: o.projectId,
       orderNumber: o.orderNumber ?? o.project.orderNumber ?? null,
       client: o.project.clientUserId,
-      profile: o.project.profileName,
-      service: o.project.category ?? '',
+      // The portal's own spelling; the sheet's only while no portal profile matches.
+      profile: o.project.profile?.name ?? o.project.profileName,
+      service: serviceText(o),
       phase: siblings.length > 1 && at >= 0 ? `Order ${at + 1} of ${siblings.length}` : null,
       serviceLine: unit(lineId),
       team: unit(teamId),

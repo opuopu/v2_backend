@@ -170,10 +170,11 @@ describe('GET /flow/orders', () => {
     expect((await request(app).post(`/api/v1/flow/orders/${randomUUID()}/team`).send({})).status).toBe(401);
   });
 
-  it('each tab count is the length of its list, and Cancelled and Maintenance are in none', async () => {
+  it('each tab count is the length of its list, Maintenance is listed like any other and Cancelled is in none', async () => {
     const all = await list(admin, { tab: 'all' });
-    expect(names(all.data)).toEqual(['checklist', 'delivered', 'needMember', 'noTeamA', 'noTeamUnknown', 'qc', 'send', 'teamB', 'work']);
-    expect(all.meta.tabs).toEqual({ open: 8, overdue: 1, soon: 1, issues: 1, delivered: 1, all: 9 });
+    expect(names(all.data)).toEqual(['checklist', 'delivered', 'maintenance', 'needMember', 'noTeamA', 'noTeamUnknown', 'qc', 'send', 'teamB', 'work']);
+    expect(all.data.find((r) => r.projectId === projects.maintenance)).toMatchObject({ service: 'Maintenance' });
+    expect(all.meta.tabs).toEqual({ open: 9, overdue: 1, soon: 1, issues: 1, delivered: 1, all: 10 });
     for (const tab of ['open', 'overdue', 'soon', 'issues', 'delivered', 'all'] as const) {
       const got = await list(admin, { tab });
       expect(got.data.length).toBe(got.meta.tabs[tab]);
@@ -185,7 +186,7 @@ describe('GET /flow/orders', () => {
   });
 
   it('a status filter lists exactly the rows the step function puts in it, with any tab', async () => {
-    const want = { needsTeam: ['noTeamA', 'noTeamUnknown'], needsMember: ['needMember', 'teamB'], readyToStart: ['checklist'], inProgress: ['work'], inQc: ['qc'], readyToSend: ['send'], delivered: ['delivered'] };
+    const want = { needsTeam: ['noTeamA', 'noTeamUnknown'], needsMember: ['needMember', 'teamB'], readyToStart: ['checklist'], inProgress: ['maintenance', 'work'], inQc: ['qc'], readyToSend: ['send'], delivered: ['delivered'] };
     for (const [status, rows] of Object.entries(want)) {
       const got = await list(admin, { tab: 'all', status });
       expect(names(got.data)).toEqual(rows);
@@ -194,7 +195,7 @@ describe('GET /flow/orders', () => {
     }
     const both = await list(admin, { tab: 'delivered', status: 'delivered' });
     expect([names(both.data), both.meta.total, both.meta.tabs.delivered]).toEqual([['delivered'], 1, 1]);
-    expect((await list(admin, { tab: 'all', serviceLineId: lineA })).meta.total).toBe(7);
+    expect((await list(admin, { tab: 'all', serviceLineId: lineA })).meta.total).toBe(8);
     expect(names((await list(admin, { tab: 'all', teamId: tB })).data)).toEqual(['teamB']);
     expect(names((await list(admin, { tab: 'all', assigneeId: memA2.id })).data)).toEqual(['work']);
   });
@@ -225,7 +226,7 @@ describe('GET /flow/orders', () => {
     }
     const lead = (await request(app).get('/api/v1/flow/overview').set(auth(leadA.id))).body.data;
     expect(lead.role).toBe('OPS_LEADER');
-    expect(lead.counts).toEqual({ needsTeam: 0, needsMember: 1, readyToStart: 1, inProgress: 1, inQc: 1, readyToSend: 1, delivered: 1 });
+    expect(lead.counts).toEqual({ needsTeam: 0, needsMember: 1, readyToStart: 1, inProgress: 2, inQc: 1, readyToSend: 1, delivered: 1 });
     expect(lead.assignMember.map((c: Row) => c.projectId)).toEqual([projects.needMember]);
     expect(lead.members.map((m: { id: string }) => m.id).sort()).toEqual([leadA.id, memA.id, memA2.id].sort());
     const mgr = (await request(app).get('/api/v1/flow/overview').set(auth(mgrA.id))).body.data;
@@ -234,8 +235,8 @@ describe('GET /flow/orders', () => {
     expect(mgr.teams.map((t: { id: string }) => t.id)).toEqual([tA]);
     const mem = (await request(app).get('/api/v1/flow/overview').set(auth(memA.id))).body.data;
     expect(mem.role).toBe('OPS_MEMBER');
-    expect(mem.myOrders.map((r: Row) => r.projectId).sort()).toEqual([projects.checklist, projects.qc, projects.send].sort());
-    expect(mem.nextSteps).toEqual([expect.objectContaining({ orderId: orders.checklist, urgent: true, text: 'Start work on the issue' })]);
+    expect(mem.myOrders.map((r: Row) => r.projectId).sort()).toEqual([projects.checklist, projects.maintenance, projects.qc, projects.send].sort());
+    expect(mem.nextSteps).toEqual([expect.objectContaining({ orderId: orders.checklist, urgent: true, text: 'Start work on the issue' }), expect.objectContaining({ orderId: orders.maintenance })]);
     expect(mem.issuesToResolve).toHaveLength(1);
     expect(lead.issuesToResolve.map((i: { projectId: string }) => i.projectId)).toEqual([projects.checklist]);
   });
@@ -244,11 +245,11 @@ describe('GET /flow/orders', () => {
 describe('scope per role', () => {
   it('each role lists only its own orders', async () => {
     expect(await seen(viewer)).toEqual(await seen(admin));
-    expect(await seen(mgrA)).toEqual(['checklist', 'delivered', 'needMember', 'noTeamA', 'noTeamUnknown', 'qc', 'send', 'work']);
+    expect(await seen(mgrA)).toEqual(['checklist', 'delivered', 'maintenance', 'needMember', 'noTeamA', 'noTeamUnknown', 'qc', 'send', 'work']);
     // The other Manager: their own team, and the order whose service line cannot be known.
     expect(await seen(mgrB)).toEqual(['noTeamUnknown', 'teamB']);
-    expect(await seen(leadA)).toEqual(['checklist', 'delivered', 'needMember', 'qc', 'send', 'work']);
-    expect(await seen(memA)).toEqual(['checklist', 'delivered', 'qc', 'send']);
+    expect(await seen(leadA)).toEqual(['checklist', 'delivered', 'maintenance', 'needMember', 'qc', 'send', 'work']);
+    expect(await seen(memA)).toEqual(['checklist', 'delivered', 'maintenance', 'qc', 'send']);
     expect(await seen(memA2)).toEqual(['work']);
     expect(await seen(sLead)).toEqual(['checklist', 'noTeamA', 'qc', 'send', 'work']);
     expect(await seen(sMem)).toEqual(['checklist', 'qc', 'send']);
@@ -273,8 +274,9 @@ describe('scope per role', () => {
     const page = (await request(app).get(`/api/v1/flow/projects/${projects.checklist}`).set(auth(memA.id))).body.data;
     expect(page).toMatchObject({ yourTurn: true, openIssues: [{ title: `Issue ${tag}` }], can: { confirmChecklist: true, assignTeam: false, assignMember: false, checkQc: false } });
     const qc = (await request(app).get(`/api/v1/flow/projects/${projects.qc}`).set(auth(leadA.id))).body.data;
-    expect(qc.can).toMatchObject({ checkQc: true, assignMember: true, assignTeam: false });
-    expect(Object.values((await request(app).get(`/api/v1/flow/projects/${projects.qc}`).set(auth(viewer.id))).body.data.can)).toEqual([false, false, false, false, false, false]);
+    expect(qc.can).toMatchObject({ checkQc: true, assignMember: true, assignTeam: false, escalateToManager: true });
+    for (const who of [mgrA, admin]) expect((await request(app).get(`/api/v1/flow/projects/${projects.qc}`).set(auth(who.id))).body.data.can).toMatchObject({ assignMember: true, escalateToManager: false });
+    expect(Object.values((await request(app).get(`/api/v1/flow/projects/${projects.qc}`).set(auth(viewer.id))).body.data.can)).toEqual([false, false, false, false, false, false, false]);
   });
 
   it('each dashboard answers only its own roles', async () => {
@@ -351,6 +353,28 @@ describe('assign a team', () => {
     expect((await post(admin, 'delivered', { teamId: tB })).status).toBe(409);
   });
 
+  it('an order whose Delivered By is no portal team waits for a team, and giving it one leaves the client’s other orders alone', async () => {
+    await project('twoTeams', { teamId: tA, serviceLineId: lineA, profile: 'free', assigneeId: memA.id });
+    await prisma.project.update({ where: { id: projects.twoTeams }, data: { profileName: `FL_FREE_${tag}` } });
+    const key = `FL-${tag}-unknown-team`;
+    orders.unknown = (await prisma.order.create({ data: { projectId: projects.twoTeams, orderKey: key, orderNumber: key, kamStatus: 'WIP', deliveredBy: 'No such team | Someone', deadlineAt: new Date(Date.now() + DAY) }, select: { id: true } })).id;
+
+    for (const who of [admin, mgrA]) {
+      const row = (await list(who, { status: 'needsTeam' })).data.find((r) => r.orderId === orders.unknown);
+      expect(row).toMatchObject({ status: 'needsTeam', team: null, profile: `fl_free_${tag}` });
+    }
+    expect((await list(admin, { tab: 'all', teamId: tA })).data.map((r) => r.orderId)).not.toContain(orders.unknown);
+    expect((await post(leadA, 'unknown', { teamId: tA })).status).toBe(403);
+
+    // The project's own team may be the right one too, and only this order takes it.
+    expect((await post(mgrA, 'unknown', { teamId: tA })).status).toBe(200);
+    expect((await post(admin, 'unknown', { teamId: tA })).status).toBe(400);
+    const both = await prisma.order.findMany({ where: { projectId: projects.twoTeams }, orderBy: { createdAt: 'asc' }, select: { deliveredByTeamId: true, assigneeId: true } });
+    expect(both).toEqual([{ deliveredByTeamId: tA, assigneeId: memA.id }, { deliveredByTeamId: tA, assigneeId: null }]);
+    expect(await prisma.workEvent.count({ where: { orderId: orders.unknown, type: 'TEAM_CHANGED' } })).toBe(1);
+    expect(await prisma.auditLog.count({ where: { entity: 'ORDER', entityId: orders.unknown, actorId: mgrA.id } })).toBe(1);
+  });
+
   it('Mark as sent: leaves Ready to send, closes Request delivery, and a new QC pass asks for it again', async () => {
     const orderId = (await prisma.order.findFirstOrThrow({ where: { projectId: projects.send }, select: { id: true } })).id;
     const ticket = await prisma.ticket.create({ data: { projectId: projects.send, orderId, type: 'REQUEST_DELIVERY', ownerSide: 'SALES' } });
@@ -371,6 +395,16 @@ describe('assign a team', () => {
     await prisma.workEvent.create({ data: { projectId: projects.send, orderId, type: 'QC_PASSED', actorId: leadA.id, meta: {} } });
     expect(await page()).toMatchObject({ sent: false, yourTurn: true });
     expect((await overview()).readyToSend).toBe(1);
+  });
+
+  it('a maintenance order made in the portal ends when Sales marks it as sent, since no sheet row can', async () => {
+    await project('upkeep', { teamId: tA, stage: 'DELIVERY_REQUESTED', status: 'MAINTENANCE', assigneeId: memA.id, profile: 'held' });
+    await prisma.order.update({ where: { id: orders.upkeep }, data: { kamStatus: 'MAINTENANCE' } });
+    await prisma.threadTurn.create({ data: { projectId: projects.upkeep, side: 'SALES', since: new Date() } });
+    expect(await seen(sMem)).toContain('upkeep');
+    const res = await request(app).post(`/api/v1/work/projects/${projects.upkeep}/turn`).set(auth(sMem.id)).send({ action: 'SENT_TO_CLIENT' });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(names((await list(sMem, { tab: 'delivered' })).data)).toEqual(['upkeep']);
   });
 
   it('the order’s member may start work on its open issue, but only the Leader resolves it', async () => {

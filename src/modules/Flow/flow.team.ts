@@ -7,6 +7,9 @@ import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
+import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
+import { logEvent } from '../Work/work.actions';
+import { noticeProjectSelect, workNotice } from '../Work/work.notify';
 import { changeTeam, teamChoices } from '../Work/work.team';
 import { teamOf } from './flow.rows';
 import { callerOf, flowCtx, type FlowCtx } from './flow.scope';
@@ -33,8 +36,9 @@ const orderSelect = {
   kamStatus: true,
   opsStage: true,
   deliveredByTeamId: true,
+  deliveredBy: true,
   projectTypeId: true,
-  project: { select: { teamId: true, serviceLineId: true, category: true } },
+  project: { select: { teamId: true, serviceLineId: true, category: true, currentOrderId: true } },
 } as const;
 
 /** The order, when the caller may open its project; 404 otherwise, as for an id that does not exist. */
@@ -45,7 +49,7 @@ const loadOrder = async (ctx: FlowCtx, orderId: string) => {
 };
 
 /** Whether the caller may give this order a team. Checked on the server for the choices, the action and the page flag. */
-export const mayAssignTeam = async (ctx: FlowCtx, o: { deliveredByTeamId: string | null; project: { teamId: string | null; serviceLineId: string | null; category: string | null } }): Promise<boolean> => {
+export const mayAssignTeam = async (ctx: FlowCtx, o: { deliveredByTeamId: string | null; deliveredBy: string | null; project: { teamId: string | null; serviceLineId: string | null; category: string | null } }): Promise<boolean> => {
   if (!isWriter(ctx.actor)) return false;
   if (ctx.actor.systemRole === 'SUPER_ADMIN') return true;
   const teamId = teamOf(o);
@@ -70,6 +74,37 @@ export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: strin
 
 export const assignTeamSchema = z.object({ teamId: z.string().uuid(), projectTypeId: z.string().uuid().nullish() }).strict();
 
+const giveOrderTeam = async (actor: Actor, tree: OrgTree, o: Awaited<ReturnType<typeof loadOrder>>, team: { id: string; name: string }) => {
+  const now = new Date();
+  const publish = await prisma.$transaction(async (tx) => {
+    // Guarded, so two people choosing at once cannot both win.
+    const { count } = await tx.order.updateMany({ where: { id: o.id, deliveredByTeamId: null }, data: { deliveredByTeamId: team.id } });
+    if (count !== 1) throw new AppError(409, 'Someone else just gave this order a team. Refresh the page.');
+    await writeAudit(tx, {
+      entity: 'ORDER',
+      entityId: o.id,
+      action: 'UPDATE',
+      actorId: actor.id,
+      changes: { deliveredByTeamId: { from: null, to: team.id } },
+      meta: { projectId: o.projectId, reason: 'team chosen for the order in the portal' },
+    });
+    await logEvent(tx, { projectId: o.projectId, orderId: o.id, type: 'TEAM_CHANGED', actorId: actor.id, side: 'OPERATION', meta: { toTeamId: team.id, toTeamName: team.name, fromTeamId: null, fromTeamName: null } }, now);
+    // The team opens the project through its current order, so only then is there something to tell it.
+    if (o.project.currentOrderId !== o.id) return null;
+    const p = await tx.project.findUniqueOrThrow({ where: { id: o.projectId }, select: noticeProjectSelect });
+    const notice = await workNotice(tx, tree, { ...p, teamId: team.id, team: { name: team.name } }, {
+      type: NOTIFICATION_TYPE.PROJECT_TEAM_CHANGED,
+      to: ['OPERATION'],
+      fromSide: null,
+      actorId: actor.id,
+      popup: true,
+      extra: { toTeamId: team.id, message: `New project assigned: ${p.name}` },
+    }, now);
+    return notice.publish;
+  });
+  await publish?.();
+};
+
 export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, raw: unknown) => {
   const body = assignTeamSchema.parse(raw);
   const ctx = await flowCtx(actor, tree);
@@ -86,7 +121,10 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
   const sameTeam = o.project.teamId === team.id && teamOf(o) === team.id;
   const typeChanges = !!body.projectTypeId && body.projectTypeId !== o.projectTypeId;
   if (sameTeam && !typeChanges) throw new AppError(400, 'The order is already with this team');
-  if (!sameTeam) await changeTeam(actor, tree, o.projectId, team.id);
+  // The project has a team and only this order waits for one (its Delivered By names an unknown team): the client's
+  // other orders stay where they are.
+  if (!teamOf(o) && o.project.teamId) await giveOrderTeam(actor, tree, o, team);
+  else if (!sameTeam) await changeTeam(actor, tree, o.projectId, team.id);
   if (typeChanges) {
     await prisma.$transaction(async (tx) => {
       await tx.order.update({ where: { id: o.id }, data: { projectTypeId: body.projectTypeId } });

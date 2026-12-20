@@ -1,3 +1,4 @@
+import { betterLink } from '../../lib/webUrl';
 import type { HeaderResult } from '../../lib/google/headers';
 import { parseRow, type Lookups, type ParsedRow, type SyncReason } from './kam.row';
 import type { ProjectStatusValue } from './kam.values';
@@ -176,8 +177,8 @@ export const planSync = (
     const fill: FillFields = {};
     for (const k of FILL_KEYS) {
       if (k === 'deliveredBy') continue;
-      if (found[k] !== null && found[k] !== undefined) continue;
       const v = firstValue(keyRows, (r) => r[k] as never);
+      if (k === 'instructionUrl' ? !betterLink(found[k], v) : found[k] !== null && found[k] !== undefined) continue;
       if (v !== null) (fill as Record<string, unknown>)[k] = v;
     }
     // ADR 0083: with amountFollows (the project's own Sync from KAM) a changed sheet amount replaces the old one.

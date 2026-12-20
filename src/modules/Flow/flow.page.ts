@@ -6,7 +6,7 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { canLeadTeam } from '../Work/work.assign';
+import { canLeadTeam, isManagerAbove } from '../Work/work.assign';
 import { loadProject } from '../Work/work.service';
 import { buildRows, KAM_STATUS_LABEL, rowSelect, teamOf } from './flow.rows';
 import { callerOf, flowCtx } from './flow.scope';
@@ -86,6 +86,8 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
     can: {
       assignTeam: assignsTeam,
       assignMember: open && leads,
+      // A Manager or the Super Admin would only tell themselves.
+      escalateToManager: open && leads && actor.systemRole !== 'SUPER_ADMIN' && !isManagerAbove(actor, tree, teamId),
       confirmChecklist: may && !confirmed && !closed && !!order.assigneeId,
       editTasks: may && confirmed && !closed,
       checkQc: leads && flow.step === 'QC',

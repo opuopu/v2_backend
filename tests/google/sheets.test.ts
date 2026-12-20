@@ -121,6 +121,32 @@ describe('sheets client', () => {
     expect(claims.scope).toBe('https://www.googleapis.com/auth/spreadsheets.readonly');
   });
 
+  describe('links hidden behind words in the Instruction Sheet column', () => {
+    const tab = [['Client User ID', 'Instruction Sheet'], ['a', 'file name'], ['b', 'https://plain.test/x'], ['c', 'Tip'], ['d', 'part'], ['e', 'cell']];
+    const chip = { chipRuns: [{ chip: {} }, { chip: { richLinkProperties: { uri: 'https://docs.test/chip' } } }] };
+    const cells = [{}, chip, {}, {}, { textFormatRuns: [{ format: { link: { uri: 'https://docs.test/part' } } }] }, { hyperlink: 'https://docs.test/cell' }];
+    const withLinks = (status: number) => {
+      const urls: string[] = [];
+      const fetchFn = (async (url: string) => {
+        urls.push(url);
+        if (url.includes('oauth2')) return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }));
+        if (url.includes('/values/')) return new Response(JSON.stringify({ values: tab }));
+        return new Response(JSON.stringify({ sheets: [{ data: [{ rowData: cells.map((v) => ({ values: [v] })) }] }] }), { status });
+      }) as unknown as typeof fetch;
+      return { client: createSheetsClient(account, { fetchFn }), urls };
+    };
+
+    it('reads the address of a chip, a linked word and a linked cell, and keeps words with no link', async () => {
+      const { client, urls } = withLinks(200);
+      expect((await client.readTab('s', 't')).slice(1).map((r) => r[1])).toEqual(['https://docs.test/chip', 'https://plain.test/x', 'Tip', 'https://docs.test/part', 'https://docs.test/cell']);
+      expect(new URL(urls[2]).searchParams.get('ranges')).toBe("'t'!B:B");
+    });
+
+    it('keeps the words when the links cannot be read', async () => {
+      expect((await withLinks(500).client.readTab('s', 't'))[1][1]).toBe('file name');
+    });
+  });
+
   it('turns an empty tab into no rows and access errors into a clear message', async () => {
     expect(await createSheetsClient(account, { fetchFn: makeFetch(undefined).fetchFn }).readTab('s', 't')).toEqual([]);
     await expect(
