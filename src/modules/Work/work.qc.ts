@@ -47,7 +47,7 @@ export const sentBackTo = (name: string) => `Sent back to ${name}.`;
 
 const NOTES_MAX = 2000;
 const FIRST_WORDS = 60;
-const CHECKED_SHOWN = 10;
+const CHECKED_SHOWN = 100;
 /** ADR 0102 §4: the four checks, all required (they replace the three of v4). */
 export const CHECKLIST = ['matchesRequest', 'linksWork', 'checkedDevices', 'messageClear'] as const;
 export const CHECKLIST_LABEL: Record<(typeof CHECKLIST)[number], string> = {
@@ -382,7 +382,7 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
         },
       },
     }),
-    // ADR 0102: the last ten QC results in the same scope, newest first.
+    // ADR 0102: the last hundred QC results in the same scope, newest first.
     prisma.workEvent.findMany({
       where: { type: { in: ['QC_PASSED', 'QC_SENT_BACK'] }, order: inScope },
       orderBy: { id: 'desc' },

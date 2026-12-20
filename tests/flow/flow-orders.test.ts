@@ -214,7 +214,10 @@ describe('GET /flow/orders', () => {
     for (const who of [mgrA, leadA, memA, viewer]) {
       const o = (await request(app).get('/api/v1/flow/overview').set(auth(who.id))).body.data;
       const tabs = (await request(app).get('/api/v1/flow/orders').set(auth(who.id))).body.meta.tabs as Tabs;
-      expect([o.openTotal, o.overdue, o.dueSoon, o.openIssues, o.counts.delivered]).toEqual([tabs.open, tabs.overdue, tabs.soon, tabs.issues, tabs.delivered]);
+      expect([o.openTotal, o.overdue, o.dueSoon, o.counts.delivered]).toEqual([tabs.open, tabs.overdue, tabs.soon, tabs.delivered]);
+      // The open issues are the number of the Issues page, which also holds issues of orders no longer on the list.
+      const issues = (await request(app).get('/api/v1/work/issues').set(auth(who.id))).body.data.counts as { open: number };
+      expect(o.openIssues).toBe(issues.open);
       for (const status of Object.keys(o.counts)) {
         const res = await request(app).get('/api/v1/flow/orders').query({ tab: 'all', status }).set(auth(who.id));
         expect(res.body.meta.total).toBe(o.counts[status]);

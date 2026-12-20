@@ -426,7 +426,7 @@ export const myTicketsHandler = catchAsync(async (req: Request, res) => {
 // and an archived thread that waits on the caller still shows in Waiting on me.
 
 export const setThreadArchived = async (actor: Actor, tree: OrgTree, projectId: string, archived: boolean): Promise<{ archived: boolean }> => {
-  await loadProject(workScope(actor, tree), projectId);
+  await loadProject(workScope(actor, tree), projectId, { noTeam: true });
   if (archived) {
     await prisma.threadArchive.upsert({ where: { userId_projectId: { userId: actor.id, projectId } }, create: { userId: actor.id, projectId }, update: {} });
   } else {

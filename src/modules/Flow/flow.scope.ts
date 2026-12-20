@@ -7,7 +7,7 @@ import { prisma } from '../../lib/prisma';
 import { listBaseWhere } from '../Project/project.service';
 import { projectWhere, workScope, type WorkScope } from '../Work/work.access';
 import { boardTeamsOf } from '../Work/work.stage';
-import { NO_TEAM_WHERE } from './flow.step';
+import { ISSUE_OPEN, NO_TEAM_WHERE } from './flow.step';
 
 // ADR 0102: who sees which orders on the version 2 screens. Nothing new is opened here: an order is listed only when
 // its project already passes `projectWhere` (the rule that opens a project), and then narrowed:
@@ -99,6 +99,9 @@ export const buildLineMatcher = async (tree: OrgTree): Promise<LineMatcher> => {
     },
   };
 };
+
+/** The open issues of a person: the number of the menu and of the Open tab of the Issues page, so every screen says the same. */
+export const openIssueCount = (scope: WorkScope): Promise<number> => prisma.issueEntry.count({ where: { status: { in: [...ISSUE_OPEN] }, project: projectWhere(scope, { followers: false }) } });
 
 // ───────────────────────── The caller ─────────────────────────
 

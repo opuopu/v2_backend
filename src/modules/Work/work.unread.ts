@@ -74,3 +74,6 @@ export const unreadByProject = async (actor: Actor, scope: WorkScope, project: P
   }
   return out;
 };
+
+/** All unread messages together. */
+export const unreadTotal = (unread: Map<string, { count: number }>): number => [...unread.values()].reduce((n, u) => n + u.count, 0);
