@@ -598,7 +598,7 @@ const sideFromMeta = (meta: Prisma.JsonValue): Side | null => {
  * Main menu counts: (ADR 0059 point 8) the Open tab number, open projects this person can see, and (ADR 0043) upcoming meetings and issues changed by someone else
  * since the person last opened Meetings / Issues. Before the first visit they are the old totals.
  * ADR 0102 §19: the menu shows `openIssues` (the Open tab of the Issues page) and `meetingsToday` (still to come on this Asia/Dhaka day, not cancelled).
- * ADR 0102 §20: `unreadMessages` is the number on top of the Messages page; null for a Super Admin or Viewer, who follow every project.
+ * ADR 0102 §20: `unreadMessages` is the number on top of the Messages page, for every role.
  * T-325: `myTickets` (= `waitingOnUs`) and `waitingOnSales` are the one ticket count (work.tickets.ts); null for
  * someone outside Operation.
  * T-330 / ADR 0069 §3: `sales` is the Sales side of the same function (the My dashboard boxes); null for someone
@@ -621,7 +621,7 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
     prisma.project.count({ where: { AND: [{ workOpen: true }, projectListWhere(scope)] } }),
     prisma.issueEntry.count({ where: { status: { in: [...OPEN_ISSUE] }, project: issueProjects } }),
     prisma.updateMeeting.count({ where: { cancelledAt: null, scheduledAt: { gte: now, lt: new Date(dayStart.getTime() + 86_400_000) }, project: projectWhere(scope) } }),
-    scope.all ? null : unreadByProject(actor, scope),
+    unreadByProject(actor, scope),
     prisma.updateMeeting.count({
       where: { cancelledAt: null, scheduledAt: { gte: new Date() }, project: visible, ...(ms ? { updatedAt: { gt: ms }, createdById: { not: actor.id } } : {}) },
     }),
@@ -643,7 +643,7 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
     issues,
     openIssues,
     meetingsToday,
-    unreadMessages: unread ? unreadTotal(unread) : null,
+    unreadMessages: unreadTotal(unread),
     // T-325 / ADR 0068 §3: the one ticket count. The Operation badge shows Waiting on us only.
     myTickets: tickets ? tickets.waitingOnUs : null,
     waitingOnUs: tickets ? tickets.waitingOnUs : null,

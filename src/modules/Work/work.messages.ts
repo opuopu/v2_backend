@@ -85,7 +85,7 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
     ];
   });
   const total = written + silent;
-  return { rows, meta: { page: q.page, limit: q.limit, total, totalPage: Math.ceil(total / q.limit), unread: scope.all ? null : unreadTotal(unread), archived: archived.length, archivedUnread: archived.reduce((n, a) => n + (unread.get(a.projectId)?.count ?? 0), 0) } };
+  return { rows, meta: { page: q.page, limit: q.limit, total, totalPage: Math.ceil(total / q.limit), unread: unreadTotal(unread), archived: archived.length, archivedUnread: archived.reduce((n, a) => n + (unread.get(a.projectId)?.count ?? 0), 0) } };
 };
 
 /** GET /work/messages */

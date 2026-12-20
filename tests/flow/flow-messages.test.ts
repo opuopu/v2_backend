@@ -183,7 +183,11 @@ describe('GET /work/messages', () => {
   it('the menu count is every unread message, and opening the order marks it read', async () => {
     const count = async (u: U) => (await get(u, '/counts')).body.data.unreadMessages;
     expect(await count(rakib)).toBe(2);
-    expect(await count(admin)).toBeNull();
+    // A Super Admin has a count too: the same number as above the list.
+    const all = await messages(admin);
+    expect(await count(admin)).toBe(all.meta.unread);
+    expect(all.meta.unread).toBeGreaterThanOrEqual(all.rows.reduce((n, r) => n + r.unread, 0));
+    expect(all.meta.unread).toBeGreaterThan(0);
     expect((await get(rakib, `/projects/${mine}`)).status).toBe(200);
     expect(await count(rakib)).toBe(0);
     expect(ids(await messages(rakib, 'tab=unread'))).toEqual([]);
