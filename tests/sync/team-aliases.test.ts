@@ -40,6 +40,7 @@ const { db, fake } = vi.hoisted(() => {
         { id: '30000000-0000-4000-8000-0000000000a4', type: 'SERVICE_LINE', departmentKind: null, parentId: '30000000-0000-4000-8000-0000000000a2', isActive: true },
         { id: '30000000-0000-4000-8000-0000000000a5', type: 'TEAM', departmentKind: null, parentId: '30000000-0000-4000-8000-0000000000a3', isActive: true, name: 'Code Crafters' },
         { id: '30000000-0000-4000-8000-0000000000a6', type: 'TEAM', departmentKind: null, parentId: '30000000-0000-4000-8000-0000000000a4', isActive: true },
+        { id: '30000000-0000-4000-8000-0000000000a7', type: 'TEAM', departmentKind: null, parentId: '30000000-0000-4000-8000-0000000000a1', isActive: true, name: 'Old Sales' },
       ],
     },
     auditLog: {
@@ -90,6 +91,7 @@ const SALES_HEAD = p(4);
 const MEMBER = p(5);
 const VIEWER = p(6);
 const TEAM_A = '30000000-0000-4000-8000-0000000000a5';
+const SALES_TEAM = '30000000-0000-4000-8000-0000000000a7';
 const TEAM_B = '30000000-0000-4000-8000-0000000000a6';
 
 const auth = (userId: string) => `Bearer ${jwt.sign({ userId, sessionVersion: 0 }, 'test_access_secret')}`;
@@ -131,6 +133,19 @@ describe('team names', () => {
     expect((await post(ADMIN, { text: 'FSD Team 4 | Rifat', teamId: TEAM_A })).status).toBe(201);
     expect((await post(OPS_HEAD, { text: 'Other', teamId: TEAM_B })).status).toBe(201);
     expect((await post(SL_A_HEAD, { text: 'Third', teamId: TEAM_A })).status).toBe(201);
+  });
+
+  it('maps only to an Operation team, and lets a wrong older mapping be moved or removed', async () => {
+    const refused = await post(ADMIN, { text: 'Ghost | Sam', teamId: SALES_TEAM });
+    expect([refused.status, refused.body.message]).toEqual([400, 'Pick an Operation team']);
+    expect(db.aliases).toHaveLength(0);
+    const url = (id: string) => `/api/v1/team-aliases/${id}`;
+    db.aliases = ['94000000-0000-4000-8000-000000000001', '94000000-0000-4000-8000-000000000002'].map((id, i) => ({ id, text: `old ${i}`, teamId: SALES_TEAM, createdAt: new Date() }));
+    const [a, b] = db.aliases.map((x) => x.id as string);
+    const patch = (teamId: string) => request(app).patch(url(a)).set('Authorization', auth(ADMIN)).send({ teamId });
+    expect((await patch(SALES_TEAM)).status).toBe(400);
+    expect((await patch(TEAM_A)).status).toBe(200);
+    expect((await request(app).delete(url(b)).set('Authorization', auth(ADMIN))).status).toBe(200);
   });
 
   it('refuses a Head over another service line, the Sales Head, a member and the Viewer', async () => {
@@ -225,17 +240,22 @@ describe('sync issues', () => {
   });
 
   it('lists each team name of the sheet that is no team here, from the sheet copy', async () => {
-    const texts = ['Ghost Team | Sam', 'ghost  team | SAM', 'Other Team', 'Code Crafters | Jusef', 'FSD Team 4 | Rifat', '', '  '];
+    const texts = ['Ghost Team | Sam', 'ghost  team | SAM', 'Other Team', 'Code Crafters | Jusef', 'FSD Team 4 | Rifat', '', '  ', 'Old Sales | Lee'];
     db.kamRows = texts.map((t) => ({ values: { 'Delivered By': t } }));
     await post(ADMIN, { text: 'FSD Team 4 | Rifat', teamId: TEAM_A });
     const unmapped = async () => (await get(OPS_HEAD, '/api/v1/sync-issues/unmapped-teams')).body.data;
     // Found by name (Code Crafters), by mapping (FSD Team 4) and empty cells are not waiting; old sync issues do not count.
+    // A Sales team of the same name is not the Operation team the sheet means.
     expect(await unmapped()).toEqual([
       { text: 'Ghost Team | Sam', rowCount: 2 },
+      { text: 'Old Sales | Lee', rowCount: 1 },
       { text: 'Other Team', rowCount: 1 },
     ]);
     await post(ADMIN, { text: 'Ghost Team | Sam', teamId: TEAM_A });
-    expect(await unmapped()).toEqual([{ text: 'Other Team', rowCount: 1 }]);
+    expect(await unmapped()).toEqual([
+      { text: 'Old Sales | Lee', rowCount: 1 },
+      { text: 'Other Team', rowCount: 1 },
+    ]);
   });
 
   it('is visible to Super Admin, the Sales Head and mapping Heads only', async () => {

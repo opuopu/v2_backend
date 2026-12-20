@@ -1,5 +1,5 @@
 import type { Prisma } from '../../../generated/prisma/client';
-import { ancestorsOf } from '../../authz/rules';
+import { ancestorsOf, departmentKindOf } from '../../authz/rules';
 import { getOrgTree } from '../../authz/orgTree';
 import { prisma } from '../../lib/prisma';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
@@ -23,7 +23,10 @@ export const newProjectNotice = (teamId: string, name: string): WorkNoticeInput 
   extra: { toTeamId: teamId, message: `New project assigned: ${name}` },
 });
 
-/** Employees, Delivered By mappings and team names, loaded once per run. `profiles` is filled by the caller. */
+/**
+ * Employees, Delivered By mappings and team names, loaded once per run. `profiles` is filled by the caller.
+ * Delivered By is always an Operation team: a Sales or BDT team never matches, by mapping or by name.
+ */
 export const loadLookups = async (): Promise<Lookups> => {
   const tree = await getOrgTree();
   const [users, aliases, units] = await Promise.all([
@@ -34,10 +37,11 @@ export const loadLookups = async (): Promise<Lookups> => {
     prisma.teamAlias.findMany({ select: { text: true, teamId: true } }),
     prisma.orgUnit.findMany({ where: { type: 'TEAM', isActive: true }, select: { id: true, name: true } }),
   ]);
+  const isOperation = (teamId: string) => departmentKindOf(tree, teamId) === 'OPERATION';
   const teamNames = new Map<string, { teamId: string; serviceLineId: string | null } | 'AMBIGUOUS'>();
   for (const u of units) {
     const node = tree.get(u.id);
-    if (!node || node.type !== 'TEAM' || !node.isActive || !u.name) continue;
+    if (!node || node.type !== 'TEAM' || !node.isActive || !u.name || !isOperation(u.id)) continue;
     const key = normaliseAliasText(u.name);
     teamNames.set(
       key,
@@ -47,7 +51,7 @@ export const loadLookups = async (): Promise<Lookups> => {
   return {
     employees: new Map(users.map((u) => [u.employeeId.trim().toLowerCase(), u.id])),
     aliases: new Map(
-      aliases.map((a) => [
+      aliases.filter((a) => isOperation(a.teamId)).map((a) => [
         a.text,
         {
           teamId: a.teamId,

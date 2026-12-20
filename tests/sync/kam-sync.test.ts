@@ -207,7 +207,8 @@ beforeEach(() => {
     { id: 'u-admin', employeeId: 'E1' },
   ];
   db.tree = [
-    { id: 'sl-fsd', type: 'SERVICE_LINE', departmentKind: null, parentId: null, isActive: true },
+    { id: 'ops', type: 'DEPARTMENT', departmentKind: 'OPERATION', parentId: null, isActive: true },
+    { id: 'sl-fsd', type: 'SERVICE_LINE', departmentKind: null, parentId: 'ops', isActive: true },
     { id: 'team-4', type: 'TEAM', departmentKind: null, parentId: 'sl-fsd', isActive: true, name: 'Team Four' },
     { id: 'team-5', type: 'TEAM', departmentKind: null, parentId: 'sl-fsd', isActive: true, name: 'Team Five' },
   ];
@@ -401,7 +402,7 @@ describe('kam sync', () => {
   it('ignores an inactive team and a team under no service line when matching by name', async () => {
     db.tree = [
       ...db.tree.map((n) => (n.id === 'team-5' ? { ...n, name: 'Old Team', isActive: false } : n)),
-      { id: 'team-9', name: 'Loose Team', type: 'TEAM', departmentKind: null, parentId: null, isActive: true },
+      { id: 'team-9', name: 'Loose Team', type: 'TEAM', departmentKind: null, parentId: 'ops', isActive: true },
     ];
     tab = [HEADER, row({ order: 'I1', team: 'Old Team | Ann' }), row({ order: 'I2', team: 'Loose Team | Bob' })];
     await sync();
