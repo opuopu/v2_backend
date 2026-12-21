@@ -9,8 +9,9 @@ import { checkIssueFiles, ISSUE_FILE_NEEDED, issueFilesSelect, presentFiles, sav
 import { statusChoices } from '../Issue/issue.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { isWriter } from '../../authz/rules';
-import { actingSide, canSetRecordingLink, projectWhere, workFilterWhere, workScope } from './work.access';
+import { actingSide, isBdtProject, canSetRecordingLink, projectWhere, workFilterWhere, workScope } from './work.access';
 import { logEvent } from './work.actions';
+import { BDT_MESSAGES_ONLY } from './work.constant';
 import { noticeProjectSelect, workNotice } from './work.notify';
 import { getProject, loadProject, sidesOf, type ProjectRow } from './work.service';
 import { keepNotHeld } from './work.holding';
@@ -45,6 +46,7 @@ export const raiseIssue = async (actor: Actor, tree: OrgTree, projectId: string,
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId);
   requireSales(actor, tree, p);
+  if (isBdtProject(scope, sidesOf(p))) throw new AppError(400, BDT_MESSAGES_ONLY);
   const remarks = body.remarks ? stripTags(body.remarks).trim() : '';
   if (body.reason === 'CUSTOM' && !remarks) throw new AppError(400, 'Write remarks for a custom reason');
   const full = await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { serviceLineId: true, category: true, valueCents: true, instructionUrl: true, currentOrder: { select: { orderNumber: true } } } });
@@ -239,8 +241,10 @@ const tellBothSides = async (tx: Prisma.TransactionClient, tree: OrgTree, p: Pro
   workNotice(tx, tree, p, { type, to: ['OPERATION', 'SALES'], fromSide, actorId: byId, popup: true, extra: { meetingId, scheduledAt: when.toISOString() } });
 
 export const scheduleMeeting = async (actor: Actor, tree: OrgTree, projectId: string, body: MeetingCreateBody, now: Date = new Date()) => {
-  const p = await loadProject(workScope(actor, tree), projectId);
+  const scope = workScope(actor, tree);
+  const p = await loadProject(scope, projectId);
   requireSales(actor, tree, p);
+  if (isBdtProject(scope, sidesOf(p))) throw new AppError(400, BDT_MESSAGES_ONLY);
   const when = futureTime(body.scheduledAt, now);
   const note = body.note ? stripTags(body.note).trim() || null : null;
   const { meetingId, publish } = await prisma.$transaction(async (tx) => {

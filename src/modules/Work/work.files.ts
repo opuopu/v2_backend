@@ -1,6 +1,7 @@
 import { getOrgTree } from '../../authz/orgTree';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
+import { requireKept } from '../File/file.retention';
 import { registerDownloadCheck } from '../File/file.service';
 import { projectWhere, workScope } from './work.access';
 import { notHeldError } from './work.holding';
@@ -10,7 +11,7 @@ import { isHeld, seesHeld } from './work.qcgate';
 registerDownloadCheck('WORK_ATTACHMENT', async (actor, file) => {
   const row = await prisma.workItemAttachment.findUnique({
     where: { key: file.key },
-    select: { item: { select: { cancelledAt: true, projectId: true, qcState: true, project: { select: { teamId: true, profile: { select: { salesTeamId: true } } } } } } },
+    select: { removedAt: true, item: { select: { cancelledAt: true, projectId: true, qcState: true, project: { select: { teamId: true, profile: { select: { salesTeamId: true } } } } } } },
   });
   if (!row) return actor.id === file.uploaderId;
   if (row.item.cancelledAt) return actor.id === file.uploaderId;
@@ -24,17 +25,23 @@ registerDownloadCheck('WORK_ATTACHMENT', async (actor, file) => {
   if (isHeld(row.item.qcState) && !seesHeld(actor, scope, { teamId: row.item.project.teamId, salesTeamId: row.item.project.profile?.salesTeamId ?? null })) {
     throw new AppError(404, 'File not found');
   }
+  requireKept(row.removedAt);
   return true;
 });
 
 // ADR 0103: the proof Sales added with Sent to client. Opened by the uploader, and by everyone who sees the project
 // once it is on the record.
 registerDownloadCheck('SENT_PROOF', async (actor, file) => {
-  if (actor.id === file.uploaderId) return true;
-  const row = await prisma.workEvent.findFirst({ where: { type: 'TURN_CLEARED', meta: { path: ['proof', 'key'], equals: file.key } }, select: { projectId: true } });
-  if (!row) return false;
+  const row = await prisma.workEvent.findFirst({ where: { type: 'TURN_CLEARED', meta: { path: ['proof', 'key'], equals: file.key } }, select: { projectId: true, meta: true } });
+  if (!row) return actor.id === file.uploaderId;
+  const removed = (row.meta as { proof?: { removed?: boolean } } | null)?.proof?.removed;
+  if (actor.id === file.uploaderId) {
+    requireKept(removed ? 'removed' : null);
+    return true;
+  }
   const scope = workScope(actor, await getOrgTree());
   const visible = await prisma.project.count({ where: { AND: [{ id: row.projectId }, projectWhere(scope)] } });
   if (visible === 0) throw (await notHeldError(scope, row.projectId)) ?? new AppError(404, 'Project not found');
+  requireKept(removed ? 'removed' : null);
   return true;
 });

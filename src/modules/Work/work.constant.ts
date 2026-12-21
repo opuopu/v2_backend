@@ -72,6 +72,8 @@ export const sendsKind = (kind: PostKind, updateType: UpdateType, side: Side): b
 /** T-308 / ADR 0061: a Meeting's link is https:// only, at most this long; at most this many people join. */
 export const MEETING_LINK_MAX = 500;
 export const MEETING_JOIN_MAX = 50;
+/** ADR 0104: what a BDT order takes. */
+export const BDT_MESSAGES_ONLY = 'A BDT order takes only messages and deliveries';
 /** Real posts: text and/or files. */
 export const REAL_KINDS: readonly PostKind[] = ['WORK_UPDATE', 'CLIENT_MESSAGE'];
 /** T-289: kinds that open a ticket (T-290 builds the ticket itself). */

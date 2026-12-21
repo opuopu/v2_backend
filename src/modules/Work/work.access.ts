@@ -36,7 +36,18 @@ export type WorkScope = {
    * department the team sits in). A team's own Head or Deputy is not in it.
    */
   opsManagedTeams: Set<string>;
+  /**
+   * ADR 0104: the BDT department's unit id, for everyone (null when the portal has none). A BDT order is a project whose
+   * Operation side is this unit.
+   */
+  bdtTeam: string | null;
+  /** ADR 0104: the person is in BDT, so they act for the Operation side on every BDT order. */
+  bdtMember: boolean;
 };
+
+export const bdtTeamOf = (tree: OrgTree): string | null => [...tree.values()].find((u) => u.type === 'DEPARTMENT' && u.departmentKind === 'BDT')?.id ?? null;
+/** ADR 0104: the project is a BDT order, not work of an Operation team. */
+export const isBdtProject = (scope: Pick<WorkScope, 'bdtTeam'>, p: { teamId: string | null }): boolean => !!p.teamId && p.teamId === scope.bdtTeam;
 
 export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
   const scope: WorkScope = {
@@ -49,12 +60,20 @@ export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
     userId: isLive(actor) ? actor.id : null,
     opsMemberTeams: new Set(),
     opsManagedTeams: new Set(),
+    bdtTeam: bdtTeamOf(tree),
+    bdtMember: false,
   };
   if (!isLive(actor)) return scope;
   for (const m of actor.memberships) {
     const u = tree.get(m.unitId);
     if (!u) continue;
     const kind = departmentKindOf(tree, u.id);
+    // ADR 0104: everyone in BDT has the same access to every BDT order; it is nobody's own.
+    if (kind === 'BDT' && scope.bdtTeam) {
+      scope.bdtMember = true;
+      scope.opsTeams.add(scope.bdtTeam);
+      scope.leads.add(scope.bdtTeam);
+    }
     if (kind !== 'OPERATION' && kind !== 'SALES') continue;
     const target = kind === 'OPERATION' ? scope.opsTeams : scope.salesTeams;
     const lead = m.position !== 'MEMBER';
@@ -213,7 +232,7 @@ export const leadsProject = (scope: WorkScope, p: ProjectSides): boolean =>
  * Operation members and Team Leads never.
  */
 export const canChangeTeam = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => {
-  if (!isWriter(actor)) return false;
+  if (!isWriter(actor) || isBdtProject(scope, p)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) return true;
   if (p.teamId) return scope.opsManagedTeams.has(p.teamId);
@@ -226,7 +245,8 @@ export const canChangeTeam = (actor: Actor, scope: WorkScope, p: ProjectSides): 
  * team yet, every Operation Manager. Operation team members never.
  */
 export const canKamFill = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => {
-  if (!isWriter(actor)) return false;
+  // ADR 0104: a BDT order has no row in the KAM sheet.
+  if (!isWriter(actor) || isBdtProject(scope, p)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) return true;
   // 2026-12-14: anyone on the project's Operation team (member, Lead, Manager above) may sync it too.
@@ -240,7 +260,7 @@ export const canKamFill = (actor: Actor, scope: WorkScope, p: ProjectSides): boo
  * project's Sales team (members, Lead, leaders and Managers above it). Operation never.
  */
 export const canMarkMaintenance = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => {
-  if (!isWriter(actor)) return false;
+  if (!isWriter(actor) || isBdtProject(scope, p)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   return !!p.salesTeamId && scope.salesTeams.has(p.salesTeamId);
 };
@@ -354,6 +374,12 @@ export const sidePeopleIds = async (
   opts: { leadersOnly?: boolean } = {},
 ): Promise<string[]> => {
   if (!teamId || !tree.has(teamId)) return [];
+  // ADR 0104: BDT has no Leader role, so everyone in it counts, whatever is asked for.
+  if (teamId === bdtTeamOf(tree)) {
+    const units = [...tree.values()].filter((n) => isAtOrBelow(tree, n.id, teamId)).map((n) => n.id);
+    const people = await db.membership.findMany({ where: { unitId: { in: units }, user: { accountStatus: 'ACTIVE', deletedAt: null } }, select: { userId: true } });
+    return [...new Set(people.map((r) => r.userId))];
+  }
   const chain = ancestorsOf(tree, teamId).filter((u) => u.id !== teamId);
   const above = chain.filter((u) => u.type !== 'DEPARTMENT').map((u) => u.id);
   const departments = chain.filter((u) => u.type === 'DEPARTMENT').map((u) => u.id);

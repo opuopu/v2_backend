@@ -21,6 +21,8 @@ export type OrderRow = {
   team: Unit | null;
   assignee: Person | null;
   dueAt: string | null;
+  /** The day the order came in, YYYY-MM-DD. */
+  orderDate: string | null;
   overdue: boolean;
   step: Step;
   status: StatusKey;
@@ -46,6 +48,7 @@ export const rowSelect = {
   assigneeId: true,
   assignedAt: true,
   deadlineAt: true,
+  startDate: true,
   checklistConfirmedAt: true,
   projectTypeId: true,
   instructionUrl: true,
@@ -86,13 +89,14 @@ export const hasOpenIssue = (o: Pick<RowOrder, 'id' | 'kamStatus'> & { project: 
 
 /**
  * ADR 0102 §15: the orders waiting at Send that Sales marked as sent. A mark counts only when it is newer than the last
- * QC pass, so a corrected delivery has to be sent again.
+ * QC pass, so a corrected delivery has to be sent again, and newer than the move to Send: a BDT order has no QC, and
+ * an update Sales marked as sent before the Delivery says nothing about the Delivery.
  */
 export const sentOrderIds = async (orders: Pick<RowOrder, 'id' | 'opsStage'>[]): Promise<Set<string>> => {
   const ids = orders.filter((o) => o.opsStage === 'DELIVERY_REQUESTED').map((o) => o.id);
   if (ids.length === 0) return new Set();
   const events = await prisma.workEvent.findMany({
-    where: { orderId: { in: ids }, OR: [{ type: 'QC_PASSED' }, { type: 'TURN_CLEARED', meta: { path: ['how'], equals: 'SENT_TO_CLIENT' } }] },
+    where: { orderId: { in: ids }, OR: [{ type: 'QC_PASSED' }, { type: 'STAGE_CHANGED', meta: { path: ['to'], equals: 'DELIVERY_REQUESTED' } }, { type: 'TURN_CLEARED', meta: { path: ['how'], equals: 'SENT_TO_CLIENT' } }] },
     orderBy: { id: 'asc' },
     select: { orderId: true, type: true },
   });
@@ -165,6 +169,7 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
       team: unit(teamId),
       assignee: people.assignee,
       dueAt: o.deadlineAt ? o.deadlineAt.toISOString() : null,
+      orderDate: o.startDate ? o.startDate.toISOString().slice(0, 10) : null,
       overdue: isOverdue(o, ctx.now),
       step: flow.step,
       status: flow.status,

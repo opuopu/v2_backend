@@ -7,6 +7,7 @@ import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { canLeadTeam, isManagerAbove } from '../Work/work.assign';
+import { isBdtProject } from '../Work/work.access';
 import { loadProject } from '../Work/work.service';
 import { buildRows, KAM_STATUS_LABEL, rowSelect, teamOf } from './flow.rows';
 import { callerOf, flowCtx } from './flow.scope';
@@ -38,6 +39,7 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
   const { row, flow, people, siblings } = built;
   const teamId = teamOf(order);
   const writer = isWriter(actor);
+  const bdt = isBdtProject(ctx.scope, { teamId });
   const open = isOpen(order);
   // The checklist and files flags are the rule of their own endpoints (flow.files.ts).
   const [leads, assignsTeam, may] = await Promise.all([
@@ -47,7 +49,9 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
   ]);
   const closed = isClosedStage(order.opsStage);
   const confirmed = !!order.checklistConfirmedAt;
-  const now_ = flow.status === 'cancelled' ? -1 : STEPS.indexOf(flow.step);
+  // ADR 0104: a BDT order has no team, member, checklist or QC step.
+  const steps = bdt ? STEPS.filter((s) => s === 'RECEIVED' || s === 'WORK' || s === 'SEND' || s === 'DELIVERED') : STEPS;
+  const now_ = flow.status === 'cancelled' ? -1 : steps.indexOf(flow.step);
   const by: Record<Step, string | null> = {
     RECEIVED: order.project.salesPerson?.fullName ?? people.sales?.name ?? null,
     TEAM: people.manager?.name ?? null,
@@ -65,8 +69,9 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
   return {
     ...row,
     ...(ownTurn ? flow.own : {}),
+    bdt,
     salesPerson: order.project.salesPerson?.fullName ?? null,
-    rail: STEPS.map((step, i) => ({ step, label: STEP_LABEL[step], by: by[step], state: delivered || i < now_ ? ('done' as const) : i === now_ ? ('now' as const) : ('todo' as const) })),
+    rail: steps.map((step, i) => ({ step, label: STEP_LABEL[step], by: by[step], state: delivered || i < now_ ? ('done' as const) : i === now_ ? ('now' as const) : ('todo' as const) })),
     yourTurn: writer && (ownTurn || flow.withPerson?.id === actor.id),
     openIssues: row.openIssue ? order.project.issues.map((i) => ({ issueId: i.id, title: i.summary })) : [],
     startedAt: (order.checklistConfirmedAt ?? (order.opsStage !== 'TODO' ? order.assignedAt : null))?.toISOString() ?? null,
@@ -85,13 +90,13 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
     },
     can: {
       assignTeam: assignsTeam,
-      assignMember: open && leads,
+      assignMember: !bdt && open && leads,
       // A Manager or the Super Admin would only tell themselves.
-      escalateToManager: open && leads && actor.systemRole !== 'SUPER_ADMIN' && !isManagerAbove(actor, tree, teamId),
-      confirmChecklist: may && !confirmed && !closed && !!order.assigneeId,
-      editTasks: may && confirmed && !closed,
+      escalateToManager: !bdt && open && leads && actor.systemRole !== 'SUPER_ADMIN' && !isManagerAbove(actor, tree, teamId),
+      confirmChecklist: !bdt && may && !confirmed && !closed && !!order.assigneeId,
+      editTasks: !bdt && may && confirmed && !closed,
       checkQc: leads && flow.step === 'QC',
-      addFiles: may && !closed,
+      addFiles: !bdt && may && !closed,
     },
   };
 };

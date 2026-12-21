@@ -43,13 +43,16 @@ const salesDealtWith = async (projectIds: string[], since: Date): Promise<Map<st
   return out;
 };
 
+/** ADR 0104: a delivered BDT order is out of Messages, so nothing in it counts as unread. */
+const NOT_DELIVERED_BDT = { NOT: { project: { projectKey: { startsWith: 'bdt|' }, status: 'DELIVERED' } } } satisfies Prisma.WorkItemWhereInput;
+
 export type Unread = { count: number; lastAt: Date };
 
 /** Unread messages per project. Projects with nothing unread are absent. */
 export const unreadByProject = async (actor: Actor, scope: WorkScope, project: Prisma.ProjectWhereInput = {}, now: Date = new Date()): Promise<Map<string, Unread>> => {
   const since = new Date(now.getTime() - UNREAD_DAYS * 86_400_000);
   const items = await prisma.workItem.findMany({
-    where: { AND: [readableMessages(actor, scope, project), { createdById: { not: actor.id } }, { OR: [{ createdAt: { gt: since } }, { qcState: 'PASSED', qcAt: { gt: since } }] }] },
+    where: { AND: [readableMessages(actor, scope, project), { createdById: { not: actor.id } }, NOT_DELIVERED_BDT, { OR: [{ createdAt: { gt: since } }, { qcState: 'PASSED', qcAt: { gt: since } }] }] },
     select: { projectId: true, createdAt: true, qcState: true, qcAt: true, qcById: true },
   });
   const out = new Map<string, Unread>();
