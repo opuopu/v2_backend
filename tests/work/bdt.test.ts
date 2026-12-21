@@ -390,7 +390,7 @@ describe('a wrong order', () => {
 });
 
 describe('old screenshots and PDFs', () => {
-  it('go after 30 days on issues and BDT orders and 60 on the others; Word files stay; a download says so', async () => {
+  it('go after 30 days on BDT orders and 60 on the others; Word files stay; a download says so', async () => {
     const bdt = await add(bela, 'files');
     const ops = await prisma.project.create({
       data: { name: `Ops ${tag}`, clientUserId: `ops ${tag}`, profileName: `bd_a_${tag}`, profileId: profA, teamId: crafters, status: 'WIP', rowHash: 'h', lastSyncedAt: new Date() },
@@ -416,8 +416,11 @@ describe('old screenshots and PDFs', () => {
     const only = [bdt.projectId, ops.id];
     const due = async (days: number) => (await filesDue(new Date(Date.now() + days * DAY), only)).map((f) => f.key).sort();
     expect(await due(29)).toEqual([]);
+    // The file of a running issue stays with it; a cancelled issue keeps its line, not its file.
+    expect(await due(31)).toEqual([bdtKey]);
+    expect(await due(61)).toEqual([bdtKey, opsKey].sort());
+    await prisma.issueEntry.update({ where: { id: issue.id }, data: { status: 'CANCELLED', statusChangedAt: new Date() } });
     expect(await due(31)).toEqual([bdtKey, issueKey].sort());
-    expect(await due(61)).toEqual([bdtKey, issueKey, opsKey].sort());
     const gone: string[] = [];
     expect(await removeOldFiles(new Date(Date.now() + 61 * DAY), { projectIds: only, remove: async (k) => void gone.push(k) })).toEqual({ removed: 3, failed: 0 });
     expect(await due(61)).toEqual([]);

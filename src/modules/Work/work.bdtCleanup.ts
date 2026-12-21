@@ -1,13 +1,13 @@
 import type { Prisma } from '../../../generated/prisma/client';
+import config from '../../config';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { deleteObject } from '../../lib/storage';
 
-// ADR 0104: a BDT order leaves the portal 30 days after delivery, with its messages, files and notifications: the talk
+// ADR 0104: a BDT order leaves the portal some days after delivery (BDT_RETENTION_DAYS, 30), with its messages, files and notifications: the talk
 // with the client stays on the marketplace. What stays is the audit line of who added it (GET /work/bdt/log).
 // Only orders added in the portal by BDT are ever picked: their key starts with "bdt|" and they have no sheet source.
 
-export const BDT_ORDER_DAYS = 30;
 const PER_RUN = 200;
 const DAY = 86_400_000;
 type Opts = { projectIds?: string[]; remove?: (key: string) => Promise<void> };
@@ -16,9 +16,9 @@ type Opts = { projectIds?: string[]; remove?: (key: string) => Promise<void> };
 export const bdtProject = { projectKey: { startsWith: 'bdt|' }, origin: 'PORTAL', sourceId: null } as const;
 const deliveredBdt = { ...bdtProject, status: 'DELIVERED' } as const;
 
-/** Delivered BDT orders whose last Sent is 30 days old or more. */
+/** Delivered BDT orders whose last Sent is past those days. */
 export const deliveredBdtDue = async (now: Date, only?: string[]): Promise<{ id: string; deliveredAt: Date }[]> => {
-  const before = new Date(now.getTime() - BDT_ORDER_DAYS * DAY);
+  const before = new Date(now.getTime() - config.retention_days.bdt * DAY);
   const sent = { type: 'TURN_CLEARED', meta: { path: ['how'], equals: 'SENT_TO_CLIENT' } } as const;
   const rows = await prisma.project.findMany({
     where: { ...deliveredBdt, ...(only ? { id: { in: only } } : {}), workEvents: { some: sent, none: { ...sent, createdAt: { gt: before } } } },
