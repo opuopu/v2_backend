@@ -447,7 +447,7 @@ export const importProject = async (actor: Actor, tree: OrgTree, body: KamImport
 
 export type AutoImportResult =
   | { status: 'no-source' | 'failed'; message: string }
-  | { status: 'done'; created: number; closed: number; skipped: { key: string; reason: string }[] };
+  | { status: 'done'; created: number; joined: number; closed: number; skipped: { key: string; reason: string }[] };
 
 const CLOSED_STATUS: readonly string[] = ['DELIVERED', 'CANCELLED'];
 
@@ -457,12 +457,63 @@ export const isRunningGroup = (rows: readonly KeyRow[]): boolean => {
   return known.length === 0 || known.some((s) => !CLOSED_STATUS.includes(s));
 };
 
+type Tab = { tab: CurrentTab; tree: OrgTree; now: Date };
+
 /**
- * Creates a project for every group of the current tab the portal does not have yet, the same way Import from KAM
- * does, but never with a team (ADR 0106): a person sets it with Sync from KAM or Assign. A group with an empty required field or a profile the portal does not know is skipped and listed, so Sales
+ * ADR 0107: a new running order of a client the portal has joins the thread of the team its Delivered By names, when
+ * that team works with this client and profile already. With a blank Delivered By, or a team that has no thread with
+ * the client, nothing is written: a person adds it with Create new thread.
+ */
+const joinNewOrders = async ({ tab, tree, now }: Tab, groups: KamGroup[], skipped: { key: string; reason: string }[]): Promise<number> => {
+  const threads = await prisma.project.findMany({
+    where: { projectKey: { in: groups.map((g) => g.key) } },
+    select: { projectKey: true, teamId: true, orders: { select: { orderKey: true } } },
+  });
+  const of = new Map<string, { teams: Set<string>; orders: Set<string> }>();
+  for (const t of threads) {
+    const e = of.get(t.projectKey) ?? { teams: new Set(), orders: new Set() };
+    if (t.teamId) e.teams.add(t.teamId);
+    for (const o of t.orders) e.orders.add(o.orderKey);
+    of.set(t.projectKey, e);
+  }
+  let joined = 0;
+  for (const g of groups) {
+    const there = of.get(g.key);
+    if (!there) continue;
+    const wanted = orderGroupsOf(g.rows).filter((o) => !there.orders.has(o.key) && !isClosedStatus(o.merged.status ?? 'WIP') && !!o.latest.team && there.teams.has(o.latest.team.teamId));
+    if (wanted.length === 0) continue;
+    const ready = wanted.filter((o) => missingOfRow(o.latest).length === 0);
+    for (const o of wanted.filter((w) => !ready.includes(w))) skipped.push({ key: `${g.key} ${o.key}`, reason: `Missing: ${missingOfRow(o.latest).join(', ')}` });
+    if (ready.length === 0) continue;
+    try {
+      const placed = await prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
+          // Read again under the lock: a person may have added the order, or changed the team, a moment ago.
+          const inPortal = await keysInPortal(tx, g.key);
+          const still: OrderGroup[] = [];
+          for (const o of ready) if (!inPortal.has(o.key) && (await teamThread(tx, g.key, o.latest.team!.teamId))) still.push(o);
+          return still.length ? placeOrders(tx, tree, tab, g, still, await loadProfiles(tx), null, now) : null;
+        },
+        { timeout: 60_000, maxWait: 60_000 },
+      );
+      if (!placed) continue;
+      joined += placed.orders.length;
+      await placed.publish();
+    } catch (err) {
+      skipped.push({ key: g.key, reason: (err as Error).message.slice(0, 200) });
+    }
+  }
+  return joined;
+};
+
+/**
+ * Part of the automatic KAM run (ADR 0107). Creates a thread for every group of the current tab the portal does not
+ * have yet, the same way Import from KAM does, but without a team (ADR 0106): it goes to the Managers of its service
+ * line. New orders of clients the portal has: joinNewOrders. A group with an empty required field or a profile the portal does not know is skipped and listed, so Sales
  * or a Manager can fix the sheet or import it by hand. Delivered and cancelled projects are left out (counted in
  * `closed`); Import from KAM still takes them. Each project is made in its own transaction under the KAM
- * lock, so a manual import running at the same time never makes it twice. Changes nothing that already exists.
+ * lock, so a manual import running at the same time never makes it twice.
  */
 export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportResult> => {
   let tab: CurrentTab;
@@ -478,6 +529,7 @@ export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportR
   const groups = groupsOf(tab, { ...lookups, profiles: first.byKey }, () => true);
   const known = new Set((await prisma.project.findMany({ where: { projectKey: { in: groups.map((g) => g.key) } }, select: { projectKey: true } })).map((p) => p.projectKey));
   const skipped: { key: string; reason: string }[] = [];
+  const joined = await joinNewOrders({ tab, tree, now }, groups.filter((g) => known.has(g.key)), skipped);
   let created = 0;
   let closed = 0;
   for (const g of groups) {
@@ -513,5 +565,5 @@ export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportR
       skipped.push({ key: g.key, reason: (err as Error).message.slice(0, 200) });
     }
   }
-  return { status: 'done', created, closed, skipped };
+  return { status: 'done', created, joined, closed, skipped };
 };

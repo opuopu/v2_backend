@@ -3,8 +3,8 @@ import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// ADR 0106: one client + profile + team is one thread. Two teams never share one; the automatic runs never add an
-// order or set a team; a thread without a team belongs to the Managers of the service line named as its category.
+// ADR 0106: one client + profile + team is one thread. Two teams never share one; the automatic run adds an
+// order only to the thread of the team its Delivered By names (ADR 0107); a thread without a team belongs to the Managers of the service line named as its category.
 
 vi.mock('../../src/lib/prisma', async () => ({ prisma: (await import('../helpers/db')).createTestPrisma() }));
 vi.mock('../../src/lib/realtime', () => {
@@ -46,7 +46,7 @@ const GAME = `Game ${tag}`;
 const CMS = `CMS ${tag}`;
 
 const HEADER = ['Order Number', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID', 'Total Project Value', 'Delivered Amount', 'Deli_Last_Time', 'Instruction Sheet', 'Category'];
-type R = { order: string; client: string; team?: string; status?: string; sheet?: string; category?: string; date?: string };
+type R = { order: string; client: string; team?: string; status?: string; sheet?: string; category?: string; date?: string; };
 const row = (r: R) => [r.order, r.team ?? '', r.status ?? 'WIP', r.date ?? '20/12/2026', alpha, r.client, '$500', '$100', '30/12/2026 18:00', r.sheet ?? `https://docs.example/${r.order}`, r.category ?? WEB];
 let tab: string[][] = [];
 const sheet = (...rows: R[]) => {
@@ -344,17 +344,52 @@ describe('Sync from KAM', () => {
   });
 });
 
-describe('the automatic import', () => {
-  it('never sets a team, even when Delivered By names one', async () => {
+describe('the automatic run (ADR 0107)', () => {
+  it('a new client gets a thread without a team, whatever Delivered By says; it goes to the Managers of its service line', async () => {
     const c = client(7);
     sheet({ order: num(70), client: c, team: NAME_A }, { order: num(71), client: c, status: 'Delivered' });
-    expect(await autoImportNew()).toMatchObject({ status: 'done', created: 1 });
+    expect(await autoImportNew()).toMatchObject({ status: 'done', created: 1, joined: 0 });
     expect(await shape(c)).toEqual([[[num(70)], null]]);
-    expect((await threads(c))[0].orders[0].deliveredByTeamId).toBeNull();
-    // A client the portal has gets nothing more by itself.
-    sheet({ order: num(70), client: c, team: NAME_A }, { order: num(72), client: c });
-    expect(await autoImportNew()).toMatchObject({ created: 0 });
-    expect(await shape(c)).toEqual([[[num(70)], null]]);
+    const [t] = await threads(c);
+    expect(t.orders[0].deliveredByTeamId).toBeNull();
+    expect((await heard(t.id)).sort()).toEqual([opu.id, fahim.id].sort());
+  });
+
+  it("a new order joins the thread its Delivered By team has with this client, once, and both sides hear of it", async () => {
+    const c = client(32);
+    sheet({ order: num(320), client: c, team: NAME_A });
+    const id = (await create(c)).body.data.project.id as string;
+    await prisma.notification.deleteMany({ where: { projectId: id } });
+    sheet({ order: num(320), client: c, team: NAME_A }, { order: num(321), client: c, team: NAME_A });
+    expect(await autoImportNew()).toMatchObject({ created: 0, joined: 1 });
+    expect(await shape(c)).toEqual([[[num(320), num(321)], teamA]]);
+    expect(await heard(id)).toEqual(expect.arrayContaining([leadA.id, sales.id]));
+    expect(await heard(id)).not.toContain(leadB.id);
+    expect(await autoImportNew()).toMatchObject({ created: 0, joined: 0 });
+    expect(await shape(c)).toEqual([[[num(320), num(321)], teamA]]);
+  });
+
+  it('writes nothing for a blank Delivered By, a team with no thread here, a closed order or a missing sheet', async () => {
+    const c = client(33);
+    sheet({ order: num(330), client: c, team: NAME_A });
+    await create(c);
+    const [before] = await threads(c);
+    const heardBefore = (await heard(before.id)).length;
+    const audits = () => prisma.auditLog.count({ where: { entity: 'ORDER', action: 'ORDER_ADD', meta: { path: ['projectId'], equals: before.id } } });
+    const auditsBefore = await audits();
+    sheet(
+      { order: num(330), client: c, team: NAME_A },
+      { order: num(331), client: c },
+      { order: num(332), client: c, team: NAME_B },
+      { order: num(333), client: c, team: NAME_A, status: 'Delivered' },
+      { order: num(334), client: c, team: NAME_A, sheet: ' ' },
+    );
+    const out = await autoImportNew();
+    expect(out).toMatchObject({ created: 0, joined: 0 });
+    expect(JSON.stringify(out)).toContain(num(334));
+    expect(await shape(c)).toEqual([[[num(330)], teamA]]);
+    expect((await heard(before.id)).length).toBe(heardBefore);
+    expect(await audits()).toBe(auditsBefore);
   });
 });
 
