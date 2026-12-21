@@ -172,25 +172,12 @@ const addBothFiles = async () => {
 };
 
 describe('checklist · read', () => {
-  it('suggests the rows of the matched project type with dates up to the due date', async () => {
+  it('names the matched project type and suggests no tasks (ADR 0108)', async () => {
     const res = await get(rakib, `/orders/${order}/checklist`);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const c = res.body.data;
     expect(c).toMatchObject({ confirmedAt: null, confirmedBy: null, projectType: { id: typeId, name: typeName }, tasks: [], canConfirm: true, canEdit: false });
-    expect(c.suggested.map((t: { task: string }) => t.task)).toEqual(['First task', 'Second task', 'Third task']);
-    const dueDay = dhakaDay(due);
-    expect(c.suggested[2].dueDate).toBe(dueDay);
-    expect(c.suggested.every((t: { dueDate: string }) => t.dueDate <= dueDay && t.dueDate >= dhakaDay(new Date()))).toBe(true);
-  });
-
-  it('an overdue order and an order with no due date suggest no dates', async () => {
-    const past = new Date(Date.now() - 3 * DAY);
-    await prisma.order.update({ where: { id: order }, data: { deadlineAt: past } });
-    const late = (await get(rakib, `/orders/${order}/checklist`)).body.data.suggested;
-    expect(late.map((t: { dueDate: string }) => t.dueDate)).toEqual([null, null, null]);
-    await prisma.order.update({ where: { id: order }, data: { deadlineAt: null } });
-    const open = (await get(rakib, `/orders/${order}/checklist`)).body.data.suggested;
-    expect(open.map((t: { dueDate: string | null }) => t.dueDate)).toEqual([null, null, null]);
+    expect(c.suggested).toBeUndefined();
   });
 
   it('says who may confirm; anyone who may open the project reads it, nobody else', async () => {
@@ -240,7 +227,7 @@ describe('checklist · confirm', () => {
   it('the assignee confirms: rows stored, work starts, the line is in the history; a second confirm is refused', async () => {
     const res = await confirm(rakib);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.data).toMatchObject({ confirmedBy: 'Rakib', suggested: [], canConfirm: false, canEdit: true });
+    expect(res.body.data).toMatchObject({ confirmedBy: 'Rakib', canConfirm: false, canEdit: true });
     expect(res.body.data.tasks.map((t: { part: string; task: string; dueDate: string | null; doneAt: null }) => [t.part, t.task, t.dueDate, t.doneAt])).toEqual(rows.map((r) => [r.part, r.task, r.dueDate, null]));
     expect(await stage()).toBe('IN_PROGRESS');
     expect(await lines('CHECKLIST_CONFIRMED')).toEqual(['Rakib confirmed the checklist']);

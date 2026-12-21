@@ -16,8 +16,7 @@ import { activeProjectTypes, MAX_TASKS, pickProjectType } from './flow.projectTy
 
 // ADR 0102 §3: the checklist every order has. One format: Part, Task, Update date.
 //
-//   Before confirm   no rows are stored. The answer suggests the rows of the order's project type (or the common
-//                    list), with dates spread evenly from today to the order's due date and never after it.
+//   Before confirm   no rows are stored and nothing is suggested: the member writes the tasks (ADR 0108).
 //   Confirm          the assignee, or whoever may assign in the team, once. The rows are stored, and an order in
 //                    To do starts (In progress), the same change Start work makes. An order already past To do
 //                    keeps its stage.
@@ -36,66 +35,44 @@ export const dateAfterDue = (due: string) => `A task date cannot be after the or
 
 export type TaskDraft = { part: string; task: string; dueDate: string | null };
 export type ChecklistTask = TaskDraft & { id: string; doneAt: Date | null; doneBy: string | null };
-export type Checklist = { confirmedAt: Date | null; confirmedBy: string | null; projectType: { id: string; name: string } | null; tasks: ChecklistTask[]; suggested: TaskDraft[]; canConfirm: boolean; canEdit: boolean };
+export type Checklist = { confirmedAt: Date | null; confirmedBy: string | null; projectType: { id: string; name: string } | null; tasks: ChecklistTask[]; canConfirm: boolean; canEdit: boolean };
 
 // ───────────────────────── Dates (pure) ─────────────────────────
 
-const DAY = 24 * 3600_000;
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
 /** The order's due date as a day in Asia/Dhaka (UTC+6), or null. */
 export const dueDayOf = (deadlineAt: Date | null): string | null => (deadlineAt ? isoDay(new Date(deadlineAt.getTime() + 6 * 3600_000)) : null);
-
-/**
- * One date per task, spread evenly from today to the due date; the last task lands on the due date and none is after
- * it. Due today: every task gets today. No due date, or one already past: no dates, the member picks real ones.
- */
-export const spreadDates = (count: number, today: string, due: string | null): (string | null)[] => {
-  if (!due || due < today) return Array.from({ length: count }, () => null);
-  const start = Date.parse(`${today}T00:00:00.000Z`);
-  const span = Math.max(0, Math.round((Date.parse(`${due}T00:00:00.000Z`) - start) / DAY));
-  if (span === 0) return Array.from({ length: count }, () => due);
-  return Array.from({ length: count }, (_, i) => isoDay(new Date(start + Math.round(((i + 1) * span) / count) * DAY)));
-};
 
 // ───────────────────────── Reading ─────────────────────────
 
 const taskSelect = { id: true, part: true, task: true, dueDate: true, doneAt: true, doneById: true } as const;
 
-const view = async (order: FlowOrder, may: boolean, now: Date): Promise<Checklist> => {
-  const types = await activeProjectTypes();
-  const type = pickProjectType(types, order);
+const view = async (order: FlowOrder, may: boolean): Promise<Checklist> => {
+  const type = pickProjectType(await activeProjectTypes(), order);
   const closed = isClosedStage(order.opsStage);
   const confirmed = !!order.checklistConfirmedAt;
   const rows = confirmed ? await prisma.orderTask.findMany({ where: { orderId: order.id }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }], select: taskSelect }) : [];
   const ids = [...new Set([order.checklistConfirmedById, ...rows.map((r) => r.doneById)].filter((x): x is string => !!x))];
   const names = new Map((ids.length ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, fullName: true } }) : []).map((u) => [u.id, u.fullName]));
-  let suggested: TaskDraft[] = [];
-  if (!confirmed) {
-    // A type with no tasks of its own suggests the common list.
-    const list = type?.tasks.length ? type.tasks : (types.find((t) => t.isCommon)?.tasks ?? []);
-    const dates = spreadDates(list.length, isoDay(dhakaToday(now)), dueDayOf(order.deadlineAt));
-    suggested = list.map((t, i) => ({ part: t.part, task: t.task, dueDate: dates[i] }));
-  }
   return {
     confirmedAt: order.checklistConfirmedAt,
     confirmedBy: order.checklistConfirmedById ? (names.get(order.checklistConfirmedById) ?? 'Someone') : null,
     projectType: type ? { id: type.id, name: type.name } : null,
     tasks: rows.map((r) => ({ id: r.id, part: r.part, task: r.task, dueDate: r.dueDate ? isoDay(r.dueDate) : null, doneAt: r.doneAt, doneBy: r.doneById ? (names.get(r.doneById) ?? 'Someone') : null })),
-    suggested,
     canConfirm: may && !confirmed && !closed && !!order.assigneeId,
     canEdit: may && confirmed && !closed,
   };
 };
 
-const fresh = async (orderId: string, may: boolean, now: Date): Promise<Checklist> => {
+const fresh = async (orderId: string, may: boolean): Promise<Checklist> => {
   const order = await prisma.order.findUnique({ where: { id: orderId }, select: flowOrderSelect });
   if (!order) throw new AppError(404, ORDER_NOT_FOUND);
-  return view(order, may, now);
+  return view(order, may);
 };
 
 export const getChecklist = async (actor: Actor, tree: OrgTree, orderId: string, now: Date = new Date()): Promise<Checklist> => {
   const { order } = await loadFlowOrder(actor, tree, orderId);
-  return view(order, await mayWorkOnOrder(actor, tree, order, now), now);
+  return view(order, await mayWorkOnOrder(actor, tree, order, now));
 };
 
 // ───────────────────────── Changes ─────────────────────────
@@ -155,7 +132,7 @@ export const confirmChecklist = async (actor: Actor, tree: OrgTree, orderId: str
   });
   await (started as StageChanged | null)?.publish();
   await announceWorkChange(tree, project, actor.id);
-  return fresh(orderId, true, now);
+  return fresh(orderId, true);
 };
 
 /** The shared frame of a change to a confirmed checklist. */
@@ -167,7 +144,7 @@ const change = async (actor: Actor, tree: OrgTree, orderId: string, now: Date, r
     await run(tx, o);
   });
   await announceWorkChange(tree, project, actor.id);
-  return fresh(orderId, true, now);
+  return fresh(orderId, true);
 };
 
 const auditTask = (tx: Tx, o: FlowOrder, actorId: string, via: 'TASK_ADDED' | 'TASK_REMOVED', task: string) =>
