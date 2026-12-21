@@ -80,7 +80,6 @@ beforeAll(async () => {
   admin = await mk('Admin', { systemRole: 'SUPER_ADMIN' });
   viewer = await mk('Viewer', { systemRole: 'VIEWER' });
   const opsLine = await unit(`KI ops line ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
-  const opsBoss = await mk('OpsBoss');
   squad = await unit(squadName, 'TEAM', opsLine);
   const salesLine = await unit(`KI sales line ${tag}`, 'SERVICE_LINE', await dept('SALES'));
   const teamA = await unit(`KI sales A ${tag}`, 'TEAM', salesLine);
@@ -91,7 +90,6 @@ beforeAll(async () => {
       { userId: salesA2.id, unitId: teamA },
       { userId: salesB.id, unitId: teamB },
       { userId: opsMember.id, unitId: squad },
-      { userId: opsBoss.id, unitId: opsLine, position: 'HEAD' },
       { userId: salesLead.id, unitId: salesLine, position: 'HEAD' },
     ],
   });
@@ -281,15 +279,21 @@ describe('create', () => {
   });
 
   it('creates without a team when Delivered By is empty or not linked, and tells the Managers (ADR 0106)', async () => {
+    const boss = await mk('OpsBoss');
+    const { parentId } = await prisma.orgUnit.findUniqueOrThrow({ where: { id: squad }, select: { parentId: true } });
+    await prisma.membership.create({ data: { userId: boss.id, unitId: parentId!, position: 'HEAD' } });
+    invalidateOrgTree();
     tab = [HEADER, row({ client: client(4), team: '' }), row({ client: client(5), team: 'Pixel Crew' })];
     for (const n of [4, 5]) {
       const res = await create(salesA, client(n));
       expect(res.status).toBe(201);
       const [p] = await byClient(client(n));
       expect(p.teamId).toBeNull();
-      expect(await prisma.notification.count({ where: { type: 'ORDER_ADDED', payload: { path: ['projectId'], equals: p.id } } })).toBeGreaterThan(0);
+      expect(await prisma.notification.count({ where: { type: 'ORDER_ADDED', recipientId: boss.id, payload: { path: ['projectId'], equals: p.id } } })).toBe(1);
     }
     expect((await byClient(client(5)))[0].deliveredBy).toBe('Pixel Crew');
+    await prisma.membership.deleteMany({ where: { userId: boss.id } });
+    invalidateOrgTree();
   });
 
   it('refuses a profile that is not set up in the portal and never creates it', async () => {
