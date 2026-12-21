@@ -33,6 +33,8 @@ import { noticeProjectSelect, noticeRecipients } from '../../src/modules/Work/wo
 import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
+/** An issue is raised with at least one file (ADR 0103). */
+const shotBy = (u: { id: string }) => ({ key: `ISSUE_ATTACHMENT/${u.id}/${randomUUID()}-shot.png`, name: 'shot.png', contentType: 'image/png', size: 100 });
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
 type U = { id: string };
 const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
@@ -358,7 +360,7 @@ describe('ADR 0043 recipients (T-206)', () => {
     prisma.notification.findMany({ where: { type, payload: { path: [key], equals: value } }, select: { recipientId: true, payload: true } });
 
   it('an issue raised reaches both sides (T-281: Ops team, and the Sales Lead as nobody holds; ADR 0077: the Ops Manager); never the actor, blocked, deleted or other teams', async () => {
-    const res = await salesPost(nadia, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK' });
+    const res = await salesPost(nadia, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK', attachments: [shotBy(nadia)] });
     expect(res.status).toBe(200);
     const issueId = res.body.data.issueId;
     const ids = (await byKey('ISSUE_RAISED', 'issueId', issueId)).map((r) => r.recipientId);

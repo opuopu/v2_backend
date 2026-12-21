@@ -29,6 +29,8 @@ import { dropHolds, holdProfile } from '../helpers/hold';
 import { syncStatus } from '../../src/modules/Work/work.team';
 
 const tag = randomUUID().slice(0, 8);
+/** An issue is raised with at least one file (ADR 0103). */
+const shotBy = (u: { id: string }) => ({ key: `ISSUE_ATTACHMENT/${u.id}/${randomUUID()}-shot.png`, name: 'shot.png', contentType: 'image/png', size: 100 });
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
 type U = { id: string };
 const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
@@ -201,7 +203,7 @@ describe('filters and row fields', () => {
     const queue = (await get(oscar, '/work/queue')).body.data as { project: Record<string, unknown> }[];
     expect(queue.find((i) => i.project.id === pM)?.project).toMatchObject({ amountMissing: true, noTeam: false, name: expect.any(String) });
 
-    expect((await post(sara, `/work/projects/${pM}/issues`, { reason: 'CLIENT_UNHAPPY' })).status).toBe(200);
+    expect((await post(sara, `/work/projects/${pM}/issues`, { reason: 'CLIENT_UNHAPPY', attachments: [shotBy(sara)] })).status).toBe(200);
     const issues = (await get(sara, '/work/issues?filter=open')).body.data.items as { project: Record<string, unknown> }[];
     expect(issues.find((i) => i.project.id === pM)?.project).toMatchObject({ noTeam: false, amountMissing: true, name: expect.any(String) });
 

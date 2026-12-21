@@ -28,7 +28,7 @@ registerDownloadCheck('WORK_ATTACHMENT', async (actor, file) => {
 });
 
 // ADR 0103: the proof Sales added with Sent to client. Opened by the uploader, and by everyone who sees the project
-// once it is on the record (the Proof log lists it for the Super Admin and Viewer).
+// once it is on the record.
 registerDownloadCheck('SENT_PROOF', async (actor, file) => {
   if (actor.id === file.uploaderId) return true;
   const row = await prisma.workEvent.findFirst({ where: { type: 'TURN_CLEARED', meta: { path: ['proof', 'key'], equals: file.key } }, select: { projectId: true } });

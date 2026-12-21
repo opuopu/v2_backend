@@ -4,12 +4,14 @@ import AppError from '../../errors/AppError';
 import { stripTags } from '../../lib/sanitize';
 import { parseKey } from '../File/file.service';
 
-// ADR 0080: files on an issue. Raised with the issue (optional), or given as proof when it is resolved (at least one
+// ADR 0080: files on an issue. Raised with the issue (at least one), or given as proof when it is resolved (at least one
 // image, with the note). Each file is uploaded first through POST /files/upload-url with purpose ISSUE_ATTACHMENT.
 
 export const ISSUE_FILES_MAX = 10;
 // ADR 0084: proof is at least one file of any allowed kind (image, PDF, Word, Excel, text).
 export const PROOF_IMAGE_NEEDED = 'Add a screenshot or a file as proof to resolve this issue';
+/** ADR 0103: whoever raises an issue shows it. */
+export const ISSUE_FILE_NEEDED = 'Add a screenshot or a PDF of the issue';
 export const NOT_AN_UPLOAD = 'The attachment is not a valid upload';
 
 export const issueFileSchema = z.object({

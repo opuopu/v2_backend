@@ -1,5 +1,7 @@
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
+/** ADR 0103: the proof of Sent to client is one screenshot or PDF. */
+export const SENT_PROOF_MAX_BYTES = 3 * 1024 * 1024;
 /** Profile and group photos are small; they are also resized on upload (ADR 0028). */
 export const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 

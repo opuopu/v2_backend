@@ -41,6 +41,8 @@ import { dropHolds, holdProfile } from '../helpers/hold';
 import { linkOpsMembers } from '../helpers/opsLink';
 
 const tag = randomUUID().slice(0, 8);
+/** An issue is raised with at least one file (ADR 0103). */
+const shotBy = (u: { id: string }) => ({ key: `ISSUE_ATTACHMENT/${u.id}/${randomUUID()}-shot.png`, name: 'shot.png', contentType: 'image/png', size: 100 });
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
 type U = { id: string };
 const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
@@ -216,7 +218,7 @@ describe('unseen Meetings and Issues counts (T-207)', () => {
     await api(rakib).post('/notifications/seen', { area: 'issues' });
     await api(imran).post('/notifications/seen', { area: 'issues' });
     expect((await counts(rakib)).issues).toBe(0);
-    const issueId = (await api(nadia).post(`/work/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK' })).body.data.issueId;
+    const issueId = (await api(nadia).post(`/work/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK', attachments: [shotBy(nadia)] })).body.data.issueId;
     expect((await counts(rakib)).issues).toBe(1);
     await api(rakib).post('/notifications/seen', { area: 'issues' });
     await api(imran).post('/notifications/seen', { area: 'issues' });

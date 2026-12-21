@@ -244,6 +244,8 @@ describe('T-333 · whose turn', () => {
     expect(bare.body.message).toBe('Add a screenshot of the sent message as proof');
     expect((await post(nadia, `/work/projects/${projects.Four}/turn`, { action: 'SENT_TO_CLIENT', proof: proofOf(rafi) })).status).toBe(400);
     expect((await post(nadia, `/work/projects/${projects.Four}/turn`, { action: 'DONE', proof: proofOf(nadia) })).status).toBe(400);
+    // The proof can be 3 MB at most.
+    expect((await post(nadia, `/work/projects/${projects.Four}/turn`, { action: 'SENT_TO_CLIENT', proof: { ...proofOf(nadia), size: 3 * 1024 * 1024 + 1 } })).status).toBe(400);
     const res = await turn(nadia, 'Four', 'SENT_TO_CLIENT');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const kept = await prisma.workEvent.findFirst({ where: { projectId: projects.Four, type: 'TURN_CLEARED' }, select: { meta: true } });
@@ -252,7 +254,7 @@ describe('T-333 · whose turn', () => {
     expect(await meCount(nadia)).toBe(before + 1);
     expect(await groupOf(nadia, 'Four')).toBe('WAITING_ON_ME');
     const line = await prisma.workEvent.findFirst({ where: { projectId: projects.Four, type: 'TURN_CLEARED' }, select: { meta: true } });
-    expect((line?.meta as { line: string }).line).toMatch(/^Sent to client by Nadia at \d{1,2}:\d{2} (AM|PM)$/);
+    expect((line?.meta as { line: string }).line).toMatch(/^Sent by Nadia at \d{1,2}:\d{2} (AM|PM)$/);
   });
 
   it('case 5: a Client issue stays open after an Ops reply; Resolve closes it; Sales may reopen within 48 h', async () => {

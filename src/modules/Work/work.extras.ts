@@ -5,7 +5,7 @@ import AppError from '../../errors/AppError';
 import { afterKey, decodeCursor, encodeCursor, phasedPage } from '../../lib/cursor';
 import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
-import { checkIssueFiles, issueFilesSelect, presentFiles, saveIssueFiles } from '../Issue/issue.files';
+import { checkIssueFiles, ISSUE_FILE_NEEDED, issueFilesSelect, presentFiles, saveIssueFiles } from '../Issue/issue.files';
 import { statusChoices } from '../Issue/issue.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { isWriter } from '../../authz/rules';
@@ -49,6 +49,7 @@ export const raiseIssue = async (actor: Actor, tree: OrgTree, projectId: string,
   if (body.reason === 'CUSTOM' && !remarks) throw new AppError(400, 'Write remarks for a custom reason');
   const full = await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { serviceLineId: true, category: true, valueCents: true, instructionUrl: true, currentOrder: { select: { orderNumber: true } } } });
   if (!full.serviceLineId) throw new AppError(409, 'Assign a team to this project before raising an issue');
+  if (body.attachments.length === 0) throw new AppError(400, ISSUE_FILE_NEEDED);
   checkIssueFiles(actor.id, body.attachments);
   const now = new Date();
 

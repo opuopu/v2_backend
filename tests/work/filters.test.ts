@@ -22,6 +22,8 @@ import { linkOpsMembers } from '../helpers/opsLink';
 import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
+/** An issue is raised with at least one file (ADR 0103). */
+const shotBy = (u: { id: string }) => ({ key: `ISSUE_ATTACHMENT/${u.id}/${randomUUID()}-shot.png`, name: 'shot.png', contentType: 'image/png', size: 100 });
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
 type U = { id: string };
 const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
@@ -120,8 +122,8 @@ beforeAll(async () => {
   await post(oscar, `/projects/${pr1}/items`, { kind: 'WORK_UPDATE', body: 'update d' });
   await post(omar, `/projects/${pr2}/items`, { kind: 'WORK_UPDATE', body: 'update e' });
   // Issues and meetings on pr1 and pr2.
-  await post(sam, `/projects/${pr1}/issues`, { reason: 'CLIENT_UNHAPPY' });
-  await post(sam, `/projects/${pr2}/issues`, { reason: 'CLIENT_UNHAPPY' });
+  await post(sam, `/projects/${pr1}/issues`, { reason: 'CLIENT_UNHAPPY', attachments: [shotBy(sam)] });
+  await post(sam, `/projects/${pr2}/issues`, { reason: 'CLIENT_UNHAPPY', attachments: [shotBy(sam)] });
   await post(sam, `/projects/${pr1}/meetings`, { scheduledAt: inMinutes(600) });
   await post(sam, `/projects/${pr2}/meetings`, { scheduledAt: inMinutes(700) });
   await linkOpsMembers(prisma, { orderNumber: { startsWith: `WF-${tag}-` } }, [oscar.id]);

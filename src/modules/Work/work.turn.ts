@@ -17,6 +17,7 @@ import { requireThreadOpen } from './work.archive';
 import { loadProject, NOT_FOUND, sidesOf } from './work.service';
 import { requestInfoClosed, requestInfoOpened, setOpsStage, type Announce } from './work.stage';
 import { stripTags } from '../../lib/sanitize';
+import { SENT_PROOF_MAX_BYTES } from '../File/file.constant';
 import { parseKey } from '../File/file.service';
 import { turnView } from './work.threads';
 
@@ -180,7 +181,7 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
         select: { id: true },
       });
       if (already) throw new AppError(409, ALREADY_MARKED);
-      const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `${how === 'ACKNOWLEDGED' ? 'Acknowledged' : 'Done'} by ${by} · ${dhakaTime(now)}`;
+      const line = how === 'SENT_TO_CLIENT' ? `Sent by ${by} at ${dhakaTime(now)}` : `${how === 'ACKNOWLEDGED' ? 'Acknowledged' : 'Done'} by ${by} · ${dhakaTime(now)}`;
       await tx.workEvent.create({
         data: {
           projectId,
@@ -234,13 +235,13 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
 };
 
 // ADR 0103: Sent to client needs proof, a screenshot (or PDF) of the message on the marketplace, uploaded first through
-// POST /files/upload-url with purpose SENT_PROOF. It is kept on the TURN_CLEARED event and listed in the Proof log.
+// POST /files/upload-url with purpose SENT_PROOF. It is kept on the TURN_CLEARED event and opened from the message.
 export const sentProofSchema = z
   .object({
     key: z.string().min(1).max(500),
     name: z.string().trim().min(1).max(200),
     contentType: z.string().max(150),
-    size: z.number().int().positive().max(25 * 1024 * 1024),
+    size: z.number().int().positive().max(SENT_PROOF_MAX_BYTES),
   })
   .strict();
 export type SentProof = z.infer<typeof sentProofSchema>;
