@@ -71,7 +71,7 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
     ...(ownTurn ? flow.own : {}),
     bdt,
     // ADR 0104: a BDT order has no sheet row to read the amount from, and Sales needs it beside the client.
-    valueCents: bdt ? (order.valueCents?.toString() ?? null) : null,
+    ...(bdt ? { valueCents: order.valueCents?.toString() ?? null } : {}),
     salesPerson: order.project.salesPerson?.fullName ?? null,
     rail: steps.map((step, i) => ({ step, label: STEP_LABEL[step], by: by[step], state: delivered || i < now_ ? ('done' as const) : i === now_ ? ('now' as const) : ('todo' as const) })),
     yourTurn: writer && (ownTurn || flow.withPerson?.id === actor.id),

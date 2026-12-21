@@ -276,7 +276,7 @@ describe('scope per role', () => {
     const qc = (await request(app).get(`/api/v1/flow/projects/${projects.qc}`).set(auth(leadA.id))).body.data;
     expect(qc.can).toMatchObject({ checkQc: true, assignMember: true, assignTeam: false, escalateToManager: true });
     for (const who of [mgrA, admin]) expect((await request(app).get(`/api/v1/flow/projects/${projects.qc}`).set(auth(who.id))).body.data.can).toMatchObject({ assignMember: true, escalateToManager: false });
-    expect(Object.values((await request(app).get(`/api/v1/flow/projects/${projects.qc}`).set(auth(viewer.id))).body.data.can)).toEqual([false, false, false, false, false, false, false]);
+    expect(Object.values((await request(app).get(`/api/v1/flow/projects/${projects.qc}`).set(auth(viewer.id))).body.data.can)).toEqual([false, false, false, false, false, false, false, false]);
   });
 
   it('each dashboard answers only its own roles', async () => {
