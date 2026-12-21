@@ -268,7 +268,7 @@ describe('the conversation', () => {
     const log = await get(admin, '/work/bdt/log?limit=100');
     const row = (n: string) => log.body.data.items.find((r: { orderNumber: string }) => r.orderNumber === `BD-${tag}-${n}`);
     expect(row('talk')).toMatchObject({ client: `Client talk ${tag}`, profile: `bd_a_${tag}`, addedBy: 'Bela', state: 'REMOVED' });
-    expect(row('running').state).toBe('WIP');
+    expect(row('running')).toMatchObject({ state: 'WIP', projectId: running.projectId });
     // The same Order ID can be added again.
     expect((await add(bela, 'talk')).projectId).not.toBe(p.projectId);
   });
@@ -300,7 +300,7 @@ describe('a wrong order', () => {
     expect(await prisma.project.count({ where: { id: other.projectId } })).toBe(1);
     expect((await del(admin, wrong.orderId)).status).toBe(404);
     const log = await get(admin, `/work/bdt/log?limit=100&q=BD-${tag}-wrong`);
-    expect(log.body.data.items).toMatchObject([{ orderId: wrong.orderId, addedBy: 'Bela', state: 'DELETED' }]);
+    expect(log.body.data.items).toMatchObject([{ orderId: wrong.orderId, projectId: null, addedBy: 'Bela', state: 'DELETED' }]);
     expect((await add(bela, 'wrong')).orderId).not.toBe(wrong.orderId);
   });
 

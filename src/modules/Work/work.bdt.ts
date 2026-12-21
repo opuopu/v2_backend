@@ -177,19 +177,22 @@ export const bdtLog = async (actor: Actor, query: Record<string, unknown>) => {
   ]);
   const ids = rows.map((r) => r.entityId);
   const [orders, deletions] = await Promise.all([
-    prisma.order.findMany({ where: { id: { in: ids } }, select: { id: true, opsStage: true } }),
+    prisma.order.findMany({ where: { id: { in: ids } }, select: { id: true, projectId: true, opsStage: true } }),
     prisma.auditLog.findMany({ where: { entity: 'ORDER', action: 'DELETE', entityId: { in: ids } }, select: { entityId: true } }),
   ]);
   const deleted = new Set(deletions.map((d) => d.entityId));
-  const stage = new Map(orders.map((o) => [o.id, o.opsStage]));
+  const left = new Map(orders.map((o) => [o.id, o]));
   return {
     meta: buildMeta(page, limit, total),
     items: rows.map((r) => {
       const m = r.meta as { orderNumber?: string; clientName?: string; profileName?: string };
-      const now = stage.get(r.entityId);
+      const order = left.get(r.entityId);
+      const now = order?.opsStage;
       return {
         id: r.id.toString(),
         orderId: r.entityId,
+        // Null once the order is gone: there is nothing left to open.
+        projectId: order?.projectId ?? null,
         orderNumber: m.orderNumber ?? null,
         client: m.clientName ?? null,
         profile: m.profileName ?? null,
