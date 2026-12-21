@@ -102,6 +102,7 @@ export const noticeText = (
     client?: string | null;
     preview?: string | null;
     scheduledAt?: string | null;
+    minutes?: number | null;
     progress?: number | null;
   },
 ): string => {
@@ -131,7 +132,7 @@ export const noticeText = (
     case NOTIFICATION_TYPE.MEETING_CANCELLED:
       return `Meeting cancelled · ${v.projectName} · by ${v.actorName}`;
     case NOTIFICATION_TYPE.MEETING_REMINDER:
-      return `Meeting in 30 minutes · ${v.projectName}`;
+      return `Meeting in ${v.minutes ?? 30} minutes · ${v.projectName}`;
     case NOTIFICATION_TYPE.ORDER_ADDED:
       return `New order #${v.orderNumber ?? ''} on ${v.client ?? v.projectName}`;
     case NOTIFICATION_TYPE.PROJECT_TEAM_CHANGED:
@@ -476,8 +477,9 @@ export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: Wor
   const teamName = sideTeamName(p, n.fromSide);
   const orderNumber = typeof n.extra?.orderNumber === 'string' ? n.extra.orderNumber : null;
   const scheduledAt = typeof n.extra?.scheduledAt === 'string' ? n.extra.scheduledAt : null;
+  const minutes = typeof n.extra?.minutes === 'number' ? n.extra.minutes : null;
   const progress = typeof n.extra?.progress === 'number' ? n.extra.progress : null;
-  const text = noticeText(n.type, { projectName: p.name, actorName, kind: n.kind, phrase: n.phrase, status: n.status, teamName, updateType: n.updateType, orderNumber, client: p.clientUserId, preview: n.preview, scheduledAt, progress });
+  const text = noticeText(n.type, { projectName: p.name, actorName, kind: n.kind, phrase: n.phrase, status: n.status, teamName, updateType: n.updateType, orderNumber, client: p.clientUserId, preview: n.preview, scheduledAt, minutes, progress });
   const typed = n.type === NOTIFICATION_TYPE.WORK_ITEM_NEW && !!TYPE_WORD[n.updateType ?? ''];
   const preview = previewOf(n.preview);
   const payload = {
@@ -506,7 +508,7 @@ export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: Wor
         // T-281: silent people (a Lead's default) get the row and the live count, never a push.
         userIds: ids.filter((id) => !muted.has(id) && delivery.get(id) !== DELIVERY.SILENT),
         notice: {
-          title: typed ? text : noticeTitle(n.type, p.name, n.kind, p.clientUserId),
+          title: typed || n.type === NOTIFICATION_TYPE.MEETING_REMINDER ? text : noticeTitle(n.type, p.name, n.kind, p.clientUserId),
           body: preview && actorName ? `${actorName}: ${preview}` : text,
           tag: `work-${p.id}`,
           url: noticeUrl(p.id, n.itemId, n.extra, n.type),

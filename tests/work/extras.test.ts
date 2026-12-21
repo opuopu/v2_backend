@@ -23,6 +23,8 @@ import { sendProjectMeetingReminders } from '../../src/modules/Work/work.extras'
 import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
+/** An issue is raised with at least one file (ADR 0103). */
+const shotBy = (u: { id: string }) => ({ key: `ISSUE_ATTACHMENT/${u.id}/${randomUUID()}-shot.png`, name: 'shot.png', contentType: 'image/png', size: 100 });
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
 type U = { id: string };
 const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
@@ -134,13 +136,13 @@ afterAll(async () => {
 
 describe('raise issue', () => {
   it('only Sales raises, and Custom needs remarks', async () => {
-    expect((await post(rakib, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL' })).status).toBe(403);
-    expect((await post(admin, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL' })).status).toBe(403);
-    expect((await post(lina, `/projects/${harbor}/issues`, { reason: 'CUSTOM' })).status).toBe(400);
+    expect((await post(rakib, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL', attachments: [shotBy(rakib)] })).status).toBe(403);
+    expect((await post(admin, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL', attachments: [shotBy(admin)] })).status).toBe(403);
+    expect((await post(lina, `/projects/${harbor}/issues`, { reason: 'CUSTOM', attachments: [shotBy(lina)] })).status).toBe(400);
   });
 
   it('creates the issue, a history note, the header chip and tells everyone on both sides', async () => {
-    const res = await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL', remarks: 'Threatened to cancel' });
+    const res = await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL', remarks: 'Threatened to cancel', attachments: [shotBy(lina)] });
     expect(res.status).toBe(200);
     const issueId = res.body.data.issueId;
     expect(res.body.data.project.issueOpen).toBe(true);
@@ -160,7 +162,7 @@ describe('raise issue', () => {
 describe('issue status', () => {
   let id = '';
   it('an Operation member is refused, a leader with a note changes it and the history notes it', async () => {
-    id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK' })).body.data.issueId;
+    id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK', attachments: [shotBy(lina)] })).body.data.issueId;
     // Rakib has the order, so he could start work (ADR 0102 §16); Sumaiya does not, and neither may resolve it.
     expect((await issueStatus(rakib, id, 'RESOLVED', 'looking', 0)).status).toBe(403);
     expect((await issueStatus(sumaiya, id, 'WIP', 'looking', 0)).status).toBe(403);
@@ -179,7 +181,7 @@ describe('issue status', () => {
   });
 
   it('a Sales member who raised it may only cancel it while it is Open (ADR 0102 §16)', async () => {
-    const other2 = (await post(tanvir, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE' })).body.data.issueId;
+    const other2 = (await post(tanvir, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE', attachments: [shotBy(tanvir)] })).body.data.issueId;
     expect((await issueStatus(tanvir, other2, 'WIP', 'x', 0)).status).toBe(403);
     expect((await issueStatus(tanvir, other2, 'RESOLVED', 'x', 0)).status).toBe(403);
     expect((await issueStatus(tanvir, other2, 'CANCELLED', 'raised by mistake', 0)).status).toBe(200);
@@ -212,6 +214,9 @@ describe('issue files and proof (ADR 0080)', () => {
   let shot: ReturnType<typeof file>;
 
   it('Sales raises with an image and a PDF; both sides see and open them, an outsider cannot', async () => {
+    // Nothing is raised without a file.
+    const bare = await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY' });
+    expect([bare.status, bare.body.message]).toEqual([400, 'Add a screenshot or a PDF of the issue']);
     shot = file(lina, 'shot.png');
     const doc = file(lina, 'brief.pdf', 'application/pdf');
     const res = await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY', remarks: 'Logo wrong', attachments: [shot, doc] });
@@ -289,6 +294,25 @@ describe('meetings', () => {
     expect((await notes('MEETING_REMINDER', 'meetingId', meetingId)).length).toBe(told.length);
   });
 
+  it('reminds them again 10 minutes before, once, and after a reschedule starts over (ADR 0103)', async () => {
+    const count = async () => (await notes('MEETING_REMINDER', 'meetingId', meetingId)).length;
+    const first = await count();
+    const { scheduledAt } = await prisma.updateMeeting.findUniqueOrThrow({ where: { id: meetingId }, select: { scheduledAt: true } });
+    const nineBefore = new Date(scheduledAt.getTime() - 9 * 60_000);
+    await sendProjectMeetingReminders(nineBefore);
+    expect(await count()).toBe(first * 2);
+    const last = await prisma.notification.findMany({ where: { type: 'MEETING_REMINDER', AND: [{ payload: { path: ['meetingId'], equals: meetingId } }, { payload: { path: ['minutes'], equals: 10 } }] }, select: { payload: true } });
+    expect(last).toHaveLength(first);
+    expect((last[0].payload as { text: string }).text).toContain('Meeting in 10 minutes');
+    await sendProjectMeetingReminders(nineBefore);
+    expect(await count()).toBe(first * 2);
+    // Moved to 5 minutes from now: one reminder, the last one.
+    expect((await patch(tanvir, `/meetings/${meetingId}`, { scheduledAt: inMinutes(5) })).status).toBe(200);
+    await sendProjectMeetingReminders();
+    await sendProjectMeetingReminders();
+    expect(await count()).toBe(first * 3);
+  });
+
   it('cancel leaves a note and the meeting leaves the list', async () => {
     expect((await patch(lina, `/meetings/${meetingId}`, { cancel: true })).status).toBe(200);
     expect((await view(lina)).events.at(-1)).toMatchObject({ type: 'MEETING_CANCELLED' });
@@ -300,7 +324,7 @@ describe('meetings', () => {
 // only start work. The Sales side, Viewers and outsiders are refused.
 describe('who may change issues and meetings', () => {
   it('issue status: the Operation Lead and Manager may; Sales, other members, Viewer and outsider may not', async () => {
-    const id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY' })).body.data.issueId;
+    const id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY', attachments: [shotBy(lina)] })).body.data.issueId;
     expect((await issueStatus(rakib, id, 'RESOLVED', 'x', 0)).status).toBe(403);
     expect((await issueStatus(rakib, id, 'DISPUTE', 'x', 0)).status).toBe(403);
     for (const who of [tanvir, salesMgr]) for (const to of ['WIP', 'RESOLVED', 'CANCELLED']) expect((await issueStatus(who, id, to, 'x', 0)).status).toBe(403);
@@ -316,7 +340,7 @@ describe('who may change issues and meetings', () => {
   });
 
   it('issue flags on the Issues page follow the rule', async () => {
-    const id = (await post(tanvir, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE' })).body.data.issueId;
+    const id = (await post(tanvir, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE', attachments: [shotBy(tanvir)] })).body.data.issueId;
     const flag = async (who: U) => (await get(who, `/issues?filter=open&projectId=${harbor}`)).body.data.items.find((i: { id: string }) => i.id === id)?.canChangeStatus;
     // Tanvir raised it (may cancel) and Rakib has the order (may start work).
     for (const who of [tanvir, rakib, imran, mona, admin]) expect(await flag(who)).toBe(true);

@@ -1123,6 +1123,7 @@ model UpdateMeeting {
   createdBy           User              @relation("UpdateMeetingCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
   cancelledAt         DateTime?         @db.Timestamptz(3)
   reminderSentAt      DateTime?         @db.Timestamptz(3)
+  lastReminderSentAt  DateTime?         @db.Timestamptz(3) // ADR 0103: the reminder 10 minutes before
   orderId             String?           @db.Uuid // ADR 0060: the project's current order; null for thread meetings
   order               Order?            @relation(fields: [orderId], references: [id], onDelete: SetNull)
   link                String? // ADR 0061: https:// only, at most 500 characters

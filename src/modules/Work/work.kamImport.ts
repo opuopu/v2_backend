@@ -4,6 +4,7 @@ import type { ColumnMap, HeaderResult } from '../../lib/google/headers';
 import { findHeaders } from '../../lib/google/headers';
 import { readSheetTab } from '../../lib/google/readTab';
 import { prisma } from '../../lib/prisma';
+import { getOrgTree } from '../../authz/orgTree';
 import { isSuperAdmin, isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
@@ -261,9 +262,63 @@ export type ImportResult = { created: boolean; project: { id: string; name: stri
 /** The Portal Bot line (ADR 0058 §1.9). */
 export const botLine = (url: string) => `Portal Bot · Instruction Sheet: ${url}`;
 
+type Made = { project: { id: string; name: string }; publish: (() => Promise<void>) | null; teamId: string | null; url: string };
+
+/** Creates the project and its orders from one sheet group, inside the caller's transaction (under the KAM lock). */
+const createFromGroup = async (
+  tx: Prisma.TransactionClient,
+  tree: OrgTree,
+  tab: CurrentTab,
+  g: KamGroup,
+  profiles: Awaited<ReturnType<typeof loadProfiles>>,
+  actorId: string | null,
+  now: Date,
+): Promise<Made> => {
+  const r = withBlanksFilled(g.latest.row, g.rows);
+  // Order Number is unique; a number another project already holds is left empty, as in the sync.
+  const orderNumber = r.orderNumber && !(await tx.project.findFirst({ where: { orderNumber: r.orderNumber }, select: { id: true } })) ? r.orderNumber : null;
+  const name = projectName(r.clientUserId, shownProfile(profiles)(r.profileId, r.profileName), r.totalValueCents);
+  const status = latestStatus(g.rows) ?? 'WIP';
+  const created = await tx.project.create({
+    data: kamProjectData({ row: r, status, sheetRow: g.latest.sheetRow, sourceId: tab.source.id, name, orderNumber, now }),
+    select: { id: true, name: true },
+  });
+  // T-270 / ADR 0060 §2: the project's orders, current from the start, so every line below carries it.
+  await createImportOrders(tx, created.id, g.rows, tab.source.id, actorId, now);
+  // The Portal Bot line: no actor, and it does not move workActivityAt.
+  await tx.workEvent.create({ data: { projectId: created.id, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url: r.instructionUrl }, createdAt: now } });
+  const publish = r.team ? (await projectNotice(tx, tree, created.id, newProjectNotice(r.team.teamId, name), now)).publish : null;
+  return { project: created, publish, teamId: r.team?.teamId ?? null, url: r.instructionUrl as string };
+};
+
+/** After the transaction: notices, the project group, issue links and the Portal Bot line in chat. */
+const afterCreate = async (made: Made, senderId: string | null): Promise<void> => {
+  const projectId = made.project.id;
+  if (made.publish) await made.publish();
+  if (made.teamId) {
+    const members = await prisma.membership.findMany({ where: { unitId: made.teamId }, select: { userId: true } });
+    await queueFanout({ userIds: members.map((m) => m.userId), event: { type: 'projects_changed', teamId: made.teamId } });
+  }
+  await syncProjectGroupSafely(projectId);
+  try {
+    await linkIssues();
+  } catch (err) {
+    console.error('Linking issues after a KAM import failed', (err as Error).message);
+  }
+  // ADR 0052: the same line goes to the project group when chat is on (postSystemMessage checks the switch).
+  if (!senderId) return;
+  try {
+    const group = await prisma.conversation.findUnique({ where: { projectId }, select: { id: true } });
+    if (group) await postSystemMessage({ conversationId: group.id, senderId, clientId: `kam-instruction-${projectId}`, body: botLine(made.url) });
+  } catch (err) {
+    console.error('Posting the instruction sheet line failed', projectId, (err as Error).message);
+  }
+};
+
 /**
  * POST /work/kam-import: reads the tab again, finds the group by its key and creates the project as the sync did.
  * Runs under the KAM lock, so two people (or the status job) never make the same project twice.
+ * ADR 0103: kept as the manual way in, for when the automatic import below is off or the sheet could not be read.
  */
 export const importProject = async (actor: Actor, tree: OrgTree, body: KamImportBody): Promise<ImportResult> => {
   requireImporter(actor, tree);
@@ -288,46 +343,83 @@ export const importProject = async (actor: Actor, tree: OrgTree, body: KamImport
       if (g.latest.row.profileId) await requireOwnProfile(tx, actor, tree, g.latest.row.profileId);
       const missing = missingOf(g);
       if (missing.length > 0) throw new AppError(422, `Fill these in the KAM sheet first, then try again: ${missing.join(', ')}.`);
-      const r = withBlanksFilled(g.latest.row, g.rows);
-      if (!r.profileId) throw new AppError(422, PROFILE_UNKNOWN);
-
-      // Order Number is unique; a number another project already holds is left empty, as in the sync.
-      const orderNumber = r.orderNumber && !(await tx.project.findFirst({ where: { orderNumber: r.orderNumber }, select: { id: true } })) ? r.orderNumber : null;
-      const name = projectName(r.clientUserId, shownProfile(profiles)(r.profileId, r.profileName), r.totalValueCents);
-      const status = latestStatus(g.rows) ?? 'WIP';
-      const created = await tx.project.create({
-        data: kamProjectData({ row: r, status, sheetRow: g.latest.sheetRow, sourceId: tab.source.id, name, orderNumber, now }),
-        select: { id: true, name: true },
-      });
-      // T-270 / ADR 0060 §2: the project's orders, current from the start, so every line below carries it.
-      await createImportOrders(tx, created.id, g.rows, tab.source.id, actor.id, now);
-      // The Portal Bot line: no actor, and it does not move workActivityAt.
-      await tx.workEvent.create({ data: { projectId: created.id, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url: r.instructionUrl }, createdAt: now } });
-      const publish = r.team ? (await projectNotice(tx, tree, created.id, newProjectNotice(r.team.teamId, name), now)).publish : null;
-      return { created: true as const, project: created, publish, teamId: r.team?.teamId ?? null, url: r.instructionUrl as string };
+      if (!withBlanksFilled(g.latest.row, g.rows).profileId) throw new AppError(422, PROFILE_UNKNOWN);
+      return { created: true as const, made: await createFromGroup(tx, tree, tab, g, profiles, actor.id, now) };
     },
     { timeout: 60_000, maxWait: 60_000 },
   );
   if (!out.created) return { created: false, project: out.project };
+  await afterCreate(out.made, actor.id);
+  return { created: true, project: out.made.project };
+};
 
-  const projectId = out.project.id;
-  if (out.publish) await out.publish();
-  if (out.teamId) {
-    const members = await prisma.membership.findMany({ where: { unitId: out.teamId }, select: { userId: true } });
-    await queueFanout({ userIds: members.map((m) => m.userId), event: { type: 'projects_changed', teamId: out.teamId } });
-  }
-  await syncProjectGroupSafely(projectId);
+// ───────────────────────── ADR 0103: automatic import of new projects ─────────────────────────
+
+export type AutoImportResult =
+  | { status: 'no-source' | 'failed'; message: string }
+  | { status: 'done'; created: number; closed: number; skipped: { key: string; reason: string }[] };
+
+const CLOSED_STATUS: readonly string[] = ['DELIVERED', 'CANCELLED'];
+
+/** Only running work comes in by itself: a group whose every known status is Delivered or Cancelled is left out. */
+export const isRunningGroup = (rows: readonly KeyRow[]): boolean => {
+  const known = rows.flatMap((r) => (r.row.status ? [r.row.status as string] : []));
+  return known.length === 0 || known.some((s) => !CLOSED_STATUS.includes(s));
+};
+
+/**
+ * Creates a project for every group of the current tab the portal does not have yet, the same way Import from KAM
+ * does. A group with an empty required field or a profile the portal does not know is skipped and listed, so Sales
+ * or a Manager can fix the sheet or import it by hand. Delivered and cancelled projects are left out (counted in
+ * `closed`); Import from KAM still takes them. Each project is made in its own transaction under the KAM
+ * lock, so a manual import running at the same time never makes it twice. Changes nothing that already exists.
+ */
+export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportResult> => {
+  let tab: CurrentTab;
   try {
-    await linkIssues();
+    tab = await readCurrentTab();
   } catch (err) {
-    console.error('Linking issues after a KAM import failed', (err as Error).message);
+    const message = (err as Error).message;
+    return { status: message === NO_TAB ? 'no-source' : 'failed', message };
   }
-  // ADR 0052: the same line goes to the project group when chat is on (postSystemMessage checks the switch).
-  try {
-    const group = await prisma.conversation.findUnique({ where: { projectId }, select: { id: true } });
-    if (group) await postSystemMessage({ conversationId: group.id, senderId: actor.id, clientId: `kam-instruction-${projectId}`, body: botLine(out.url) });
-  } catch (err) {
-    console.error('Posting the instruction sheet line failed', projectId, (err as Error).message);
+  const tree = await getOrgTree();
+  const lookups = await loadLookups();
+  const first = await loadProfiles(prisma as unknown as Prisma.TransactionClient);
+  const groups = groupsOf(tab, { ...lookups, profiles: first.byKey }, () => true);
+  const known = new Set((await prisma.project.findMany({ where: { projectKey: { in: groups.map((g) => g.key) } }, select: { projectKey: true } })).map((p) => p.projectKey));
+  const skipped: { key: string; reason: string }[] = [];
+  let created = 0;
+  let closed = 0;
+  for (const g of groups) {
+    if (known.has(g.key)) continue;
+    if (!isRunningGroup(g.rows)) {
+      closed += 1;
+      continue;
+    }
+    const missing = missingOf(g);
+    if (missing.length > 0) {
+      skipped.push({ key: g.key, reason: `Missing: ${missing.join(', ')}` });
+      continue;
+    }
+    if (!withBlanksFilled(g.latest.row, g.rows).profileId) {
+      skipped.push({ key: g.key, reason: PROFILE_UNKNOWN });
+      continue;
+    }
+    try {
+      const made = await prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
+          if (await tx.project.findFirst({ where: { projectKey: g.key }, select: { id: true } })) return null;
+          return createFromGroup(tx, tree, tab, g, await loadProfiles(tx), null, now);
+        },
+        { timeout: 60_000, maxWait: 60_000 },
+      );
+      if (!made) continue;
+      created += 1;
+      await afterCreate(made, null);
+    } catch (err) {
+      skipped.push({ key: g.key, reason: (err as Error).message.slice(0, 200) });
+    }
   }
-  return { created: true, project: out.project };
+  return { status: 'done', created, closed, skipped };
 };

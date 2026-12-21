@@ -1,5 +1,7 @@
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
+/** ADR 0103: the proof of Sent to client is one screenshot or PDF. */
+export const SENT_PROOF_MAX_BYTES = 3 * 1024 * 1024;
 /** Profile and group photos are small; they are also resized on upload (ADR 0028). */
 export const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -27,6 +29,8 @@ export const FILE_PURPOSES = {
   ISSUE_ATTACHMENT: [...IMAGES, ...DOCUMENTS],
   // ADR 0102: a file an order's project type asks for before a Delivery (source code, design file, report).
   ORDER_FILE: [...IMAGES, ...DOCUMENTS, 'application/zip', 'application/x-zip-compressed'],
+  // ADR 0103: the screenshot Sales adds when it marks a message or delivery as sent to the client.
+  SENT_PROOF: [...IMAGES, 'application/pdf'],
 } as const satisfies Record<string, readonly string[]>;
 
 export type FilePurpose = keyof typeof FILE_PURPOSES;

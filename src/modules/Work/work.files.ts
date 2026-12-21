@@ -26,3 +26,15 @@ registerDownloadCheck('WORK_ATTACHMENT', async (actor, file) => {
   }
   return true;
 });
+
+// ADR 0103: the proof Sales added with Sent to client. Opened by the uploader, and by everyone who sees the project
+// once it is on the record.
+registerDownloadCheck('SENT_PROOF', async (actor, file) => {
+  if (actor.id === file.uploaderId) return true;
+  const row = await prisma.workEvent.findFirst({ where: { type: 'TURN_CLEARED', meta: { path: ['proof', 'key'], equals: file.key } }, select: { projectId: true } });
+  if (!row) return false;
+  const scope = workScope(actor, await getOrgTree());
+  const visible = await prisma.project.count({ where: { AND: [{ id: row.projectId }, projectWhere(scope)] } });
+  if (visible === 0) throw (await notHeldError(scope, row.projectId)) ?? new AppError(404, 'Project not found');
+  return true;
+});

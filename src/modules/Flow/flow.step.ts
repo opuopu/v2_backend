@@ -149,7 +149,7 @@ export const flowOf = (o: FlowInput): Flow => {
   } else if (step === 'SEND' && o.sent) {
     // Nobody has anything left to do: the sheet turns it Delivered.
     nextStep = NEXT.sent;
-    stepLabel = 'Sent to client';
+    stepLabel = 'Sent';
   } else if (step === 'SEND') {
     withPerson = sales;
     nextStep = NEXT.send;

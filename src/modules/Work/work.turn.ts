@@ -16,6 +16,9 @@ import { announceWorkChange } from './work.notify';
 import { requireThreadOpen } from './work.archive';
 import { loadProject, NOT_FOUND, sidesOf } from './work.service';
 import { requestInfoClosed, requestInfoOpened, setOpsStage, type Announce } from './work.stage';
+import { stripTags } from '../../lib/sanitize';
+import { SENT_PROOF_MAX_BYTES } from '../File/file.constant';
+import { parseKey } from '../File/file.service';
 import { turnView } from './work.threads';
 
 // T-333 / ADR 0070: whose turn it is in each project thread. One `thread_turns` row per project.
@@ -136,7 +139,15 @@ const orderToSend = async (tx: Tx, projectId: string, latestItemId: string | nul
   return { id: order.id, itemId: delivery?.id ?? null, endsHere: order.kamStatus === 'MAINTENANCE' && !order.sourceId };
 };
 
-export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string, action: TurnAction, now: Date = new Date()) => {
+export const SENT_PROOF_NEEDED = 'Add a screenshot of the sent message as proof';
+export const SENT_PROOF_NOT_UPLOAD = 'The proof is not a valid upload';
+
+export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string, action: TurnAction, now: Date = new Date(), proof?: SentProof) => {
+  if (action === 'SENT_TO_CLIENT') {
+    if (!proof) throw new AppError(400, SENT_PROOF_NEEDED);
+    const k = parseKey(proof.key);
+    if (!k || k.purpose !== 'SENT_PROOF' || k.uploaderId !== actor.id) throw new AppError(400, SENT_PROOF_NOT_UPLOAD);
+  } else if (proof) throw new AppError(400, 'Only Sent to client takes proof');
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId);
   if (actor.systemRole === 'VIEWER') throw new AppError(403, VIEW_ONLY);
@@ -170,9 +181,17 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
         select: { id: true },
       });
       if (already) throw new AppError(409, ALREADY_MARKED);
-      const line = how === 'SENT_TO_CLIENT' ? `Sent to client by ${by} at ${dhakaTime(now)}` : `${how === 'ACKNOWLEDGED' ? 'Acknowledged' : 'Done'} by ${by} · ${dhakaTime(now)}`;
+      const line = how === 'SENT_TO_CLIENT' ? `Sent by ${by} at ${dhakaTime(now)}` : `${how === 'ACKNOWLEDGED' ? 'Acknowledged' : 'Done'} by ${by} · ${dhakaTime(now)}`;
       await tx.workEvent.create({
-        data: { projectId, itemId, orderId: toSend?.id ?? null, type: 'TURN_CLEARED', actorId: actor.id, meta: { side, how, by, line, marked: true }, createdAt: now },
+        data: {
+          projectId,
+          itemId,
+          orderId: toSend?.id ?? null,
+          type: 'TURN_CLEARED',
+          actorId: actor.id,
+          meta: { side, how, by, line, marked: true, ...(proof ? { proof: { key: proof.key, name: stripTags(proof.name), contentType: proof.contentType, size: proof.size } } : {}) },
+          createdAt: now,
+        },
       });
       if (toSend) {
         // Sending it is what Request delivery asked for.
@@ -215,7 +234,18 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
   return { turn: await turnView(actor, tree, p, now) };
 };
 
-const turnBodySchema = z.object({ action: z.enum(TURN_ACTIONS) }).strict();
+// ADR 0103: Sent to client needs proof, a screenshot (or PDF) of the message on the marketplace, uploaded first through
+// POST /files/upload-url with purpose SENT_PROOF. It is kept on the TURN_CLEARED event and opened from the message.
+export const sentProofSchema = z
+  .object({
+    key: z.string().min(1).max(500),
+    name: z.string().trim().min(1).max(200),
+    contentType: z.string().max(150),
+    size: z.number().int().positive().max(SENT_PROOF_MAX_BYTES),
+  })
+  .strict();
+export type SentProof = z.infer<typeof sentProofSchema>;
+const turnBodySchema = z.object({ action: z.enum(TURN_ACTIONS), proof: sentProofSchema.optional() }).strict();
 const idSchema = z.string().uuid();
 
 /** POST /work/projects/:id/turn { action } */
@@ -225,7 +255,7 @@ export const turnActionHandler = catchAsync(async (req: Request, res) => {
   if (!id.success) throw new AppError(404, NOT_FOUND);
   const body = turnBodySchema.safeParse(req.body);
   if (!body.success) throw new AppError(400, 'Pick Acknowledged, Done, Close or Sent to client');
-  sendResponse(res, { statusCode: 200, success: true, message: 'Turn updated', data: await turnAction(req.actor, req.orgTree, id.data, body.data.action) });
+  sendResponse(res, { statusCode: 200, success: true, message: 'Turn updated', data: await turnAction(req.actor, req.orgTree, id.data, body.data.action, new Date(), body.data.proof) });
 });
 
 // ───────────────────────── Reminders and escalations (ADR 0070 §7, §10) ─────────────────────────
