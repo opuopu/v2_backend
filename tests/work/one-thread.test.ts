@@ -204,14 +204,13 @@ describe('before there is a team', () => {
     expect(await sees(cmsBoss, id)).toBe(false);
   });
 
-  it('one Manager of two lines gets the orders of both, and may give them to any of their own teams', async () => {
+  it('one Manager of two lines gets the orders of both, and gives them to a team', async () => {
     const c = client(22);
     sheet({ order: num(22), client: c, category: GAME });
     const id = (await create(c)).body.data.project.id as string;
     expect(await heard(id)).toEqual([opu.id]);
     expect(await sees(fahim, id)).toBe(false);
     const [t] = await threads(c);
-    expect((await assign(opu, t.orders[0].id, teamB)).status).toBe(403); // another Manager's team
     expect((await assign(opu, t.orders[0].id, teamA)).status).toBe(200);
   });
 
@@ -227,6 +226,21 @@ describe('before there is a team', () => {
 });
 
 describe('Managers of service lines', () => {
+  it('a wrong Category: the Manager gives the order to a team of another line and no longer sees it', async () => {
+    const c = client(31);
+    sheet({ order: num(310), client: c, category: CMS });
+    expect((await create(c)).status).toBe(201);
+    const [t] = await threads(c);
+    expect(await sees(cmsBoss, t.id)).toBe(true);
+    const res = await assign(cmsBoss, t.orders[0].id, teamA);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data).toMatchObject({ sees: false, team: { id: teamA } });
+    expect(await shape(c)).toEqual([[[num(310)], teamA]]);
+    expect(await sees(cmsBoss, res.body.data.projectId)).toBe(false);
+    expect(await sees(opu, res.body.data.projectId)).toBe(true);
+    expect(await sees(leadA, res.body.data.projectId)).toBe(true);
+  });
+
   it('the Super Admin gives one Manager several lines and one line several Managers; a team Leader cannot take a line', async () => {
     const line = await unit(`AI Development ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
     invalidateOrgTree();

@@ -17,7 +17,8 @@ import { isOpen } from './flow.step';
 //
 // Who: the Super Admin, or the Operations Manager above the order's team. While the order has no team: an Operations
 // Manager whose service line is the order's, or any Operations Manager when the line cannot be known (flow.scope.ts).
-// A Manager picks only among the teams under their own service lines. Team Leaders, members, Sales and Viewers never.
+// A Manager gives an order without a team to any Operation team, since its Category may be wrong in the sheet (ADR 0106
+// §7); once it has a team, only among the teams under their own service lines. Team Leaders, members, Sales and Viewers never.
 //
 // The change itself is the change-team action (work.team.ts, ADR 0106), for this order only. The project type is saved
 // on the order after it.
@@ -59,17 +60,21 @@ export const mayAssignTeam = async (ctx: FlowCtx, o: { deliveredByTeamId: string
   return lines.length === 0 || lines.some((l) => ctx.lines.includes(l));
 };
 
-/** The teams the caller may pick: every active Operation team for the Super Admin, a Manager's own teams otherwise. */
-const choicesFor = async (ctx: FlowCtx) => {
+/** The teams the caller may pick for this order. A Manager's own teams come first; a team of another line has `line`, its name. */
+const choicesFor = async (ctx: FlowCtx, o: Parameters<typeof mayAssignTeam>[1]) => {
   const all = await teamChoices(ctx.tree);
-  return ctx.actor.systemRole === 'SUPER_ADMIN' ? all : all.filter((t) => ctx.scope.opsManagedTeams.has(t.id));
+  if (ctx.actor.systemRole === 'SUPER_ADMIN') return all.map((t) => ({ ...t, line: null }));
+  const mine = (id: string) => ctx.scope.opsManagedTeams.has(id);
+  const own = all.filter((t) => mine(t.id)).map((t) => ({ ...t, line: null }));
+  if (teamOf(o)) return own;
+  return [...own, ...all.filter((t) => !mine(t.id)).map((t) => ({ ...t, line: ctx.tree.get(t.serviceLineId)?.name ?? null }))];
 };
 
 export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: string) => {
   const ctx = await flowCtx(actor, tree);
   const o = await loadOrder(ctx, orderId);
   if (!(await mayAssignTeam(ctx, o))) throw new AppError(403, TEAM_NOT_ALLOWED);
-  return (await choicesFor(ctx)).map((t) => ({ id: t.id, name: t.name }));
+  return (await choicesFor(ctx, o)).map((t) => ({ id: t.id, name: t.name, ...(t.line ? { line: t.line } : {}) }));
 };
 
 export const assignTeamSchema = z.object({ teamId: z.string().uuid(), projectTypeId: z.string().uuid().nullish() }).strict();
@@ -80,7 +85,7 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
   const o = await loadOrder(ctx, orderId);
   if (!(await mayAssignTeam(ctx, o))) throw new AppError(403, TEAM_NOT_ALLOWED);
   if (!isOpen(o)) throw new AppError(409, ORDER_CLOSED);
-  const team = (await choicesFor(ctx)).find((t) => t.id === body.teamId);
+  const team = (await choicesFor(ctx, o)).find((t) => t.id === body.teamId);
   if (!team) throw new AppError(403, TEAM_NOT_YOURS);
   if (body.projectTypeId) {
     const type = await prisma.projectType.findFirst({ where: { id: body.projectTypeId, isActive: true }, select: { id: true } });
@@ -91,7 +96,8 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
   const typeChanges = !!body.projectTypeId && body.projectTypeId !== o.projectTypeId;
   if (sameTeam && !typeChanges) throw new AppError(400, 'The order is already with this team');
   // ADR 0106: only this order moves, into the team's own thread with the client.
-  const projectId = sameTeam ? o.projectId : (await changeTeam(actor, tree, o.projectId, team.id, o.id)).projectId;
+  const moved = sameTeam ? null : await changeTeam(actor, tree, o.projectId, team.id, o.id);
+  const projectId = moved?.projectId ?? o.projectId;
   if (typeChanges) {
     await prisma.$transaction(async (tx) => {
       await tx.order.update({ where: { id: o.id }, data: { projectTypeId: body.projectTypeId } });
@@ -105,7 +111,8 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
       });
     });
   }
-  return { orderId: o.id, projectId, team: { id: team.id, name: team.name }, projectTypeId: body.projectTypeId ?? o.projectTypeId };
+  // `sees` false: the team is under another Manager, so the caller no longer opens the order.
+  return { orderId: o.id, projectId, sees: !moved || !!moved.project, team: { id: team.id, name: team.name }, projectTypeId: body.projectTypeId ?? o.projectTypeId };
 };
 
 const idOf = (raw: unknown): string => {
