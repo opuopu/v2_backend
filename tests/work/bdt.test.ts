@@ -165,11 +165,11 @@ describe('Edit order', () => {
     const b = await add(bela, 'later2', { orderId: undefined });
     expect(await prisma.order.findMany({ where: { id: { in: [a.orderId, b.orderId] } }, select: { orderNumber: true } })).toEqual([{ orderNumber: null }, { orderNumber: null }]);
     const form = await get(babu, `/work/bdt/orders/${a.orderId}`);
-    expect(form.body.data).toEqual({ orderId: a.orderId, projectId: a.projectId, profile: { id: profA, name: `bd_a_${tag}` }, clientName: `Client later ${tag}`, orderNumber: null, amount: 120.5, documentUrl: null });
+    expect(form.body.data).toEqual({ orderId: a.orderId, projectId: a.projectId, profile: { id: profA, name: `bd_a_${tag}` }, clientName: `Client later ${tag}`, orderNumber: null, amount: 120.5, deliveryDate: null, documentUrl: null });
 
-    const saved = await put(babu, a.orderId, body('later', { clientName: `Fixed ${tag}`, amount: 99, documentUrl: 'https://docs.example.com/new' }));
+    const saved = await put(babu, a.orderId, body('later', { clientName: `Fixed ${tag}`, amount: 99, deliveryDate: '2027-01-05', documentUrl: 'https://docs.example.com/new' }));
     expect(saved.status, JSON.stringify(saved.body)).toBe(200);
-    expect(saved.body.data).toMatchObject({ orderNumber: `BD-${tag}-later`, clientName: `Fixed ${tag}`, amount: 99, documentUrl: 'https://docs.example.com/new' });
+    expect(saved.body.data).toMatchObject({ orderNumber: `BD-${tag}-later`, clientName: `Fixed ${tag}`, amount: 99, deliveryDate: '2027-01-05', documentUrl: 'https://docs.example.com/new' });
     expect(await prisma.project.findUnique({ where: { id: a.projectId }, select: { clientUserId: true, totalValueCents: true } })).toEqual({ clientUserId: `Fixed ${tag}`, totalValueCents: 9900n });
     expect((await put(babu, b.orderId, body('later'))).status).toBe(409);
 
@@ -178,6 +178,14 @@ describe('Edit order', () => {
     expect(log.body.meta.total).toBe(1);
     const line = await prisma.auditLog.findFirstOrThrow({ where: { entityId: a.orderId, action: 'UPDATE' }, select: { actorId: true, changes: true } });
     expect(line).toMatchObject({ actorId: babu.id, changes: { orderNumber: [null, `BD-${tag}-later`], valueCents: ['12050', '9900'] } });
+  });
+
+  it('the delivery date is optional, a real day, and both sides see it', async () => {
+    const o = await add(bela, 'due', { deliveryDate: '2027-02-28' });
+    for (const u of [bela, nadia]) expect((await get(u, `/flow/projects/${o.projectId}`)).body.data.dueAt).toBe('2027-02-28T17:59:00.000Z');
+    for (const bad of ['2027-02-30', '28 Feb', '2027-02-28T10:00']) expect((await put(bela, o.orderId, body('due', { deliveryDate: bad }))).status, bad).toBe(400);
+    expect((await put(bela, o.orderId, body('due', { deliveryDate: '' }))).body.data.deliveryDate).toBeNull();
+    expect((await get(bela, `/flow/projects/${o.projectId}`)).body.data.dueAt).toBeNull();
   });
 
   it('another profile moves the order to its Sales team', async () => {

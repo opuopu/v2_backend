@@ -35,6 +35,10 @@ const LOCK_KEY = 1040104;
 
 const line = (max: number, empty: string) => z.string().transform((s) => stripTags(s).replace(/\s+/g, ' ').trim()).pipe(z.string().min(1, empty).max(max));
 
+const isDay = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(`${d}T00:00:00Z`)) && new Date(`${d}T00:00:00Z`).toISOString().startsWith(d);
+/** An order is due until the end of its day in Dhaka (UTC+6 all year). */
+const endOfDay = (d: string | null): Date | null => (d ? new Date(`${d}T17:59:00.000Z`) : null);
+const dayOf = (at: Date | null): string | null => (at ? new Date(at.getTime() + 6 * 3_600_000).toISOString().slice(0, 10) : null);
 export const bdtOrderSchema = z
   .object({
     profileId: z.string().uuid(PICK_PROFILE),
@@ -48,6 +52,12 @@ export const bdtOrderSchema = z
       .nullish()
       .transform((v) => v ?? null),
     amount: z.number({ required_error: 'Enter the order amount', invalid_type_error: 'Enter the order amount' }).positive('Enter the order amount').max(100_000_000),
+    /** The day the client expects it, YYYY-MM-DD in Dhaka; optional. */
+    deliveryDate: z
+      .string()
+      .refine((d) => !d || isDay(d), 'Pick a delivery date')
+      .nullish()
+      .transform((d) => d || null),
     documentUrl: z
       .string()
       .trim()
@@ -140,6 +150,7 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
       data: {
         projectId: p.id,
         orderKey,
+        deadlineAt: endOfDay(body.deliveryDate),
         orderNumber: body.orderId,
         startDate: today,
         valueCents: cents,
@@ -172,14 +183,14 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
   return { projectId: out.projectId, orderId: out.orderId };
 };
 
-const editable = { select: { id: true, projectId: true, orderNumber: true, orderKey: true, opsStage: true, valueCents: true, instructionUrl: true, project: { select: { clientUserId: true, profileName: true, profile: { select: { id: true, name: true } } } } } } as const;
+const editable = { select: { id: true, projectId: true, orderNumber: true, orderKey: true, opsStage: true, deadlineAt: true, valueCents: true, instructionUrl: true, project: { select: { clientUserId: true, profileName: true, profile: { select: { id: true, name: true } } } } } } as const;
 
 /** The values of the Edit order form. */
 export const bdtOrder = async (actor: Actor, tree: OrgTree, orderId: string) => {
   requireBdt(actor, tree);
   const o = await prisma.order.findFirst({ where: { id: orderId, project: bdtProject }, ...editable });
   if (!o) throw new AppError(404, 'Order not found');
-  return { orderId: o.id, projectId: o.projectId, profile: o.project.profile, clientName: o.project.clientUserId, orderNumber: o.orderNumber, amount: Number(o.valueCents ?? 0) / 100, documentUrl: o.instructionUrl };
+  return { orderId: o.id, projectId: o.projectId, profile: o.project.profile, clientName: o.project.clientUserId, orderNumber: o.orderNumber, amount: Number(o.valueCents ?? 0) / 100, deliveryDate: dayOf(o.deadlineAt), documentUrl: o.instructionUrl };
 };
 
 /**
@@ -200,11 +211,11 @@ export const editBdtOrder = async (actor: Actor, tree: OrgTree, orderId: string,
     const profile = moved ? await tx.profile.findFirst({ where: { id: body.profileId, ...usable }, select: { id: true, name: true } }) : o.project.profile;
     if (!profile) throw new AppError(400, PICK_PROFILE);
     await sameOrderId(tx, unitId, body.orderId, o.id);
-    const before = { orderNumber: o.orderNumber, clientName: o.project.clientUserId, profileName: o.project.profile?.name ?? o.project.profileName, valueCents: o.valueCents?.toString() ?? null, documentUrl: o.instructionUrl };
-    const after = { orderNumber: body.orderId, clientName: body.clientName, profileName: profile.name, valueCents: cents.toString(), documentUrl: url };
+    const before = { orderNumber: o.orderNumber, clientName: o.project.clientUserId, profileName: o.project.profile?.name ?? o.project.profileName, valueCents: o.valueCents?.toString() ?? null, deliveryDate: dayOf(o.deadlineAt), documentUrl: o.instructionUrl };
+    const after = { orderNumber: body.orderId, clientName: body.clientName, profileName: profile.name, valueCents: cents.toString(), deliveryDate: body.deliveryDate, documentUrl: url };
     const changes = Object.fromEntries((Object.keys(after) as (keyof typeof after)[]).filter((k) => before[k] !== after[k]).map((k) => [k, [before[k], after[k]]]));
     if (Object.keys(changes).length === 0) return null;
-    await tx.order.update({ where: { id: o.id }, data: { orderNumber: body.orderId, valueCents: cents, instructionUrl: url } });
+    await tx.order.update({ where: { id: o.id }, data: { orderNumber: body.orderId, valueCents: cents, deadlineAt: endOfDay(body.deliveryDate), instructionUrl: url } });
     await tx.project.update({
       where: { id: o.projectId },
       data: { projectKey: keyOf(o.orderKey, body.clientName, profile.name), name: projectName(body.clientName, profile.name, cents), totalValueCents: cents, profileName: profile.name, profileId: profile.id, clientUserId: body.clientName, instructionUrl: url },
@@ -335,7 +346,7 @@ export const deleteBdtOrderHandler = catchAsync(async (req: Request, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Order deleted', data: null });
 });
 
-/** POST /work/bdt/orders { profileId, clientName, orderId?, amount, documentUrl? } */
+/** POST /work/bdt/orders { profileId, clientName, orderId?, amount, deliveryDate?, documentUrl? } */
 export const addBdtOrderHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = caller(req);
   requireBdt(actor, tree);
