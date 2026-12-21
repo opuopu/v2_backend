@@ -21,6 +21,8 @@ export type OrderRow = {
   team: Unit | null;
   assignee: Person | null;
   dueAt: string | null;
+  /** The day the order came in, YYYY-MM-DD. */
+  orderDate: string | null;
   overdue: boolean;
   step: Step;
   status: StatusKey;
@@ -46,6 +48,7 @@ export const rowSelect = {
   assigneeId: true,
   assignedAt: true,
   deadlineAt: true,
+  startDate: true,
   checklistConfirmedAt: true,
   projectTypeId: true,
   instructionUrl: true,
@@ -165,6 +168,7 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
       team: unit(teamId),
       assignee: people.assignee,
       dueAt: o.deadlineAt ? o.deadlineAt.toISOString() : null,
+      orderDate: o.startDate ? o.startDate.toISOString().slice(0, 10) : null,
       overdue: isOverdue(o, ctx.now),
       step: flow.step,
       status: flow.status,

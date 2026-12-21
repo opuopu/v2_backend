@@ -2,7 +2,9 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import type { Prisma } from '../../../generated/prisma/client';
 import type { Actor, OrgTree } from '../../authz/types';
+import { isBdtMember } from '../../authz/rules';
 import { prisma } from '../../lib/prisma';
+import { dayParam } from '../../utils/dayRange';
 import catchAsync from '../../utils/catchAsync';
 import { buildRows, DUE_FIRST, rowSelect } from './flow.rows';
 import { callerOf, flowCtx, lineOfTeam, teamOrderWhere, type FlowCtx } from './flow.scope';
@@ -19,6 +21,10 @@ const querySchema = z.object({
   serviceLineId: uuid.optional(),
   teamId: uuid.optional(),
   assigneeId: uuid.optional(),
+  profileId: uuid.optional(),
+  /** The order date, both days included. */
+  from: dayParam,
+  to: dayParam,
   q: z.string().trim().max(100).optional(),
   page: z.coerce.number().int().min(1).max(10_000).default(1),
   limit: z.coerce.number().int().min(1).max(PAGE_SIZE).default(PAGE_SIZE),
@@ -56,6 +62,8 @@ export const filtersWhere = async (ctx: FlowCtx, q: Partial<OrdersQuery>): Promi
     q.serviceLineId ? await lineWhere(ctx, q.serviceLineId) : {},
     q.teamId ? teamOrderWhere([q.teamId]) : {},
     q.assigneeId ? { assigneeId: q.assigneeId } : {},
+    q.profileId ? { project: { profileId: q.profileId } } : {},
+    q.from || q.to ? { startDate: { ...(q.from ? { gte: new Date(q.from) } : {}), ...(q.to ? { lte: new Date(q.to) } : {}) } } : {},
     searchWhere(q.q || undefined),
   ],
 });
@@ -68,7 +76,8 @@ export const listOrders = async (actor: Actor, tree: OrgTree, raw: unknown, now:
   const [orders, ...counts] = await Promise.all([
     prisma.order.findMany({
       where: where(q.tab),
-      orderBy: q.tab === 'delivered' ? [{ deadlineAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }] : DUE_FIRST,
+      // ADR 0104: BDT orders have no due date, so the newest comes first.
+      orderBy: isBdtMember(actor, tree) ? [{ createdAt: 'desc' }, { id: 'asc' }] : q.tab === 'delivered' ? [{ deadlineAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }] : DUE_FIRST,
       skip: (q.page - 1) * q.limit,
       take: q.limit,
       select: rowSelect,
@@ -80,7 +89,7 @@ export const listOrders = async (actor: Actor, tree: OrgTree, raw: unknown, now:
   return { rows: (await buildRows(ctx, orders)).map((b) => b.row), meta: { page: q.page, limit: q.limit, total, totalPage: Math.ceil(total / q.limit), tabs } };
 };
 
-/** GET /flow/orders?tab=&status=&serviceLineId=&teamId=&assigneeId=&q=&page=&limit= */
+/** GET /flow/orders?tab=&status=&serviceLineId=&teamId=&assigneeId=&profileId=&from=&to=&q=&page=&limit= */
 export const ordersHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = callerOf(req);
   const out = await listOrders(actor, tree, req.query);

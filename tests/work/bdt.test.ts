@@ -170,6 +170,47 @@ describe('who sees a BDT order', () => {
   });
 });
 
+describe('the Orders page of BDT', () => {
+  it('filters by order date and profile, and searches by Order ID and client name', async () => {
+    const a = await add(bela, 'oa');
+    const b = await add(babu, 'ob', { profileId: profB });
+    await prisma.order.update({ where: { id: a.orderId }, data: { startDate: new Date('2026-03-05') } });
+    const list = async (query: string) => {
+      const res = await get(bela, `/flow/orders?limit=30&${query}`);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const ids = res.body.data.map((r: { orderId: string }) => r.orderId) as string[];
+      return { a: ids.includes(a.orderId), b: ids.includes(b.orderId), rows: res.body.data as { orderId: string; orderDate: string; profile: string }[], tabs: res.body.meta.tabs };
+    };
+    const day = new Date(Date.now() + 6 * 3_600_000).toISOString().slice(0, 10);
+    const all = await list('tab=open');
+    expect([all.a, all.b]).toEqual([true, true]);
+    expect(all.rows[0].orderId).toBe(b.orderId);
+    expect(all.rows.find((r) => r.orderId === b.orderId)?.orderDate).toBe(day);
+    expect(await list('from=2026-03-05&to=2026-03-05')).toMatchObject({ a: true, b: false });
+    expect(await list('from=2026-03-06')).toMatchObject({ a: false, b: true });
+    expect(await list('to=2026-03-04')).toMatchObject({ a: false, b: false });
+    expect(await list(`profileId=${profB}`)).toMatchObject({ a: false, b: true, tabs: { open: 2, delivered: 0 } });
+    expect(await list(`q=bd-${tag}-oa`)).toMatchObject({ a: true, b: false });
+    expect(await list(`q=${encodeURIComponent(`client ob ${tag}`)}`)).toMatchObject({ a: false, b: true });
+    // The filters never show an order the person may not see.
+    expect((await get(rafi, `/flow/orders?tab=all&profileId=${profB}`)).body.data).toEqual([]);
+
+    // The Super Admin's log has the same filters, by the day the order was added.
+    const log = async (query: string) => {
+      const res = await get(admin, `/work/bdt/log?limit=100&${query}`);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      return (res.body.data.items as { orderNumber: string }[]).map((r) => r.orderNumber).filter((n) => [`BD-${tag}-oa`, `BD-${tag}-ob`].includes(n)).sort();
+    };
+    const [A, B] = [`BD-${tag}-oa`, `BD-${tag}-ob`];
+    expect(await log(`q=bd-${tag}-O`)).toEqual([A, B]);
+    expect(await log(`q=${encodeURIComponent(`CLIENT OB ${tag}`)}`)).toEqual([B]);
+    expect(await log(`profileId=${profA}`)).toEqual([A]);
+    expect(await log(`profileId=${profB}&q=babu`)).toEqual([B]);
+    expect(await log(`from=${day}&to=${day}&profileId=${profB}`)).toEqual([B]);
+    expect(await log(`to=2026-03-05&q=${tag}`)).toEqual([]);
+  });
+});
+
 describe('the conversation', () => {
   let p: { projectId: string; orderId: string };
   it('BDT sends only an update or a Delivery; no issue, no meeting, no quick reply', async () => {

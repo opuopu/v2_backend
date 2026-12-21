@@ -9,6 +9,7 @@ import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
 import { isWebUrl } from '../../lib/webUrl';
 import catchAsync from '../../utils/catchAsync';
+import { dayParam, dhakaDayRange } from '../../utils/dayRange';
 import { buildMeta, getPagination } from '../../utils/pagination';
 import sendResponse from '../../utils/sendResponse';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
@@ -69,6 +70,8 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
   if (!profile) throw new AppError(400, PICK_PROFILE);
   const cents = BigInt(Math.round(body.amount * 100));
   const url = body.documentUrl || null;
+  // The day in Dhaka; a date column keeps the UTC day of what it is given.
+  const today = new Date(now.getTime() + 6 * 3_600_000);
 
   const out = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`select pg_advisory_xact_lock(${LOCK_KEY})`;
@@ -90,7 +93,7 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
         deliveredBy: unit.name,
         teamId: unitId,
         status: 'WIP',
-        orderDate: now,
+        orderDate: today,
         instructionUrl: url,
         lastSyncedAt: now,
         workActivityAt: now,
@@ -103,7 +106,7 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
         projectId: p.id,
         orderKey: body.orderId,
         orderNumber: body.orderId,
-        startDate: now,
+        startDate: today,
         valueCents: cents,
         deliveredBy: unit.name,
         deliveredByTeamId: unitId,
@@ -134,6 +137,9 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
   return { projectId: out.projectId, orderId: out.orderId };
 };
 
+/** q: Order ID, client name, or who added it. from and to are Dhaka days, both included. */
+const logFilterSchema = z.object({ q: z.string().trim().max(100).optional(), profileId: z.string().uuid().optional(), from: dayParam, to: dayParam });
+
 /**
  * What stays of a BDT order for good: who added which order on which profile, and when. The order and its conversation go
  * 30 days after delivery (work.bdtCleanup.ts). Super Admin only.
@@ -141,7 +147,19 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
 export const bdtLog = async (actor: Actor, query: Record<string, unknown>) => {
   if (!isSuperAdmin(actor)) throw new AppError(403, 'Only the Super Admin can see this');
   const { page, limit, skip } = getPagination(query);
-  const where: Prisma.AuditLogWhereInput = { entity: 'ORDER', action: 'CREATE', meta: { path: ['bdt'], equals: true } };
+  const { q, profileId, from, to } = logFilterSchema.parse(query);
+  const added = dhakaDayRange(from, to);
+  const holds = (key: string, text: string): Prisma.AuditLogWhereInput => ({ meta: { path: [key], string_contains: text, mode: 'insensitive' } });
+  const where: Prisma.AuditLogWhereInput = {
+    entity: 'ORDER',
+    action: 'CREATE',
+    AND: [
+      { meta: { path: ['bdt'], equals: true } },
+      profileId ? { meta: { path: ['profileId'], equals: profileId } } : {},
+      q ? { OR: [holds('orderNumber', q), holds('clientName', q), { actor: { fullName: { contains: q, mode: 'insensitive' } } }] } : {},
+    ],
+    ...(added ? { createdAt: added } : {}),
+  };
   const [total, rows] = await prisma.$transaction([
     prisma.auditLog.count({ where }),
     prisma.auditLog.findMany({ where, orderBy: { id: 'desc' }, skip, take: limit, select: { id: true, entityId: true, meta: true, createdAt: true, actor: { select: { fullName: true } } } }),
@@ -177,7 +195,7 @@ export const bdtProfilesHandler = catchAsync(async (req: Request, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Profiles', data: await bdtProfiles(actor, tree) });
 });
 
-/** GET /work/bdt/log?page&limit */
+/** GET /work/bdt/log?q&profileId&from&to&page&limit */
 export const bdtLogHandler = catchAsync(async (req: Request, res) => {
   const { items, meta } = await bdtLog(caller(req).actor, req.query);
   sendResponse(res, { statusCode: 200, success: true, message: 'BDT orders added', meta, data: { items } });
