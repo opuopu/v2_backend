@@ -378,7 +378,7 @@ describe('assign a team', () => {
   it('Mark as sent: leaves Ready to send, closes Request delivery, and a new QC pass asks for it again', async () => {
     const orderId = (await prisma.order.findFirstOrThrow({ where: { projectId: projects.send }, select: { id: true } })).id;
     const ticket = await prisma.ticket.create({ data: { projectId: projects.send, orderId, type: 'REQUEST_DELIVERY', ownerSide: 'SALES' } });
-    const mark = () => request(app).post(`/api/v1/work/projects/${projects.send}/turn`).set(auth(sMem.id)).send({ action: 'SENT_TO_CLIENT' });
+    const mark = () => request(app).post(`/api/v1/work/projects/${projects.send}/turn`).set(auth(sMem.id)).send({ action: 'SENT_TO_CLIENT', proof: { key: `SENT_PROOF/${sMem.id}/${randomUUID()}-sent.png`, name: 'sent.png', contentType: 'image/png', size: 2048 } });
     const overview = async () => (await request(app).get('/api/v1/flow/sales-overview').set(auth(sMem.id))).body.data;
     const page = async () => (await request(app).get(`/api/v1/flow/projects/${projects.send}`).set(auth(sMem.id))).body.data;
     // The last word in the thread is Sales' own, so it waits on Operation: the delivery can still be marked.
@@ -402,7 +402,7 @@ describe('assign a team', () => {
     await prisma.order.update({ where: { id: orders.upkeep }, data: { kamStatus: 'MAINTENANCE' } });
     await prisma.threadTurn.create({ data: { projectId: projects.upkeep, side: 'SALES', since: new Date() } });
     expect(await seen(sMem)).toContain('upkeep');
-    const res = await request(app).post(`/api/v1/work/projects/${projects.upkeep}/turn`).set(auth(sMem.id)).send({ action: 'SENT_TO_CLIENT' });
+    const res = await request(app).post(`/api/v1/work/projects/${projects.upkeep}/turn`).set(auth(sMem.id)).send({ action: 'SENT_TO_CLIENT', proof: { key: `SENT_PROOF/${sMem.id}/${randomUUID()}-sent.png`, name: 'sent.png', contentType: 'image/png', size: 2048 } });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(names((await list(sMem, { tab: 'delivered' })).data)).toEqual(['upkeep']);
   });

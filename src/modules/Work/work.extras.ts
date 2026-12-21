@@ -31,6 +31,8 @@ const SALES_ONLY = 'Only Sales can do this';
 const CHANGE_MEETING = 'A viewer cannot change a meeting';
 const OPEN = ['OPEN', 'WIP', 'DISPUTE'] as const;
 export const REMINDER_MS = 30 * 60 * 1000;
+/** ADR 0103: the second, last reminder. */
+export const LAST_REMINDER_MS = 10 * 60 * 1000;
 const person = { select: { id: true, fullName: true } } as const;
 
 const requireSales = (actor: Actor, tree: OrgTree, p: ProjectRow) => {
@@ -267,7 +269,7 @@ export const changeMeeting = async (actor: Actor, tree: OrgTree, meetingId: stri
   const publish = await prisma.$transaction(async (tx) => {
     const { count } = await tx.updateMeeting.updateMany({
       where: { id: meetingId, cancelledAt: null },
-      data: cancel ? { cancelledAt: now } : { scheduledAt: when, reminderSentAt: null },
+      data: cancel ? { cancelledAt: now } : { scheduledAt: when, reminderSentAt: null, lastReminderSentAt: null },
     });
     if (count !== 1) throw new AppError(409, 'This meeting is already cancelled');
     await logEvent(tx, {
@@ -356,10 +358,20 @@ export const listMeetings = async (
   };
 };
 
-/** Worker job (with the thread reminders): project meetings within 30 minutes remind both teams once. */
+/**
+ * Worker job (with the thread reminders): project meetings remind both teams 30 minutes before and again 10 minutes
+ * before (ADR 0103). A meeting set less than 10 minutes ahead gets the last reminder only.
+ */
 export const sendProjectMeetingReminders = async (now: Date = new Date()): Promise<number> => {
   const due = await prisma.updateMeeting.findMany({
-    where: { projectId: { not: null }, cancelledAt: null, reminderSentAt: null, scheduledAt: { gt: now, lte: new Date(now.getTime() + REMINDER_MS) } },
+    where: {
+      projectId: { not: null },
+      cancelledAt: null,
+      OR: [
+        { reminderSentAt: null, scheduledAt: { gt: now, lte: new Date(now.getTime() + REMINDER_MS) } },
+        { lastReminderSentAt: null, scheduledAt: { gt: now, lte: new Date(now.getTime() + LAST_REMINDER_MS) } },
+      ],
+    },
     select: { id: true, scheduledAt: true, createdById: true, project: { select: noticeProjectSelect } },
     take: 500,
   });
@@ -369,8 +381,12 @@ export const sendProjectMeetingReminders = async (now: Date = new Date()): Promi
   for (const m of due) {
     if (!m.project) continue;
     const p = m.project;
+    const last = m.scheduledAt.getTime() - now.getTime() <= LAST_REMINDER_MS;
     const publish = await prisma.$transaction(async (tx) => {
-      const { count } = await tx.updateMeeting.updateMany({ where: { id: m.id, reminderSentAt: null, cancelledAt: null }, data: { reminderSentAt: now } });
+      const { count } = await tx.updateMeeting.updateMany({
+        where: { id: m.id, scheduledAt: m.scheduledAt, cancelledAt: null, ...(last ? { lastReminderSentAt: null } : { reminderSentAt: null }) },
+        data: last ? { reminderSentAt: now, lastReminderSentAt: now } : { reminderSentAt: now },
+      });
       if (count !== 1) return null;
       const n = await workNotice(tx, tree, p, {
         type: NOTIFICATION_TYPE.MEETING_REMINDER,
@@ -378,7 +394,7 @@ export const sendProjectMeetingReminders = async (now: Date = new Date()): Promi
         fromSide: null,
         actorId: null,
         popup: true,
-        extra: { meetingId: m.id, scheduledAt: m.scheduledAt.toISOString(), byId: m.createdById },
+        extra: { meetingId: m.id, scheduledAt: m.scheduledAt.toISOString(), byId: m.createdById, minutes: last ? 10 : 30 },
       }, now);
       return n.publish;
     });

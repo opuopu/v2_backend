@@ -411,7 +411,7 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
  * Import (T-260) makes the project's orders with it, one per Order Number of the group: no order line and no extra
  * notice, since the project itself is new. The current order is set before any thread line is written.
  */
-export const createImportOrders = async (tx: Tx, projectId: string, rows: readonly KeyRow[], sourceId: string, actorId: string, now: Date): Promise<string | null> => {
+export const createImportOrders = async (tx: Tx, projectId: string, rows: readonly KeyRow[], sourceId: string, actorId: string | null, now: Date): Promise<string | null> => {
   const profileId = (await tx.project.findUnique({ where: { id: projectId }, select: { profileId: true } }))?.profileId ?? null;
   for (const g of orderGroupsOf(rows)) {
     const m = g.merged;

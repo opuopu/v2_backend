@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { turnActionHandler } from './work.turn';
+import { proofLogHandler } from './work.proofLog';
 import { requireActor } from '../../middlewares/requireActor';
 import { WorkController as C } from './work.controller';
 import { markClientUpdatedHandler } from './work.clientUpdate';
@@ -96,6 +97,7 @@ router.get('/sales-board', requireActor(), salesBoardHandler);
 router.get('/projects/:id/work-stage', requireActor(), workStageHandler);
 // T-333 / ADR 0070 §3: On it, Noted, Sent to client
 router.post('/projects/:id/turn', requireActor(), turnActionHandler);
+router.get('/proof-log', requireActor(), proofLogHandler);
 // T-293 / ADR 0060 §6.4: project helpers.
 router.get('/projects/:id/helpers', requireActor(), listHelpersHandler);
 router.post('/projects/:id/helpers', requireActor(), addHelperHandler);

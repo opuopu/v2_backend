@@ -165,7 +165,10 @@ const stage = async (as: U, name: string) => {
   expect(res.status, JSON.stringify(res.body)).toBe(200);
   return res.body.data;
 };
-const turn = (as: U, name: string, action: string) => post(as, `/work/projects/${projects[name]}/turn`, { action });
+// ADR 0103: Sent to client carries a proof upload of the caller's own.
+const proofOf = (as: U) => ({ key: `SENT_PROOF/${as.id}/${randomUUID()}-sent.png`, name: 'sent.png', contentType: 'image/png', size: 2048 });
+const turn = (as: U, name: string, action: string) =>
+  post(as, `/work/projects/${projects[name]}/turn`, action === 'SENT_TO_CLIENT' ? { action, proof: proofOf(as) } : { action });
 const ago = (name: string, hours: number) => prisma.threadTurn.update({ where: { projectId: projects[name] }, data: { since: new Date(Date.now() - hours * HOUR) } });
 const turnNotices = async (userIds: string[], name: string) =>
   (await prisma.notification.findMany({ where: { recipientId: { in: userIds }, type: { in: ['TICKET_REMINDER', 'TICKET_ESCALATED'] } }, select: { recipientId: true, type: true, payload: true } })).filter(
@@ -235,8 +238,17 @@ describe('T-333 · whose turn', () => {
     const before = await meCount(nadia);
     for (let i = 1; i <= 4; i += 1) await say(rafi, 'Four', 'WORK_UPDATE', `Update number ${i}`);
     expect(await meCount(nadia)).toBe(before + 1);
+    // ADR 0103: no proof, or someone else's upload, is refused before anything is written.
+    const bare = await post(nadia, `/work/projects/${projects.Four}/turn`, { action: 'SENT_TO_CLIENT' });
+    expect(bare.status).toBe(400);
+    expect(bare.body.message).toBe('Add a screenshot of the sent message as proof');
+    expect((await post(nadia, `/work/projects/${projects.Four}/turn`, { action: 'SENT_TO_CLIENT', proof: proofOf(rafi) })).status).toBe(400);
+    expect((await post(nadia, `/work/projects/${projects.Four}/turn`, { action: 'DONE', proof: proofOf(nadia) })).status).toBe(400);
     const res = await turn(nadia, 'Four', 'SENT_TO_CLIENT');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const kept = await prisma.workEvent.findFirst({ where: { projectId: projects.Four, type: 'TURN_CLEARED' }, select: { meta: true } });
+    expect((kept?.meta as { proof: { key: string; name: string } }).proof).toMatchObject({ name: 'sent.png' });
+    expect((kept?.meta as { proof: { key: string } }).proof.key.startsWith(`SENT_PROOF/${nadia.id}/`)).toBe(true);
     expect(await meCount(nadia)).toBe(before + 1);
     expect(await groupOf(nadia, 'Four')).toBe('WAITING_ON_ME');
     const line = await prisma.workEvent.findFirst({ where: { projectId: projects.Four, type: 'TURN_CLEARED' }, select: { meta: true } });

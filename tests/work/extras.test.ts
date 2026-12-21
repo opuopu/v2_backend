@@ -289,6 +289,25 @@ describe('meetings', () => {
     expect((await notes('MEETING_REMINDER', 'meetingId', meetingId)).length).toBe(told.length);
   });
 
+  it('reminds them again 10 minutes before, once, and after a reschedule starts over (ADR 0103)', async () => {
+    const count = async () => (await notes('MEETING_REMINDER', 'meetingId', meetingId)).length;
+    const first = await count();
+    const { scheduledAt } = await prisma.updateMeeting.findUniqueOrThrow({ where: { id: meetingId }, select: { scheduledAt: true } });
+    const nineBefore = new Date(scheduledAt.getTime() - 9 * 60_000);
+    await sendProjectMeetingReminders(nineBefore);
+    expect(await count()).toBe(first * 2);
+    const last = await prisma.notification.findMany({ where: { type: 'MEETING_REMINDER', AND: [{ payload: { path: ['meetingId'], equals: meetingId } }, { payload: { path: ['minutes'], equals: 10 } }] }, select: { payload: true } });
+    expect(last).toHaveLength(first);
+    expect((last[0].payload as { text: string }).text).toContain('Meeting in 10 minutes');
+    await sendProjectMeetingReminders(nineBefore);
+    expect(await count()).toBe(first * 2);
+    // Moved to 5 minutes from now: one reminder, the last one.
+    expect((await patch(tanvir, `/meetings/${meetingId}`, { scheduledAt: inMinutes(5) })).status).toBe(200);
+    await sendProjectMeetingReminders();
+    await sendProjectMeetingReminders();
+    expect(await count()).toBe(first * 3);
+  });
+
   it('cancel leaves a note and the meeting leaves the list', async () => {
     expect((await patch(lina, `/meetings/${meetingId}`, { cancel: true })).status).toBe(200);
     expect((await view(lina)).events.at(-1)).toMatchObject({ type: 'MEETING_CANCELLED' });

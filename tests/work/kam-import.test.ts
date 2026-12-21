@@ -26,7 +26,7 @@ import { linkOpsMembers } from '../helpers/opsLink';
 import { dropHolds, holdProfile } from '../helpers/hold';
 import { findHeaders } from '../../src/lib/google/headers';
 import { refreshMirrorSafely } from '../../src/modules/Sync/kam.mirror';
-import { kamSheet, resetLiveMissRead } from '../../src/modules/Work/work.kamImport';
+import { autoImportNew, kamSheet, resetLiveMissRead } from '../../src/modules/Work/work.kamImport';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -369,5 +369,52 @@ describe('a row added after the last mirror refresh (ADR 0076)', () => {
     const down = await search(salesA, client(23));
     expect(down.status).toBe(200);
     expect(down.body.data.rows).toHaveLength(0);
+  });
+});
+
+describe('automatic import (ADR 0103)', () => {
+  it('creates every new project with its orders, skips rows it cannot use, and never makes one twice', async () => {
+    tab = [
+      HEADER,
+      row({ client: client(40), order: `FO${tag}40` }),
+      row({ client: client(41), order: `FO${tag}41` }),
+      row({ client: client(42), profile: 'Ghost Profile', team: '' }),
+      row({ client: client(43), sheet: '' }),
+      row({ client: client(44), order: `FO${tag}44`, status: 'Delivered' }),
+      row({ client: client(45), order: `FO${tag}45`, status: 'Cancelled' }),
+      // One order delivered and one running: the project is running.
+      row({ client: client(46), order: `FO${tag}46`, status: 'Delivered' }),
+      row({ client: client(46), order: `FO${tag}47` }),
+    ];
+    const first = await autoImportNew();
+    expect(first.status).toBe('done');
+    if (first.status !== 'done') return;
+    const mine = (await prisma.project.findMany({ where: { clientUserId: { in: [client(40), client(41), client(42), client(43)] } }, select: { clientUserId: true, id: true } }));
+    expect(mine.map((p) => p.clientUserId).sort()).toEqual([client(40), client(41)]);
+    expect(first.skipped.map((s) => s.key).some((k) => k.startsWith(client(42).toLowerCase()))).toBe(true);
+    expect(first.skipped.map((s) => s.key).some((k) => k.startsWith(client(43).toLowerCase()))).toBe(true);
+    expect(await prisma.order.count({ where: { projectId: { in: mine.map((p) => p.id) } } })).toBe(2);
+    expect(await prisma.workEvent.count({ where: { projectId: { in: mine.map((p) => p.id) }, type: 'INSTRUCTION_SHEET' } })).toBe(2);
+    // Only running work comes in by itself; Import from KAM can still bring in the others.
+    expect(await byClient(client(44))).toHaveLength(0);
+    expect(await byClient(client(45))).toHaveLength(0);
+    expect(first.closed).toBe(2);
+    expect(await byClient(client(46))).toHaveLength(1);
+    // Manual import of one it already made finds it instead of making another.
+    const again = await create(salesA, client(40));
+    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect(await byClient(client(40))).toHaveLength(1);
+    const second = await autoImportNew();
+    expect(second.status === 'done' && second.created).toBe(0);
+    expect(await byClient(client(41))).toHaveLength(1);
+  });
+
+  it('reports a sheet that cannot be read or is not set, and creates nothing', async () => {
+    kamSheet.readTab = async () => {
+      throw new Error('boom');
+    };
+    expect((await autoImportNew()).status).toBe('failed');
+    kamSheet.currentSource = async () => null;
+    expect((await autoImportNew()).status).toBe('no-source');
   });
 });
