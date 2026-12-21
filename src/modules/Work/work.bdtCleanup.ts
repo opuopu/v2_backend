@@ -30,13 +30,21 @@ export const deliveredBdtDue = async (now: Date, only?: string[]): Promise<{ id:
 };
 
 /** Every stored file of the order: messages, proofs of Sent, order files. */
-const filesOf = async (projectId: string): Promise<string[]> => {
+export const filesOf = async (projectId: string): Promise<string[]> => {
   const [messages, proofs, files] = await Promise.all([
     prisma.workItemAttachment.findMany({ where: { item: { projectId }, removedAt: null }, select: { key: true } }),
     prisma.workEvent.findMany({ where: { projectId, meta: { path: ['proof', 'key'], string_starts_with: 'SENT_PROOF/' } }, select: { meta: true } }),
     prisma.orderFile.findMany({ where: { key: { not: null }, order: { projectId } }, select: { key: true } }),
   ]);
   return [...messages.map((f) => f.key), ...proofs.map((e) => (e.meta as { proof: { key: string } }).proof.key), ...files.flatMap((f) => (f.key ? [f.key] : []))];
+};
+
+/** The project and all that hangs on it: messages, events, reads, orders and the rest go with it. `where` is checked here. */
+export const deleteProjectRows = async (tx: Prisma.TransactionClient, id: string, where: Omit<Prisma.ProjectWhereInput, 'id' | 'orderNumber'>): Promise<void> => {
+  await tx.notification.deleteMany({ where: { projectId: id } });
+  await tx.aiQuestion.deleteMany({ where: { projectId: id } });
+  await tx.aiResult.deleteMany({ where: { projectId: id } });
+  await tx.project.delete({ where: { ...where, id } });
 };
 
 /**
@@ -51,11 +59,7 @@ export const removeBdtProject = async (
 ): Promise<void> => {
   for (const key of await filesOf(id)) await remove(key);
   await prisma.$transaction(async (tx) => {
-    await tx.notification.deleteMany({ where: { projectId: id } });
-    await tx.aiQuestion.deleteMany({ where: { projectId: id } });
-    await tx.aiResult.deleteMany({ where: { projectId: id } });
-    // Messages, events, reads, the order and the rest go with the project.
-    await tx.project.delete({ where: { ...where, id } });
+    await deleteProjectRows(tx, id, where);
     await log(tx);
   });
 };

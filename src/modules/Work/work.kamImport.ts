@@ -23,6 +23,7 @@ import { isPlainSales, namedProfilesWhere, NOT_HELD_PLAIN, PROFILE_NOT_HELD } fr
 import { projectNotice, type WorkNoticeInput } from './work.notify';
 import { createImportOrders, missingOf as missingOfRow, orderGroupsOf, syncProjectOrders, syncProjectSelect, type Group as OrderGroup } from './work.orderSync';
 import { isClosedStatus } from './work.orders';
+import { deletedOrders } from './work.deleteThread';
 import { teamThread } from './work.thread';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 
@@ -223,7 +224,7 @@ export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamI
     prisma.project.findMany({
       where: { projectKey: { in: groups.map((g) => g.key) } },
       orderBy: { createdAt: 'asc' },
-      select: { id: true, name: true, projectKey: true, orders: { select: { orderKey: true } } },
+      select: { id: true, name: true, projectKey: true, team: { select: { name: true } }, orders: { orderBy: { createdAt: 'asc' }, select: { orderKey: true, orderNumber: true } } },
     }),
     prisma.orgUnit.findMany({ where: { id: { in: teamIds } }, select: { id: true, name: true } }),
   ]);
@@ -235,6 +236,11 @@ export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamI
       const threads = existing.filter((p) => p.projectKey === g.key);
       const found = threads[0];
       const known = new Set(threads.flatMap((p) => p.orders.map((o) => o.orderKey)));
+      const orders = orderGroupsOf(g.rows);
+      const numberOf = (o: OrderGroup) => o.merged.latest.orderNumber ?? o.key;
+      const fresh = found && known.size > 0 ? orders.filter((o) => !known.has(o.key) && worthAThread(o)) : [];
+      // The orders a new thread would take in; with none, the latest one of the sheet.
+      const taken = found ? fresh : orders.filter(worthAThread);
       return {
         clientUserId: r.clientUserId,
         profileName: r.profileName,
@@ -250,12 +256,10 @@ export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamI
         missing: missingOf(g),
         existing: found ? { id: found.id, name: found.name } : null,
         // T-270, ADR 0106: Order Numbers of this group no thread has yet ("New order" mark, "Create new thread").
-        newOrders:
-          found && known.size > 0
-            ? orderGroupsOf(g.rows)
-                .filter((o) => !known.has(o.key) && worthAThread(o))
-                .map((o) => ({ orderNumber: o.merged.latest.orderNumber ?? o.key, missing: missingOfRow(o.latest) }))
-            : [],
+        newOrders: fresh.map((o) => ({ orderNumber: numberOf(o), missing: missingOfRow(o.latest) })),
+        // ADR 0109: what the New order box shows.
+        orderNumbers: taken.length ? taken.map(numberOf) : r.orderNumber ? [r.orderNumber] : [],
+        threads: threads.map((p) => ({ id: p.id, name: p.name, team: p.team?.name ?? null, orderNumber: p.orders[0]?.orderNumber ?? null })),
         name: projectName(r.clientUserId, shown(r.profileId, r.profileName), r.totalValueCents),
       };
     }),
@@ -530,6 +534,7 @@ export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportR
   const known = new Set((await prisma.project.findMany({ where: { projectKey: { in: groups.map((g) => g.key) } }, select: { projectKey: true } })).map((p) => p.projectKey));
   const skipped: { key: string; reason: string }[] = [];
   const joined = await joinNewOrders({ tab, tree, now }, groups.filter((g) => known.has(g.key)), skipped);
+  const deleted = await deletedOrders(now);
   let created = 0;
   let closed = 0;
   for (const g of groups) {
@@ -538,7 +543,9 @@ export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportR
       closed += 1;
       continue;
     }
-    const running = orderGroupsOf(g.rows).filter((o) => !isClosedStatus(o.merged.status ?? 'WIP'));
+    // ADR 0109: a thread the Super Admin deleted comes back only by hand.
+    const running = orderGroupsOf(g.rows).filter((o) => !isClosedStatus(o.merged.status ?? 'WIP') && !deleted.has(`${g.key} ${o.key}`));
+    if (running.length === 0 && orderGroupsOf(g.rows).some((o) => deleted.has(`${g.key} ${o.key}`))) continue;
     const ready = running.filter((o) => missingOfRow(o.latest).length === 0);
     if (ready.length === 0) {
       const missing = running.length ? missingOfRow(running[running.length - 1].latest) : missingOf(g);

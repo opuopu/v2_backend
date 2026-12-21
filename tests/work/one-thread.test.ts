@@ -15,6 +15,12 @@ vi.mock('../../src/modules/Notification/notification.fanout', () => ({ queueFano
 vi.mock('../../src/modules/Conversation/projectGroup', () => ({ syncProjectGroupSafely: async () => undefined }));
 vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => undefined }));
 
+const { gone, deleteObject } = vi.hoisted(() => {
+  const keys: string[] = [];
+  return { gone: keys, deleteObject: vi.fn(async (key: string) => void keys.push(key)) };
+});
+vi.mock('../../src/lib/storage', async (real) => ({ ...(await real<object>()), deleteObject }));
+
 import app from '../../src/app';
 import { getOrgTree, invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
@@ -464,5 +470,101 @@ describe('changing the team of one order', () => {
     const to = (await prisma.notification.findMany({ where: { itemId: res.body.data.itemId }, select: { recipientId: true } })).map((n) => n.recipientId);
     expect(to).toContain(leadB.id);
     expect(to).not.toContain(leadA.id);
+  });
+});
+
+describe('deleting a wrong thread (ADR 0109)', () => {
+  const del = (as: U, id: string) => request(app).delete(`/api/v1/flow/projects/${id}`).set(auth(as.id));
+  const rowOf = async (as: U, id: string) => (await get(as, `/flow/projects/${id}`)).body.data;
+
+  it('only the Super Admin, and only while no order has a team', async () => {
+    const c = client(60);
+    sheet({ order: num(600), client: c }, { order: num(601), client: c, team: NAME_A });
+    await create(c);
+    const [open, given] = await threads(c);
+    expect(given.teamId).toBe(teamA);
+    expect((await rowOf(admin, open.id)).canDelete).toBe(true);
+    expect((await rowOf(admin, given.id)).canDelete).toBe(false);
+    for (const u of [sales, opu]) {
+      expect((await rowOf(u, open.id)).canDelete).toBe(false);
+      expect((await del(u, open.id)).status).toBe(403);
+    }
+    expect((await del(leadA, open.id)).status).toBe(403);
+    expect((await del(admin, given.id)).status).toBe(409);
+    expect((await del(admin, randomUUID())).status).toBe(404);
+    expect((await del(admin, 'x')).status).toBe(404);
+    expect(await threads(c)).toHaveLength(2);
+
+    // A team came in after the page was opened.
+    expect((await assign(opu, open.orders[0].id, teamB)).status).toBe(200);
+    expect((await del(admin, open.id)).status).toBe(409);
+    expect(await threads(c)).toHaveLength(2);
+  });
+
+  it('takes the messages, issues, meetings, chat and files with it, and nothing of another thread', async () => {
+    const c = client(61);
+    sheet({ order: num(610), client: c }, { order: num(611), client: c, team: NAME_A });
+    await create(c);
+    const [wrong, other] = await threads(c);
+    const ids = [wrong.id, other.id];
+    expect((await say(sales, wrong.id, 'Wrong one', 'CLIENT_MESSAGE')).status).toBe(200);
+    expect((await say(sales, other.id, 'Keep me', 'CLIENT_MESSAGE')).status).toBe(200);
+    const line = (await prisma.orgUnit.findFirstOrThrow({ where: { name: WEB }, select: { id: true } })).id;
+    const file = (kind: string, id: string) => `${kind}/${tag}/${id}`;
+    for (const id of ids) {
+      const item = await prisma.workItem.findFirstOrThrow({ where: { projectId: id }, select: { id: true } });
+      await prisma.workItemAttachment.create({ data: { itemId: item.id, key: file('work', id), name: 'a', contentType: 'image/png', size: 1 } });
+      await prisma.issueEntry.create({ data: { orderNumber: num(610), projectId: id, clientName: c, summary: 's', serviceLineId: line, createdById: sales.id, attachments: { create: { key: file('issue', id), name: 'a', contentType: 'image/png', size: 1, uploadedById: sales.id } } } });
+      await prisma.updateMeeting.create({ data: { projectId: id, scheduledAt: new Date(), createdById: sales.id, recording: { create: { key: file('rec', id), contentType: 'video/mp4', size: 1, uploadedById: sales.id } } } });
+      const conv = await prisma.conversation.create({ data: { type: 'PROJECT', projectId: id, name: 'g', createdById: sales.id }, select: { id: true } });
+      await prisma.message.create({ data: { conversationId: conv.id, senderId: sales.id, body: 'hi', clientId: randomUUID(), attachments: { create: { fileKey: file('chat', id), name: 'a', mimeType: 'image/png', sizeBytes: 1 } } } });
+    }
+    gone.length = 0;
+    // A file that fails does not bring the thread back.
+    deleteObject.mockRejectedValueOnce(new Error('storage down'));
+    const res = await del(admin, wrong.id);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(gone).toHaveLength(3);
+    expect(gone.every((k) => k.endsWith(wrong.id))).toBe(true);
+    expect(await shape(c)).toEqual([[[num(611)], teamA]]);
+    const left = async (id: string) =>
+      Promise.all([prisma.order.count({ where: { projectId: id } }), prisma.workItem.count({ where: { projectId: id } }), prisma.updateMeeting.count({ where: { projectId: id } }), prisma.conversation.count({ where: { projectId: id } }), prisma.notification.count({ where: { projectId: id } })]);
+    expect(await left(wrong.id)).toEqual([0, 0, 0, 0, 0]);
+    expect((await left(other.id)).every((n) => n > 0)).toBe(true);
+    expect(await prisma.issueEntry.count({ where: { clientName: c } })).toBe(1);
+    const convs = { conversation: { projectId: other.id } };
+    await prisma.message.deleteMany({ where: convs });
+    await prisma.conversation.deleteMany({ where: { projectId: other.id } });
+  });
+
+  it('the automatic run does not make it again; Sales does, by hand', async () => {
+    const c = client(62);
+    sheet({ order: num(620), client: c });
+    expect(await autoImportNew()).toMatchObject({ created: 1 });
+    const [t] = await threads(c);
+    expect((await del(admin, t.id)).status).toBe(200);
+    expect(await autoImportNew()).toMatchObject({ created: 0, skipped: [] });
+    expect(await threads(c)).toHaveLength(0);
+    // An order that came later is not held back.
+    sheet({ order: num(620), client: c }, { order: num(621), client: c });
+    expect(await autoImportNew()).toMatchObject({ created: 1 });
+    expect(await shape(c)).toEqual([[[num(621)], null]]);
+    const again = await newThread(c, num(620));
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+    expect(await shape(c)).toEqual([[[num(620)], null], [[num(621)], null]]);
+  });
+
+  it('the New order box lists the threads by team and the orders a new thread would take', async () => {
+    const c = client(63);
+    const find = async (who: string) => (await get(sales, `/work/kam-import?clientUserId=${who}`)).body.data.rows[0];
+    const first = [{ order: num(630), client: c }, { order: num(631), client: c, team: NAME_A }];
+    sheet(...first);
+    await create(c);
+    sheet(...first, { order: num(632), client: c }, { order: num(640), client: client(64) }, { order: num(641), client: client(64), team: NAME_A });
+    await prisma.kamRow.deleteMany({ where: { sourceId } });
+    const known = await find(c);
+    expect(known.threads.map((t: { team: string | null; orderNumber: string }) => `${t.team} ${t.orderNumber}`).sort()).toEqual([`${NAME_A} ${num(631)}`, `null ${num(630)}`].sort());
+    expect(known.orderNumbers).toEqual([num(632)]);
+    expect(await find(client(64))).toMatchObject({ threads: [], orderNumbers: [num(640), num(641)] });
   });
 });
