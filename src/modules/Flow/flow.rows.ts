@@ -3,6 +3,7 @@ import type { Prisma, ProjectStatus } from '../../../generated/prisma/client';
 import { prisma } from '../../lib/prisma';
 import { opsLeadsOf, salesLeadsOf } from '../Ticket/ticket.owner';
 import { headsOf, lineOfTeam, type FlowCtx } from './flow.scope';
+import { hidesBdtOrderId, isBdtProject } from '../Work/work.access';
 import { flowOf, isOverdue, ISSUE_OPEN, statusOf, type Flow, type Person, type StatusKey, type Step } from './flow.step';
 
 // ADR 0102: one order as every version 2 list shows it (`OrderRow` of the API contract). `buildRows` reads the people,
@@ -15,6 +16,8 @@ export type OrderRow = {
   orderNumber: string | null;
   client: string;
   profile: string;
+  /** ADR 0104: added by BDT. */
+  bdt: boolean;
   service: string;
   phase: string | null;
   serviceLine: Unit | null;
@@ -39,6 +42,7 @@ export const KAM_STATUS_LABEL: Record<ProjectStatus, string> = { NRA: 'NRA', WIP
 
 export const rowSelect = {
   id: true,
+  valueCents: true,
   projectId: true,
   orderNumber: true,
   kamStatus: true,
@@ -159,7 +163,8 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
     const row: OrderRow = {
       orderId: o.id,
       projectId: o.projectId,
-      orderNumber: o.orderNumber ?? o.project.orderNumber ?? null,
+      orderNumber: hidesBdtOrderId(ctx.scope, { teamId }) ? null : (o.orderNumber ?? o.project.orderNumber ?? null),
+      bdt: isBdtProject(ctx.scope, { teamId }),
       client: o.project.clientUserId,
       // The portal's own spelling; the sheet's only while no portal profile matches.
       profile: o.project.profile?.name ?? o.project.profileName,

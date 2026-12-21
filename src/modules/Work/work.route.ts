@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { turnActionHandler } from './work.turn';
-import { addBdtOrderHandler, bdtLogHandler, bdtProfilesHandler, deleteBdtOrderHandler } from './work.bdt';
+import { addBdtOrderHandler, bdtLogHandler, bdtOrderHandler, bdtProfilesHandler, deleteBdtOrderHandler, editBdtOrderHandler } from './work.bdt';
 import { requireActor } from '../../middlewares/requireActor';
 import { WorkController as C } from './work.controller';
 import { markClientUpdatedHandler } from './work.clientUpdate';
@@ -101,6 +101,8 @@ router.post('/projects/:id/turn', requireActor(), turnActionHandler);
 router.get('/bdt/profiles', requireActor(), bdtProfilesHandler);
 router.get('/bdt/log', requireActor(), bdtLogHandler);
 router.post('/bdt/orders', requireActor(), addBdtOrderHandler);
+router.get('/bdt/orders/:orderId', requireActor(), bdtOrderHandler);
+router.put('/bdt/orders/:orderId', requireActor(), editBdtOrderHandler);
 router.delete('/bdt/orders/:orderId', requireActor(), deleteBdtOrderHandler);
 // T-293 / ADR 0060 §6.4: project helpers.
 router.get('/projects/:id/helpers', requireActor(), listHelpersHandler);

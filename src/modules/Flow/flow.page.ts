@@ -7,7 +7,7 @@ import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { canLeadTeam, isManagerAbove } from '../Work/work.assign';
-import { isBdtProject } from '../Work/work.access';
+import { hidesBdtOrderId, isBdtProject } from '../Work/work.access';
 import { loadProject } from '../Work/work.service';
 import { buildRows, KAM_STATUS_LABEL, rowSelect, teamOf } from './flow.rows';
 import { callerOf, flowCtx } from './flow.scope';
@@ -18,7 +18,7 @@ import { isClosedStage } from '../Work/work.stage';
 
 // ADR 0102: the header of the order page (GET /flow/projects/:projectId?orderId=). Opening it is opening the project:
 // the existing rule (`loadProject`) answers first, so nobody reads a header of a project they cannot open. The page
-// shows the project's current order; `orderId` picks another order of the same project. No amounts.
+// shows the project's current order; `orderId` picks another order of the same project. No amounts, but for a BDT order.
 
 export const ORDER_NOT_FOUND = 'Order not found';
 const uuid = z.string().uuid();
@@ -70,6 +70,8 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
     ...row,
     ...(ownTurn ? flow.own : {}),
     bdt,
+    // ADR 0104: a BDT order has no sheet row to read the amount from, and Sales needs it beside the client.
+    ...(bdt ? { valueCents: order.valueCents?.toString() ?? null } : {}),
     salesPerson: order.project.salesPerson?.fullName ?? null,
     rail: steps.map((step, i) => ({ step, label: STEP_LABEL[step], by: by[step], state: delivered || i < now_ ? ('done' as const) : i === now_ ? ('now' as const) : ('todo' as const) })),
     yourTurn: writer && (ownTurn || flow.withPerson?.id === actor.id),
@@ -77,7 +79,7 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
     startedAt: (order.checklistConfirmedAt ?? (order.opsStage !== 'TODO' ? order.assignedAt : null))?.toISOString() ?? null,
     siblings: siblings.map((s, i) => ({
       orderId: s.id,
-      orderNumber: s.orderNumber,
+      orderNumber: hidesBdtOrderId(ctx.scope, { teamId }) ? null : s.orderNumber,
       label: `Order ${i + 1} of ${siblings.length}`,
       status: s.status,
     })),
@@ -97,6 +99,7 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
       editTasks: !bdt && may && confirmed && !closed,
       checkQc: leads && flow.step === 'QC',
       addFiles: !bdt && may && !closed,
+      editBdt: bdt && writer && (ctx.scope.bdtMember || ctx.scope.all),
     },
   };
 };
