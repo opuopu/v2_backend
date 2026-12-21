@@ -133,13 +133,19 @@ describe('Add order', () => {
       expect((await post(u, '/work/bdt/orders', body('no'))).status).toBe(403);
     }
     const ids = (await get(bela, '/work/bdt/profiles')).body.data.map((p: U) => p.id);
-    expect(ids).toEqual(expect.arrayContaining([profA, profB]));
-    expect(ids).not.toContain(noTeam);
-    expect((await get(admin, '/work/bdt/profiles')).status).toBe(200);
+    // BDT never sees the whole list: the filters have only the profiles of its orders, the form suggests what was typed.
+    expect(ids).not.toContain(profA);
+    const find = async (q: string) => (await get(bela, `/work/bdt/profiles?q=${encodeURIComponent(q)}`)).body.data.map((p: U) => p.id);
+    expect(await find(`A_${tag}`)).toEqual([profA]);
+    expect(await find(`bd_b_${tag}`)).toEqual([profB]);
+    expect(await find(`bd_none_${tag}`)).toEqual([]);
+    for (const q of ['', ' ', 'b']) expect(await find(q)).toEqual([]);
+    expect((await find('bd_')).length).toBeLessThanOrEqual(10);
+    expect((await get(admin, '/work/bdt/profiles')).body.data.map((p: U) => p.id)).toEqual(expect.arrayContaining([profA, profB]));
   });
 
-  it('needs every field but the document link, and takes an Order ID once', async () => {
-    for (const bad of [{ profileId: noTeam }, { clientName: ' ' }, { orderId: '' }, { amount: 0 }, { amount: undefined }, { documentUrl: 'javascript:alert(1)' }]) {
+  it('needs every field but the Order ID and the document link, and takes an Order ID once', async () => {
+    for (const bad of [{ profileId: noTeam }, { clientName: ' ' }, { amount: 0 }, { amount: undefined }, { documentUrl: 'javascript:alert(1)' }]) {
       expect((await post(bela, '/work/bdt/orders', body('bad', bad))).status, JSON.stringify(bad)).toBe(400);
     }
     const { orderId } = await add(bela, 'one', { documentUrl: 'https://docs.example.com/brief' });
@@ -151,7 +157,62 @@ describe('Add order', () => {
   });
 });
 
+describe('Edit order', () => {
+  const put = (as: U, id: string, b: object) => request(app).put(`/api/v1/work/bdt/orders/${id}`).set(auth(as.id)).send(b);
+
+  it('an order starts without an Order ID; anyone in BDT fills it in later, and the log follows', async () => {
+    const a = await add(bela, 'later', { orderId: '' });
+    const b = await add(bela, 'later2', { orderId: undefined });
+    expect(await prisma.order.findMany({ where: { id: { in: [a.orderId, b.orderId] } }, select: { orderNumber: true } })).toEqual([{ orderNumber: null }, { orderNumber: null }]);
+    const form = await get(babu, `/work/bdt/orders/${a.orderId}`);
+    expect(form.body.data).toEqual({ orderId: a.orderId, projectId: a.projectId, profile: { id: profA, name: `bd_a_${tag}` }, clientName: `Client later ${tag}`, orderNumber: null, amount: 120.5, documentUrl: null });
+
+    const saved = await put(babu, a.orderId, body('later', { clientName: `Fixed ${tag}`, amount: 99, documentUrl: 'https://docs.example.com/new' }));
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect(saved.body.data).toMatchObject({ orderNumber: `BD-${tag}-later`, clientName: `Fixed ${tag}`, amount: 99, documentUrl: 'https://docs.example.com/new' });
+    expect(await prisma.project.findUnique({ where: { id: a.projectId }, select: { clientUserId: true, totalValueCents: true } })).toEqual({ clientUserId: `Fixed ${tag}`, totalValueCents: 9900n });
+    expect((await put(babu, b.orderId, body('later'))).status).toBe(409);
+
+    const log = await get(admin, `/work/bdt/log?limit=100&q=${encodeURIComponent(`fixed ${tag}`)}`);
+    expect(log.body.data.items).toMatchObject([{ orderId: a.orderId, orderNumber: `BD-${tag}-later`, client: `Fixed ${tag}`, addedBy: 'Bela', state: 'WIP' }]);
+    expect(log.body.meta.total).toBe(1);
+    const line = await prisma.auditLog.findFirstOrThrow({ where: { entityId: a.orderId, action: 'UPDATE' }, select: { actorId: true, changes: true } });
+    expect(line).toMatchObject({ actorId: babu.id, changes: { orderNumber: [null, `BD-${tag}-later`], valueCents: ['12050', '9900'] } });
+  });
+
+  it('another profile moves the order to its Sales team', async () => {
+    const o = await add(bela, 'move');
+    expect((await put(bela, o.orderId, body('move', { profileId: noTeam }))).status).toBe(400);
+    expect((await put(bela, o.orderId, body('move', { profileId: profB }))).status).toBe(200);
+    expect((await get(otto, `/work/projects/${o.projectId}`)).status).toBe(200);
+    expect([403, 404]).toContain((await get(nadia, `/work/projects/${o.projectId}`)).status);
+  });
+
+  it('is not for Sales, Operation or a Viewer, nor for an order of the sheet', async () => {
+    const o = await add(bela, 'closed');
+    for (const u of [nadia, rafi, viewer]) {
+      expect((await put(u, o.orderId, body('closed', { amount: 1 }))).status).toBe(403);
+      expect((await get(u, `/work/bdt/orders/${o.orderId}`)).status).toBe(403);
+    }
+    expect((await put(bela, o.orderId, body('closed', { amount: 0 }))).status).toBe(400);
+    expect((await put(bela, randomUUID(), body('closed'))).status).toBe(404);
+  });
+});
+
 describe('who sees a BDT order', () => {
+  it('Sales sees the client, the profile and the amount, not the Order ID', async () => {
+    const o = await add(bela, 'hid');
+    const page = async (u: U) => (await get(u, `/flow/projects/${o.projectId}`)).body.data;
+    expect(await page(nadia)).toMatchObject({ orderNumber: null, bdt: true, profile: `bd_a_${tag}`, valueCents: '12050', can: { editBdt: false } });
+    for (const u of [bela, admin]) expect(await page(u)).toMatchObject({ orderNumber: `BD-${tag}-hid`, can: { editBdt: true } });
+    const row = async (u: U) => (await get(u, `/work/messages?tab=all&bdt=1&q=${encodeURIComponent(`Client hid ${tag}`)}`)).body.data[0];
+    expect(await row(nadia)).toMatchObject({ orderNumber: null, profile: `bd_a_${tag}` });
+    expect(await row(bela)).toMatchObject({ orderNumber: `BD-${tag}-hid` });
+    const note = await prisma.notification.findFirstOrThrow({ where: { projectId: o.projectId, recipientId: nadia.id }, select: { payload: true } });
+    expect(JSON.stringify(note.payload)).not.toContain(`BD-${tag}-hid`);
+  });
+
+
   it('everyone in BDT, the Super Admin and the Sales person on its profile; no other Sales, no Operation', async () => {
     const { projectId } = await add(bela, 'seen');
     for (const u of [bela, babu, nadia, admin]) {
@@ -195,7 +256,7 @@ describe('the Orders page of BDT', () => {
     expect(await list('from=2026-03-05&to=2026-03-05')).toMatchObject({ a: true, b: false });
     expect(await list('from=2026-03-06')).toMatchObject({ a: false, b: true });
     expect(await list('to=2026-03-04')).toMatchObject({ a: false, b: false });
-    expect(await list(`profileId=${profB}`)).toMatchObject({ a: false, b: true, tabs: { open: 2, delivered: 0 } });
+    expect(await list(`profileId=${profB}`)).toMatchObject({ a: false, b: true, tabs: { open: 3, delivered: 0 } });
     expect(await list(`q=bd-${tag}-oa`)).toMatchObject({ a: true, b: false });
     expect(await list(`q=${encodeURIComponent(`client ob ${tag}`)}`)).toMatchObject({ a: false, b: true });
     // The filters never show an order the person may not see.

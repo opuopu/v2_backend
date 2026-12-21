@@ -1,6 +1,7 @@
+import { randomUUID } from 'crypto';
 import type { Request } from 'express';
 import { z } from 'zod';
-import type { Prisma } from '../../../generated/prisma/client';
+import { Prisma } from '../../../generated/prisma/client';
 import { isBdtMember, isSuperAdmin, isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
@@ -38,7 +39,14 @@ export const bdtOrderSchema = z
   .object({
     profileId: z.string().uuid(PICK_PROFILE),
     clientName: line(200, 'Enter the client name'),
-    orderId: line(100, 'Enter the Order ID'),
+    // Not known on the first day: BDT fills it in later with Edit order.
+    orderId: z
+      .string()
+      .max(200)
+      .transform((s) => stripTags(s).replace(/\s+/g, ' ').trim() || null)
+      .pipe(z.string().max(100).nullable())
+      .nullish()
+      .transform((v) => v ?? null),
     amount: z.number({ required_error: 'Enter the order amount', invalid_type_error: 'Enter the order amount' }).positive('Enter the order amount').max(100_000_000),
     documentUrl: z
       .string()
@@ -59,11 +67,38 @@ const requireBdt = (actor: Actor, tree: OrgTree): string => {
 
 const usable = { isActive: true, salesTeamId: { not: null } } satisfies Prisma.ProfileWhereInput;
 
-/** The profiles an order can be added on: active, and with a Sales team that will see it. Names only. */
-export const bdtProfiles = async (actor: Actor, tree: OrgTree) => {
-  requireBdt(actor, tree);
-  return prisma.profile.findMany({ where: usable, orderBy: { name: 'asc' }, select: { id: true, name: true } });
+const PROFILE_HITS = 10;
+/** Letters typed before a profile is suggested. */
+export const PROFILE_MIN = 2;
+
+/**
+ * Profile names. With `q` (the Add order form): the active profiles with a Sales team whose name holds what was typed,
+ * those starting with it first. Without it (the filters): BDT gets only the profiles its orders are on, because it never
+ * sees the whole list; the Super Admin gets every one.
+ */
+export const bdtProfiles = async (actor: Actor, tree: OrgTree, q?: string) => {
+  const unitId = requireBdt(actor, tree);
+  const select = { id: true, name: true } as const;
+  if (q === undefined) return prisma.profile.findMany({ where: isSuperAdmin(actor) ? usable : { projects: { some: { teamId: unitId, ...bdtProject } } }, orderBy: { name: 'asc' }, select });
+  const term = q.trim().toLowerCase();
+  if (term.length < PROFILE_MIN) return [];
+  const hits = await prisma.profile.findMany({ where: { ...usable, name: { contains: term, mode: 'insensitive' } }, orderBy: { name: 'asc' }, select });
+  const first = (name: string) => (name.toLowerCase().startsWith(term) ? 0 : 1);
+  return hits.sort((a, b) => first(a.name) - first(b.name)).slice(0, PROFILE_HITS);
 };
+
+const sameOrderId = async (tx: Prisma.TransactionClient, unitId: string, orderNumber: string | null, but?: string) => {
+  if (!orderNumber) return;
+  await tx.$executeRaw`select pg_advisory_xact_lock(${LOCK_KEY})`;
+  const same = await tx.order.findFirst({ where: { deliveredByTeamId: unitId, orderNumber: { equals: orderNumber, mode: 'insensitive' }, ...(but ? { id: { not: but } } : {}) }, select: { id: true } });
+  if (same) throw new AppError(409, ORDER_EXISTS);
+};
+
+const keyOf = (orderKey: string, clientName: string, profileName: string) => ['bdt', orderKey, clientName, profileName].join('|').toLowerCase();
+const linkEvent = (tx: Prisma.TransactionClient, projectId: string, orderId: string, url: string, orderNumber: string | null, at: Date) =>
+  tx.workEvent.create({ data: { projectId, orderId, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url, label: 'Special order document', orderId, orderNumber }, createdAt: at } });
+/** What the BDT log shows of an order; written again on every edit, so the log keeps the last values. */
+const logMeta = (projectId: string, body: BdtOrderBody, profile: { id: string; name: string }, cents: bigint) => ({ bdt: true, projectId, orderNumber: body.orderId, clientName: body.clientName, profileId: profile.id, profileName: profile.name, valueCents: cents.toString() });
 
 export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBody, now: Date = new Date()) => {
   const unitId = requireBdt(actor, tree);
@@ -75,13 +110,12 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
   const today = new Date(now.getTime() + 6 * 3_600_000);
 
   const out = await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`select pg_advisory_xact_lock(${LOCK_KEY})`;
-    const same = await tx.order.findFirst({ where: { deliveredByTeamId: unitId, orderNumber: { equals: body.orderId, mode: 'insensitive' } }, select: { id: true } });
-    if (same) throw new AppError(409, ORDER_EXISTS);
+    await sameOrderId(tx, unitId, body.orderId);
+    const orderKey = body.orderId ?? randomUUID();
     const unit = await tx.orgUnit.findUniqueOrThrow({ where: { id: unitId }, select: { name: true } });
     const p = await tx.project.create({
       data: {
-        projectKey: ['bdt', body.orderId, body.clientName, profile.name].join('|').toLowerCase(),
+        projectKey: keyOf(orderKey, body.clientName, profile.name),
         name: projectName(body.clientName, profile.name, cents),
         totalValueCents: cents,
         sourceId: null,
@@ -105,7 +139,7 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
     const order = await tx.order.create({
       data: {
         projectId: p.id,
-        orderKey: body.orderId,
+        orderKey,
         orderNumber: body.orderId,
         startDate: today,
         valueCents: cents,
@@ -123,19 +157,72 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
     });
     await recomputeCurrentOrder(tx, p.id);
     await logEvent(tx, { projectId: p.id, orderId: order.id, type: 'PROJECT_CREATED', actorId: actor.id, side: 'OPERATION' }, now);
-    if (url) await tx.workEvent.create({ data: { projectId: p.id, orderId: order.id, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url, label: 'Special order document', orderId: order.id, orderNumber: body.orderId }, createdAt: now } });
-    await writeAudit(tx, { entity: 'ORDER', entityId: order.id, action: 'CREATE', actorId: actor.id, meta: { bdt: true, projectId: p.id, orderNumber: body.orderId, clientName: body.clientName, profileId: profile.id, profileName: profile.name, valueCents: cents.toString() } });
+    if (url) await linkEvent(tx, p.id, order.id, url, body.orderId, now);
+    await writeAudit(tx, { entity: 'ORDER', entityId: order.id, action: 'CREATE', actorId: actor.id, meta: logMeta(p.id, body, profile, cents) });
     const notice = await workNotice(
       tx,
       tree,
       await tx.project.findUniqueOrThrow({ where: { id: p.id }, select: noticeProjectSelect }),
-      { type: NOTIFICATION_TYPE.ORDER_ADDED, to: ['OPERATION', 'SALES'], fromSide: 'OPERATION', actorId: actor.id, popup: true, extra: { orderId: order.id, orderNumber: body.orderId } },
+      { type: NOTIFICATION_TYPE.ORDER_ADDED, to: ['OPERATION', 'SALES'], fromSide: 'OPERATION', actorId: actor.id, popup: true, extra: { orderId: order.id } },
       now,
     );
     return { projectId: p.id, orderId: order.id, publish: notice.publish };
   });
   await out.publish();
   return { projectId: out.projectId, orderId: out.orderId };
+};
+
+const editable = { select: { id: true, projectId: true, orderNumber: true, orderKey: true, opsStage: true, valueCents: true, instructionUrl: true, project: { select: { clientUserId: true, profileName: true, profile: { select: { id: true, name: true } } } } } } as const;
+
+/** The values of the Edit order form. */
+export const bdtOrder = async (actor: Actor, tree: OrgTree, orderId: string) => {
+  requireBdt(actor, tree);
+  const o = await prisma.order.findFirst({ where: { id: orderId, project: bdtProject }, ...editable });
+  if (!o) throw new AppError(404, 'Order not found');
+  return { orderId: o.id, projectId: o.projectId, profile: o.project.profile, clientName: o.project.clientUserId, orderNumber: o.orderNumber, amount: Number(o.valueCents ?? 0) / 100, documentUrl: o.instructionUrl };
+};
+
+/**
+ * Anyone in BDT corrects an order or fills in its Order ID; deleting stays with the Super Admin. With another profile the
+ * order moves to the Sales team of that profile, which is told as if it were new.
+ */
+export const editBdtOrder = async (actor: Actor, tree: OrgTree, orderId: string, body: BdtOrderBody, now: Date = new Date()) => {
+  const unitId = requireBdt(actor, tree);
+  const cents = BigInt(Math.round(body.amount * 100));
+  const url = body.documentUrl || null;
+  const publish = await prisma.$transaction(async (tx) => {
+    // One edit at a time, so the "before" of the audit line is what the edit replaced.
+    await tx.$executeRaw`select 1 from "orders" where "id" = ${orderId}::uuid for update`;
+    const o = await tx.order.findFirst({ where: { id: orderId, project: bdtProject }, ...editable });
+    if (!o) throw new AppError(404, 'Order not found');
+    const moved = o.project.profile?.id !== body.profileId;
+    // The profile it is on already may have been switched off since.
+    const profile = moved ? await tx.profile.findFirst({ where: { id: body.profileId, ...usable }, select: { id: true, name: true } }) : o.project.profile;
+    if (!profile) throw new AppError(400, PICK_PROFILE);
+    await sameOrderId(tx, unitId, body.orderId, o.id);
+    const before = { orderNumber: o.orderNumber, clientName: o.project.clientUserId, profileName: o.project.profile?.name ?? o.project.profileName, valueCents: o.valueCents?.toString() ?? null, documentUrl: o.instructionUrl };
+    const after = { orderNumber: body.orderId, clientName: body.clientName, profileName: profile.name, valueCents: cents.toString(), documentUrl: url };
+    const changes = Object.fromEntries((Object.keys(after) as (keyof typeof after)[]).filter((k) => before[k] !== after[k]).map((k) => [k, [before[k], after[k]]]));
+    if (Object.keys(changes).length === 0) return null;
+    await tx.order.update({ where: { id: o.id }, data: { orderNumber: body.orderId, valueCents: cents, instructionUrl: url } });
+    await tx.project.update({
+      where: { id: o.projectId },
+      data: { projectKey: keyOf(o.orderKey, body.clientName, profile.name), name: projectName(body.clientName, profile.name, cents), totalValueCents: cents, profileName: profile.name, profileId: profile.id, clientUserId: body.clientName, instructionUrl: url },
+    });
+    if (url && url !== o.instructionUrl) await linkEvent(tx, o.projectId, o.id, url, body.orderId, now);
+    await writeAudit(tx, { entity: 'ORDER', entityId: o.id, action: 'UPDATE', actorId: actor.id, changes, meta: logMeta(o.projectId, body, profile, cents) });
+    if (!moved || o.opsStage === 'DELIVERED') return null;
+    const notice = await workNotice(
+      tx,
+      tree,
+      await tx.project.findUniqueOrThrow({ where: { id: o.projectId }, select: noticeProjectSelect }),
+      { type: NOTIFICATION_TYPE.ORDER_ADDED, to: ['SALES'], fromSide: 'OPERATION', actorId: actor.id, popup: true, extra: { orderId: o.id } },
+      now,
+    );
+    return notice.publish;
+  });
+  await publish?.();
+  return bdtOrder(actor, tree, orderId);
 };
 
 /** A wrong order is deleted by the Super Admin only, with its messages and files. The log keeps its line as Deleted. */
@@ -160,20 +247,25 @@ export const bdtLog = async (actor: Actor, query: Record<string, unknown>) => {
   const { page, limit, skip } = getPagination(query);
   const { q, profileId, from, to } = logFilterSchema.parse(query);
   const added = dhakaDayRange(from, to);
-  const holds = (key: string, text: string): Prisma.AuditLogWhereInput => ({ meta: { path: [key], string_contains: text, mode: 'insensitive' } });
-  const where: Prisma.AuditLogWhereInput = {
-    entity: 'ORDER',
-    action: 'CREATE',
-    AND: [
-      { meta: { path: ['bdt'], equals: true } },
-      profileId ? { meta: { path: ['profileId'], equals: profileId } } : {},
-      q ? { OR: [holds('orderNumber', q), holds('clientName', q), { actor: { fullName: { contains: q, mode: 'insensitive' } } }] } : {},
-    ],
-    ...(added ? { createdAt: added } : {}),
-  };
-  const [total, rows] = await prisma.$transaction([
-    prisma.auditLog.count({ where }),
-    prisma.auditLog.findMany({ where, orderBy: { id: 'desc' }, skip, take: limit, select: { id: true, entityId: true, meta: true, createdAt: true, actor: { select: { fullName: true } } } }),
+  // One line an order: who added it and when, with the values of its last edit.
+  const has = (value: Prisma.Sql) => Prisma.sql`strpos(lower(coalesce(${value}, '')), lower(${q ?? ''})) > 0`;
+  const lines = Prisma.sql`
+    from "audit_logs" c
+    join lateral (
+      select x."meta" from "audit_logs" x
+      where x."entity" = 'ORDER' and x."entityId" = c."entityId" and x."action" in ('CREATE', 'UPDATE') and x."meta"->>'bdt' = 'true'
+      order by x."id" desc limit 1
+    ) l on true
+    left join "users" u on u."id" = c."actorId"
+    where c."entity" = 'ORDER' and c."action" = 'CREATE' and c."meta"->>'bdt' = 'true'
+    ${profileId ? Prisma.sql`and l."meta"->>'profileId' = ${profileId}` : Prisma.empty}
+    ${added?.gte ? Prisma.sql`and c."createdAt" >= ${added.gte}` : Prisma.empty}
+    ${added?.lt ? Prisma.sql`and c."createdAt" < ${added.lt}` : Prisma.empty}
+    ${q ? Prisma.sql`and (${has(Prisma.sql`l."meta"->>'orderNumber'`)} or ${has(Prisma.sql`l."meta"->>'clientName'`)} or ${has(Prisma.sql`u."fullName"`)})` : Prisma.empty}`;
+  type Line = { id: bigint; entityId: string; createdAt: Date; meta: { orderNumber?: string | null; clientName?: string; profileName?: string }; addedBy: string | null };
+  const [[{ total }], rows] = await prisma.$transaction([
+    prisma.$queryRaw<{ total: number }[]>`select count(*)::int as total ${lines}`,
+    prisma.$queryRaw<Line[]>`select c."id", c."entityId", c."createdAt", l."meta", u."fullName" as "addedBy" ${lines} order by c."id" desc limit ${limit} offset ${skip}`,
   ]);
   const ids = rows.map((r) => r.entityId);
   const [orders, deletions] = await Promise.all([
@@ -185,7 +277,7 @@ export const bdtLog = async (actor: Actor, query: Record<string, unknown>) => {
   return {
     meta: buildMeta(page, limit, total),
     items: rows.map((r) => {
-      const m = r.meta as { orderNumber?: string; clientName?: string; profileName?: string };
+      const m = r.meta;
       const order = left.get(r.entityId);
       const now = order?.opsStage;
       return {
@@ -196,7 +288,7 @@ export const bdtLog = async (actor: Actor, query: Record<string, unknown>) => {
         orderNumber: m.orderNumber ?? null,
         client: m.clientName ?? null,
         profile: m.profileName ?? null,
-        addedBy: r.actor?.fullName ?? null,
+        addedBy: r.addedBy,
         addedAt: r.createdAt,
         state: !now ? (deleted.has(r.entityId) ? ('DELETED' as const) : ('REMOVED' as const)) : now === 'DELIVERED' ? ('DELIVERED' as const) : ('WIP' as const),
       };
@@ -209,10 +301,10 @@ const caller = (req: Request) => {
   return { actor: req.actor, tree: req.orgTree };
 };
 
-/** GET /work/bdt/profiles */
+/** GET /work/bdt/profiles?q */
 export const bdtProfilesHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = caller(req);
-  sendResponse(res, { statusCode: 200, success: true, message: 'Profiles', data: await bdtProfiles(actor, tree) });
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profiles', data: await bdtProfiles(actor, tree, typeof req.query.q === 'string' ? req.query.q.slice(0, 100) : undefined) });
 });
 
 /** GET /work/bdt/log?q&profileId&from&to&page&limit */
@@ -221,13 +313,29 @@ export const bdtLogHandler = catchAsync(async (req: Request, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'BDT orders added', meta, data: { items } });
 });
 
+const orderIdOf = (req: Request) => z.string().uuid().parse(req.params.orderId);
+
+/** GET /work/bdt/orders/:orderId */
+export const bdtOrderHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = caller(req);
+  requireBdt(actor, tree);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Order', data: await bdtOrder(actor, tree, orderIdOf(req)) });
+});
+
+/** PUT /work/bdt/orders/:orderId, the whole form again. */
+export const editBdtOrderHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = caller(req);
+  requireBdt(actor, tree);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Order saved', data: await editBdtOrder(actor, tree, orderIdOf(req), bdtOrderSchema.parse(req.body)) });
+});
+
 /** DELETE /work/bdt/orders/:orderId */
 export const deleteBdtOrderHandler = catchAsync(async (req: Request, res) => {
-  await deleteBdtOrder(caller(req).actor, z.string().uuid().parse(req.params.orderId));
+  await deleteBdtOrder(caller(req).actor, orderIdOf(req));
   sendResponse(res, { statusCode: 200, success: true, message: 'Order deleted', data: null });
 });
 
-/** POST /work/bdt/orders { profileId, clientName, orderId, amount, documentUrl? } */
+/** POST /work/bdt/orders { profileId, clientName, orderId?, amount, documentUrl? } */
 export const addBdtOrderHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = caller(req);
   requireBdt(actor, tree);

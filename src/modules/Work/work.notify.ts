@@ -134,7 +134,7 @@ export const noticeText = (
     case NOTIFICATION_TYPE.MEETING_REMINDER:
       return `Meeting in ${v.minutes ?? 30} minutes · ${v.projectName}`;
     case NOTIFICATION_TYPE.ORDER_ADDED:
-      return `New order #${v.orderNumber ?? ''} on ${v.client ?? v.projectName}`;
+      return `New order ${v.orderNumber ? `#${v.orderNumber} on` : 'from'} ${v.client ?? v.projectName}`;
     case NOTIFICATION_TYPE.PROJECT_TEAM_CHANGED:
       return `New project assigned · ${v.projectName}${v.actorName ? ` · by ${v.actorName}` : ''}`;
     default:

@@ -48,6 +48,8 @@ export type WorkScope = {
 export const bdtTeamOf = (tree: OrgTree): string | null => [...tree.values()].find((u) => u.type === 'DEPARTMENT' && u.departmentKind === 'BDT')?.id ?? null;
 /** ADR 0104: the project is a BDT order, not work of an Operation team. */
 export const isBdtProject = (scope: Pick<WorkScope, 'bdtTeam'>, p: { teamId: string | null }): boolean => !!p.teamId && p.teamId === scope.bdtTeam;
+/** ADR 0104: the Order ID of a BDT order is BDT's own note; Sales works with the client and profile names only. */
+export const hidesBdtOrderId = (scope: Pick<WorkScope, 'bdtTeam' | 'all' | 'bdtMember'>, p: { teamId: string | null }): boolean => isBdtProject(scope, p) && !scope.all && !scope.bdtMember;
 
 export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
   const scope: WorkScope = {

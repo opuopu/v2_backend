@@ -6,7 +6,7 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { projectWhere, workScope } from './work.access';
+import { hidesBdtOrderId, projectWhere, workScope } from './work.access';
 import { listBaseWhere, OPEN_PROJECT_WHERE } from '../Project/project.service';
 import { lineText, searchWhere } from './work.service';
 import { readableMessages, unreadByProject, unreadTotal } from './work.unread';
@@ -91,7 +91,7 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
         clientName: c.clientUserId,
         name: c.name,
         // The order the chat is on, as its heading says.
-        orderNumber: c.currentOrder?.orderNumber ?? c.orderNumber,
+        orderNumber: hidesBdtOrderId(scope, c) ? null : (c.currentOrder?.orderNumber ?? c.orderNumber),
         profile: c.profileName,
         bdt: !!c.teamId && c.teamId === scope.bdtTeam,
         unread: unread.get(id)?.count ?? 0,
