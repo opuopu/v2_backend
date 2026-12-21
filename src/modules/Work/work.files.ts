@@ -19,7 +19,7 @@ registerDownloadCheck('WORK_ATTACHMENT', async (actor, file) => {
   // database filter as opening the project, so an Operation member needs the assignee or helper link.
   // T-334 / ADR 0071 §6: a Sales member needs the project's profile held now (403 otherwise).
   const scope = workScope(actor, await getOrgTree());
-  const visible = await prisma.project.count({ where: { AND: [{ id: row.item.projectId }, projectWhere(scope)] } });
+  const visible = await prisma.project.count({ where: { AND: [{ id: row.item.projectId }, projectWhere(scope, { noTeam: true })] } });
   if (visible === 0) throw (await notHeldError(scope, row.item.projectId)) ?? new AppError(404, 'Project not found');
   // T-338 / ADR 0072: a file of a message held for QC is not found for anyone who may not see the message.
   if (isHeld(row.item.qcState) && !seesHeld(actor, scope, { teamId: row.item.project.teamId, salesTeamId: row.item.project.profile?.salesTeamId ?? null })) {
@@ -40,7 +40,7 @@ registerDownloadCheck('SENT_PROOF', async (actor, file) => {
     return true;
   }
   const scope = workScope(actor, await getOrgTree());
-  const visible = await prisma.project.count({ where: { AND: [{ id: row.projectId }, projectWhere(scope)] } });
+  const visible = await prisma.project.count({ where: { AND: [{ id: row.projectId }, projectWhere(scope, { noTeam: true })] } });
   if (visible === 0) throw (await notHeldError(scope, row.projectId)) ?? new AppError(404, 'Project not found');
   requireKept(removed ? 'removed' : null);
   return true;

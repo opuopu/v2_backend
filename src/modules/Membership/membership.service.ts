@@ -10,6 +10,7 @@ import {
   canChangePosition,
   canMoveMember,
   canRemoveMember,
+  managesAnotherLine,
   mayHaveSeveralLeaders,
   positionProblem,
 } from '../../authz/rules';
@@ -134,7 +135,7 @@ export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInp
       ? person.memberships[0]
       : null;
   const allowedIfFree = canAddMember(actor, tree, { unitId: input.unitId, target: { ...person, memberships: [] }, position: input.position, designationValid: true });
-  if (!upper && person.memberships.length > 0 && allowedIfFree) {
+  if (!upper && person.memberships.length > 0 && allowedIfFree && !managesAnotherLine(tree, person, input.unitId, input.position)) {
     // E2E finding: the one-unit rule, not a missing permission, refuses this; say where the person is and what to do.
     const here = person.memberships.find((m) => m.unitId === input.unitId);
     if (here) throw new AppError(409, `${user.fullName} is already in this unit.`);

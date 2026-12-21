@@ -8,10 +8,11 @@ import { SYNC_LOCK_KEY } from './kam.sync';
 import { keepsMaintenance, latestStatus } from './kam.plan';
 import { parseRow, type Lookups, type ParsedRow } from './kam.row';
 import { refreshMirrorSafely } from './kam.mirror';
+import { orderKeyOf } from '../Work/work.orders';
 import { syncOrdersFromTabSafely } from '../Work/work.orderSync';
 
-// ADR 0058 §4: the only automatic KAM work left. It reads four columns of the current tab and moves the status
-// of projects that came from KAM. It never creates a project and never changes any other field.
+// ADR 0058 §4, ADR 0107: moves the status of projects that came from KAM, and the status and deadline of their orders
+// (by hand also start date, amount and sheet link). It never creates a project or an order and never sets a team.
 
 /** One shared slot for the whole portal (ADR 0058 §4.3): the worker job, "Sync status now" and the webhook. */
 export const STATUS_SYNC_KEY = 'kam-status-sync';
@@ -60,7 +61,7 @@ const NO_LOOKUPS: Lookups = { employees: new Map(), aliases: new Map(), profiles
 /** Only the key columns, Order Status and Incoming Date; every other column is ignored. */
 const statusColumns = (columns: ColumnMap): ColumnMap => ({
   required: columns.required,
-  optional: { status: columns.optional.status, orderDate: columns.optional.orderDate },
+  optional: { status: columns.optional.status, orderDate: columns.optional.orderDate, orderNumber: columns.optional.orderNumber },
 });
 
 const logRun = async (startedAt: Date, finishedAt: Date, opts: StatusOptions, ok: boolean, rowsRead: number, changed: number, message: string | null) => {
@@ -154,17 +155,17 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
         const found = await tx.project.findMany({
           where: { projectKey: { in: [...byKey.keys()] } },
           orderBy: { createdAt: 'asc' },
-          select: { id: true, projectKey: true, status: true, origin: true },
+          select: { id: true, projectKey: true, status: true, origin: true, orders: { select: { orderKey: true } } },
         });
-        // One project per key (ADR 0035): the oldest one is the project.
-        const oldest = new Map<string, (typeof found)[number]>();
-        for (const p of found) if (!oldest.has(p.projectKey)) oldest.set(p.projectKey, p);
 
         let n = 0;
-        for (const [key, p] of oldest) {
+        for (const p of found) {
           // ADR 0040: a project made in the portal keeps its status.
           if (p.origin !== 'KAM') continue;
-          const latest = latestStatus(byKey.get(key) ?? []);
+          // ADR 0106: a client may have several threads; each follows the rows of its own orders.
+          const own = new Set(p.orders.map((o) => o.orderKey));
+          const all = byKey.get(p.projectKey) ?? [];
+          const latest = latestStatus(own.size ? all.filter((r) => own.has(orderKeyOf(r.row))) : all);
           if (!latest || latest === p.status || keepsMaintenance(p.status, latest)) continue;
           await tx.workEvent.create({ data: { projectId: p.id, type: 'KAM_STATUS', meta: { from: p.status, to: latest }, createdAt: now } });
           await tx.project.update({ where: { id: p.id }, data: { status: latest, workActivityAt: now } });
@@ -182,11 +183,11 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
   // ADR 0060 §3.1: the same read refreshes the KAM mirror. A mirror failure is logged and does not undo the statuses.
   const mirror = await refreshMirrorSafely(source.id, rows, headers.columns, now);
   const mirrorNote = mirror ? `; mirror ${mirror.inserted} new, ${mirror.updated} changed, ${mirror.deleted} removed` : '; mirror not refreshed';
-  // ADR 0060 §3.3 (T-270, T-271): new orders on existing projects, and order status and dates. Never a new project.
-  // ADR 0083: the automatic run (KAM_AUTO_SYNC) moves project status only; orders follow each project's Sync from KAM.
-  const orders = opts.trigger === 'SCHEDULE' ? null : await syncOrdersFromTabSafely(source.id, rows, headers.columns, now);
+  // T-271: order status and dates. Never a new order, a team or a project (ADR 0106).
+  // ADR 0107: the automatic run moves order status and deadline only; the Super Admin's button also dates, amount and sheet.
+  const orders = await syncOrdersFromTabSafely(source.id, rows, headers.columns, now, opts.trigger !== 'MANUAL');
   const orderNote = orders
-    ? `; orders ${orders.added} added, ${orders.blocked} waiting, ${orders.statusChanged + orders.datesChanged + orders.filled} changed${orders.failed ? `, ${orders.failed} failed` : ''}`
+    ? `; orders ${orders.statusChanged + orders.datesChanged + orders.filled} changed${orders.failed ? `, ${orders.failed} failed` : ''}`
     : '; orders not synced';
   await logRun(startedAt, clock(), opts, true, rowsRead, changed, `Status sync: ${changed} changed${mirrorNote}${orderNote}`);
   return { status: 'done', changed, rowsRead, syncedAt: now };

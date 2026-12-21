@@ -44,6 +44,7 @@ const { db, fake, readTab, counters } = vi.hoisted(() => {
       findMany: async ({ where }: Row) =>
         db.projects
           .filter((p) => where.projectKey.in.includes(p.projectKey))
+          .map((p) => ({ orders: [], ...p }))
           .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
       update: async ({ where, data }: Row) => {
         db.updates.push({ id: where.id, data });
@@ -71,11 +72,14 @@ vi.mock('../../src/modules/Notification/notification.service', async (orig) => (
   notifyNow: vi.fn(async () => undefined),
 }));
 
+const newOrders = vi.hoisted(() => vi.fn(async () => ({ status: 'done', created: 0, joined: 0, closed: 0, skipped: [] })));
+vi.mock('../../src/modules/Work/work.kamImport', async (orig) => ({ ...(await orig<object>()), autoImportNew: newOrders }));
+
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { PgRateLimitStore } from '../../src/lib/pgRateLimitStore';
 import type { RateLimitHit } from '../../src/lib/rateLimiter';
-import { kamStatusSync } from '../../src/modules/Sync/kam.job';
+import { kamAutoSync } from '../../src/modules/Sync/kam.job';
 import {
   freeStatusSlot,
   statusSlotFreeAt,
@@ -266,13 +270,15 @@ describe('the shared 5-minute slot', () => {
     expect((await now(ADMIN2)).status).toBe(200);
   });
 
-  it('a manual run delays the job; the job runs once the slot frees', async () => {
+  it('a manual run just before counts for the job, which still looks for new orders', async () => {
+    newOrders.mockClear();
     expect((await now(ADMIN)).status).toBe(200);
     clock += 60_000;
-    await kamStatusSync();
+    await kamAutoSync();
     expect(readTab).toHaveBeenCalledTimes(1);
+    expect(newOrders).toHaveBeenCalledTimes(1);
     clock += 4 * 60_000;
-    await kamStatusSync();
+    await kamAutoSync();
     expect(readTab).toHaveBeenCalledTimes(2);
     expect(db.runs.at(-1)).toEqual(expect.objectContaining({ trigger: 'SCHEDULE', ok: true }));
   });
@@ -302,9 +308,9 @@ describe('sheet down and no tab', () => {
 
   it('a failed job run also frees the slot for the next check', async () => {
     readTab.mockRejectedValueOnce(new Error('timeout'));
-    await kamStatusSync();
+    await kamAutoSync();
     expect(counter.size).toBe(0);
-    await kamStatusSync();
+    await kamAutoSync();
     expect(readTab).toHaveBeenCalledTimes(2);
   });
 

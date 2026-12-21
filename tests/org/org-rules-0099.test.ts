@@ -110,8 +110,9 @@ describe('several leaders, Sales teams only', () => {
     expect(await headsOf(opsTeam)).toEqual([opsLead.id]);
   });
 
-  it('the database itself refuses a second leader outside a Sales team, at once or one after the other', async () => {
-    for (const unitId of [opsTeam, opsA, salesSub]) expect(await rejection(join((await free()).id, unitId, 'HEAD'))).toMatch(/memberships_one_head|unitId|already has a leader/i);
+  it('the database itself refuses a second leader outside a Sales team and an Operation service line (ADR 0106), at once or one after the other', async () => {
+    await join((await free()).id, opsA, 'HEAD');
+    for (const unitId of [opsTeam, salesSub]) expect(await rejection(join((await free()).id, unitId, 'HEAD'))).toMatch(/memberships_one_head|unitId|already has a leader/i);
     const empty = await unit('Race', 'TEAM', opsA);
     const both = await Promise.allSettled([join((await free()).id, empty, 'HEAD'), join((await free()).id, empty, 'HEAD')]);
     expect(both.filter((r) => r.status === 'fulfilled')).toHaveLength(1);

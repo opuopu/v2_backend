@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { spreadDates } from '../../src/modules/Flow/flow.checklist';
 import { matchProjectType } from '../../src/modules/Flow/flow.projectTypes';
 import { DEFAULT_RESTRICTED_WORDS, EMAIL_FOUND, findRestricted, PHONE_FOUND } from '../../src/modules/Flow/flow.words';
 
@@ -60,21 +59,6 @@ describe('restricted words', () => {
 
   it('an empty list still blocks an email address and a phone number', () => {
     expect(findRestricted('whatsapp a@b.io', [])).toEqual([EMAIL_FOUND]);
-  });
-});
-
-describe('checklist dates', () => {
-  it('spreads evenly to the due date and never after it', () => {
-    expect(spreadDates(4, '2026-12-01', '2026-12-09')).toEqual(['2026-12-03', '2026-12-05', '2026-12-07', '2026-12-09']);
-    const many = spreadDates(7, '2026-12-01', '2026-12-04') as string[];
-    expect(many[6]).toBe('2026-12-04');
-    expect(many.every((d, i) => d <= '2026-12-04' && d >= '2026-12-01' && (i === 0 || d >= many[i - 1]))).toBe(true);
-  });
-
-  it('no due date gives no dates; nor does one already past; due today gives today', () => {
-    expect(spreadDates(2, '2026-12-01', null)).toEqual([null, null]);
-    expect(spreadDates(2, '2026-12-01', '2026-12-01')).toEqual(['2026-12-01', '2026-12-01']);
-    expect(spreadDates(2, '2026-12-10', '2026-12-01')).toEqual([null, null]);
   });
 });
 

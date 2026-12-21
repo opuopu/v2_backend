@@ -39,6 +39,8 @@ export type OrgNode = {
   departmentKind: DepartmentKind | null;
   parentId: string | null;
   isActive: boolean;
+  /** ADR 0106: matches a service line to the sheet's categories. */
+  name?: string;
 };
 
 export type OrgTree = ReadonlyMap<string, OrgNode>;

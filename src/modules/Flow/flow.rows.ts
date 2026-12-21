@@ -3,7 +3,9 @@ import type { Prisma, ProjectStatus } from '../../../generated/prisma/client';
 import { prisma } from '../../lib/prisma';
 import { opsLeadsOf, salesLeadsOf } from '../Ticket/ticket.owner';
 import { headsOf, lineOfTeam, type FlowCtx } from './flow.scope';
+import { isSuperAdmin } from '../../authz/rules';
 import { hidesBdtOrderId, isBdtProject } from '../Work/work.access';
+import { isTeamless } from '../Work/work.deleteThread';
 import { flowOf, isOverdue, ISSUE_OPEN, statusOf, type Flow, type Person, type StatusKey, type Step } from './flow.step';
 
 // ADR 0102: one order as every version 2 list shows it (`OrderRow` of the API contract). `buildRows` reads the people,
@@ -36,6 +38,8 @@ export type OrderRow = {
   openIssue: boolean;
   withPerson: Person | null;
   nextStep: string;
+  /** ADR 0109: the Super Admin may delete the whole thread, as none of its orders has a team. */
+  canDelete: boolean;
 };
 
 export const KAM_STATUS_LABEL: Record<ProjectStatus, string> = { NRA: 'NRA', WIP: 'WIP', DELIVERED: 'Delivered', REVISION: 'Revision', MAINTENANCE: 'Maintenance', ISSUES: 'Issues', CANCELLED: 'Cancelled' };
@@ -184,6 +188,7 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
       openIssue,
       withPerson: flow.withPerson,
       nextStep: flow.nextStep,
+      canDelete: isSuperAdmin(ctx.actor) && isTeamless(o.project.teamId, familyOf.get(o.projectId) ?? []),
     };
     return { row, flow, order: o, people, siblings };
   });

@@ -70,7 +70,7 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
 
   const [cards, lasts] = ids.length
     ? await Promise.all([
-        prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, orderNumber: true, clientUserId: true, profileName: true, teamId: true, currentOrder: { select: { orderNumber: true } } } }),
+        prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, orderNumber: true, clientUserId: true, profileName: true, teamId: true, team: { select: { name: true } }, currentOrder: { select: { orderNumber: true } } } }),
         prisma.workItem.findMany({
           where: { AND: [where, { projectId: { in: ids } }] },
           orderBy: [{ projectId: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }],
@@ -93,6 +93,8 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
         // The order the chat is on, as its heading says.
         orderNumber: hidesBdtOrderId(scope, c) ? null : (c.currentOrder?.orderNumber ?? c.orderNumber),
         profile: c.profileName,
+        // ADR 0106: a client may have one thread for each team. A team's own people need no name; BDT is marked as such.
+        team: (!!c.teamId && c.teamId === scope.bdtTeam) || (!scope.all && scope.salesTeams.size === 0 && !scope.opsManager) ? null : (c.team?.name ?? 'Needs a team'),
         bdt: !!c.teamId && c.teamId === scope.bdtTeam,
         unread: unread.get(id)?.count ?? 0,
         last: l ? { text: lineText(l.kind, l.body, l.updateType), byName: l.createdBy.fullName, mine: l.createdBy.id === actor.id, side: l.fromSide, at: l.createdAt } : null,

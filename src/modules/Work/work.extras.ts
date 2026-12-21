@@ -44,7 +44,7 @@ const requireSales = (actor: Actor, tree: OrgTree, p: ProjectRow) => {
 
 export const raiseIssue = async (actor: Actor, tree: OrgTree, projectId: string, body: IssueRaiseBody) => {
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, projectId);
+  const p = await loadProject(scope, projectId, { noTeam: true });
   requireSales(actor, tree, p);
   if (isBdtProject(scope, sidesOf(p))) throw new AppError(400, BDT_MESSAGES_ONLY);
   const remarks = body.remarks ? stripTags(body.remarks).trim() : '';
@@ -242,7 +242,7 @@ const tellBothSides = async (tx: Prisma.TransactionClient, tree: OrgTree, p: Pro
 
 export const scheduleMeeting = async (actor: Actor, tree: OrgTree, projectId: string, body: MeetingCreateBody, now: Date = new Date()) => {
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, projectId);
+  const p = await loadProject(scope, projectId, { noTeam: true });
   requireSales(actor, tree, p);
   if (isBdtProject(scope, sidesOf(p))) throw new AppError(400, BDT_MESSAGES_ONLY);
   const when = futureTime(body.scheduledAt, now);
@@ -262,7 +262,7 @@ export const changeMeeting = async (actor: Actor, tree: OrgTree, meetingId: stri
   const m = await prisma.updateMeeting.findUnique({ where: { id: meetingId }, select: { id: true, projectId: true, cancelledAt: true, scheduledAt: true } });
   if (!m || !m.projectId) throw new AppError(404, 'Meeting not found');
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, m.projectId).catch(keepNotHeld('Meeting not found'));
+  const p = await loadProject(scope, m.projectId, { noTeam: true }).catch(keepNotHeld('Meeting not found'));
   const sides = sidesOf(p);
   // ADR 0077: anyone who sees the project (either side) may reschedule or cancel its meetings.
   if (!isWriter(actor)) throw new AppError(403, CHANGE_MEETING);
@@ -309,7 +309,7 @@ export const listMeetings = async (
   const base: Prisma.UpdateMeetingWhereInput = {
     cancelledAt: null,
     ...(extra.from || extra.to ? { scheduledAt: at } : {}),
-    project: { AND: [projectWhere(scope), await workFilterWhere(prisma, scope, f), ...(extra.projectId ? [{ id: extra.projectId }] : [])] },
+    project: { AND: [projectWhere(scope, { noTeam: true }), await workFilterWhere(prisma, scope, f), ...(extra.projectId ? [{ id: extra.projectId }] : [])] },
   };
   const upcomingWhere = { AND: [base, { scheduledAt: { gte: now } }] };
   const pastWhere = { AND: [base, { scheduledAt: { lt: now } }] };

@@ -278,16 +278,22 @@ describe('create', () => {
     expect(await byClient(c)).toHaveLength(0);
   });
 
-  it('creates without a team when Delivered By is empty or not linked', async () => {
+  it('creates without a team when Delivered By is empty or not linked, and tells the Managers (ADR 0106)', async () => {
+    const boss = await mk('OpsBoss');
+    const { parentId } = await prisma.orgUnit.findUniqueOrThrow({ where: { id: squad }, select: { parentId: true } });
+    await prisma.membership.create({ data: { userId: boss.id, unitId: parentId!, position: 'HEAD' } });
+    invalidateOrgTree();
     tab = [HEADER, row({ client: client(4), team: '' }), row({ client: client(5), team: 'Pixel Crew' })];
     for (const n of [4, 5]) {
       const res = await create(salesA, client(n));
       expect(res.status).toBe(201);
       const [p] = await byClient(client(n));
       expect(p.teamId).toBeNull();
-      expect(await prisma.notification.count({ where: { payload: { path: ['projectId'], equals: p.id } } })).toBe(0);
+      expect(await prisma.notification.count({ where: { type: 'ORDER_ADDED', recipientId: boss.id, payload: { path: ['projectId'], equals: p.id } } })).toBe(1);
     }
     expect((await byClient(client(5)))[0].deliveredBy).toBe('Pixel Crew');
+    await prisma.membership.deleteMany({ where: { userId: boss.id } });
+    invalidateOrgTree();
   });
 
   it('refuses a profile that is not set up in the portal and never creates it', async () => {

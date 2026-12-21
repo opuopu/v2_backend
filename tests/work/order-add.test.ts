@@ -362,11 +362,11 @@ describe('Sync from KAM', () => {
 });
 
 describe('the 5-minute job', () => {
-  it('adds the order, reopens a closed project, tells both sides, and never adds it twice', async () => {
+  it('ADR 0106: updates the orders it has, and never adds one or sets a team', async () => {
     const c = client(9);
-    const p = await imported(c, { order: num(90), client: c, date: '15/11/2026' });
-    await prisma.project.update({ where: { id: p.id }, data: { workOpen: false, workClosedAt: new Date() } });
-    tab = [HEADER, row({ order: num(90), client: c, date: '15/11/2026' }), row({ order: num(91), client: c, date: '22/12/2026' }), row({ order: num(99), client: client(99) })];
+    const p = await imported(c, { order: num(90), client: c, team: '' });
+    expect(p.teamId).toBeNull();
+    tab = [HEADER, row({ order: num(90), client: c, status: 'Revision' }), row({ order: num(91), client: c, date: '22/12/2026' }), row({ order: num(99), client: client(99) })];
     state.source = { id: sourceId, spreadsheetId: 'x', tabName: `oa ${tag}`, lastError: null };
     try {
       const out = await runStatusSync({ readTab: async () => tab, now: () => new Date('2026-12-07T11:00:00Z') }, { trigger: 'MANUAL', userId: salesA.id });
@@ -375,41 +375,12 @@ describe('the 5-minute job', () => {
       state.source = null;
     }
     const orders = await ordersOf(p.id);
-    expect(orders.map((o) => o.orderKey)).toEqual([num(90), num(91)]);
-    const after = await projectOf(c);
-    expect(after).toMatchObject({ workOpen: true, currentOrderId: orders[1].id });
-    const events = await prisma.workEvent.findMany({ where: { projectId: p.id, type: { in: ['ORDER_ADDED', 'REOPENED'] } }, orderBy: { id: 'asc' } });
-    expect(events.map((e) => [e.type, e.actorId])).toEqual([
-      ['ORDER_ADDED', null],
-      ['REOPENED', null],
-    ]);
-    expect(events[0].meta).toMatchObject({ by: 'job' });
-    expect(events[1].meta).toMatchObject({ orderNumber: num(91) });
-    // Both sides (T-281): the Operation team and the profile's holder; the importer holds no profile, so is not told.
-    const to = (await noticesOf(p.id)).map((n) => n.recipientId);
-    expect(to).toEqual(expect.arrayContaining([opsMember.id, salesA2.id]));
-    for (const u of [salesA, viewer, salesLead, salesB]) expect(to).not.toContain(u.id);
-    expect(await prisma.auditLog.count({ where: { entity: 'ORDER', entityId: orders[1].id, actorId: null } })).toBe(1);
-    // The job never creates a project.
-    expect(await prisma.project.count({ where: { clientUserId: client(99) } })).toBe(0);
-
-    // Same tab again (and a race of two runs): no second order and no second line.
-    const now = new Date('2026-12-07T11:05:00Z');
-    await Promise.all([syncOrdersFromTab(sourceId, tab, columns(), now), syncOrdersFromTab(sourceId, tab, columns(), now)]);
-    expect(await ordersOf(p.id)).toHaveLength(2);
-    expect(await prisma.workEvent.count({ where: { projectId: p.id, type: 'ORDER_ADDED' } })).toBe(1);
-  });
-
-  it('skips a row with no Amount and adds it on a later run once filled', async () => {
-    const c = client(10);
-    const p = await imported(c, { order: num(100), client: c });
-    tab = [HEADER, row({ order: num(100), client: c }), row({ order: num(101), client: c, total: '', amount: '' })];
-    const first = await syncOrdersFromTab(sourceId, tab, columns(), new Date());
-    expect(first).toMatchObject({ added: 0, blocked: 1 });
-    expect(await ordersOf(p.id)).toHaveLength(1);
-    tab = [HEADER, row({ order: num(100), client: c }), row({ order: num(101), client: c })];
-    expect((await syncOrdersFromTab(sourceId, tab, columns(), new Date())).added).toBe(1);
-    expect(await ordersOf(p.id)).toHaveLength(2);
+    // Order 90 now names a team in the sheet; the run leaves both the order and the thread without one.
+    expect(orders).toHaveLength(1);
+    expect(orders[0]).toMatchObject({ orderKey: num(90), kamStatus: 'REVISION', deliveredByTeamId: null });
+    expect(await projectOf(c)).toMatchObject({ teamId: null, status: 'REVISION' });
+    expect(await prisma.project.count({ where: { clientUserId: { in: [c, client(99)] } } })).toBe(1);
+    expect(await syncOrdersFromTab(sourceId, tab, columns(), new Date())).toMatchObject({ added: 0 });
   });
 });
 

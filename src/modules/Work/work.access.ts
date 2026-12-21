@@ -1,6 +1,7 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import { ancestorsOf, departmentKindOf, isAtOrBelow, isLive, isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
+import { foreignCategories, noTeamWhere } from './work.lines';
 
 // ADR 0033: who sees a project on My Work and for which side they act. A project reaches one Operation team
 // (Project.teamId) and one Sales team (the profile's salesTeamId). A person acts for a side when they are in
@@ -36,6 +37,8 @@ export type WorkScope = {
    * department the team sits in). A team's own Head or Deputy is not in it.
    */
   opsManagedTeams: Set<string>;
+  /** ADR 0106: sheet categories of other Managers' service lines; a project without a team in one of them is not theirs. */
+  otherCategories: string[];
   /**
    * ADR 0104: the BDT department's unit id, for everyone (null when the portal has none). A BDT order is a project whose
    * Operation side is this unit.
@@ -62,10 +65,12 @@ export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
     userId: isLive(actor) ? actor.id : null,
     opsMemberTeams: new Set(),
     opsManagedTeams: new Set(),
+    otherCategories: [],
     bdtTeam: bdtTeamOf(tree),
     bdtMember: false,
   };
   if (!isLive(actor)) return scope;
+  const lines = new Set<string>();
   for (const m of actor.memberships) {
     const u = tree.get(m.unitId);
     if (!u) continue;
@@ -80,7 +85,10 @@ export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
     const target = kind === 'OPERATION' ? scope.opsTeams : scope.salesTeams;
     const lead = m.position !== 'MEMBER';
     const manager = lead && kind === 'OPERATION' && (u.type === 'SERVICE_LINE' || u.type === 'DEPARTMENT');
-    if (manager) scope.opsManager = true;
+    if (manager) {
+      scope.opsManager = true;
+      for (const n of tree.values()) if (n.type === 'SERVICE_LINE' && isAtOrBelow(tree, n.id, u.id)) lines.add(n.id);
+    }
     for (const n of tree.values()) {
       if (n.type !== 'TEAM') continue;
       const inside = n.id === u.id || (lead && isAtOrBelow(tree, n.id, u.id));
@@ -90,6 +98,7 @@ export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
       if (manager) scope.opsManagedTeams.add(n.id);
     }
   }
+  if (scope.opsManager) scope.otherCategories = foreignCategories(tree, lines);
   for (const t of scope.salesTeams) if (!scope.leads.has(t)) scope.salesMemberTeams.add(t);
   for (const t of scope.opsTeams) if (!scope.leads.has(t)) scope.opsMemberTeams.add(t);
   return scope;
@@ -190,7 +199,8 @@ const reachesSales = (scope: WorkScope, p: ProjectSides): boolean =>
  */
 export const sideOn = (scope: WorkScope, p: ProjectSides): Side | null => {
   // ADR 0096: a follower acts for Operation, as they did before the project changed team.
-  const ops = (!!p.teamId && scope.opsTeams.has(p.teamId)) || follows(scope, p);
+  // ADR 0106: until there is a team, the Operation Managers who see the project write for Operation.
+  const ops = (!!p.teamId && scope.opsTeams.has(p.teamId)) || (!p.teamId && scope.opsManager) || follows(scope, p);
   const sales = !!p.salesTeamId && scope.salesTeams.has(p.salesTeamId);
   if (ops && !sales) return 'OPERATION';
   if (sales && !ops) return 'SALES';
@@ -293,7 +303,7 @@ export const projectWhere = (scope: WorkScope, opts: { noTeam?: boolean; followe
           ...salesWhere(scope),
           // ADR 0096: the threads the person kept after their project changed team. Issues leave them out (ADR 0102 §16).
           ...(scope.userId && opts.followers !== false ? [{ followers: { some: { userId: scope.userId } } }] : []),
-          ...(opts.noTeam && scope.opsManager ? [{ teamId: null }] : []),
+          ...(opts.noTeam && scope.opsManager ? [noTeamWhere(scope.otherCategories)] : []),
         ],
       };
 

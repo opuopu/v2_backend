@@ -323,12 +323,12 @@ describe('assign a team', () => {
     expect((await prisma.order.findUniqueOrThrow({ where: { id: orders.noTeamA } })).deliveredByTeamId).toBeNull();
   });
 
-  it('a Manager picks only among their own teams, and the project type is checked', async () => {
+  it('an order without a team: a Manager picks any Operation team, their own first (ADR 0106); the project type is checked', async () => {
     const mine = await choices(mgrA, 'noTeamA');
     expect(mine.status).toBe(200);
-    expect(mine.body.data).toEqual([{ id: tA, name: `Flow team A ${tag}` }]);
+    expect(mine.body.data[0]).toEqual({ id: tA, name: `Flow team A ${tag}` });
+    expect(mine.body.data.find((t: { id: string }) => t.id === tB)).toMatchObject({ id: tB, line: expect.any(String) });
     expect((await choices(admin, 'noTeamA')).body.data.map((t: { id: string }) => t.id)).toEqual(expect.arrayContaining([tA, tB]));
-    expect((await post(mgrA, 'noTeamA', { teamId: tB })).status).toBe(403);
     expect((await post(mgrA, 'noTeamA', { teamId: tA, projectTypeId: randomUUID() })).status).toBe(400);
     expect((await post(mgrA, 'noTeamA', { teamId: 'x' })).status).toBe(400);
     expect((await prisma.project.findUniqueOrThrow({ where: { id: projects.noTeamA } })).teamId).toBeNull();
@@ -337,6 +337,9 @@ describe('assign a team', () => {
   it('assigns through the change-team action: team, type, history and audit', async () => {
     const res = await post(mgrA, 'noTeamA', { teamId: tA, projectTypeId: typeId });
     expect(res.status).toBe(200);
+    // With a team it stays inside the Manager's own lines.
+    expect((await choices(mgrA, 'noTeamA')).body.data).toEqual([{ id: tA, name: `Flow team A ${tag}` }]);
+    expect((await post(mgrA, 'noTeamA', { teamId: tB })).status).toBe(403);
     const o = await prisma.order.findUniqueOrThrow({ where: { id: orders.noTeamA }, select: { deliveredByTeamId: true, projectTypeId: true, project: { select: { teamId: true, serviceLineId: true } } } });
     expect(o).toEqual({ deliveredByTeamId: tA, projectTypeId: typeId, project: { teamId: tA, serviceLineId: lineA } });
     expect(await prisma.workEvent.count({ where: { projectId: projects.noTeamA, type: 'TEAM_CHANGED' } })).toBe(1);

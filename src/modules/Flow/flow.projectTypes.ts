@@ -10,7 +10,8 @@ import { stripTags } from '../../lib/sanitize';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 
-// ADR 0102: project types. A type gives an order its suggested checklist and the files a Delivery needs. An order's
+// ADR 0102: project types. A type gives an order the files a Delivery needs; its stored tasks are no longer
+// suggested (ADR 0108). An order's
 // type is the one chosen for it, else the type whose match words fit the project's category text, else the common one.
 // Anyone signed in reads the list; only a Super Admin changes it, and every change is in the audit log.
 

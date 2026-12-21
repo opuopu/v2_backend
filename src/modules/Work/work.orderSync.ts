@@ -22,9 +22,8 @@ import { mirrorTabOf, refreshMirrorSafely } from '../Sync/kam.mirror';
 import { parseRow, type Lookups, type ParsedRow } from '../Sync/kam.row';
 import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
 import { projectKeyOf } from '../Sync/project.name';
-import { groupsOf, readCurrentTab, requireImporter, requireOwnProfile } from './work.kamImport';
+import { groupsOf, keysInPortal, placeOrders, readCurrentTab, requireImporter, requireOwnProfile, worthAThread } from './work.kamImport';
 import { noticeProjectSelect, projectEventPeople, workNotice, type NoticeProject } from './work.notify';
-import { newOrderTeamId } from './work.assign';
 import { isClosedStatus, mergePhases, orderKeyOf, pickCurrentOrder, type MergedOrder, type PhaseRow } from './work.orders';
 
 // T-270 / T-271, ADR 0060 §2.4-2.5, §3.3-3.4: one function adds new orders to an existing project and keeps its
@@ -75,7 +74,7 @@ const orderSelect = {
   createdAt: true,
 } as const;
 
-type Group = { key: string; rows: KeyRow[]; merged: MergedOrder; latest: ParsedRow; latestSheetRow: number };
+export type Group = { key: string; rows: KeyRow[]; merged: MergedOrder; latest: ParsedRow; latestSheetRow: number };
 
 const phaseOf = ({ row, sheetRow }: KeyRow): PhaseRow => ({
   sheetRow,
@@ -139,9 +138,10 @@ export const kamStageFor = (status: string, current: OpsStage): OpsStage | undef
 
 /**
  * What the sheet asks of a project's orders. No database and no clock. T-271: status, start date and deadline follow
- * KAM (a blank or unreadable date changes nothing); value, sheet and Delivered By are filled only when empty.
+ * KAM (a blank or unreadable date changes nothing); value and sheet are filled only when empty.
+ * `brief` (ADR 0107, the automatic run): only the status and the deadline follow; the rest waits for a sync by hand.
  */
-export const planOrders = (existing: readonly ExistingOrder[], rows: readonly KeyRow[]): OrderPlan => {
+export const planOrders = (existing: readonly ExistingOrder[], rows: readonly KeyRow[], brief = false): OrderPlan => {
   const byKey = new Map(existing.map((o) => [o.orderKey, o]));
   const plan: OrderPlan = { adds: [], blocked: [], updates: [] };
   for (const g of orderGroupsOf(rows)) {
@@ -161,7 +161,7 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       if (stage) data.opsStage = stage;
       u.status = { from: o.kamStatus, to: m.status };
     }
-    if (m.startDate && dayOf(m.startDate) !== dayOf(o.startDate)) {
+    if (!brief && m.startDate && dayOf(m.startDate) !== dayOf(o.startDate)) {
       data.startDate = m.startDate;
       u.dates.push({ field: 'startDate', from: o.startDate, to: m.startDate });
     }
@@ -170,22 +170,15 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       u.dates.push({ field: 'deadlineAt', from: o.deadlineAt, to: m.deadlineAt });
     }
     // ADR 0083: the order's amount follows the sheet when it changes, not only when blank.
-    if (m.valueCents !== null && m.valueCents !== o.valueCents) {
+    if (!brief && m.valueCents !== null && m.valueCents !== o.valueCents) {
       data.valueCents = m.valueCents;
       u.filled.push('valueCents');
     }
-    if (betterLink(o.instructionUrl, m.instructionUrl)) {
+    if (!brief && betterLink(o.instructionUrl, m.instructionUrl)) {
       data.instructionUrl = m.instructionUrl;
       u.filled.push('instructionUrl');
     }
-    if (o.deliveredBy === null && m.deliveredBy) {
-      data.deliveredBy = m.deliveredBy;
-      u.filled.push('deliveredBy');
-    }
-    if (o.deliveredByTeamId === null && g.latest.team) {
-      data.deliveredByTeamId = g.latest.team.teamId;
-      u.filled.push('deliveredByTeamId');
-    }
+    // ADR 0106: Delivered By is not read here. The team of an order is set only by a person (Sync from KAM or Assign).
     if (Object.keys(data).length > 0) plan.updates.push(u);
   }
   return plan;
@@ -225,8 +218,10 @@ export type OrderSyncInput = {
   sourceId: string;
   actorId: string | null;
   trigger: OrderTrigger;
-  /** Add order to project: add only this Order Number (others are still updated). */
-  onlyOrder?: string | null;
+  /** ADR 0106: the order keys that may join this thread; none when left out. The thread's own orders are always updated. */
+  addKeys?: ReadonlySet<string>;
+  /** The automatic run: of the thread's own orders only the status and the deadline follow the sheet. */
+  brief?: boolean;
   now: Date;
 };
 
@@ -240,12 +235,13 @@ const EMPTY: Omit<OrderSyncResult, 'publish'> = { added: [], blocked: [], status
 export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncInput): Promise<OrderSyncResult> => {
   const { project: p, now, actorId } = input;
   const existing = await tx.order.findMany({ where: { projectId: p.id }, select: orderSelect });
-  if (existing.length === 0) return { ...EMPTY, publish: async () => undefined };
+  const addKeys = input.addKeys ?? new Set<string>();
+  if (existing.length === 0 && addKeys.size === 0) return { ...EMPTY, publish: async () => undefined };
 
-  const plan = planOrders(existing, input.rows);
+  const plan = planOrders(existing, input.rows, input.brief);
   // Stage and ticket events gathered in the transaction, sent by `publish` after the commit.
   const afterCommit: (() => Promise<void>)[] = [];
-  const wanted = (g: Group) => !input.onlyOrder || g.key === input.onlyOrder || g.merged.latest.orderNumber === input.onlyOrder;
+  const wanted = (g: Group) => addKeys.has(g.key);
   const out: Omit<OrderSyncResult, 'publish'> = {
     ...EMPTY,
     added: [],
@@ -287,8 +283,6 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
 
   for (const g of plan.adds.filter(wanted)) {
     const m = g.merged;
-    // T-292 / ADR 0060 Q3: Delivered By's team, else the profile's default Ops team.
-    const teamId = await newOrderTeamId(tx, p.profileId, g.latest.team?.teamId, m.deliveredBy);
     const kamStatus = m.status ?? 'WIP';
     const { count } = await tx.order.createMany({
       data: [
@@ -301,7 +295,8 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
           valueCents: m.valueCents,
           instructionUrl: m.instructionUrl,
           deliveredBy: m.deliveredBy,
-          deliveredByTeamId: teamId,
+          // ADR 0106: one thread, one team.
+          deliveredByTeamId: p.teamId,
           kamStatus,
           opsStage: isClosedStatus(kamStatus) ? 'DONE' : 'TODO',
           sourceId: input.sourceId,
@@ -411,8 +406,7 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
  * Import (T-260) makes the project's orders with it, one per Order Number of the group: no order line and no extra
  * notice, since the project itself is new. The current order is set before any thread line is written.
  */
-export const createImportOrders = async (tx: Tx, projectId: string, rows: readonly KeyRow[], sourceId: string, actorId: string | null, now: Date): Promise<string | null> => {
-  const profileId = (await tx.project.findUnique({ where: { id: projectId }, select: { profileId: true } }))?.profileId ?? null;
+export const createImportOrders = async (tx: Tx, projectId: string, teamId: string | null, rows: readonly KeyRow[], sourceId: string, actorId: string | null, now: Date): Promise<string | null> => {
   for (const g of orderGroupsOf(rows)) {
     const m = g.merged;
     const kamStatus = m.status ?? 'WIP';
@@ -426,7 +420,7 @@ export const createImportOrders = async (tx: Tx, projectId: string, rows: readon
         valueCents: m.valueCents,
         instructionUrl: m.instructionUrl,
         deliveredBy: m.deliveredBy,
-        deliveredByTeamId: await newOrderTeamId(tx, profileId, g.latest.team?.teamId, m.deliveredBy),
+        deliveredByTeamId: teamId,
         kamStatus,
         opsStage: isClosedStatus(kamStatus) ? 'DONE' : 'TODO',
         sourceId,
@@ -449,7 +443,7 @@ export type JobOrderCounts = { projects: number; added: number; blocked: number;
  * need a change open a transaction; each project is its own transaction under the KAM lock, so one failure never
  * stops the rest. Never creates a project.
  */
-export const syncOrdersFromTab = async (sourceId: string, rows: string[][], columns: ColumnMap, now: Date, lookups?: Lookups): Promise<JobOrderCounts> => {
+export const syncOrdersFromTab = async (sourceId: string, rows: string[][], columns: ColumnMap, now: Date, brief = false, lookups?: Lookups): Promise<JobOrderCounts> => {
   const counts: JobOrderCounts = { projects: 0, added: 0, blocked: 0, statusChanged: 0, datesChanged: 0, filled: 0, failed: 0 };
   const look = lookups ?? (await loadLookups());
   const byKey = new Map<string, KeyRow[]>();
@@ -465,20 +459,14 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
     orderBy: { createdAt: 'asc' },
     select: { id: true, projectKey: true, createdAt: true },
   });
-  // One project per key (ADR 0035): the oldest one is the project.
-  const oldestAll = await prisma.project.findMany({ where: { projectKey: { in: [...new Set(found.map((f) => f.projectKey))] } }, orderBy: { createdAt: 'asc' }, select: { id: true, projectKey: true } });
-  const oldest = new Map<string, string>();
-  for (const p of oldestAll) if (!oldest.has(p.projectKey)) oldest.set(p.projectKey, p.id);
-  const ids = found.filter((f) => oldest.get(f.projectKey) === f.id).map((f) => f.id);
+  // ADR 0106: a client may have several threads; each one's own orders follow the sheet. New orders never come in here.
+  const ids = found.map((f) => f.id);
   const orders = await prisma.order.findMany({ where: { projectId: { in: ids } }, select: { ...orderSelect, projectId: true } });
   const ordersOf = new Map<string, ExistingOrder[]>();
   for (const o of orders) ordersOf.set(o.projectId, [...(ordersOf.get(o.projectId) ?? []), o]);
 
   const todo = found.filter((f) => {
-    if (!ids.includes(f.id)) return false;
-    const plan = planOrders(ordersOf.get(f.id) ?? [], byKey.get(f.projectKey) ?? []);
-    counts.blocked += plan.blocked.length;
-    return plan.adds.length > 0 || plan.updates.length > 0;
+    return planOrders(ordersOf.get(f.id) ?? [], byKey.get(f.projectKey) ?? [], brief).updates.length > 0;
   });
   if (todo.length === 0) return counts;
 
@@ -490,7 +478,7 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
           await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
           const project = await tx.project.findUnique({ where: { id: f.id }, select: syncProjectSelect });
           if (!project) return null;
-          return syncProjectOrders(tx, tree, { project, rows: byKey.get(f.projectKey) ?? [], sourceId, actorId: null, trigger: 'JOB', now });
+          return syncProjectOrders(tx, tree, { project, rows: byKey.get(f.projectKey) ?? [], sourceId, actorId: null, trigger: 'JOB', brief, now });
         },
         { timeout: 60_000, maxWait: 60_000 },
       );
@@ -510,9 +498,9 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
 };
 
 /** Never throws; a failure is logged and the job goes on. */
-export const syncOrdersFromTabSafely = async (sourceId: string, rows: string[][], columns: ColumnMap, now: Date): Promise<JobOrderCounts | null> => {
+export const syncOrdersFromTabSafely = async (sourceId: string, rows: string[][], columns: ColumnMap, now: Date, brief = false): Promise<JobOrderCounts | null> => {
   try {
-    return await syncOrdersFromTab(sourceId, rows, columns, now);
+    return await syncOrdersFromTab(sourceId, rows, columns, now, brief);
   } catch (err) {
     console.error('Syncing orders from KAM failed', (err as Error).message);
     return null;
@@ -533,8 +521,9 @@ export type AddOrderBody = z.infer<typeof addOrderBodySchema>;
 export type AddOrderResult = { project: { id: string; name: string }; added: { id: string; orderNumber: string }[]; message: string };
 
 /**
- * POST /work/kam-import/order: the import permission (ADR 0060: a Sales user of the profile's own Sales team, or Super Admin). Reads the sheet again,
- * refreshes the mirror and adds the new order(s) of this client + profile to its project.
+ * POST /work/kam-import/order (ADR 0106, "Create new thread"): the client and profile are in the portal already and the
+ * sheet has orders the portal does not. Each one becomes a new thread, or joins the thread of the team its Delivered By
+ * names. The import permission, and the sheet is read again first.
  */
 export const addOrderToProject = async (actor: Actor, tree: OrgTree, body: AddOrderBody): Promise<AddOrderResult> => {
   requireImporter(actor, tree);
@@ -544,33 +533,33 @@ export const addOrderToProject = async (actor: Actor, tree: OrgTree, body: AddOr
   const key = projectKeyOf(body.clientUserId, body.profileName);
   const now = new Date();
 
-  const out = await prisma.$transaction(
+  const placed = await prisma.$transaction(
     async (tx) => {
       await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
-      const project = await tx.project.findFirst({ where: { projectKey: key }, orderBy: { createdAt: 'asc' }, select: syncProjectSelect });
+      const project = await tx.project.findFirst({ where: { projectKey: key }, orderBy: { createdAt: 'asc' }, select: { profileId: true } });
       if (!project) throw new AppError(404, NO_PROJECT);
       const profiles = await loadProfiles(tx);
       const [g] = groupsOf(tab, { ...lookups, profiles: profiles.byKey }, (r) => r.projectKey === key);
       if (!g) throw new AppError(404, ROW_GONE);
-      const owner = await tx.project.findUnique({ where: { id: project.id }, select: { profileId: true } });
-      await requireOwnProfile(tx, actor, tree, g.latest.row.profileId ?? owner?.profileId);
-      if (body.orderNumber && !g.rows.some((r) => r.row.orderNumber === body.orderNumber || orderKeyOf(r.row) === body.orderNumber)) throw new AppError(404, ROW_GONE);
-      const res = await syncProjectOrders(tx, tree, { project, rows: g.rows, sourceId: tab.source.id, actorId: actor.id, trigger: 'ADD_ORDER', onlyOrder: body.orderNumber ?? null, now });
-      if (res.added.length === 0) {
-        // Nothing is added; a blocked order says which fields are missing. The transaction still keeps the updates.
-        return { project, res, error: res.blocked.length > 0 ? fillFirst(res.blocked[0].missing) : ALREADY_IN };
-      }
-      return { project, res, error: null };
+      await requireOwnProfile(tx, actor, tree, g.latest.row.profileId ?? project.profileId);
+      const named = (o: Group) => o.key === body.orderNumber || o.merged.latest.orderNumber === body.orderNumber;
+      const asked = orderGroupsOf(g.rows).filter((o) => !body.orderNumber || named(o));
+      if (asked.length === 0) throw new AppError(404, ROW_GONE);
+      const known = await keysInPortal(tx, key);
+      const news = asked.filter((o) => !known.has(o.key) && (!!body.orderNumber || worthAThread(o)));
+      if (news.length === 0) throw new AppError(409, ALREADY_IN);
+      const ready = news.filter((o) => missingOf(o.latest).length === 0);
+      if (ready.length === 0) throw new AppError(422, fillFirst(missingOf(news[0].latest)));
+      return placeOrders(tx, tree, tab, g, ready, profiles, actor.id, now);
     },
     { timeout: 60_000, maxWait: 60_000 },
   );
-  await out.res.publish();
-  if (out.error) throw new AppError(out.error === ALREADY_IN ? 409 : 422, out.error);
-  const added = out.res.added.map((a) => ({ id: a.id, orderNumber: a.orderNumber }));
+  await placed.publish();
+  const client = body.clientUserId;
   return {
-    project: { id: out.project.id, name: out.project.name },
-    added,
-    message: added.map((a) => `Order #${a.orderNumber} added to ${out.project.clientUserId}.`).join(' '),
+    project: placed.projects[0],
+    added: placed.orders.map((o) => ({ id: o.id, orderNumber: o.orderNumber })),
+    message: placed.orders.map((o) => (o.joined ? `Order #${o.orderNumber} added to ${client}.` : `New thread created for order #${o.orderNumber}.`)).join(' '),
   };
 };
 
@@ -586,16 +575,17 @@ export const addOrderHandler = catchAsync(async (req: Request, res) => {
  * banner). Reads the mirror only.
  */
 export const waitingOrders = async (projectId: string): Promise<{ orderNumber: string; missing: Missing[] }[]> => {
-  const p = await prisma.project.findUnique({ where: { id: projectId }, select: { projectKey: true, orders: { select: orderSelect } } });
-  if (!p || p.orders.length === 0) return [];
+  const p = await prisma.project.findUnique({ where: { id: projectId }, select: { projectKey: true, teamId: true, orders: { select: orderSelect } } });
+  // ADR 0106: only an order the sheet gives to this thread's team waits here.
+  if (!p || !p.teamId || p.orders.length === 0) return [];
   const source = await prisma.sheetSource.findFirst({ where: { isCurrent: true }, select: { id: true } });
   if (!source) return [];
   const tab = mirrorTabOf(await prisma.kamRow.findMany({ where: { sourceId: source.id, projectKey: p.projectKey }, select: { sheetRow: true, values: true } }));
   if (!tab) return [];
-  const none: Lookups = { employees: new Map(), aliases: new Map(), profiles: new Map() };
+  const [lookups, known] = await Promise.all([loadLookups(), keysInPortal(prisma, p.projectKey)]);
   const rows: KeyRow[] = tab.rows.flatMap(({ raw, sheetRow }) => {
-    const parsed = parseRow(raw, tab.columns, none);
+    const parsed = parseRow(raw, tab.columns, lookups);
     return parsed.kind === 'row' ? [{ row: parsed.row, sheetRow }] : [];
   });
-  return planOrders(p.orders, rows).blocked.map((b) => ({ orderNumber: b.group.merged.latest.orderNumber ?? b.group.key, missing: b.missing }));
+  return planOrders(p.orders, rows).blocked.filter((b) => !known.has(b.group.key) && b.group.latest.team?.teamId === p.teamId).map((b) => ({ orderNumber: b.group.merged.latest.orderNumber ?? b.group.key, missing: b.missing }));
 };

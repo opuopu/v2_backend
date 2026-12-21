@@ -19,6 +19,8 @@ import {
   headsAbove,
   leadsTeam,
   isLive,
+  isOpsLine,
+  managesAnotherLine,
   isSuperAdmin,
   isWriter,
   departmentKindOf,
@@ -232,9 +234,11 @@ export const changeLead = async (
   input: ChangeLeadInput,
 ): Promise<TeamWithLead> => {
   const team = tree.get(teamId);
-  if (!team || team.type !== 'TEAM') throw new AppError(404, 'Team not found');
-  if (!team.isActive) throw new AppError(400, 'This team is closed');
-  if (!canChangeLead(actor, tree, teamId)) throw new AppError(403, FORBIDDEN);
+  // ADR 0106: the Super Admin adds a Manager to an Operation service line here too; it may have several.
+  const line = isOpsLine(tree, teamId);
+  if (!team || (team.type !== 'TEAM' && !line)) throw new AppError(404, 'Team not found');
+  if (!team.isActive) throw new AppError(400, line ? 'This service line is closed' : 'This team is closed');
+  if (line ? !canAddPeople(actor) : !canChangeLead(actor, tree, teamId)) throw new AppError(403, FORBIDDEN);
 
   const result = await prisma.$transaction(async (tx) => {
     // Before anything about the person is said, so a refused caller learns nothing.
@@ -247,7 +251,7 @@ export const changeLead = async (
       select: { id: true, unitId: true, position: true },
     });
     const here = own.find((m) => m.unitId === teamId);
-    if (own.length > 0 && !here) await moveUpFromAbove(tx, tree, actor.id, input.userId, team.parentId);
+    if (own.length > 0 && !here && !managesAnotherLine(tree, { memberships: own }, teamId, 'HEAD')) await moveUpFromAbove(tx, tree, actor.id, input.userId, team.parentId);
     if (here?.position === 'HEAD') throw new AppError(400, 'This person is already the Lead');
 
     const current = mayHaveSeveralLeaders(tree, teamId)
