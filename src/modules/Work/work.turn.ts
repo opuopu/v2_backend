@@ -149,7 +149,7 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
     if (!k || k.purpose !== 'SENT_PROOF' || k.uploaderId !== actor.id) throw new AppError(400, SENT_PROOF_NOT_UPLOAD);
   } else if (proof) throw new AppError(400, 'Only Sent to client takes proof');
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, projectId);
+  const p = await loadProject(scope, projectId, { noTeam: true });
   if (actor.systemRole === 'VIEWER') throw new AppError(403, VIEW_ONLY);
   const side = actingSide(actor, scope, sidesOf(p));
   if (!side) throw new AppError(403, READ_ONLY);

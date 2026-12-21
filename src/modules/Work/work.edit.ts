@@ -43,7 +43,7 @@ export const editDailyLog = async (actor: Actor, tree: OrgTree, id: string, body
   });
   if (!item) throw new AppError(404, 'Item not found');
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, item.projectId).catch(keepNotHeld('Item not found'));
+  const p = await loadProject(scope, item.projectId, { noTeam: true }).catch(keepNotHeld('Item not found'));
   if (actor.systemRole === 'VIEWER') throw new AppError(403, 'You have view-only access.');
   const side = actingSide(actor, scope, sidesOf(p));
   if (!side || item.createdById !== actor.id) throw new AppError(403, ONLY_AUTHOR);

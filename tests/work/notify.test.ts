@@ -391,6 +391,7 @@ describe('ADR 0043 recipients (T-206)', () => {
       expect((await request(app).patch(`/api/v1/work/projects/${harbor}/team`).set(auth(mona.id)).send({ teamId: crafters })).status).toBe(200);
       // ADR 0075: a team change unassigns the open orders and ends the assignments. Put the fixture back as it was.
       await prisma.order.updateMany({ where: { projectId: harbor }, data: { assigneeId: rakib.id, assignedAt: new Date() } });
+      await prisma.projectHelper.create({ data: { projectId: harbor, userId: sumaiya.id, addedById: imran.id } });
     }
   });
 });
@@ -505,10 +506,11 @@ describe('ADR 0056: notices go to the other side only (user rule 2026-11-30)', (
     expect((await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId).sort()).toEqual(opsOnly());
   });
 
-  it('with no Ops team, a Sales post notifies nobody and does not fail', async () => {
+  it('ADR 0106: with no Ops team, a Sales post reaches nobody of a team', async () => {
     const res = await salesPost(nadia, `/projects/${lone}/items`, { kind: 'CLIENT_MESSAGE', body: 'Nobody to tell yet' });
     expect(res.status).toBe(200);
-    expect(await rows('WORK_ITEM_NEW', res.body.data.itemId)).toHaveLength(0);
-    expect(pushed.calls).toHaveLength(0);
+    const to = (await rows('WORK_ITEM_NEW', res.body.data.itemId)).map((r) => r.recipientId);
+    // Mona is above both sides here, so she counts as the side that wrote it.
+    for (const u of [rakib, sumaiya, imran, outsider, nadia, tanvir, lina]) expect(to).not.toContain(u.id);
   });
 });

@@ -2,20 +2,23 @@ import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
-import { syncProjectGroupSafely } from '../Conversation/projectGroup';
-import { queueFanout } from '../Notification/notification.fanout';
-import { applyUpdate, loadLookups, loadProfiles, newProjectNotice, shownProfile } from '../Sync/kam.create';
+import { applyUpdate, loadLookups, loadProfiles, shownProfile } from '../Sync/kam.create';
 import { planSync, type ExistingProject } from '../Sync/kam.plan';
 import { refreshMirrorSafely } from '../Sync/kam.mirror';
 import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
 import { canKamFill, workScope } from './work.access';
-import { groupsOf, readCurrentTab } from './work.kamImport';
-import { projectNotice } from './work.notify';
+import { groupsOf, keysInPortal, readCurrentTab } from './work.kamImport';
 import { loadProject, sidesOf } from './work.service';
-import { syncProjectOrders, waitingLine, syncProjectSelect, type OrderSyncResult } from './work.orderSync';
+import { isClosedStatus } from './work.orders';
+import { moveToTeam } from './work.thread';
+import { orderGroupsOf, syncProjectOrders, waitingLine, syncProjectSelect, type OrderSyncResult } from './work.orderSync';
 
-// ADR 0058 §3: "Sync from KAM" inside a project fills only fields that are empty in the portal, mainly the
-// Operation team. It never overwrites a value, never changes the status and never creates anything.
+// ADR 0058 §3 and ADR 0106: "Sync from KAM" inside a thread, always pressed by a person.
+//   - the thread's own orders follow the sheet, and empty fields are filled;
+//   - a new order whose Delivered By is this thread's team joins it;
+//   - a running order with an empty Delivered By stays out and is named in the answer (`noTeam`);
+//   - an order of another team is neither added nor named;
+//   - a thread without a team goes to the team the sheet names for its order.
 
 export const FILL_NOTHING = 'Nothing new in the KAM sheet yet.';
 export const FILL_ROW_GONE = "This project's row is not in this month's KAM sheet.";
@@ -41,6 +44,10 @@ export type FillResult = {
   message: string;
   /** T-270 / T-271: orders added, waiting on missing fields, and order fields changed by this press. */
   orders?: { added: { id: string; orderNumber: string }[]; blocked: OrderSyncResult['blocked']; changed: number };
+  /** ADR 0106: the client's running orders with an empty Delivered By in the sheet. */
+  noTeam?: string[];
+  /** Where the thread is now, when its order went to a thread the team already had. */
+  projectId?: string;
 };
 
 type Sheet = { tab: Awaited<ReturnType<typeof readCurrentTab>>; lookups: Awaited<ReturnType<typeof loadLookups>> };
@@ -64,7 +71,10 @@ export const kamFill = async (actor: Actor, tree: OrgTree, projectId: string, sh
     if (!hit.allowed) throw new AppError(429, kamFillWait(hit.retryAfterSeconds));
   }
   try {
-    return await fillOne(actor, tree, projectId, sheet);
+    const res = await fillOne(actor, tree, projectId, sheet);
+    // The person is told to fill the sheet and press again, so that press is not made to wait.
+    if (limited && (res.noTeam?.length || res.orders?.blocked.length)) await kamFillLimiter.refund(projectId).catch(() => undefined);
+    return res;
   } catch (e) {
     if (limited) await kamFillLimiter.refund(projectId).catch(() => undefined);
     throw e;
@@ -90,19 +100,47 @@ const fillOne = async (actor: Actor, tree: OrgTree, projectId: string, sheet?: S
       const lookupsNow = { ...lookups, profiles: profiles.byKey };
       const [group] = groupsOf(tab, lookupsNow, (r) => r.projectKey === project.projectKey);
       if (!group) return { gone: true as const };
-      // T-270 / T-271: the same order step as the job and "Add order to project".
-      const noticeP = await tx.project.findUniqueOrThrow({ where: { id: projectId }, select: syncProjectSelect });
-      const orders = await syncProjectOrders(tx, tree, { project: noticeP, rows: group.rows, sourceId: tab.source.id, actorId: actor.id, trigger: 'KAM_FILL', now });
-      // Only this project is "existing".
-      const existing = new Map<string, ExistingProject>([[project.projectKey, project]]);
-      // ADR 0083: this project's status and amount follow the sheet; the team is still only filled when blank.
-      const plan = planSync(tab.rows, tab.headers, lookupsNow, existing, { statusFollows: true, amountFollows: true });
+      const current = await tx.project.findUniqueOrThrow({ where: { id: projectId }, select: syncProjectSelect });
+      const own = await tx.order.findMany({ where: { projectId }, select: { id: true, orderKey: true } });
+      const inPortal = await keysInPortal(tx, project.projectKey);
+      const groups = orderGroupsOf(group.rows);
+      const news = own.length ? groups.filter((g) => !inPortal.has(g.key)) : [];
+      const addKeys = new Set(news.filter((g) => project.teamId && g.latest.team?.teamId === project.teamId).map((g) => g.key));
+      const noTeam = news.filter((g) => !g.merged.deliveredBy && !isClosedStatus(g.merged.status ?? 'WIP')).map((g) => g.merged.latest.orderNumber ?? g.key);
+      const orders = await syncProjectOrders(tx, tree, { project: current, rows: group.rows, sourceId: tab.source.id, actorId: actor.id, trigger: 'KAM_FILL', addKeys, now });
+
+      // The thread's own rows only: another thread of the client never fills this one.
+      const mine = own.length ? groups.filter((g) => own.some((o) => o.orderKey === g.key) || addKeys.has(g.key)) : groups;
+      const sheetRows = new Set(mine.flatMap((g) => g.rows.map((r) => r.sheetRow)));
+      const ownRows = tab.rows.map((raw, i) => (i === 0 || sheetRows.has(i + 1) ? raw : []));
+      // ADR 0083: this project's status and amount follow the sheet.
+      const plan = planSync(ownRows, tab.headers, lookupsNow, new Map<string, ExistingProject>([[project.projectKey, project]]), { statusFollows: true, amountFollows: true });
       const u = plan.updates.find((x) => x.existing.id === projectId);
-      if (!u) return { gone: false as const, filled: [] as string[], labels: [] as string[], teamId: null, publish: null, orders };
-      const res = await applyUpdate(tx, u, now, shownProfile(profiles));
-      const labels = res.filled.map((k) => (k === 'teamId' ? `Operation team (${res.teamName ?? ''})` : (LABEL[k] ?? k)));
-      const publish = res.teamFilled ? (await projectNotice(tx, tree, projectId, newProjectNotice(res.teamFilled, res.name), now)).publish : null;
-      return { gone: false as const, filled: res.filled, labels, teamId: res.teamFilled, publish, orders };
+      const res = u ? await applyUpdate(tx, { ...u, team: null }, now, shownProfile(profiles)) : null;
+      const filled = [...(res?.filled ?? [])];
+      const labels = filled.map((k) => LABEL[k] ?? k);
+
+      // A thread without a team: the sheet's Delivered By gives it one, order by order, the running ones first.
+      const publish: (() => Promise<void>)[] = [];
+      let at = projectId;
+      if (!project.teamId) {
+        const named = own.length
+          ? mine.flatMap((g) => (g.latest.team ? own.filter((o) => o.orderKey === g.key).map((o) => ({ orderId: o.id as string | null, team: g.latest.team!, closed: isClosedStatus(g.merged.status ?? 'WIP') })) : []))
+          : mine.flatMap((g) => (g.latest.team ? [{ orderId: null, team: g.latest.team, closed: false }] : [])).slice(0, 1);
+        const names = new Map((await tx.orgUnit.findMany({ where: { id: { in: named.map((n) => n.team.teamId) } }, select: { id: true, name: true } })).map((t) => [t.id, t.name]));
+        for (const n of named.sort((a, b) => Number(a.closed) - Number(b.closed))) {
+          // An earlier order may have taken the whole thread along.
+          const from = n.orderId ? (await tx.order.findUniqueOrThrow({ where: { id: n.orderId }, select: { projectId: true } })).projectId : projectId;
+          const name = names.get(n.team.teamId) ?? '';
+          const moved = await moveToTeam(tx, tree, { projectId: from, orderId: n.orderId, team: { id: n.team.teamId, name, serviceLineId: n.team.serviceLineId }, actorId: actor.id, side: null, how: 'SHEET', now });
+          publish.push(moved.publish);
+          if (from === at) at = (await tx.project.findUnique({ where: { id: at }, select: { id: true } })) ? at : moved.projectId;
+          if (!filled.includes('teamId')) filled.push('teamId');
+          const label = `Operation team (${name})`;
+          if (!labels.includes(label)) labels.push(label);
+        }
+      }
+      return { gone: false as const, filled, labels, publish, orders, noTeam, projectId: at };
     },
     { timeout: 60_000, maxWait: 60_000 },
   );
@@ -118,19 +156,15 @@ const fillOne = async (actor: Actor, tree: OrgTree, projectId: string, sheet?: S
     ...o.added.map((a) => `Order #${a.orderNumber} added from the KAM sheet.`),
     ...(o.blocked.length > 0 ? [waitingLine(o.blocked[0].orderNumber, o.blocked[0].missing)] : []),
   ];
+  const extra = { ...(out.noTeam.length ? { noTeam: out.noTeam } : {}), ...(out.projectId !== projectId ? { projectId: out.projectId } : {}) };
   if (out.filled.length === 0) {
     const message = orderLines.length > 0 ? orderLines.join(' ') : orders ? 'Order updated from the KAM sheet.' : FILL_NOTHING;
-    return { filled: [], message, ...(orders ? { orders } : {}) };
+    return { filled: [], message, ...(orders ? { orders } : {}), ...extra };
   }
-  if (out.publish) await out.publish();
-  if (out.teamId) {
-    await syncProjectGroupSafely(projectId);
-    const members = await prisma.membership.findMany({ where: { unitId: out.teamId }, select: { userId: true } });
-    await queueFanout({ userIds: members.map((m) => m.userId), event: { type: 'projects_changed', teamId: out.teamId } });
-  }
+  for (const send of out.publish) await send();
   // The team first: it is what the button is mostly for.
   const labels = [...out.labels].sort((a, b) => Number(b.startsWith('Operation team')) - Number(a.startsWith('Operation team')));
-  return { filled: out.filled, message: [`Filled from the KAM sheet: ${labels.join(', ')}.`, ...orderLines].join(' '), ...(orders ? { orders } : {}) };
+  return { filled: out.filled, message: [`Filled from the KAM sheet: ${labels.join(', ')}.`, ...orderLines].join(' '), ...(orders ? { orders } : {}), ...extra };
 };
 
 export const NO_TEAM_ONLY = 'Only an Operation manager or a Super Admin can sync the projects with no team.';

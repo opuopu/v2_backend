@@ -263,6 +263,13 @@ export const canAddPeople = (actor: Actor): boolean => isSuperAdmin(actor);
 
 export const ADD_PEOPLE_ONLY = 'Only the Super Admin can add new people. Ask the Super Admin.';
 
+/** An Operation service line, the unit an Operation Manager runs. */
+export const isOpsLine = (tree: OrgTree, unitId: string): boolean => tree.get(unitId)?.type === 'SERVICE_LINE' && departmentKindOf(tree, unitId) === 'OPERATION';
+
+/** ADR 0106: one Operation Manager may manage several service lines, one for each category of the KAM sheet. Everyone else is in one unit. */
+export const managesAnotherLine = (tree: OrgTree, target: Pick<Person, 'memberships'>, unitId: string, position: Position): boolean =>
+  position === 'HEAD' && isOpsLine(tree, unitId) && target.memberships.every((m) => m.unitId !== unitId && m.position === 'HEAD' && isOpsLine(tree, m.unitId));
+
 export const canAddMember = (actor: Actor, tree: OrgTree, input: AddMemberInput): boolean => {
   if (!canAddPeople(actor)) return false;
   const unit = tree.get(input.unitId);
@@ -271,7 +278,7 @@ export const canAddMember = (actor: Actor, tree: OrgTree, input: AddMemberInput)
   if (input.target) {
     if (!isLive(input.target)) return false;
     // U-06: undecided, denied until decided (one person in several units).
-    if (input.target.memberships.length > 0) return false;
+    if (input.target.memberships.length > 0 && !managesAnotherLine(tree, input.target, input.unitId, input.position)) return false;
   }
   if (input.position === 'HEAD' || input.position === 'MANAGER') return canAppointHead(actor, tree, input.unitId);
   if (input.position === 'DEPUTY') return canAppointDeputy(actor, tree, input.unitId);
@@ -660,8 +667,8 @@ export const isSalesTeam = (tree: OrgTree, teamId: string): boolean => {
   return !!u && u.type === 'TEAM' && u.isActive && departmentKindOf(tree, teamId) === 'SALES';
 };
 
-/** ADR 0099: only a team of the Sales department may have several leaders, open or closed. */
-export const mayHaveSeveralLeaders = (tree: OrgTree, unitId: string): boolean => tree.get(unitId)?.type === 'TEAM' && departmentKindOf(tree, unitId) === 'SALES';
+/** ADR 0099: a team of the Sales department may have several leaders, open or closed. ADR 0106: so may an Operation service line. */
+export const mayHaveSeveralLeaders = (tree: OrgTree, unitId: string): boolean => (tree.get(unitId)?.type === 'TEAM' && departmentKindOf(tree, unitId) === 'SALES') || isOpsLine(tree, unitId);
 
 /** Super Admin, the Sales Head, or the Lead (Head) of this exact team. No active check on the team. */
 const runsSalesTeam = (actor: Actor, tree: OrgTree, teamId: string): boolean =>

@@ -143,25 +143,27 @@ const inProjects = async (as: U) => {
   return (res.body.data.rows as { projectId: string }[]).some((r) => r.projectId === harbor);
 };
 
-describe('ADR 0096 · the old team keeps the thread after a team change', () => {
+describe('ADR 0106 · the old team and a team change; threads kept under ADR 0096', () => {
   it('before the move: Nusrat, Sumaiya and Imran all see it', async () => {
     for (const u of [nusrat, sumaiya, imran]) expect((await get(u, `/work/projects/${harbor}`)).status).toBe(200);
   });
 
-  it('the Manager moves it: the assignee and the helper keep it, the old Lead loses it, the new Lead gets it', async () => {
+  it('ADR 0106: the Manager moves it: the old Lead, the assignee and the helper lose it at once, the new Lead gets it', async () => {
     const res = await request(app).patch(`/api/v1/work/projects/${harbor}/team`).set(auth(manager.id)).send({ teamId: otherOps });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    const kept = (await prisma.projectFollower.findMany({ where: { projectId: harbor }, select: { userId: true } })).map((f) => f.userId).sort();
-    expect(kept).toEqual([nusrat.id, sumaiya.id].sort());
-    // ADR 0097: the old helpers become followers; the helper rows end with the old team.
+    expect(await prisma.projectFollower.count({ where: { projectId: harbor } })).toBe(0);
     expect(await prisma.projectHelper.count({ where: { projectId: harbor } })).toBe(0);
-    expect((await get(imran, `/work/projects/${harbor}`)).status).toBe(404);
+    for (const u of [imran, nusrat, sumaiya]) {
+      expect((await get(u, `/work/projects/${harbor}`)).status).toBe(404);
+      expect((await say(u, 'Am I still here')).status).toBe(404);
+    }
     const lead = await get(otherHead, `/work/projects/${harbor}`);
     expect(lead.status).toBe(200);
     expect(lead.body.data.canLeave).toBe(false);
   });
 
-  it('a follower sees it, can leave it, posts for Operation, finds it in My tickets and hears new messages', async () => {
+  it('someone who kept a thread before ADR 0106 sees it, can leave it, posts for Operation, finds it in My tickets and hears new messages', async () => {
+    await prisma.projectFollower.createMany({ data: [nusrat, sumaiya].map((u) => ({ projectId: harbor, userId: u.id, fromTeamId: crafters })) });
     const view = await get(nusrat, `/work/projects/${harbor}`);
     expect(view.status).toBe(200);
     expect(view.body.data).toMatchObject({ canLeave: true, mySide: 'OPERATION' });

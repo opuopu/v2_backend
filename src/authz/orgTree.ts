@@ -24,7 +24,7 @@ const dropLocal = (): void => {
 
 const load = async (): Promise<OrgTree> => {
   const rows = await prisma.orgUnit.findMany({
-    select: { id: true, type: true, departmentKind: true, parentId: true, isActive: true },
+    select: { id: true, type: true, departmentKind: true, parentId: true, isActive: true, name: true },
   });
   return new Map<string, OrgNode>(rows.map((r) => [r.id, r]));
 };

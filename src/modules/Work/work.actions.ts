@@ -138,7 +138,7 @@ const reopenIfClosed = async (tx: Tx, projectId: string, actorId: string, side: 
 
 /** Anyone acting on either side closes it for both. No confirm, no undo; items and labels stay as they are. */
 export const close = async (actor: Actor, tree: OrgTree, projectId: string) => {
-  const p = await loadProject(workScope(actor, tree), projectId);
+  const p = await loadProject(workScope(actor, tree), projectId, { noTeam: true });
   const side = requireSide(actor, tree, p);
   const now = new Date();
   const closed = await prisma.$transaction(async (tx) => {
@@ -210,7 +210,7 @@ const requirePostRate = async (projectId: string, actorId: string) => {
 
 export const post = async (actor: Actor, tree: OrgTree, projectId: string, body: PostInput, opts: { noticeType?: NotificationType } = {}) => {
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, projectId);
+  const p = await loadProject(scope, projectId, { noTeam: true });
   const side = requireSide(actor, tree, p);
   // ADR 0078: no posts 14 days after delivery.
   await requireThreadOpen(p);
@@ -413,7 +413,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
  * team's people, the Sales team's Leads and Managers, and the person holding the profile now), by name.
  */
 export const meetingPeople = async (actor: Actor, tree: OrgTree, projectId: string) => {
-  const p = await loadProject(workScope(actor, tree), projectId);
+  const p = await loadProject(workScope(actor, tree), projectId, { noTeam: true });
   const [ops, all] = await Promise.all([projectEventPeople(prisma, tree, p, ['OPERATION']), projectEventPeople(prisma, tree, p)]);
   const opsSet = new Set(ops);
   const rows = await prisma.user.findMany({ where: { id: { in: all } }, select: { id: true, fullName: true }, orderBy: { fullName: 'asc' } });
@@ -432,7 +432,7 @@ export const NO_ORDER_YET = 'This project has no order yet.';
  */
 export const quick = async (actor: Actor, tree: OrgTree, projectId: string, phrase: number, orderId?: string) => {
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, projectId);
+  const p = await loadProject(scope, projectId, { noTeam: true });
   if (isBdtProject(scope, sidesOf(p))) throw new AppError(400, BDT_MESSAGES_ONLY);
   const side = requireSide(actor, tree, p);
   await requireThreadOpen(p);
@@ -500,7 +500,7 @@ const loadItem = async (actor: Actor, tree: OrgTree, id: string) => {
   const item = await prisma.workItem.findUnique({ where: { id }, select: itemRef });
   if (!item) throw new AppError(404, 'Item not found');
   const scope = workScope(actor, tree);
-  const p = await loadProject(scope, item.projectId).catch(keepNotHeld('Item not found'));
+  const p = await loadProject(scope, item.projectId, { noTeam: true }).catch(keepNotHeld('Item not found'));
   return { item, p, scope };
 };
 
@@ -674,7 +674,7 @@ export const NOT_IN_TODO = 'This order has already started.';
 export const startWork = async (actor: Actor, tree: OrgTree, orderId: string, now: Date = new Date()) => {
   const o = await prisma.order.findUnique({ where: { id: orderId }, select: { projectId: true } });
   if (!o) throw new AppError(404, 'Order not found');
-  const p = await loadProject(workScope(actor, tree), o.projectId);
+  const p = await loadProject(workScope(actor, tree), o.projectId, { noTeam: true });
   const side = requireSide(actor, tree, p);
   if (side !== 'OPERATION') throw new AppError(403, 'Only Operation can start work on an order.');
   await orderForPost(actor, tree, p.id, side, orderId);

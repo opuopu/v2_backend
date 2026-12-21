@@ -278,14 +278,14 @@ describe('create', () => {
     expect(await byClient(c)).toHaveLength(0);
   });
 
-  it('creates without a team when Delivered By is empty or not linked', async () => {
+  it('creates without a team when Delivered By is empty or not linked, and tells the Managers (ADR 0106)', async () => {
     tab = [HEADER, row({ client: client(4), team: '' }), row({ client: client(5), team: 'Pixel Crew' })];
     for (const n of [4, 5]) {
       const res = await create(salesA, client(n));
       expect(res.status).toBe(201);
       const [p] = await byClient(client(n));
       expect(p.teamId).toBeNull();
-      expect(await prisma.notification.count({ where: { payload: { path: ['projectId'], equals: p.id } } })).toBe(0);
+      expect(await prisma.notification.count({ where: { type: 'ORDER_ADDED', payload: { path: ['projectId'], equals: p.id } } })).toBeGreaterThan(0);
     }
     expect((await byClient(client(5)))[0].deliveredBy).toBe('Pixel Crew');
   });

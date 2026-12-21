@@ -195,14 +195,13 @@ describe('fill-empty rule', () => {
     expect(await orderOf(p.id, num(5))).toMatchObject({ valueCents: BigInt(99900), instructionUrl: 'https://docs.example/one' });
   });
 
-  it('an empty value, sheet and Delivered By are filled, with no log line', async () => {
+  it('an empty value and sheet are filled, with no log line; the team is left for a person (ADR 0106)', async () => {
     const c = client(6);
     const p = await imported({ order: num(6), client: c });
     await prisma.order.update({ where: { projectId_orderKey: { projectId: p.id, orderKey: num(6) } }, data: { valueCents: null, instructionUrl: null, deliveredBy: null, deliveredByTeamId: null } });
-    expect(await run([{ order: num(6), client: c, amount: '$300', sheet: 'https://docs.example/new' }])).toMatchObject({ filled: 4 });
+    expect(await run([{ order: num(6), client: c, amount: '$300', sheet: 'https://docs.example/new' }])).toMatchObject({ filled: 2 });
     const o = await orderOf(p.id, num(6));
-    expect(o).toMatchObject({ valueCents: BigInt(30000), instructionUrl: 'https://docs.example/new', deliveredBy: `${squadName} | Rifat` });
-    expect(o.deliveredByTeamId).not.toBeNull();
+    expect(o).toMatchObject({ valueCents: BigInt(30000), instructionUrl: 'https://docs.example/new', deliveredBy: null, deliveredByTeamId: null });
     expect(await dateLines(p.id)).toHaveLength(0);
   });
 });
@@ -211,11 +210,9 @@ describe('status from KAM', () => {
   it('Delivered closes the order and moves the current order to the open one; one status line', async () => {
     const c = client(7);
     const p = await imported({ order: num(7), client: c, date: '15/11/2026' });
-    // A second, newer order comes in by the job and becomes current.
-    await run([
-      { order: num(7), client: c, date: '15/11/2026' },
-      { order: num(8), client: c, date: '21/12/2026' },
-    ]);
+    // A second, newer order comes in by Sync from KAM and becomes current.
+    tab = [HEADER, row({ order: num(7), client: c, date: '15/11/2026' }), row({ order: num(8), client: c, date: '21/12/2026' })];
+    expect((await request(app).post(`/api/v1/work/projects/${p.id}/kam-fill`).set(auth(sales))).status).toBe(200);
     const first = await orderOf(p.id, num(7));
     const second = await orderOf(p.id, num(8));
     expect((await prisma.project.findUniqueOrThrow({ where: { id: p.id } })).currentOrderId).toBe(second.id);

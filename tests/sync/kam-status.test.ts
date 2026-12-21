@@ -44,6 +44,7 @@ const { db, fake, readTab, counters } = vi.hoisted(() => {
       findMany: async ({ where }: Row) =>
         db.projects
           .filter((p) => where.projectKey.in.includes(p.projectKey))
+          .map((p) => ({ orders: [], ...p }))
           .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
       update: async ({ where, data }: Row) => {
         db.updates.push({ id: where.id, data });

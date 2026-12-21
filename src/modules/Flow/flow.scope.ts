@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import type { Prisma } from '../../../generated/prisma/client';
+import { linesOfCategory } from '../Work/work.lines';
 import { ancestorsOf, departmentKindOf, flowRoleOf, isAtOrBelow, isLive, type FlowRole } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
@@ -46,54 +47,34 @@ export const managedLines = (actor: Actor, tree: OrgTree): string[] => {
 
 // ───────────────────────── The service line of an order with no team ─────────────────────────
 
-const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
-
 export type LineMatcher = {
   /** The service line of a project that has no team, or null when it cannot be known. */
   lineOf: (p: { serviceLineId: string | null; category: string | null }) => string | null;
+  /** ADR 0106: every line the project may wait for. */
+  linesOf: (p: { serviceLineId: string | null; category: string | null }) => string[];
   /** Projects of these lines, for orders with no team (the caller adds `NO_TEAM_WHERE`); with `unknown`, also those whose line cannot be known. */
   where: (lines: string[], unknown: boolean) => PW;
 };
 
 /**
- * How an order with no team finds its service line, in this order:
- *   1. the project's own service line, when the sheet or an earlier team gave it one;
- *   2. the Operation service line whose name is the category, or holds it, or is held by it (letters and digits only);
- *   3. the service line most projects of the same category have gone to before.
- * Three bounded queries, whatever the number of orders.
+ * How an order with no team finds its service line: the project's own line, when an earlier team gave it one; else the
+ * Operation service line named as its category (ADR 0106, work.lines.ts). Any other order is every Manager's.
  */
 export const buildLineMatcher = async (tree: OrgTree): Promise<LineMatcher> => {
-  const lineIds = opsLines(tree);
-  const [cats, lines] = await Promise.all([
-    prisma.project.findMany({ where: { AND: [listBaseWhere(), { teamId: null, serviceLineId: null, category: { not: null } }] }, distinct: ['category'], select: { category: true } }),
-    prisma.orgUnit.findMany({ where: { id: { in: lineIds } }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
-  ]);
-  const categories = cats.flatMap((c) => (c.category ? [c.category] : []));
-  const history = categories.length
-    ? await prisma.project.groupBy({ by: ['category', 'serviceLineId'], where: { category: { in: categories }, serviceLineId: { in: lineIds } }, _count: { _all: true } })
-    : [];
-  const byCategory = new Map<string, string>();
-  for (const category of categories) {
-    const key = norm(category);
-    const named = key.length >= 3 ? lines.find((l) => norm(l.name) === key) ?? lines.find((l) => norm(l.name).length >= 3 && (norm(l.name).includes(key) || key.includes(norm(l.name)))) : undefined;
-    if (named) {
-      byCategory.set(category, named.id);
-      continue;
-    }
-    const past = history.filter((h) => h.category === category && h.serviceLineId).sort((a, b) => b._count._all - a._count._all || String(a.serviceLineId).localeCompare(String(b.serviceLineId)));
-    if (past[0]?.serviceLineId) byCategory.set(category, past[0].serviceLineId);
-  }
+  const linesOf: LineMatcher['linesOf'] = (p) => (p.serviceLineId ? [p.serviceLineId] : linesOfCategory(tree, p.category));
   return {
-    lineOf: (p) => p.serviceLineId ?? (p.category ? (byCategory.get(p.category) ?? null) : null),
+    linesOf,
+    lineOf: (p) => linesOf(p)[0] ?? null,
     where: (mine, unknown) => {
-      const own = categories.filter((c) => mine.includes(byCategory.get(c) ?? ''));
-      const known = [...byCategory.keys()];
+      const names = (ids: string[]) => [...new Set(ids.map((id) => tree.get(id)?.name?.trim()).filter((n): n is string => !!n))];
+      const own = names(mine);
+      const known = names(opsLines(tree));
       return {
         OR: [
           { serviceLineId: { in: mine } },
-          ...(own.length ? [{ serviceLineId: null, category: { in: own } }] : []),
+          ...(own.length ? [{ serviceLineId: null, category: { in: own, mode: 'insensitive' as const } }] : []),
           // With no known category every such project counts. An empty object inside OR matches nothing in Prisma, so no OR then.
-          ...(unknown ? [known.length ? { serviceLineId: null, OR: [{ category: null }, { category: { notIn: known } }] } : { serviceLineId: null }] : []),
+          ...(unknown ? [known.length ? { serviceLineId: null, OR: [{ category: null }, { category: { notIn: known, mode: 'insensitive' as const } }] } : { serviceLineId: null }] : []),
         ],
       };
     },

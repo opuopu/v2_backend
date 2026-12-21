@@ -355,7 +355,9 @@ describe('change the Lead', () => {
   it('refuses someone in another unit, the current Lead, and a unit that is not a team', async () => {
     expect((await changeLead(admin, teamA1, devSales.id)).status).toBe(409);
     expect((await changeLead(admin, teamA1, tlA1.id)).status).toBe(400);
-    expect((await changeLead(admin, lineA, (await free()).id)).status).toBe(404);
+    // ADR 0106: an Operation service line takes a Manager here; a department does not.
+    const department = (await prisma.orgUnit.findUniqueOrThrow({ where: { id: lineA }, select: { parentId: true } })).parentId!;
+    expect((await changeLead(admin, department, (await free()).id)).status).toBe(404);
     expect(await headOf(teamA1)).toEqual([tlA1.id]);
   });
 });

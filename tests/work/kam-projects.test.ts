@@ -126,7 +126,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await dropHolds(prisma, [sara.id, sid.id], holdShifts);
-  const projects = (await prisma.project.findMany({ where: { orderNumber: { startsWith: `KP-${tag}-` } }, select: { id: true } })).map((p) => p.id);
+  const projects = (await prisma.project.findMany({ where: { OR: [{ orderNumber: { startsWith: `KP-${tag}-` } }, { source: { createdById: admin.id } }] }, select: { id: true } })).map((p) => p.id);
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `KP-${tag}-` } }, select: { id: true } })).map((u) => u.id);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.auditLog.deleteMany({ where: { actorId: { in: userIds } } });
@@ -156,7 +156,7 @@ describe('no-team visibility', () => {
     }
   });
 
-  it('an Operation manager sees it only under noTeam=1, read-only', async () => {
+  it('an Operation manager sees it only under noTeam=1, and writes there until it has a team (ADR 0106)', async () => {
     expect(ids(await get(omar, '/work/projects?tab=WIP'))).toEqual(sorted(pA, pM));
     // Other no-team projects may exist in the database, so the list is narrowed to this file's projects.
     expect(ids(await get(omar, `/work/projects?tab=WIP&noTeam=1&q=KP-${tag}`))).toEqual([pN]);
@@ -164,8 +164,8 @@ describe('no-team visibility', () => {
     expect(ids(await get(omar2, `/work/projects?tab=WIP&q=KP-${tag}`))).toEqual([]);
     const peek = await get(omar, `/work/projects/${pN}?peek=1`);
     expect(peek.status).toBe(200);
-    expect(peek.body.data).toMatchObject({ mySide: null, readOnly: true, canChangeTeam: true });
-    expect((await post(omar, `/work/projects/${pN}/items`, { kind: 'WORK_UPDATE', body: 'hello there' })).status).not.toBe(200);
+    expect(peek.body.data).toMatchObject({ mySide: 'OPERATION', readOnly: false, canChangeTeam: true });
+    expect((await post(omar, `/work/projects/${pN}/items`, { kind: 'WORK_UPDATE', body: 'hello there' })).status).toBe(200);
   });
 
   it('Sales, Super Admin and Viewer see it as before', async () => {
@@ -211,9 +211,9 @@ describe('filters and row fields', () => {
     expect((await post(sara, `/work/projects/${pN}/meetings`, { scheduledAt: at })).status).toBe(200);
     const meetings = (await get(sara, '/work/meetings?when=upcoming')).body.data.items as { project: Record<string, unknown> }[];
     expect(meetings.find((m) => m.project.id === pN)?.project).toMatchObject({ noTeam: true, amountMissing: true, name: expect.any(String) });
-    // The Operation manager's meetings page leaves the no-team project out.
+    // ADR 0106: until it has a team, its meetings are the Operation Manager's.
     const omarMeetings = (await get(omar, '/work/meetings?when=upcoming')).body.data.items as { project: { id: string } }[];
-    expect(omarMeetings.some((m) => m.project.id === pN)).toBe(false);
+    expect(omarMeetings.some((m) => m.project.id === pN)).toBe(true);
   });
 });
 
@@ -256,11 +256,16 @@ describe('change team', () => {
     expect(groupSync).toHaveBeenCalledWith(pT);
   });
 
-  it('the open orders move with the project and wait unassigned for the new Lead; a delivered order keeps its team (ADR 0075)', async () => {
+  it('only the order changes thread and waits unassigned for the new Lead; a delivered order stays with its team (ADR 0106)', async () => {
     const pT = await project(o1, p1, BigInt(100));
     const open = await prisma.order.create({ data: { projectId: pT, orderKey: `KP-${tag}-open`, kamStatus: 'WIP', opsStage: 'IN_PROGRESS', deliveredBy: `Ops one ${tag}`, deliveredByTeamId: o1, assigneeId: oscar.id, assignedAt: new Date() } });
     const done = await prisma.order.create({ data: { projectId: pT, orderKey: `KP-${tag}-done`, kamStatus: 'DELIVERED', opsStage: 'DELIVERED', deliveredBy: `Ops one ${tag}`, deliveredByTeamId: o1, assigneeId: oscar.id, assignedAt: new Date() } });
-    expect((await patchTeam(omar, pT, o2)).status).toBe(200);
+    await prisma.project.update({ where: { id: pT }, data: { currentOrderId: open.id } });
+    const res = await patchTeam(omar, pT, o2);
+    expect(res.status).toBe(200);
+    expect(res.body.data.projectId).not.toBe(pT);
+    expect(await teamOf(pT)).toBe(o1);
+    expect(await teamOf(res.body.data.projectId)).toBe(o2);
     expect(await prisma.order.findUniqueOrThrow({ where: { id: open.id }, select: { deliveredByTeamId: true, deliveredBy: true, assigneeId: true, assignedAt: true, opsStage: true } })).toEqual({
       deliveredByTeamId: o2, deliveredBy: `Ops two ${tag}`, assigneeId: null, assignedAt: null, opsStage: 'IN_PROGRESS',
     });

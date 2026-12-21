@@ -20,8 +20,11 @@ import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
 import { projectKeyOf, projectName } from '../Sync/project.name';
 import { workScope } from './work.access';
 import { isPlainSales, namedProfilesWhere, NOT_HELD_PLAIN, PROFILE_NOT_HELD } from './work.holding';
-import { projectNotice } from './work.notify';
-import { createImportOrders, missingOf as missingOfRow, orderGroupsOf } from './work.orderSync';
+import { projectNotice, type WorkNoticeInput } from './work.notify';
+import { createImportOrders, missingOf as missingOfRow, orderGroupsOf, syncProjectOrders, syncProjectSelect, type Group as OrderGroup } from './work.orderSync';
+import { isClosedStatus } from './work.orders';
+import { teamThread } from './work.thread';
+import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 
 // ADR 0058 §1: Sales imports a project from the current KAM tab by Client User ID + Profile. Nothing is created
 // from the sheet any other way.
@@ -229,7 +232,9 @@ export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamI
     ...hidden,
     rows: groups.map((g) => {
       const r = g.latest.row;
-      const found = existing.find((p) => p.projectKey === g.key);
+      const threads = existing.filter((p) => p.projectKey === g.key);
+      const found = threads[0];
+      const known = new Set(threads.flatMap((p) => p.orders.map((o) => o.orderKey)));
       return {
         clientUserId: r.clientUserId,
         profileName: r.profileName,
@@ -244,11 +249,11 @@ export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamI
         rowCount: g.rows.length,
         missing: missingOf(g),
         existing: found ? { id: found.id, name: found.name } : null,
-        // T-270: Order Numbers of this group the project does not have yet ("New order" mark, "Add order to project").
+        // T-270, ADR 0106: Order Numbers of this group no thread has yet ("New order" mark, "Create new thread").
         newOrders:
-          found && found.orders.length > 0
+          found && known.size > 0
             ? orderGroupsOf(g.rows)
-                .filter((o) => !found.orders.some((x) => x.orderKey === o.key))
+                .filter((o) => !known.has(o.key) && worthAThread(o))
                 .map((o) => ({ orderNumber: o.merged.latest.orderNumber ?? o.key, missing: missingOfRow(o.latest) }))
             : [],
         name: projectName(r.clientUserId, shown(r.profileId, r.profileName), r.totalValueCents),
@@ -257,38 +262,122 @@ export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamI
   };
 };
 
-export type ImportResult = { created: boolean; project: { id: string; name: string } };
+export type ImportResult = {
+  created: boolean;
+  project: { id: string; name: string };
+  /** ADR 0106: how many threads the client's orders were put in. */
+  threads?: number;
+};
 
 /** The Portal Bot line (ADR 0058 §1.9). */
 export const botLine = (url: string) => `Portal Bot · Instruction Sheet: ${url}`;
 
 type Made = { project: { id: string; name: string }; publish: (() => Promise<void>) | null; teamId: string | null; url: string };
 
-/** Creates the project and its orders from one sheet group, inside the caller's transaction (under the KAM lock). */
-const createFromGroup = async (
+/** ADR 0106: every order of this client and profile the portal has, in any of its threads. */
+export const keysInPortal = async (db: Pick<Prisma.TransactionClient, 'order'>, projectKey: string): Promise<Set<string>> =>
+  new Set((await db.order.findMany({ where: { project: { projectKey } }, select: { orderKey: true } })).map((o) => o.orderKey));
+
+/** A delivered or cancelled order nobody is named for would only wait for a team, so it gets no thread by itself. */
+export const worthAThread = (o: OrderGroup): boolean => !isClosedStatus(o.merged.status ?? 'WIP') || !!o.latest.team;
+
+/** What a thread takes from the client's other rows: the person and the profile, never another order's sheet or money. */
+const SHARED = ['profileId', 'salesPersonId', 'salesEmployeeId', 'salesTeamText'] as const;
+
+/** Creates one thread (a project) with these orders of the group, inside the caller's transaction (under the KAM lock). */
+const createThread = async (
   tx: Prisma.TransactionClient,
   tree: OrgTree,
   tab: CurrentTab,
   g: KamGroup,
+  orders: OrderGroup[],
+  team: OrderGroup['latest']['team'],
   profiles: Awaited<ReturnType<typeof loadProfiles>>,
   actorId: string | null,
   now: Date,
 ): Promise<Made> => {
-  const r = withBlanksFilled(g.latest.row, g.rows);
+  const rows = orders.flatMap((o) => o.rows).sort((a, b) => a.sheetRow - b.sheetRow);
+  const latest = latestRow(rows);
+  const whole = withBlanksFilled(g.latest.row, g.rows);
+  const r = { ...withBlanksFilled(latest.row, rows), team };
+  for (const k of SHARED) if (r[k] === null) (r as Record<string, unknown>)[k] = whole[k];
   // Order Number is unique; a number another project already holds is left empty, as in the sync.
   const orderNumber = r.orderNumber && !(await tx.project.findFirst({ where: { orderNumber: r.orderNumber }, select: { id: true } })) ? r.orderNumber : null;
   const name = projectName(r.clientUserId, shownProfile(profiles)(r.profileId, r.profileName), r.totalValueCents);
-  const status = latestStatus(g.rows) ?? 'WIP';
+  const status = latestStatus(rows) ?? 'WIP';
   const created = await tx.project.create({
-    data: kamProjectData({ row: r, status, sheetRow: g.latest.sheetRow, sourceId: tab.source.id, name, orderNumber, now }),
+    data: kamProjectData({ row: r, status, sheetRow: latest.sheetRow, sourceId: tab.source.id, name, orderNumber, now }),
     select: { id: true, name: true },
   });
   // T-270 / ADR 0060 §2: the project's orders, current from the start, so every line below carries it.
-  await createImportOrders(tx, created.id, g.rows, tab.source.id, actorId, now);
+  await createImportOrders(tx, created.id, team?.teamId ?? null, rows, tab.source.id, actorId, now);
   // The Portal Bot line: no actor, and it does not move workActivityAt.
   await tx.workEvent.create({ data: { projectId: created.id, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url: r.instructionUrl }, createdAt: now } });
-  const publish = r.team ? (await projectNotice(tx, tree, created.id, newProjectNotice(r.team.teamId, name), now)).publish : null;
-  return { project: created, publish, teamId: r.team?.teamId ?? null, url: r.instructionUrl as string };
+  // With no team, the Managers of its service line hear of it (ADR 0106).
+  const notice: WorkNoticeInput = team
+    ? newProjectNotice(team.teamId, name)
+    : { type: NOTIFICATION_TYPE.ORDER_ADDED, to: ['OPERATION'], fromSide: null, actorId: null, popup: true, extra: { orderNumber: r.orderNumber ?? orders[0].key } };
+  const { publish } = await projectNotice(tx, tree, created.id, notice, now);
+  return { project: created, publish, teamId: team?.teamId ?? null, url: r.instructionUrl as string };
+};
+
+export type Placed = {
+  /** The threads the orders are in now, in the order they were placed. */
+  projects: { id: string; name: string }[];
+  /** `joined`: the team already had a thread with this client. */
+  orders: { id: string; orderNumber: string; joined: boolean }[];
+  /** After the commit. */
+  publish: () => Promise<void>;
+};
+
+/**
+ * ADR 0106: puts orders the portal does not have into their threads. Orders whose Delivered By names the same team
+ * share that team's thread, the one it has already or a new one; an order with no team gets a thread of its own.
+ * `setTeams` false (the automatic import): Delivered By is left for a person to sync, so no order gets a team.
+ */
+export const placeOrders = async (
+  tx: Prisma.TransactionClient,
+  tree: OrgTree,
+  tab: CurrentTab,
+  g: KamGroup,
+  orders: OrderGroup[],
+  profiles: Awaited<ReturnType<typeof loadProfiles>>,
+  actorId: string | null,
+  now: Date,
+  setTeams = true,
+): Promise<Placed> => {
+  const threads = new Map<string, OrderGroup[]>();
+  for (const o of orders) {
+    const id = setTeams && o.latest.team ? o.latest.team.teamId : `order:${o.key}`;
+    threads.set(id, [...(threads.get(id) ?? []), o]);
+  }
+  const placed: Placed['projects'] = [];
+  const list: Placed['orders'] = [];
+  const after: (() => Promise<void>)[] = [];
+  for (const group of threads.values()) {
+    const team = setTeams ? group[0].latest.team : null;
+    const there = team ? await teamThread(tx, g.key, team.teamId) : null;
+    if (there) {
+      const project = await tx.project.findUniqueOrThrow({ where: { id: there.id }, select: syncProjectSelect });
+      const res = await syncProjectOrders(tx, tree, { project, rows: g.rows, sourceId: tab.source.id, actorId, trigger: 'ADD_ORDER', addKeys: new Set(group.map((o) => o.key)), now });
+      placed.push({ id: project.id, name: project.name });
+      list.push(...res.added.map((a) => ({ id: a.id, orderNumber: a.orderNumber, joined: true })));
+      after.push(res.publish);
+      continue;
+    }
+    const made = await createThread(tx, tree, tab, g, group, team, profiles, actorId, now);
+    placed.push(made.project);
+    const rows = await tx.order.findMany({ where: { projectId: made.project.id }, orderBy: { orderKey: 'asc' }, select: { id: true, orderKey: true, orderNumber: true } });
+    list.push(...rows.map((o) => ({ id: o.id, orderNumber: o.orderNumber ?? o.orderKey, joined: false })));
+    after.push(() => afterCreate(made, actorId));
+  }
+  return {
+    projects: placed,
+    orders: list,
+    publish: async () => {
+      for (const send of after) await send();
+    },
+  };
 };
 
 /** After the transaction: notices, the project group, issue links and the Portal Bot line in chat. */
@@ -341,16 +430,17 @@ export const importProject = async (actor: Actor, tree: OrgTree, body: KamImport
       if (!g) throw new AppError(404, NOT_IN_SHEET);
       // A profile the portal does not know is refused below with its own message.
       if (g.latest.row.profileId) await requireOwnProfile(tx, actor, tree, g.latest.row.profileId);
-      const missing = missingOf(g);
-      if (missing.length > 0) throw new AppError(422, `Fill these in the KAM sheet first, then try again: ${missing.join(', ')}.`);
+      const ready = orderGroupsOf(g.rows).filter((o) => missingOfRow(o.latest).length === 0);
+      if (ready.length === 0 || missingOf(g).length > 0) throw new AppError(422, `Fill these in the KAM sheet first, then try again: ${missingOf(g).join(', ')}.`);
       if (!withBlanksFilled(g.latest.row, g.rows).profileId) throw new AppError(422, PROFILE_UNKNOWN);
-      return { created: true as const, made: await createFromGroup(tx, tree, tab, g, profiles, actor.id, now) };
+      const worth = ready.filter(worthAThread);
+      return { created: true as const, placed: await placeOrders(tx, tree, tab, g, worth.length ? worth : ready, profiles, actor.id, now) };
     },
     { timeout: 60_000, maxWait: 60_000 },
   );
   if (!out.created) return { created: false, project: out.project };
-  await afterCreate(out.made, actor.id);
-  return { created: true, project: out.made.project };
+  await out.placed.publish();
+  return { created: true, project: out.placed.projects[0], threads: out.placed.projects.length };
 };
 
 // ───────────────────────── ADR 0103: automatic import of new projects ─────────────────────────
@@ -369,7 +459,7 @@ export const isRunningGroup = (rows: readonly KeyRow[]): boolean => {
 
 /**
  * Creates a project for every group of the current tab the portal does not have yet, the same way Import from KAM
- * does. A group with an empty required field or a profile the portal does not know is skipped and listed, so Sales
+ * does, but never with a team (ADR 0106): a person sets it with Sync from KAM or Assign. A group with an empty required field or a profile the portal does not know is skipped and listed, so Sales
  * or a Manager can fix the sheet or import it by hand. Delivered and cancelled projects are left out (counted in
  * `closed`); Import from KAM still takes them. Each project is made in its own transaction under the KAM
  * lock, so a manual import running at the same time never makes it twice. Changes nothing that already exists.
@@ -396,8 +486,10 @@ export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportR
       closed += 1;
       continue;
     }
-    const missing = missingOf(g);
-    if (missing.length > 0) {
+    const running = orderGroupsOf(g.rows).filter((o) => !isClosedStatus(o.merged.status ?? 'WIP'));
+    const ready = running.filter((o) => missingOfRow(o.latest).length === 0);
+    if (ready.length === 0) {
+      const missing = running.length ? missingOfRow(running[running.length - 1].latest) : missingOf(g);
       skipped.push({ key: g.key, reason: `Missing: ${missing.join(', ')}` });
       continue;
     }
@@ -410,13 +502,13 @@ export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportR
         async (tx) => {
           await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
           if (await tx.project.findFirst({ where: { projectKey: g.key }, select: { id: true } })) return null;
-          return createFromGroup(tx, tree, tab, g, await loadProfiles(tx), null, now);
+          return placeOrders(tx, tree, tab, g, ready, await loadProfiles(tx), null, now, false);
         },
         { timeout: 60_000, maxWait: 60_000 },
       );
       if (!made) continue;
-      created += 1;
-      await afterCreate(made, null);
+      created += made.projects.length;
+      await made.publish();
     } catch (err) {
       skipped.push({ key: g.key, reason: (err as Error).message.slice(0, 200) });
     }
