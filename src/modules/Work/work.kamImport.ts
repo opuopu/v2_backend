@@ -359,7 +359,7 @@ export const placeOrders = async (
     const there = team ? await teamThread(tx, g.key, team.teamId) : null;
     if (there) {
       const project = await tx.project.findUniqueOrThrow({ where: { id: there.id }, select: syncProjectSelect });
-      const res = await syncProjectOrders(tx, tree, { project, rows: g.rows, sourceId: tab.source.id, actorId, trigger: 'ADD_ORDER', addKeys: new Set(group.map((o) => o.key)), now });
+      const res = await syncProjectOrders(tx, tree, { project, rows: g.rows, sourceId: tab.source.id, actorId, trigger: 'ADD_ORDER', addKeys: new Set(group.map((o) => o.key)), brief: actorId === null, now });
       placed.push({ id: project.id, name: project.name });
       list.push(...res.added.map((a) => ({ id: a.id, orderNumber: a.orderNumber, joined: true })));
       after.push(res.publish);

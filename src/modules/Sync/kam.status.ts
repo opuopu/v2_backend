@@ -11,8 +11,8 @@ import { refreshMirrorSafely } from './kam.mirror';
 import { orderKeyOf } from '../Work/work.orders';
 import { syncOrdersFromTabSafely } from '../Work/work.orderSync';
 
-// ADR 0058 §4, ADR 0107: moves the status of projects that came from KAM, and the status, dates and amount of their
-// orders. It never creates a project or an order and never sets a team.
+// ADR 0058 §4, ADR 0107: moves the status of projects that came from KAM, and the status and deadline of their orders
+// (by hand also start date, amount and sheet link). It never creates a project or an order and never sets a team.
 
 /** One shared slot for the whole portal (ADR 0058 §4.3): the worker job, "Sync status now" and the webhook. */
 export const STATUS_SYNC_KEY = 'kam-status-sync';
@@ -184,8 +184,8 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
   const mirror = await refreshMirrorSafely(source.id, rows, headers.columns, now);
   const mirrorNote = mirror ? `; mirror ${mirror.inserted} new, ${mirror.updated} changed, ${mirror.deleted} removed` : '; mirror not refreshed';
   // T-271: order status and dates. Never a new order, a team or a project (ADR 0106).
-  // ADR 0107: the automatic run does the same as the Super Admin's button.
-  const orders = await syncOrdersFromTabSafely(source.id, rows, headers.columns, now);
+  // ADR 0107: the automatic run moves order status and deadline only; the Super Admin's button also dates, amount and sheet.
+  const orders = await syncOrdersFromTabSafely(source.id, rows, headers.columns, now, opts.trigger !== 'MANUAL');
   const orderNote = orders
     ? `; orders ${orders.statusChanged + orders.datesChanged + orders.filled} changed${orders.failed ? `, ${orders.failed} failed` : ''}`
     : '; orders not synced';

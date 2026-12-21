@@ -20,6 +20,8 @@ import { getOrgTree, invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
 import { autoImportNew, kamSheet } from '../../src/modules/Work/work.kamImport';
 import { kamFillLimiter } from '../../src/modules/Work/work.kamFill';
+import { findHeaders } from '../../src/lib/google/headers';
+import { syncOrdersFromTab } from '../../src/modules/Work/work.orderSync';
 import { linesOfCategory } from '../../src/modules/Work/work.lines';
 import { dropHolds, holdProfile } from '../helpers/hold';
 
@@ -367,6 +369,28 @@ describe('the automatic run (ADR 0107)', () => {
     expect(await heard(id)).not.toContain(leadB.id);
     expect(await autoImportNew()).toMatchObject({ created: 0, joined: 0 });
     expect(await shape(c)).toEqual([[[num(320), num(321)], teamA]]);
+  });
+
+  it('of the orders in the portal only status and deadline follow; a sync by hand takes the rest', async () => {
+    const c = client(37);
+    sheet({ order: num(370), client: c, team: NAME_A, sheet: 'https://docs.example/old' });
+    const id = (await create(c)).body.data.project.id as string;
+    const order = () => prisma.order.findFirstOrThrow({ where: { projectId: id, orderKey: num(370) }, select: { kamStatus: true, startDate: true, deadlineAt: true, valueCents: true, instructionUrl: true } });
+    const was = await order();
+    sheet({ order: num(370), client: c, team: NAME_A, status: 'Revision', date: '22/12/2026' }, { order: num(371), client: c, team: NAME_A });
+    tab[1][HEADER.indexOf('Delivered Amount')] = '$250';
+    tab[1][HEADER.indexOf('Deli_Last_Time')] = '25/01/2027 18:00';
+    const headers = findHeaders(HEADER);
+    if (!headers.ok) throw new Error('headers');
+    await syncOrdersFromTab(sourceId, tab, headers.columns, new Date(), true);
+    const after = await order();
+    expect(after).toEqual({ ...was, kamStatus: 'REVISION', deadlineAt: new Date('2027-01-25T12:00:00.000Z') });
+    // Joining a new order leaves them alone too.
+    expect(await autoImportNew()).toMatchObject({ joined: 1 });
+    expect(await order()).toEqual(after);
+    expect((await fill(sales, id)).status).toBe(200);
+    expect((await order()).valueCents).toBe(BigInt(25000));
+    expect((await order()).startDate).not.toEqual(was.startDate);
   });
 
   it('writes nothing for a blank Delivered By, a team with no thread here, a closed order or a missing sheet', async () => {

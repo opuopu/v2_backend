@@ -139,8 +139,9 @@ export const kamStageFor = (status: string, current: OpsStage): OpsStage | undef
 /**
  * What the sheet asks of a project's orders. No database and no clock. T-271: status, start date and deadline follow
  * KAM (a blank or unreadable date changes nothing); value and sheet are filled only when empty.
+ * `brief` (ADR 0107, the automatic run): only the status and the deadline follow; the rest waits for a sync by hand.
  */
-export const planOrders = (existing: readonly ExistingOrder[], rows: readonly KeyRow[]): OrderPlan => {
+export const planOrders = (existing: readonly ExistingOrder[], rows: readonly KeyRow[], brief = false): OrderPlan => {
   const byKey = new Map(existing.map((o) => [o.orderKey, o]));
   const plan: OrderPlan = { adds: [], blocked: [], updates: [] };
   for (const g of orderGroupsOf(rows)) {
@@ -160,7 +161,7 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       if (stage) data.opsStage = stage;
       u.status = { from: o.kamStatus, to: m.status };
     }
-    if (m.startDate && dayOf(m.startDate) !== dayOf(o.startDate)) {
+    if (!brief && m.startDate && dayOf(m.startDate) !== dayOf(o.startDate)) {
       data.startDate = m.startDate;
       u.dates.push({ field: 'startDate', from: o.startDate, to: m.startDate });
     }
@@ -169,11 +170,11 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       u.dates.push({ field: 'deadlineAt', from: o.deadlineAt, to: m.deadlineAt });
     }
     // ADR 0083: the order's amount follows the sheet when it changes, not only when blank.
-    if (m.valueCents !== null && m.valueCents !== o.valueCents) {
+    if (!brief && m.valueCents !== null && m.valueCents !== o.valueCents) {
       data.valueCents = m.valueCents;
       u.filled.push('valueCents');
     }
-    if (betterLink(o.instructionUrl, m.instructionUrl)) {
+    if (!brief && betterLink(o.instructionUrl, m.instructionUrl)) {
       data.instructionUrl = m.instructionUrl;
       u.filled.push('instructionUrl');
     }
@@ -219,6 +220,8 @@ export type OrderSyncInput = {
   trigger: OrderTrigger;
   /** ADR 0106: the order keys that may join this thread; none when left out. The thread's own orders are always updated. */
   addKeys?: ReadonlySet<string>;
+  /** The automatic run: of the thread's own orders only the status and the deadline follow the sheet. */
+  brief?: boolean;
   now: Date;
 };
 
@@ -235,7 +238,7 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
   const addKeys = input.addKeys ?? new Set<string>();
   if (existing.length === 0 && addKeys.size === 0) return { ...EMPTY, publish: async () => undefined };
 
-  const plan = planOrders(existing, input.rows);
+  const plan = planOrders(existing, input.rows, input.brief);
   // Stage and ticket events gathered in the transaction, sent by `publish` after the commit.
   const afterCommit: (() => Promise<void>)[] = [];
   const wanted = (g: Group) => addKeys.has(g.key);
@@ -440,7 +443,7 @@ export type JobOrderCounts = { projects: number; added: number; blocked: number;
  * need a change open a transaction; each project is its own transaction under the KAM lock, so one failure never
  * stops the rest. Never creates a project.
  */
-export const syncOrdersFromTab = async (sourceId: string, rows: string[][], columns: ColumnMap, now: Date, lookups?: Lookups): Promise<JobOrderCounts> => {
+export const syncOrdersFromTab = async (sourceId: string, rows: string[][], columns: ColumnMap, now: Date, brief = false, lookups?: Lookups): Promise<JobOrderCounts> => {
   const counts: JobOrderCounts = { projects: 0, added: 0, blocked: 0, statusChanged: 0, datesChanged: 0, filled: 0, failed: 0 };
   const look = lookups ?? (await loadLookups());
   const byKey = new Map<string, KeyRow[]>();
@@ -463,7 +466,7 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
   for (const o of orders) ordersOf.set(o.projectId, [...(ordersOf.get(o.projectId) ?? []), o]);
 
   const todo = found.filter((f) => {
-    return planOrders(ordersOf.get(f.id) ?? [], byKey.get(f.projectKey) ?? []).updates.length > 0;
+    return planOrders(ordersOf.get(f.id) ?? [], byKey.get(f.projectKey) ?? [], brief).updates.length > 0;
   });
   if (todo.length === 0) return counts;
 
@@ -475,7 +478,7 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
           await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
           const project = await tx.project.findUnique({ where: { id: f.id }, select: syncProjectSelect });
           if (!project) return null;
-          return syncProjectOrders(tx, tree, { project, rows: byKey.get(f.projectKey) ?? [], sourceId, actorId: null, trigger: 'JOB', now });
+          return syncProjectOrders(tx, tree, { project, rows: byKey.get(f.projectKey) ?? [], sourceId, actorId: null, trigger: 'JOB', brief, now });
         },
         { timeout: 60_000, maxWait: 60_000 },
       );
@@ -495,9 +498,9 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
 };
 
 /** Never throws; a failure is logged and the job goes on. */
-export const syncOrdersFromTabSafely = async (sourceId: string, rows: string[][], columns: ColumnMap, now: Date): Promise<JobOrderCounts | null> => {
+export const syncOrdersFromTabSafely = async (sourceId: string, rows: string[][], columns: ColumnMap, now: Date, brief = false): Promise<JobOrderCounts | null> => {
   try {
-    return await syncOrdersFromTab(sourceId, rows, columns, now);
+    return await syncOrdersFromTab(sourceId, rows, columns, now, brief);
   } catch (err) {
     console.error('Syncing orders from KAM failed', (err as Error).message);
     return null;

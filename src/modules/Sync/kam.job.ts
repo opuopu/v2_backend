@@ -4,8 +4,8 @@ import { readSheetTab as readTab } from '../../lib/google/readTab';
 import { autoImportNew } from '../Work/work.kamImport';
 import { runStatusSyncInSlot } from './kam.status';
 
-// ADR 0107: the one automatic KAM run, every 10 minutes. First the statuses, dates and amounts of what the portal has
-// (the same as "Update order statuses"), then new orders: into the thread of the team their Delivered By names, or a new
+// ADR 0107: the one automatic KAM run, every 10 minutes. First the status and deadline of the orders the portal
+// has, then new orders: into the thread of the team their Delivered By names, or a new
 // thread for a new client. On only with KAM_AUTO_SYNC=true; every manual way in stays.
 export const KAM_AUTO_CRON = '*/10 * * * *';
 
