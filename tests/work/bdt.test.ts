@@ -15,6 +15,12 @@ vi.mock('../../src/lib/realtime', () => {
 });
 vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueueWithData: async () => true }));
 
+const { gone, deleteObject } = vi.hoisted(() => {
+  const keys: string[] = [];
+  return { gone: keys, deleteObject: vi.fn(async (key: string) => void keys.push(key)) };
+});
+vi.mock('../../src/lib/storage', async (real) => ({ ...(await real<object>()), deleteObject }));
+
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
@@ -265,6 +271,47 @@ describe('the conversation', () => {
     expect(row('running').state).toBe('WIP');
     // The same Order ID can be added again.
     expect((await add(bela, 'talk')).projectId).not.toBe(p.projectId);
+  });
+});
+
+describe('a wrong order', () => {
+  it('is deleted by the Super Admin only, with its messages and files; the log says Deleted', async () => {
+    const wrong = await add(bela, 'wrong');
+    const other = await add(bela, 'right');
+    expect((await say(nadia, wrong.projectId, 'Which client is this?', { kind: 'CLIENT_MESSAGE' })).status).toBeLessThan(300);
+    const item = await prisma.workItem.findFirstOrThrow({ where: { projectId: wrong.projectId }, select: { id: true } });
+    const key = `WORK_ATTACHMENT/${nadia.id}/${randomUUID()}-w.png`;
+    await prisma.workItemAttachment.create({ data: { itemId: item.id, key, name: 'w.png', contentType: 'image/png', size: 5 } });
+    const del = (as: U, id: string) => request(app).delete(`/api/v1/work/bdt/orders/${id}`).set(auth(as.id));
+    for (const u of [bela, babu, nadia, rafi, viewer]) expect((await del(u, wrong.orderId)).status).toBe(403);
+    expect((await request(app).delete(`/api/v1/work/bdt/orders/${wrong.orderId}`)).status).toBe(401);
+    expect((await del(admin, 'x')).status).toBe(400);
+
+    // A file that cannot be deleted keeps the order.
+    deleteObject.mockRejectedValueOnce(new Error('storage down'));
+    expect((await del(admin, wrong.orderId)).status).toBe(500);
+    expect(await prisma.project.count({ where: { id: wrong.projectId } })).toBe(1);
+
+    expect((await del(admin, wrong.orderId)).status).toBe(200);
+    expect(gone).toEqual([key]);
+    expect(await prisma.project.count({ where: { id: wrong.projectId } })).toBe(0);
+    expect(await prisma.workItem.count({ where: { projectId: wrong.projectId } })).toBe(0);
+    expect(await prisma.notification.count({ where: { projectId: wrong.projectId } })).toBe(0);
+    expect(await prisma.project.count({ where: { id: other.projectId } })).toBe(1);
+    expect((await del(admin, wrong.orderId)).status).toBe(404);
+    const log = await get(admin, `/work/bdt/log?limit=100&q=BD-${tag}-wrong`);
+    expect(log.body.data.items).toMatchObject([{ orderId: wrong.orderId, addedBy: 'Bela', state: 'DELETED' }]);
+    expect((await add(bela, 'wrong')).orderId).not.toBe(wrong.orderId);
+  });
+
+  it('never touches an order that BDT did not add', async () => {
+    const p = await prisma.project.create({
+      data: { name: `Sheet ${tag}`, clientUserId: `sheet ${tag}`, profileName: `bd_a_${tag}`, profileId: profA, teamId: crafters, status: 'WIP', rowHash: 'h', lastSyncedAt: new Date(), orders: { create: { orderKey: `S-${tag}`, orderNumber: `S-${tag}`, kamStatus: 'WIP', opsStage: 'IN_PROGRESS' } } },
+      select: { id: true, orders: { select: { id: true } } },
+    });
+    made.push(p.id);
+    expect((await request(app).delete(`/api/v1/work/bdt/orders/${p.orders[0].id}`).set(auth(admin.id))).status).toBe(404);
+    expect(await prisma.project.count({ where: { id: p.id } })).toBe(1);
   });
 });
 

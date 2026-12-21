@@ -16,6 +16,7 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { projectName } from '../Sync/project.name';
 import { bdtTeamOf } from './work.access';
 import { logEvent } from './work.actions';
+import { bdtProject, removeBdtProject } from './work.bdtCleanup';
 import { noticeProjectSelect, workNotice } from './work.notify';
 import { recomputeCurrentOrder } from './work.orderSync';
 
@@ -137,6 +138,16 @@ export const addBdtOrder = async (actor: Actor, tree: OrgTree, body: BdtOrderBod
   return { projectId: out.projectId, orderId: out.orderId };
 };
 
+/** A wrong order is deleted by the Super Admin only, with its messages and files. The log keeps its line as Deleted. */
+export const deleteBdtOrder = async (actor: Actor, orderId: string) => {
+  if (!isSuperAdmin(actor)) throw new AppError(403, 'Only the Super Admin can delete an order');
+  const order = await prisma.order.findFirst({ where: { id: orderId, project: bdtProject }, select: { id: true, projectId: true, orderNumber: true } });
+  if (!order) throw new AppError(404, 'Order not found');
+  await removeBdtProject(order.projectId, bdtProject, (tx) =>
+    writeAudit(tx, { entity: 'ORDER', entityId: order.id, action: 'DELETE', actorId: actor.id, meta: { bdt: true, projectId: order.projectId, orderNumber: order.orderNumber } }),
+  );
+};
+
 /** q: Order ID, client name, or who added it. from and to are Dhaka days, both included. */
 const logFilterSchema = z.object({ q: z.string().trim().max(100).optional(), profileId: z.string().uuid().optional(), from: dayParam, to: dayParam });
 
@@ -164,7 +175,12 @@ export const bdtLog = async (actor: Actor, query: Record<string, unknown>) => {
     prisma.auditLog.count({ where }),
     prisma.auditLog.findMany({ where, orderBy: { id: 'desc' }, skip, take: limit, select: { id: true, entityId: true, meta: true, createdAt: true, actor: { select: { fullName: true } } } }),
   ]);
-  const orders = await prisma.order.findMany({ where: { id: { in: rows.map((r) => r.entityId) } }, select: { id: true, opsStage: true } });
+  const ids = rows.map((r) => r.entityId);
+  const [orders, deletions] = await Promise.all([
+    prisma.order.findMany({ where: { id: { in: ids } }, select: { id: true, opsStage: true } }),
+    prisma.auditLog.findMany({ where: { entity: 'ORDER', action: 'DELETE', entityId: { in: ids } }, select: { entityId: true } }),
+  ]);
+  const deleted = new Set(deletions.map((d) => d.entityId));
   const stage = new Map(orders.map((o) => [o.id, o.opsStage]));
   return {
     meta: buildMeta(page, limit, total),
@@ -173,12 +189,13 @@ export const bdtLog = async (actor: Actor, query: Record<string, unknown>) => {
       const now = stage.get(r.entityId);
       return {
         id: r.id.toString(),
+        orderId: r.entityId,
         orderNumber: m.orderNumber ?? null,
         client: m.clientName ?? null,
         profile: m.profileName ?? null,
         addedBy: r.actor?.fullName ?? null,
         addedAt: r.createdAt,
-        state: !now ? ('REMOVED' as const) : now === 'DELIVERED' ? ('DELIVERED' as const) : ('WIP' as const),
+        state: !now ? (deleted.has(r.entityId) ? ('DELETED' as const) : ('REMOVED' as const)) : now === 'DELIVERED' ? ('DELIVERED' as const) : ('WIP' as const),
       };
     }),
   };
@@ -199,6 +216,12 @@ export const bdtProfilesHandler = catchAsync(async (req: Request, res) => {
 export const bdtLogHandler = catchAsync(async (req: Request, res) => {
   const { items, meta } = await bdtLog(caller(req).actor, req.query);
   sendResponse(res, { statusCode: 200, success: true, message: 'BDT orders added', meta, data: { items } });
+});
+
+/** DELETE /work/bdt/orders/:orderId */
+export const deleteBdtOrderHandler = catchAsync(async (req: Request, res) => {
+  await deleteBdtOrder(caller(req).actor, z.string().uuid().parse(req.params.orderId));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Order deleted', data: null });
 });
 
 /** POST /work/bdt/orders { profileId, clientName, orderId, amount, documentUrl? } */
