@@ -89,13 +89,14 @@ export const hasOpenIssue = (o: Pick<RowOrder, 'id' | 'kamStatus'> & { project: 
 
 /**
  * ADR 0102 §15: the orders waiting at Send that Sales marked as sent. A mark counts only when it is newer than the last
- * QC pass, so a corrected delivery has to be sent again.
+ * QC pass, so a corrected delivery has to be sent again, and newer than the move to Send: a BDT order has no QC, and
+ * an update Sales marked as sent before the Delivery says nothing about the Delivery.
  */
 export const sentOrderIds = async (orders: Pick<RowOrder, 'id' | 'opsStage'>[]): Promise<Set<string>> => {
   const ids = orders.filter((o) => o.opsStage === 'DELIVERY_REQUESTED').map((o) => o.id);
   if (ids.length === 0) return new Set();
   const events = await prisma.workEvent.findMany({
-    where: { orderId: { in: ids }, OR: [{ type: 'QC_PASSED' }, { type: 'TURN_CLEARED', meta: { path: ['how'], equals: 'SENT_TO_CLIENT' } }] },
+    where: { orderId: { in: ids }, OR: [{ type: 'QC_PASSED' }, { type: 'STAGE_CHANGED', meta: { path: ['to'], equals: 'DELIVERY_REQUESTED' } }, { type: 'TURN_CLEARED', meta: { path: ['how'], equals: 'SENT_TO_CLIENT' } }] },
     orderBy: { id: 'asc' },
     select: { orderId: true, type: true },
   });

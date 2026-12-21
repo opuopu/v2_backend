@@ -274,6 +274,19 @@ describe('the conversation', () => {
   });
 });
 
+describe('a Delivery after an update that was marked Sent', () => {
+  it('still waits to be sent: the older mark is not its mark', async () => {
+    const o = await add(bela, 'twice');
+    const row = async () => (await get(nadia, `/flow/projects/${o.projectId}`)).body.data as { status: string; sent: boolean };
+    expect((await say(bela, o.projectId, 'First design')).status).toBeLessThan(300);
+    expect((await post(nadia, `/work/projects/${o.projectId}/turn`, { action: 'SENT_TO_CLIENT', proof: proofOf(nadia) })).status).toBe(200);
+    expect((await say(bela, o.projectId, 'All done', { updateType: 'DELIVERY', orderId: o.orderId })).status).toBeLessThan(300);
+    expect(await row()).toMatchObject({ status: 'readyToSend', sent: false });
+    expect((await post(nadia, `/work/projects/${o.projectId}/turn`, { action: 'SENT_TO_CLIENT', proof: proofOf(nadia) })).status).toBe(200);
+    expect(await row()).toMatchObject({ status: 'delivered' });
+  });
+});
+
 describe('a wrong order', () => {
   it('is deleted by the Super Admin only, with its messages and files; the log says Deleted', async () => {
     const wrong = await add(bela, 'wrong');
