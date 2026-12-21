@@ -891,6 +891,7 @@ model IssueAttachment {
   size         Int
   uploadedById String         @db.Uuid
   createdAt    DateTime       @default(now()) @db.Timestamptz(3)
+  removedAt    DateTime?      @db.Timestamptz(3) // ADR 0104: the stored file was removed; the row stays
 
   @@index([issueId])
   @@map("issue_attachments")
@@ -1541,14 +1542,15 @@ model WorkItem {
 }
 
 model WorkItemAttachment {
-  id          String   @id @default(uuid()) @db.Uuid
-  itemId      String   @db.Uuid
-  item        WorkItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
-  key         String   @unique // S3 key, purpose WORK_ATTACHMENT
+  id          String    @id @default(uuid()) @db.Uuid
+  itemId      String    @db.Uuid
+  item        WorkItem  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  key         String    @unique // S3 key, purpose WORK_ATTACHMENT
   name        String
   contentType String
   size        Int
-  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  removedAt   DateTime? @db.Timestamptz(3) // ADR 0104: the stored file was removed; the row stays
 
   @@index([itemId])
   @@map("work_item_attachments")

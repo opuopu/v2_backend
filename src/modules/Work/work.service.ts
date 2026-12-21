@@ -102,6 +102,7 @@ export const searchWhere = (q: string | undefined): Prisma.ProjectWhereInput =>
           { name: { contains: q, mode: 'insensitive' } },
           { clientUserId: { contains: q, mode: 'insensitive' } },
           { profileName: { contains: q, mode: 'insensitive' } },
+          { orders: { some: { orderNumber: { contains: q, mode: 'insensitive' } } } },
         ],
       }
     : {};

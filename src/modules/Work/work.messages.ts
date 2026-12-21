@@ -16,8 +16,14 @@ import { readableMessages, unreadByProject, unreadTotal } from './work.unread';
 // written on yet, so every project can be written to from here. Opening the chat marks it read. What the person archived
 // for themselves (ADR 0085) is only under `archived`, which says so when something new came in.
 
+/** Matches no row. */
+const NO_ID = '00000000-0000-0000-0000-000000000000';
+
 export const messagesQuerySchema = z.object({
   tab: z.enum(['unread', 'all', 'archived']).default('unread'),
+  /** ADR 0104: only the running BDT orders. */
+  bdt: z.enum(['1']).optional(),
+  profileId: z.string().uuid().optional(),
   q: z.string().trim().max(100).optional(),
   page: z.coerce.number().int().min(1).max(1_000_000).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
@@ -29,13 +35,19 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
   const mine = { userId: actor.id };
   const inArchive: Prisma.ProjectWhereInput = { archives: { some: mine } };
   const place: Prisma.ProjectWhereInput = q.tab === 'unread' ? {} : q.tab === 'archived' ? inArchive : { archives: { none: mine } };
-  const project: Prisma.ProjectWhereInput = { AND: [searchWhere(q.q || undefined), place] };
+  // The unread numbers are of everything the person sees, whatever they search for.
+  const unread = await unreadByProject(actor, scope);
+  // ADR 0104: a BDT order leaves Messages once it is delivered (Orders keeps it).
+  const bdtOrder = { teamId: scope.bdtTeam ?? NO_ID } satisfies Prisma.ProjectWhereInput;
+  const bdtRunning: Prisma.ProjectWhereInput = { AND: [bdtOrder, OPEN_PROJECT_WHERE] };
+  const kept: Prisma.ProjectWhereInput = scope.bdtTeam ? (q.bdt ? bdtRunning : { OR: [{ teamId: null }, { teamId: { not: scope.bdtTeam } }, OPEN_PROJECT_WHERE] }) : q.bdt ? { id: NO_ID } : {};
+  const project: Prisma.ProjectWhereInput = { AND: [searchWhere(q.q || undefined), place, kept, q.profileId ? { profileId: q.profileId } : {}] };
   const where = readableMessages(actor, scope, project);
   const skip = (q.page - 1) * q.limit;
   const quiet = { AND: [projectWhere(scope, { noTeam: true }), project, ...(q.tab === 'archived' ? [] : [listBaseWhere(), OPEN_PROJECT_WHERE]), { workItems: { none: where } }] } satisfies Prisma.ProjectWhereInput;
-  // The unread numbers are of everything the person sees, whatever they search for.
-  const [unread, silent, archived] = await Promise.all([
-    unreadByProject(actor, scope),
+  const mineBdt: Prisma.ProjectWhereInput = { AND: [projectWhere(scope), bdtRunning, { archives: { none: mine } }] };
+  const [bdtIds, silent, archived] = await Promise.all([
+    scope.bdtTeam ? prisma.project.findMany({ where: mineBdt, select: { id: true } }) : [],
     q.tab === 'unread' ? 0 : prisma.project.count({ where: quiet }),
     prisma.threadArchive.findMany({ where: { ...mine, project: projectWhere(scope, { noTeam: true }) }, select: { projectId: true } }),
   ]);
@@ -58,7 +70,7 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
 
   const [cards, lasts] = ids.length
     ? await Promise.all([
-        prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, orderNumber: true, clientUserId: true, currentOrder: { select: { orderNumber: true } } } }),
+        prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, orderNumber: true, clientUserId: true, profileName: true, teamId: true, currentOrder: { select: { orderNumber: true } } } }),
         prisma.workItem.findMany({
           where: { AND: [where, { projectId: { in: ids } }] },
           orderBy: [{ projectId: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }],
@@ -80,13 +92,15 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
         name: c.name,
         // The order the chat is on, as its heading says.
         orderNumber: c.currentOrder?.orderNumber ?? c.orderNumber,
+        profile: c.profileName,
+        bdt: !!c.teamId && c.teamId === scope.bdtTeam,
         unread: unread.get(id)?.count ?? 0,
         last: l ? { text: lineText(l.kind, l.body, l.updateType), byName: l.createdBy.fullName, mine: l.createdBy.id === actor.id, side: l.fromSide, at: l.createdAt } : null,
       },
     ];
   });
   const total = written + silent;
-  return { rows, meta: { page: q.page, limit: q.limit, total, totalPage: Math.ceil(total / q.limit), unread: unreadTotal(unread), archived: archived.length, archivedUnread: archived.reduce((n, a) => n + (unread.get(a.projectId)?.count ?? 0), 0) } };
+  return { rows, meta: { page: q.page, limit: q.limit, total, totalPage: Math.ceil(total / q.limit), unread: unreadTotal(unread), bdt: bdtIds.length, bdtUnread: bdtIds.reduce((n, p) => n + (unread.get(p.id)?.count ?? 0), 0), archived: archived.length, archivedUnread: archived.reduce((n, a) => n + (unread.get(a.projectId)?.count ?? 0), 0) } };
 };
 
 /** GET /work/messages */

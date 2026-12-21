@@ -1,6 +1,7 @@
 import type { Request } from 'express';
 import { z } from 'zod';
 import { isWriter } from '../../authz/rules';
+import { isBdtProject } from '../Work/work.access';
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
@@ -50,9 +51,10 @@ const loadOrder = async (ctx: FlowCtx, orderId: string) => {
 
 /** Whether the caller may give this order a team. Checked on the server for the choices, the action and the page flag. */
 export const mayAssignTeam = async (ctx: FlowCtx, o: { deliveredByTeamId: string | null; deliveredBy: string | null; project: { teamId: string | null; serviceLineId: string | null; category: string | null } }): Promise<boolean> => {
-  if (!isWriter(ctx.actor)) return false;
-  if (ctx.actor.systemRole === 'SUPER_ADMIN') return true;
   const teamId = teamOf(o);
+  // ADR 0104: a BDT order never goes to an Operation team.
+  if (!isWriter(ctx.actor) || isBdtProject(ctx.scope, { teamId })) return false;
+  if (ctx.actor.systemRole === 'SUPER_ADMIN') return true;
   if (teamId) return ctx.scope.opsManagedTeams.has(teamId);
   if (!ctx.scope.opsManager) return false;
   const line = (await ctx.matcher()).lineOf(o.project);

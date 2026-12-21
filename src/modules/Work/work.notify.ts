@@ -7,7 +7,7 @@ import { DELIVERY, isEscalationType, leadSoundOnAmong, type Delivery } from '../
 import { queueFanout } from '../Notification/notification.fanout';
 import { notify } from '../Notification/notification.service';
 import { awayBackupsOf, leadBackupsOf, opsLeadsOf } from '../Ticket/ticket.owner';
-import { sidePeopleIds, type Side } from './work.access';
+import { bdtTeamOf, sidePeopleIds, type Side } from './work.access';
 import { TICKET_KINDS } from './work.constant';
 
 // ADR 0037: one place that decides who hears about a My Work event and what the small payload says.
@@ -341,6 +341,14 @@ export const noticeAudience = async (
   const everyone = new Set<string>();
   const leads: string[] = [];
   for (const s of to) {
+    // ADR 0104: a message on a BDT order is for everyone in BDT.
+    if (s === 'OPERATION' && p.teamId && p.teamId === bdtTeamOf(tree)) {
+      for (const id of await sidePeopleIds(db, tree, p.teamId)) {
+        everyone.add(id);
+        put(m, id, escalation ? DELIVERY.ESCALATION : DELIVERY.NORMAL);
+      }
+      continue;
+    }
     const r = await sideRoles(db, tree, sideTeamId(p, s));
     // T-282: a plain Sales member reaches a project only while holding its profile (T-279), so they are not in the
     // quiet list; the holder is added below. A member who lost the profile gets no more of its project events.

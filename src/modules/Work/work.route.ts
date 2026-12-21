@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { turnActionHandler } from './work.turn';
+import { addBdtOrderHandler, bdtLogHandler, bdtProfilesHandler } from './work.bdt';
 import { requireActor } from '../../middlewares/requireActor';
 import { WorkController as C } from './work.controller';
 import { markClientUpdatedHandler } from './work.clientUpdate';
@@ -96,6 +97,10 @@ router.get('/sales-board', requireActor(), salesBoardHandler);
 router.get('/projects/:id/work-stage', requireActor(), workStageHandler);
 // T-333 / ADR 0070 §3: On it, Noted, Sent to client
 router.post('/projects/:id/turn', requireActor(), turnActionHandler);
+// ADR 0104: BDT adds its own orders.
+router.get('/bdt/profiles', requireActor(), bdtProfilesHandler);
+router.get('/bdt/log', requireActor(), bdtLogHandler);
+router.post('/bdt/orders', requireActor(), addBdtOrderHandler);
 // T-293 / ADR 0060 §6.4: project helpers.
 router.get('/projects/:id/helpers', requireActor(), listHelpersHandler);
 router.post('/projects/:id/helpers', requireActor(), addHelperHandler);

@@ -1,3 +1,4 @@
+import { requireKept } from '../File/file.retention';
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import {
@@ -457,8 +458,9 @@ export const addComment = async (actor: Actor, tree: OrgTree, id: string, note: 
 // ADR 0080: an issue's file opens for everyone who sees the issue (the Issues page rule or the issue rule); before it
 // is saved on an issue, only for the uploader.
 registerDownloadCheck('ISSUE_ATTACHMENT', async (actor, file) => {
-  const att = await prisma.issueAttachment.findUnique({ where: { key: file.key }, select: { issueId: true } });
+  const att = await prisma.issueAttachment.findUnique({ where: { key: file.key }, select: { issueId: true, removedAt: true } });
   if (!att) return actor.id === file.uploaderId;
+  requireKept(att.removedAt);
   const tree = await getOrgTree();
   const row = await prisma.issueEntry.findUnique({ where: { id: att.issueId }, select: issueSelect });
   if (!row) return false;

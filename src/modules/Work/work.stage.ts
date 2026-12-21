@@ -164,6 +164,8 @@ export type StageChange = {
   line?: string;
   /** T-325: the KAM copy may move an order into or out of Done; nobody else may. */
   kam?: boolean;
+  /** ADR 0104: a BDT Delivery has no QC step, so it goes straight to Delivery requested. */
+  direct?: boolean;
 };
 export type StageChanged = Announce & { orderId: string; projectId: string; from: OpsStage; to: OpsStage };
 
@@ -178,7 +180,7 @@ export const setOpsStage = async (tx: Tx, c: StageChange): Promise<StageChanged 
   const from = o.opsStage;
   if (from === c.to) return null;
   if (!c.kam && (from === 'DONE' || c.to === 'DONE')) return null;
-  if (!canMoveStage(from, c.to)) return null;
+  if (!c.direct && !canMoveStage(from, c.to)) return null;
   if (c.onlyFrom && !c.onlyFrom.includes(from)) return null;
   const data: Prisma.OrderUncheckedUpdateManyInput = { opsStage: c.to };
   if (c.to === 'WAITING_ON_SALES') data.stageBeforeWaiting = from;
@@ -208,6 +210,20 @@ export const dailyLogPosted = async (tx: Tx, orderId: string | null, at: Date = 
     return null;
   }
   return setOpsStage(tx, { orderId, to: 'IN_PROGRESS', actorId: null, at, onlyFrom: LOG_MOVES_FROM });
+};
+
+/**
+ * ADR 0104: a BDT Delivery goes straight to Sales, so the order waits to be sent. On an order that was delivered already
+ * (the client asked for a change) it opens the order again.
+ */
+export const bdtDeliveryPosted = async (tx: Tx, orderId: string, actorId: string, at: Date = new Date()): Promise<Announce | null> => {
+  const byName = (await tx.user.findUnique({ where: { id: actorId }, select: { fullName: true } }))?.fullName ?? null;
+  const moved = await setOpsStage(tx, { orderId, to: 'DELIVERY_REQUESTED', actorId, byName, at, direct: true, line: `Delivery sent to Sales by ${byName ?? 'BDT'}` });
+  if (moved?.from === 'DELIVERED') {
+    await tx.order.update({ where: { id: orderId }, data: { kamStatus: 'WIP' } });
+    await tx.project.update({ where: { id: moved.projectId }, data: { status: 'WIP' } });
+  }
+  return moved;
 };
 
 /** T-325: delivery proof recorded on the order moves it to Delivered. */

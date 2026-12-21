@@ -6,8 +6,8 @@ import { stripTags } from '../../lib/sanitize';
 import { parseKey } from '../File/file.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { closeTicketsByCause, closeTicketsOnReply, openTicketForItem } from '../Ticket/ticket.service';
-import { actingSide, canTakeOver, follows, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
-import { KIND_SIDE, MEETING_LINK_MAX, MIN_TEXT, NO_TEXT_KINDS, PROGRESS_STEP, QUICK_PHRASE_ACTIONS, REAL_KINDS, REQUEST_KINDS, sendsKind, TICKET_KINDS, UNDO_WINDOW_MS, type PostKind, type UpdateType } from './work.constant';
+import { actingSide, isBdtProject, canTakeOver, follows, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
+import { BDT_MESSAGES_ONLY, KIND_SIDE, MEETING_LINK_MAX, MIN_TEXT, NO_TEXT_KINDS, PROGRESS_STEP, QUICK_PHRASE_ACTIONS, REAL_KINDS, REQUEST_KINDS, sendsKind, TICKET_KINDS, UNDO_WINDOW_MS, type PostKind, type UpdateType } from './work.constant';
 import { eventSelect, eventView, getProject, itemFor, itemSelect, loadProject, NOT_FOUND, sidesOf, withJoinNames, type ProjectRow } from './work.service';
 import { keepNotHeld } from './work.holding';
 import { announceWorkChange, projectEventPeople, sideTeamId, workNotice } from './work.notify';
@@ -16,7 +16,7 @@ import { canLeadTeam } from './work.assign';
 import { ALREADY_IN_QC, canEnterQc, cannotSubmitFrom, enterQc, loadQcOrder, submitForQc } from './work.qc';
 import { postToGroup } from './work.group';
 import { features, requireFeature } from '../../config/features';
-import { afterCommit, dailyLogPosted, setOpsStage, STAGE_LABEL } from './work.stage';
+import { afterCommit, bdtDeliveryPosted, dailyLogPosted, setOpsStage, STAGE_LABEL } from './work.stage';
 import { moveTurn } from './work.turn';
 import { requireThreadOpen } from './work.archive';
 import { canDeleteItem, inQc } from './work.itemRules';
@@ -217,6 +217,9 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   await requirePostRate(projectId, actor.id);
   // ADR 0059: only a work update can be a Draft or a Delivery.
   const updateType = body.updateType ?? 'UPDATE';
+  // ADR 0104: a BDT order takes messages and Deliveries, nothing else.
+  const bdt = isBdtProject(scope, sidesOf(p));
+  if (bdt && (!REAL_KINDS.includes(body.kind) || updateType === 'DRAFT')) throw new AppError(400, BDT_MESSAGES_ONLY);
   if (updateType !== 'UPDATE' && body.kind !== 'WORK_UPDATE') throw new AppError(400, 'Only a work update can be a Draft or a Delivery');
   // T-308: Sales sends a plain work update as its "Message"; Draft and Delivery stay Operation only.
   // T-338 / ADR 0072 (amends ADR 0068 §5): Operation sends Draft and Delivery again; a member's goes through QC.
@@ -231,7 +234,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   // T-325: the order the post is about, checked against the caller; none named means the project's current order.
   const chosenOrder = body.orderId ? await orderForPost(actor, tree, projectId, side, body.orderId) : null;
   const holdOrderId = side === 'OPERATION' && updateType !== 'UPDATE' ? (chosenOrder ?? (await prisma.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } }))?.currentOrderId ?? null) : null;
-  const held = await holdsForQc(actor, tree, side, updateType, holdOrderId);
+  const held = !bdt && (await holdsForQc(actor, tree, side, updateType, holdOrderId));
   if (held) {
     const o = await loadQcOrder(prisma, holdOrderId!);
     if (o.opsStage === 'QC') throw new AppError(409, ALREADY_IN_QC);
@@ -315,6 +318,11 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     }
 
     // T-338: with Daily log off, an Operation post moves an order that is ready for work from To do to In progress.
+    if (bdt && updateType === 'DELIVERY' && item.orderId) {
+      const sent = await bdtDeliveryPosted(tx, item.orderId, actor.id, now);
+      if (sent) ticketPublish.push(sent.publish);
+    }
+
     if (side === 'OPERATION') {
       const started = await firstPostMoves(tx, item.orderId, now);
       if (started) ticketPublish.push(started.publish);
@@ -425,6 +433,7 @@ export const NO_ORDER_YET = 'This project has no order yet.';
 export const quick = async (actor: Actor, tree: OrgTree, projectId: string, phrase: number, orderId?: string) => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId);
+  if (isBdtProject(scope, sidesOf(p))) throw new AppError(400, BDT_MESSAGES_ONLY);
   const side = requireSide(actor, tree, p);
   await requireThreadOpen(p);
   const def = QUICK_PHRASE_ACTIONS[side][phrase];

@@ -9,6 +9,10 @@ export const ARCHIVE_DAYS = 14;
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const THREAD_LOCKED = `This thread is read-only. The project was delivered more than ${ARCHIVE_DAYS} days ago.`;
 
+/** ADR 0104: a BDT order ends with its delivery, so its thread closes at once. More work is added as a new order. */
+export const BDT_THREAD_CLOSED = 'This order is delivered, so its messages are closed. Add a new order for more work.';
+const isBdtOrder = async (id: string) => (await prisma.project.count({ where: { id, projectKey: { startsWith: 'bdt|' } } })) > 0;
+
 type LockInput = { id: string; status: string; workActivityAt: Date | null };
 
 /**
@@ -32,6 +36,7 @@ export const deliveredAtOf = async (p: LockInput): Promise<Date | null> => {
 /** The moment the thread became (or will become) read-only, or null when it is not on that path. */
 export const lockAtOf = async (p: LockInput): Promise<Date | null> => {
   const at = await deliveredAtOf(p);
+  if (at && (await isBdtOrder(p.id))) return at;
   return at ? new Date(at.getTime() + ARCHIVE_DAYS * DAY_MS) : null;
 };
 
@@ -42,5 +47,5 @@ export const isThreadLocked = async (p: LockInput, now: Date = new Date()): Prom
 
 /** Throws 409 when the thread is read-only. */
 export const requireThreadOpen = async (p: LockInput, now: Date = new Date()): Promise<void> => {
-  if (await isThreadLocked(p, now)) throw new AppError(409, THREAD_LOCKED);
+  if (await isThreadLocked(p, now)) throw new AppError(409, (await isBdtOrder(p.id)) ? BDT_THREAD_CLOSED : THREAD_LOCKED);
 };

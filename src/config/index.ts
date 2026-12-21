@@ -46,6 +46,8 @@ const envSchema = z.object({
   KAM_AUTO_SYNC: z.string().optional(),
   // ADR 0103: "true" makes the worker create new projects from the current KAM tab every 10 minutes.
   KAM_AUTO_IMPORT: z.string().optional(),
+  // ADR 0104: the worker deletes old screenshots, PDFs and delivered BDT orders (it cannot be undone). Empty: only in production.
+  FILE_RETENTION: z.string().optional(),
   // ADR 0051 (T-236): connections each pg-boss instance (the API's sender, the worker) keeps open.
   PGBOSS_POOL_MAX: z.coerce.number().int().min(1).max(50).default(5),
   // ADR 0053 (T-241): the origins Centrifugo accepts; required (real https origins) in production.
@@ -125,6 +127,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     chat_enabled: e.CHAT_ENABLED?.trim() === 'true',
     kam_auto_sync: e.KAM_AUTO_SYNC?.trim() === 'true',
     kam_auto_import: e.KAM_AUTO_IMPORT?.trim() === 'true',
+    file_retention: e.FILE_RETENTION?.trim() ? e.FILE_RETENTION.trim() === 'true' : e.NODE_ENV === 'production',
     pgboss_pool_max: e.PGBOSS_POOL_MAX,
     ai: {
       provider: aiProvider,

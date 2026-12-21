@@ -11,7 +11,7 @@ import sendResponse from '../../utils/sendResponse';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
 import { opsLeadsOf, opsTeamOf, salesLeadsOf } from '../Ticket/ticket.owner';
-import { actingSide, otherSide, workScope, type Side } from './work.access';
+import { actingSide, isBdtProject, otherSide, workScope, type Side } from './work.access';
 import { announceWorkChange } from './work.notify';
 import { requireThreadOpen } from './work.archive';
 import { loadProject, NOT_FOUND, sidesOf } from './work.service';
@@ -126,7 +126,7 @@ const dhakaTime = (d: Date) => {
 };
 
 /** ADR 0102 §15: the thread's order that Sales has to send now (the latest message's order first), and its passed Delivery. */
-const orderToSend = async (tx: Tx, projectId: string, latestItemId: string | null): Promise<{ id: string; itemId: string | null; endsHere: boolean } | null> => {
+const orderToSend = async (tx: Tx, projectId: string, latestItemId: string | null, bdt: boolean): Promise<{ id: string; itemId: string | null; endsHere: boolean; bdt: boolean } | null> => {
   const [orders, item, project] = await Promise.all([
     tx.order.findMany({ where: { projectId, opsStage: 'DELIVERY_REQUESTED' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true, kamStatus: true, sourceId: true } }),
     latestItemId ? tx.workItem.findUnique({ where: { id: latestItemId }, select: { orderId: true } }) : Promise.resolve(null),
@@ -134,9 +134,9 @@ const orderToSend = async (tx: Tx, projectId: string, latestItemId: string | nul
   ]);
   const order = orders.find((o) => o.id === item?.orderId) ?? orders.find((o) => o.id === project?.currentOrderId) ?? orders[0];
   if (!order) return null;
-  const delivery = await tx.workItem.findFirst({ where: { orderId: order.id, updateType: 'DELIVERY', qcState: 'PASSED', cancelledAt: null }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true } });
-  // A maintenance order made in the portal has no sheet row that could ever turn it Delivered.
-  return { id: order.id, itemId: delivery?.id ?? null, endsHere: order.kamStatus === 'MAINTENANCE' && !order.sourceId };
+  const delivery = await tx.workItem.findFirst({ where: { orderId: order.id, updateType: 'DELIVERY', ...(bdt ? {} : { qcState: 'PASSED' as const }), cancelledAt: null }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true } });
+  // A maintenance or BDT (ADR 0104) order made in the portal has no sheet row that could ever turn it Delivered.
+  return { id: order.id, itemId: delivery?.id ?? null, endsHere: bdt || (order.kamStatus === 'MAINTENANCE' && !order.sourceId), bdt };
 };
 
 export const SENT_PROOF_NEEDED = 'Add a screenshot of the sent message as proof';
@@ -168,7 +168,7 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
       if (!cur || !cur.side) throw new AppError(409, NOTHING_TO_CLEAR);
     }
     // An order that waits to be sent can be marked whoever wrote last, so a Sales reply does not take the button away.
-    const toSend = action === 'SENT_TO_CLIENT' ? await orderToSend(tx, projectId, cur?.latestItemId ?? null) : null;
+    const toSend = action === 'SENT_TO_CLIENT' ? await orderToSend(tx, projectId, cur?.latestItemId ?? null, isBdtProject(scope, sidesOf(p))) : null;
     if (action !== 'CLEAR' && (!cur || (cur.side !== side && !toSend))) throw new AppError(409, NOTHING_WAITING);
     const how = HOW_OF[action];
     const by = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
@@ -201,6 +201,10 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
         if (toSend.endsHere) {
           const moved = await setOpsStage(tx, { orderId: toSend.id, to: 'DELIVERED', actorId: actor.id, byName: by, at: now, onlyFrom: ['DELIVERY_REQUESTED'] });
           if (moved) later.push(moved);
+          if (toSend.bdt) {
+            await tx.order.update({ where: { id: toSend.id }, data: { kamStatus: 'DELIVERED' } });
+            await tx.project.update({ where: { id: projectId }, data: { status: 'DELIVERED' } });
+          }
         }
       }
       await tx.threadTurn.update({ where: { projectId }, data: { activityAt: now } });
