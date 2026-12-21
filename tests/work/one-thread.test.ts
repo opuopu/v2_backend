@@ -148,6 +148,7 @@ afterAll(async () => {
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
   for (const id of [...units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+  await prisma.designation.deleteMany({ where: { name: `OT role ${tag}` } });
   invalidateOrgTree();
   await prisma.$disconnect();
 });
@@ -246,7 +247,7 @@ describe('Managers of service lines', () => {
   it('the Super Admin gives one Manager several lines and one line several Managers; a team Leader cannot take a line', async () => {
     const line = await unit(`AI Development ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
     invalidateOrgTree();
-    const designationId = (await prisma.designation.findFirstOrThrow({ where: { isActive: true }, select: { id: true } })).id;
+    const designationId = (await prisma.designation.create({ data: { name: `OT role ${tag}` }, select: { id: true } })).id;
     const add = (userId: string, position: string) => post(admin, '/memberships', { userId, unitId: line, position, designationId });
     expect((await add(cmsBoss.id, 'HEAD')).status).toBe(201);
     const second = await add(opu.id, 'HEAD');

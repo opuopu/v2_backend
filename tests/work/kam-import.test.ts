@@ -80,6 +80,7 @@ beforeAll(async () => {
   admin = await mk('Admin', { systemRole: 'SUPER_ADMIN' });
   viewer = await mk('Viewer', { systemRole: 'VIEWER' });
   const opsLine = await unit(`KI ops line ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
+  const opsBoss = await mk('OpsBoss');
   squad = await unit(squadName, 'TEAM', opsLine);
   const salesLine = await unit(`KI sales line ${tag}`, 'SERVICE_LINE', await dept('SALES'));
   const teamA = await unit(`KI sales A ${tag}`, 'TEAM', salesLine);
@@ -90,6 +91,7 @@ beforeAll(async () => {
       { userId: salesA2.id, unitId: teamA },
       { userId: salesB.id, unitId: teamB },
       { userId: opsMember.id, unitId: squad },
+      { userId: opsBoss.id, unitId: opsLine, position: 'HEAD' },
       { userId: salesLead.id, unitId: salesLine, position: 'HEAD' },
     ],
   });
