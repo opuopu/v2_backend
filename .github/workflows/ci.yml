@@ -1,9 +1,12 @@
 name: CI
 
+# On pushes and pull requests to stage and version-02, and called by deploy.yml before it builds an image.
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: [stage, version-02]
+  pull_request:
+    branches: [stage, version-02, main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -40,5 +43,28 @@ jobs:
       - run: npm run db:generate
       - run: npx prisma migrate deploy
       - run: npm run lint
+      # tsc is the type check and the build.
       - run: npm run build
       - run: npm test
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Lockfile sources
+        run: npx --yes lockfile-lint@5.1.0 --path package-lock.json --type npm --allowed-hosts npm --validate-https
+      - name: Malware scan
+        run: node .github/scripts/malware-scan.mjs package-lock.json
+      - name: Install (scripts disabled)
+        run: npm ci --ignore-scripts
+      - name: Verify registry signatures and provenance
+        # Retried because the registry sometimes returns a broken response. It must still pass.
+        run: |
+          for i in 1 2 3; do
+            npm audit signatures && exit 0
+            sleep 20
+          done
+          exit 1

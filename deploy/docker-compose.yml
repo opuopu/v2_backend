@@ -1,0 +1,90 @@
+# Production. The deploy workflow copies this file and centrifugo.json to /opt/portal/backend/.
+# Nginx, TLS, the database (portal-db), the network and the env files on the server are managed by Ansible.
+# Sizes are for one 8-core, 16 GB server (ADR 0110, runbook "Scaling for message load").
+name: portal-backend
+
+services:
+  backend:
+    image: ghcr.io/opuopu/portal-backend:latest
+    container_name: portal-backend
+    restart: always
+    # Database host in this file is portal-db:5432.
+    env_file: ../backend.env
+    environment:
+      PORT: "5000"
+      CENTRIFUGO_API_URL: http://portal-centrifugo:8000
+      API_PROCESSES: "5"
+      DB_POOL_MAX: "40"
+      PGBOSS_POOL_MAX: "10"
+      REALTIME_PUBLISH: direct
+    ports:
+      - "127.0.0.1:5000:5000"
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+
+  # Same image; sends Web Push, runs the KAM sync and timers. Migrations run only in the backend container.
+  worker:
+    image: ghcr.io/opuopu/portal-backend:latest
+    container_name: portal-worker
+    restart: always
+    command: ["node", "dist/src/worker.js"]
+    env_file: ../backend.env
+    environment:
+      RUN_MIGRATIONS: "0"
+      CENTRIFUGO_API_URL: http://portal-centrifugo:8000
+      DB_POOL_MAX: "10"
+      PGBOSS_POOL_MAX: "5"
+    mem_limit: 1536m
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  # Live updates. Nginx sends /connection/ here, so it is published on localhost only.
+  centrifugo:
+    image: centrifugo/centrifugo:v6
+    container_name: portal-centrifugo
+    restart: always
+    command: centrifugo --config=/centrifugo/config.json
+    # CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY, CENTRIFUGO_HTTP_API_KEY, CENTRIFUGO_CLIENT_ALLOWED_ORIGINS.
+    env_file: ../centrifugo.env
+    volumes:
+      - ./centrifugo.json:/centrifugo/config.json:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # Centrifugo's engine (ADR 0051). Not published; only Centrifugo talks to it.
+  redis:
+    image: redis:7.4-alpine
+    container_name: portal-redis
+    restart: always
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "400mb", "--maxmemory-policy", "volatile-ttl"]
+    mem_limit: 512m
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  redis_data:
+
+networks:
+  default:
+    name: portal-net
+    external: true
