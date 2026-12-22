@@ -1,3 +1,4 @@
+import config from '../../config';
 import { enqueueWithData } from '../../lib/jobQueue';
 import { broadcast, broadcastStrict } from '../../lib/realtime';
 import { pushNotice, type NoticePush } from '../Push/push.deliver';
@@ -43,11 +44,38 @@ export type FanoutJob = {
 /** pg-boss retries a failed broadcast twice; the push runs only after the broadcast succeeded, so it is never sent twice. */
 const RETRY = { retryLimit: 2, retryDelay: 1, retryBackoff: true } as const;
 
-/** Queues the fan-out of one event. Never throws. */
+/** ADR 0110: how long a request waits for Centrifugo before it hands the event to the queue instead. */
+export const DIRECT_PUBLISH_TIMEOUT_MS = 1500;
+
+/**
+ * Sends the fan-out of one event. Never throws.
+ * ADR 0110 (REALTIME_PUBLISH=direct, the default): the request broadcasts once, right after its commit, and queues
+ * only the push. If Centrifugo fails or does not answer in time, the whole event goes to the queue as ADR 0051 (the
+ * worker retries it). A broadcast that arrived but answered late may then arrive twice; events carry ids only and
+ * the browser refetches, so that is harmless.
+ */
 export const queueFanout = async (job: FanoutJob): Promise<void> => {
   const userIds = [...new Set(job.userIds)];
   const push = job.push && job.push.userIds.length ? { userIds: [...new Set(job.push.userIds)], notice: job.push.notice } : undefined;
   if (userIds.length === 0 && !push) return;
+  if (config.realtime_publish === 'direct') {
+    let sent = true;
+    try {
+      await broadcastStrict(userIds, job.event, DIRECT_PUBLISH_TIMEOUT_MS);
+    } catch (err) {
+      sent = false;
+      console.warn('Direct publish failed; queueing the event', (err as Error).message);
+    }
+    if (sent) {
+      if (!push) return;
+      try {
+        await enqueueWithData(NOTICE_PUSH_QUEUE, push satisfies NoticePushJob, { retryLimit: 0, retryDelay: 0, retryBackoff: false });
+      } catch (err) {
+        console.warn('Notice push not queued; skipped', (err as Error).message);
+      }
+      return;
+    }
+  }
   try {
     await enqueueWithData(REALTIME_FANOUT_QUEUE, { userIds, event: job.event, ...(push ? { push } : {}) } satisfies FanoutJob, RETRY);
   } catch (err) {

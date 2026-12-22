@@ -511,8 +511,9 @@ export const setPinned = async (actor: Actor, id: string, pinned: boolean) => {
     return loadView(id, actor.id);
   }
   await prisma.$transaction(async (tx) => {
-    // Lock the caller's memberships so two pins at once cannot both pass the limit.
-    await tx.$queryRaw`SELECT id FROM conversation_members WHERE "userId" = ${actor.id}::uuid AND "leftAt" IS NULL FOR UPDATE`;
+    // Lock the caller's memberships, always in the same order, so two pins at once cannot both pass
+    // the limit and cannot deadlock each other.
+    await tx.$queryRaw`SELECT id FROM conversation_members WHERE "userId" = ${actor.id}::uuid AND "leftAt" IS NULL ORDER BY id FOR UPDATE`;
     const mine = await tx.conversationMember.findUniqueOrThrow({ where: key, select: { pinnedAt: true, conversation: { select: { isArchived: true } } } });
     if (mine.pinnedAt) return;
     if (mine.conversation.isArchived) throw new AppError(409, 'An archived chat cannot be pinned');

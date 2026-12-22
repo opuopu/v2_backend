@@ -3,6 +3,7 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import { PrismaClient } from '../../generated/prisma/client';
+import { PG_SESSION_OPTIONS } from '../../src/lib/pgSession';
 
 // tests/setup-env.ts sets a placeholder DATABASE_URL, so database tests read the real one from .env.
 export const createTestPrisma = () => {
@@ -11,7 +12,7 @@ export const createTestPrisma = () => {
   if (!connectionString) {
     throw new Error('DATABASE_URL is missing from .env');
   }
-  return new PrismaClient({ adapter: new PrismaPg({ connectionString }) });
+  return new PrismaClient({ adapter: new PrismaPg({ connectionString, ...PG_SESSION_OPTIONS }) });
 };
 
 // Resolves to the text of the database error, or fails if the write was accepted.

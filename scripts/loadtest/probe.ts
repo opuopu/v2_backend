@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { prisma } from '../../src/lib/prisma';
-const API = 'http://localhost:5000/api/v1';
+const API = process.env.LOADTEST_API_URL ?? 'http://localhost:5000/api/v1';
 const call = async (m: string, u: string, t?: string, b?: unknown) => {
   const s = performance.now();
   const r = await fetch(API + u, { method: m, headers: { 'Content-Type': 'application/json', ...(t ? { Authorization: t } : {}) }, body: b === undefined ? undefined : JSON.stringify(b) });

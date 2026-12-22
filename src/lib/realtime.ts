@@ -6,11 +6,12 @@ import config from '../config';
 
 export const personalChannel = (userId: string): string => `personal:${userId}`;
 
-const post = async (path: string, body: unknown): Promise<Record<string, unknown>> => {
+const post = async (path: string, body: unknown, timeoutMs?: number): Promise<Record<string, unknown>> => {
   const res = await fetch(`${config.centrifugo_api_url}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-API-Key': config.centrifugo_api_key },
     body: JSON.stringify(body),
+    ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
   if (!res.ok) throw new Error(`Centrifugo ${path} answered ${res.status}`);
   const json = (await res.json().catch(() => ({}))) as { error?: { message?: string }; result?: Record<string, unknown> };
@@ -18,11 +19,11 @@ const post = async (path: string, body: unknown): Promise<Record<string, unknown
   return json.result ?? {};
 };
 
-/** Sends one event to the personal channels of the given users, in one call. Throws on failure. */
-export const broadcastStrict = async (userIds: string[], event: unknown): Promise<void> => {
+/** Sends one event to the personal channels of the given users, in one call. Throws on failure (or after `timeoutMs`). */
+export const broadcastStrict = async (userIds: string[], event: unknown, timeoutMs?: number): Promise<void> => {
   const unique = [...new Set(userIds)];
   if (unique.length === 0) return;
-  await post('/api/broadcast', { channels: unique.map(personalChannel), data: event });
+  await post('/api/broadcast', { channels: unique.map(personalChannel), data: event }, timeoutMs);
 };
 
 /** Like broadcastStrict, but a failure is only logged. Used where the database is the source of truth. */

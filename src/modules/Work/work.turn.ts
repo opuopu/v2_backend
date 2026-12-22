@@ -55,10 +55,12 @@ export const moveTurn = async (
 ): Promise<Announce[]> => {
   const waitOn = otherSide(post.side);
   const at = post.at;
-  // Lock the row, so two posts at once cannot both start a waiting period.
-  await tx.threadTurn.upsert({ where: { projectId: post.projectId }, create: { projectId: post.projectId, activityAt: at }, update: {} });
-  await tx.$executeRaw`SELECT 1 FROM "thread_turns" WHERE "projectId" = ${post.projectId}::uuid FOR UPDATE`;
-  const cur = await tx.threadTurn.findUniqueOrThrow({ where: { projectId: post.projectId } });
+  // Create the row if needed, lock it and read it in one statement (ADR 0110): ON CONFLICT DO UPDATE takes the row
+  // lock, so two posts at once cannot both start a waiting period, and RETURNING gives the locked row's values.
+  const [cur] = await tx.$queryRaw<{ side: Side | null; latestItemId: string | null; holdOrderId: string | null }[]>`
+    INSERT INTO "thread_turns" ("projectId", "activityAt", "updatedAt") VALUES (${post.projectId}::uuid, ${at}, ${at})
+    ON CONFLICT ("projectId") DO UPDATE SET "projectId" = EXCLUDED."projectId"
+    RETURNING "side"::text AS "side", "latestItemId"::text AS "latestItemId", "holdOrderId"::text AS "holdOrderId"`;
   const out: Announce[] = [];
   const asksSales = post.side === 'OPERATION' && post.kind === 'ASK_FEEDBACK' && !!post.orderId;
   if (cur.side === waitOn) {

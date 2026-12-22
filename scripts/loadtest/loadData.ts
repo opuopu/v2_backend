@@ -22,6 +22,9 @@ export type LoadSize = { teams: number; members: number; projectsPerPair: number
 export const DEFAULT_SIZE: LoadSize = { teams: 10, members: 40, projectsPerPair: 20 };
 
 export type LoadOptions = LoadSize & { password: string; rounds: number; sinkUrl: string };
+export const LOAD_SHIFT_NAME = 'Load shift';
+/** How many Sales profile holders (and Ops assignees) each team has: members 02 up to 21. */
+export const holdersPerTeam = (s: LoadSize): number => Math.max(1, Math.min(20, s.members - 1, s.projectsPerPair));
 
 const pad = (n: number) => String(n).padStart(2, '0');
 export const employeeIdOf = (side: 'SALES' | 'OPERATION', team: number, member: number) =>
@@ -118,10 +121,23 @@ export const createLoadData = async (db: Db, opts: LoadOptions): Promise<LoadRep
         })),
       });
 
+      // v2 (2026-12-22): a Sales member writes only on a profile they hold, and an Ops member only on a project where
+      // they are an order's assignee. Each team gets H profiles, held by Sales members 02.., and each project an order
+      // assigned to Ops member 02..; project j uses profile j % H and Ops member (j % H) + 2.
+      const H = holdersPerTeam(opts);
+      const shift = await tx.shift.create({ data: { name: LOAD_SHIFT_NAME, startTime: '00:00', endTime: '23:59' }, select: { id: true } });
       let projects = 0;
       for (let t = 1; t <= opts.teams; t++) {
-        const profile = await tx.profile.create({ data: { name: `${LOAD_PROFILE_PREFIX}${pad(t)}`, isTest: true, salesTeamId: salesTeams[t - 1] }, select: { id: true, name: true } });
+        const profs: { id: string; name: string }[] = [];
+        for (let k = 0; k < H; k++) {
+          const holder = uid('SALES', t, k + 2);
+          const profile = await tx.profile.create({ data: { name: `${LOAD_PROFILE_PREFIX}${pad(t)}_${pad(k + 1)}`, isTest: true, salesTeamId: salesTeams[t - 1] }, select: { id: true, name: true } });
+          const session = await tx.shiftSession.create({ data: { userId: holder, shiftId: shift.id, startedAt: now, plannedEndAt: new Date(now.getTime() + 12 * 3600_000) }, select: { id: true } });
+          await tx.profileHold.create({ data: { profileId: profile.id, userId: holder, shiftId: shift.id, shiftSessionId: session.id, startedAt: now } });
+          profs.push(profile);
+        }
         const rows = Array.from({ length: opts.projectsPerPair }, (_, j) => {
+          const profile = profs[j % H];
           const client = `load-client-${pad(t)}-${pad(j + 1)}`;
           return {
             origin: 'PORTAL' as const,
@@ -141,6 +157,16 @@ export const createLoadData = async (db: Db, opts: LoadOptions): Promise<LoadRep
           };
         });
         projects += (await tx.project.createMany({ data: rows })).count;
+        const made = await tx.project.findMany({ where: { projectKey: { in: rows.map((r) => r.projectKey) } }, select: { id: true, projectKey: true } });
+        const index = new Map(rows.map((r, j) => [r.projectKey, j]));
+        for (const pr of made) {
+          const j = index.get(pr.projectKey) as number;
+          const order = await tx.order.create({
+            data: { projectId: pr.id, orderKey: `${pr.projectKey}|load`, kamStatus: 'WIP', assigneeId: uid('OPERATION', t, (j % H) + 2), assignedAt: now },
+            select: { id: true },
+          });
+          await tx.project.update({ where: { id: pr.id }, data: { currentOrderId: order.id } });
+        }
       }
 
       const subscriptions = (await tx.pushSubscription.createMany({ data: users.map((u) => fakeSubscription(opts.sinkUrl, u.id)) })).count;
@@ -178,6 +204,8 @@ export const removeLoadData = async (db: Db): Promise<RemoveLoadReport> =>
       r.pushSubscriptions = (await tx.pushSubscription.deleteMany({ where: { userId: { in: U } } })).count;
       r.memberships = (await tx.membership.deleteMany({ where: { OR: [{ userId: { in: U } }, { unitId: { in: Units } }] } })).count;
       r.profiles = (await tx.profile.deleteMany({ where: { id: { in: Profiles } } })).count;
+      r.shiftSessions = (await tx.shiftSession.deleteMany({ where: { userId: { in: U } } })).count;
+      r.shifts = (await tx.shift.deleteMany({ where: { name: LOAD_SHIFT_NAME } })).count;
       let left = [...Units];
       r.units = 0;
       while (left.length > 0) {

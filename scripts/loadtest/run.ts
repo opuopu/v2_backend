@@ -113,13 +113,24 @@ async function main() {
 
     const projects = await prisma.project.findMany({
       where: { teamId: { not: null }, team: { isTest: true, name: { startsWith: LOAD_UNIT_PREFIX } } },
-      select: { id: true, deliveredBy: true },
+      select: {
+        id: true,
+        deliveredBy: true,
+        currentOrder: { select: { assigneeId: true } },
+        profile: { select: { holds: { where: { endedAt: null }, select: { userId: true } } } },
+      },
     });
-    const projectsOf = new Map<number, string[]>();
+    // v2: the Sales writer of a project is its profile's holder, the Ops writer its order's assignee.
+    type LoadProject = { id: string; writer: Record<Side, string | null> };
+    const projectsOf = new Map<number, LoadProject[]>();
     for (const p of projects) {
       const t = Number((p.deliveredBy ?? '').slice(-2));
-      projectsOf.set(t, [...(projectsOf.get(t) ?? []), p.id]);
+      const lp: LoadProject = { id: p.id, writer: { SALES: p.profile?.holds[0]?.userId ?? null, OPERATION: p.currentOrder?.assigneeId ?? null } };
+      projectsOf.set(t, [...(projectsOf.get(t) ?? []), lp]);
     }
+    const userById = new Map(users.map((u) => [u.id, u]));
+    const writersOffline = users.filter((u) => !u.online && projects.some((p) => p.currentOrder?.assigneeId === u.id || p.profile?.holds.some((h) => h.userId === u.id)));
+    if (writersOffline.length) notes.push(`${writersOffline.length} writers are not online; raise --online so every holder and assignee is connected.`);
 
     // ── Push sink ──
     try {
@@ -234,13 +245,15 @@ async function main() {
           }
           const n = postNo++;
           const team = teams[n % teams.length];
-          const fromSide: Side = n % 2 === 0 ? 'SALES' : 'OPERATION';
+          const round = Math.floor(n / teams.length);
+          const fromSide: Side = round % 2 === 0 ? 'SALES' : 'OPERATION';
           const toSide: Side = fromSide === 'SALES' ? 'OPERATION' : 'SALES';
-          const senders = byTeam(fromSide, team).filter((u) => u.online && u.token);
-          const sender = senders[n % senders.length];
-          const ids = projectsOf.get(team) ?? [];
-          const projectId = ids[n % ids.length];
-          const target = byTeam(toSide, team);
+          const list = projectsOf.get(team) ?? [];
+          const project = list[Math.floor(round / 2) % list.length];
+          const projectId = project.id;
+          const sender = userById.get(project.writer[fromSide] ?? '') ?? byTeam(fromSide, team)[0];
+          // v2: the other side's Lead (member 01) and the project's writer there hear about it live.
+          const target = byTeam(toSide, team).filter((u) => u.employeeId.endsWith('01') || u.id === project.writer[toSide]);
           const post: SentPost = {
             itemId: null,
             sentAt: Date.now(),

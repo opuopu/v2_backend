@@ -59,6 +59,8 @@ export const projectSelect = {
   workOpen: true,
   workActivityAt: true,
   team: { select: { name: true } },
+  // ADR 0110: the notices after a post look up the profile's holder by it, so they need not read the project again.
+  profileId: true,
   profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } },
   // T-272: the current order's value, for the title in list rows.
   // The Delivered By team: the project's Operation team for opening and acting (as the My tickets board rule).
