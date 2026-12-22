@@ -8,6 +8,8 @@ process.env.CORS_ORIGINS = 'http://localhost:3000';
 process.env.CENTRIFUGO_TOKEN_SECRET = 'test_centrifugo_token_secret';
 process.env.CENTRIFUGO_API_KEY = 'test_centrifugo_api_key';
 process.env.CENTRIFUGO_API_URL = 'http://centrifugo.test:8000';
+// ADR 0110: most tests check the queue path; tests/notifications/fanout-direct.test.ts switches to direct.
+process.env.REALTIME_PUBLISH = 'queue';
 process.env.S3_REGION = 'us-east-1';
 process.env.S3_BUCKET = 'portal-test';
 process.env.S3_ACCESS_KEY_ID = 'test_access_key';

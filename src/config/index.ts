@@ -33,6 +33,9 @@ const envSchema = z.object({
   CENTRIFUGO_TOKEN_SECRET: z.string().min(1),
   CENTRIFUGO_API_KEY: z.string().min(1),
   CENTRIFUGO_API_URL: z.string().url().default('http://127.0.0.1:8000'),
+  // ADR 0110: "direct" publishes live events from the API right after commit (the queue only as fallback);
+  // "queue" sends every event through the worker's queue as ADR 0051 did.
+  REALTIME_PUBLISH: z.enum(['direct', 'queue']).default('direct'),
   // Read-only Google service account key (JSON), used by the worker for the KAM sync. Optional elsewhere.
   GOOGLE_SERVICE_ACCOUNT_JSON: z.string().optional(),
   // Shared secret for the optional Apps Script webhook. Without it the webhook refuses every call.
@@ -128,6 +131,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     centrifugo_token_secret: e.CENTRIFUGO_TOKEN_SECRET,
     centrifugo_api_key: e.CENTRIFUGO_API_KEY,
     centrifugo_api_url: e.CENTRIFUGO_API_URL.replace(/\/+$/, ''),
+    realtime_publish: e.REALTIME_PUBLISH,
     google_service_account_json: e.GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || null,
     sync_webhook_secret: e.SYNC_WEBHOOK_SECRET?.trim() || null,
     allow_test_accounts: e.ALLOW_TEST_ACCOUNTS?.trim() === 'true',
