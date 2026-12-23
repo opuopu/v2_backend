@@ -10,7 +10,7 @@ import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { FILE_PURPOSES, MAX_FILE_BYTES } from '../File/file.constant';
+import { FILE_PURPOSES, MAX_FILE_BYTES, MAX_FILE_TEXT } from '../File/file.constant';
 import { parseKey, registerDownloadCheck } from '../File/file.service';
 import { opsTeamOf } from '../Ticket/ticket.owner';
 import { projectWhere, workScope } from '../Work/work.access';
@@ -159,7 +159,7 @@ export const putFileSchema = z.union([
       key: z.string().min(1).max(400),
       name: z.string().trim().min(1).max(200),
       contentType: z.string().trim().min(1).max(150),
-      size: z.number().int().positive().max(MAX_FILE_BYTES, 'Files can be 25 MB at most'),
+      size: z.number().int().positive().max(MAX_FILE_BYTES, MAX_FILE_TEXT),
     })
     .strict(),
 ]);

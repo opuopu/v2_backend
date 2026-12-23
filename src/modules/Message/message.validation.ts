@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { MAX_FILE_BYTES } from '../File/file.constant';
+import { MAX_FILE_BYTES, MAX_FILE_TEXT } from '../File/file.constant';
 import { CHANGES_LIMIT, MESSAGE_MAX_LENGTH, PAGE_SIZE } from './message.constant';
 
 const bigintId = z.string().regex(/^\d{1,18}$/, 'Invalid id');
@@ -17,7 +17,7 @@ const attachment = z.object({
   key: z.string().min(1).max(400),
   name: z.string().trim().min(1).max(200),
   mimeType: z.string().trim().min(1).max(150),
-  size: z.number().int().positive().max(MAX_FILE_BYTES, 'Files can be 25 MB at most'),
+  size: z.number().int().positive().max(MAX_FILE_BYTES, MAX_FILE_TEXT),
 });
 
 // "fwd-" marks a forwarded copy, so only the forward route may create one.
