@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_FILE_BYTES, MAX_FILE_TEXT } from '../File/file.constant';
 import { issueFilesSchema } from '../Issue/issue.files';
 import { dayParam } from '../../utils/dayRange';
 import { MAX_FILES, MAX_TEXT, MEETING_JOIN_MAX, POST_KINDS, UPDATE_TYPES } from './work.constant';
@@ -9,7 +10,7 @@ const attachment = z.object({
   key: z.string().min(1).max(500),
   name: z.string().trim().min(1).max(200),
   contentType: z.string().max(100),
-  size: z.number().int().positive().max(25 * 1024 * 1024),
+  size: z.number().int().positive().max(MAX_FILE_BYTES, MAX_FILE_TEXT),
 });
 
 /** 2026-12-14 client rule: a written message needs at least 2 words. A post with only files (or a Meeting / Ask feedback

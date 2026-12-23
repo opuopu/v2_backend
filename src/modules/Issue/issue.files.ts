@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import { stripTags } from '../../lib/sanitize';
+import { MAX_FILE_BYTES, MAX_FILE_TEXT } from '../File/file.constant';
 import { parseKey } from '../File/file.service';
 
 // ADR 0080: files on an issue. Raised with the issue (at least one), or given as proof when it is resolved (at least one
@@ -22,7 +23,7 @@ export const issueFileSchema = z.object({
     .number()
     .int()
     .positive()
-    .max(25 * 1024 * 1024),
+    .max(MAX_FILE_BYTES, MAX_FILE_TEXT),
 });
 export const issueFilesSchema = z.array(issueFileSchema).max(ISSUE_FILES_MAX).optional().default([]);
 export type IssueFile = z.infer<typeof issueFileSchema>;
