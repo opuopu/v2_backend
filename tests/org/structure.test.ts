@@ -422,3 +422,50 @@ describe('flatten script dry run', () => {
     expect(head).toMatchObject({ unitId: legacyLine, position: 'HEAD' });
   });
 });
+
+describe('ADR 0116: Operations Manager from a team', () => {
+  const makeManager = (as: U, lineId: string, userId: string, moveFromTeam?: boolean) =>
+    request(app).patch(`/api/v1/org-units/${lineId}/lead`).set(auth(as.id)).send({ userId, ...(moveFromTeam === undefined ? {} : { moveFromTeam }) });
+
+  it('says which team the person is in and how to fix it, and offers the move for a plain Operation member', async () => {
+    const dev = await free();
+    await join(dev.id, teamA1);
+    invalidateOrgTree();
+    const res = await makeManager(admin, lineB, dev.id);
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/ is a Member of Team A1 .+\. Remove them from that team first, then make them Operations Manager\.$/);
+    expect(res.body.code).toBe('MOVE_FROM_TEAM');
+  });
+
+  it('moves a plain Operation member up when asked', async () => {
+    const dev = await free();
+    await join(dev.id, teamA1);
+    invalidateOrgTree();
+    expect((await makeManager(admin, lineB, dev.id, true)).status).toBe(200);
+    const own = await prisma.membership.findMany({ where: { userId: dev.id }, select: { unitId: true, position: true } });
+    expect(own).toEqual([{ unitId: lineB, position: 'HEAD' }]);
+    const audit = await prisma.auditLog.findFirst({ where: { entity: 'MEMBERSHIP', action: 'DELETE', actorId: admin.id, meta: { path: ['userId'], equals: dev.id } }, select: { meta: true } });
+    expect(audit?.meta).toMatchObject({ reason: 'MOVED_UP_TO_MANAGER' });
+  });
+
+  it('never moves a team Leader or someone outside Operation, and names their post', async () => {
+    const lead = await makeManager(admin, lineB, tlA1.id, true);
+    expect(lead.status).toBe(409);
+    expect(lead.body.message).toMatch(/ is a Leader of Team A1 .+\. Remove them from that team first/);
+    expect(lead.body.code).toBeUndefined();
+    const salesDev = await makeManager(admin, lineB, devSales.id, true);
+    expect(salesDev.status).toBe(409);
+    expect(salesDev.body.code).toBeUndefined();
+    expect(await headOf(teamA1)).toEqual([tlA1.id]);
+  });
+
+  it('a new person can be added straight to a service line as an Operations Manager', async () => {
+    const res = await request(app)
+      .post(`/api/v1/teams/${lineB}/members`)
+      .set(auth(admin.id))
+      .send({ fullName: 'New Ops Manager', employeeId: `ORG-${tag}-NewOpsMgr`, position: 'HEAD' });
+    expect(res.status).toBe(201);
+    const own = await prisma.membership.findMany({ where: { userId: res.body.data.user.id }, select: { unitId: true, position: true } });
+    expect(own).toEqual([{ unitId: lineB, position: 'HEAD' }]);
+  });
+});
