@@ -14,7 +14,11 @@ export const renameUnitBodySchema = z.object({ name });
 
 export const createTeamBodySchema = z.object({ name, parentId: z.string().uuid(), leadUserId: z.string().uuid() });
 
-export const changeLeadBodySchema = z.object({ userId: z.string().uuid() });
+export const changeLeadBodySchema = z.object({
+  userId: z.string().uuid(),
+  /** ADR 0116: on an Operation service line, take a plain Member out of their one Operation team first. */
+  moveFromTeam: z.boolean().optional(),
+});
 
 export const moveTeamBodySchema = z.object({ parentId: z.string().uuid() });
 

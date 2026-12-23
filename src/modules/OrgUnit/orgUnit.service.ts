@@ -34,6 +34,7 @@ import {
 } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
+import { onMemberRemoved } from '../Membership/membership.hooks';
 import { prisma } from '../../lib/prisma';
 import { mustChangePasswordNow } from '../../lib/testAccounts';
 import { listBaseWhere, OPEN_PROJECT_WHERE } from '../Project/project.service';
@@ -161,21 +162,70 @@ const loadLead = async (db: Prisma.TransactionClient, userId: string): Promise<{
  * team, for example the department an invite placed them in: that membership is moved out (the caller then adds the
  * Lead to the team). Any other membership (another team, a Head post, a unit elsewhere) refuses with ONE_UNIT.
  */
-const moveUpFromAbove = async (tx: Prisma.TransactionClient, tree: OrgTree, actorId: string, userId: string, teamParentId: string | null): Promise<void> => {
+const moveUpFromAbove = async (
+  tx: Prisma.TransactionClient,
+  tree: OrgTree,
+  actorId: string,
+  userId: string,
+  teamParentId: string | null,
+  /** ADR 0116: what the person is being made, for the refusal ("Operations Manager", "Leader"). */
+  role = 'Leader',
+  /** ADR 0116: an Operations Manager appointment; a plain Member of one Operation team may be moved up. */
+  opsManager: { moveFromTeam: boolean } | null = null,
+): Promise<void> => {
   const own = await tx.membership.findMany({ where: { userId }, select: { id: true, unitId: true, position: true } });
   if (own.length === 0) return;
   const above = new Set(teamParentId ? ancestorsOf(tree, teamParentId).map((n) => n.id) : []);
   const only = own.length === 1 ? own[0] : null;
-  if (!only || only.position !== 'MEMBER' || !above.has(only.unitId) || tree.get(only.unitId)?.type === 'TEAM') throw new AppError(409, ONE_UNIT);
-  await tx.membership.delete({ where: { id: only.id } });
+  const fromAbove = !!only && only.position === 'MEMBER' && above.has(only.unitId) && tree.get(only.unitId)?.type !== 'TEAM';
+  const fromOpsTeam = !!opsManager && !!only && movableToManager(tree, only);
+  if (!fromAbove && !(fromOpsTeam && opsManager.moveFromTeam)) {
+    const name = (await tx.user.findUnique({ where: { id: userId }, select: { fullName: true } }))?.fullName ?? 'This person';
+    throw new AppError(409, oneUnitText(tree, name, own, role), '', fromOpsTeam ? MOVE_FROM_TEAM : undefined);
+  }
+  await tx.membership.delete({ where: { id: only!.id } });
+  if (fromOpsTeam) await onMemberRemoved(tx, { userId, unitId: only!.unitId, actorId });
   await writeAudit(tx, {
     entity: 'MEMBERSHIP',
-    entityId: only.id,
+    entityId: only!.id,
     action: 'DELETE',
     actorId,
-    changes: { before: { unitId: only.unitId, position: only.position }, after: null },
-    meta: { userId, reason: 'MOVED_TO_LEAD_TEAM' },
+    changes: { before: { unitId: only!.unitId, position: only!.position }, after: null },
+    meta: { userId, reason: fromOpsTeam ? 'MOVED_UP_TO_MANAGER' : 'MOVED_TO_LEAD_TEAM' },
   });
+};
+
+/** ADR 0116: the error code that lets the page offer "Move up": the person is a plain Member of one Operation team. */
+export const MOVE_FROM_TEAM = 'MOVE_FROM_TEAM';
+
+const movableToManager = (tree: OrgTree, m: { unitId: string; position: string }): boolean =>
+  m.position === 'MEMBER' && tree.get(m.unitId)?.type === 'TEAM' && departmentKindOf(tree, m.unitId) === 'OPERATION';
+
+const UNIT_WORD = { TEAM: 'team', SERVICE_LINE: 'service line', DEPARTMENT: 'department' } as const;
+
+/** What a membership is called: a Leader of a team, an Operations Manager of a service line, a Head of a department. */
+const positionWord = (tree: OrgTree, m: { unitId: string; position: string }): string => {
+  if (m.position === 'MEMBER') return 'Member';
+  if (m.position === 'DEPUTY') return 'Deputy';
+  if (m.position === 'MANAGER') return 'Manager';
+  const type = tree.get(m.unitId)?.type;
+  return type === 'SERVICE_LINE' ? 'Operations Manager' : type === 'DEPARTMENT' ? 'Head' : 'Leader';
+};
+
+/**
+ * ADR 0116: the one-unit refusal says where the person is and what to do, for example
+ * "Md Nur Mohammod is a Member of Binary Bards. Remove them from that team first, then make them Operations Manager."
+ */
+export const oneUnitText = (tree: OrgTree, name: string, own: { unitId: string; position: string }[], role: string): string => {
+  const unitName = (id: string) => tree.get(id)?.name ?? 'another unit';
+  if (own.length === 1) {
+    const m = own[0];
+    const word = UNIT_WORD[tree.get(m.unitId)?.type ?? 'TEAM'];
+    const article = /^[AEIOU]/.test(positionWord(tree, m)) ? 'an' : 'a';
+    return `${name} is ${article} ${positionWord(tree, m)} of ${unitName(m.unitId)}. Remove them from that ${word} first, then make them ${role}.`;
+  }
+  const places = own.map((m) => `${unitName(m.unitId)} (${positionWord(tree, m)})`).join(', ');
+  return `${name} is already in ${places}. Remove them from those units first, then make them ${role}.`;
 };
 
 /**
@@ -253,7 +303,9 @@ export const changeLead = async (
       select: { id: true, unitId: true, position: true },
     });
     const here = own.find((m) => m.unitId === teamId);
-    if (own.length > 0 && !here && !managesAnotherLine(tree, { memberships: own }, teamId, 'HEAD')) await moveUpFromAbove(tx, tree, actor.id, input.userId, team.parentId);
+    if (own.length > 0 && !here && !managesAnotherLine(tree, { memberships: own }, teamId, 'HEAD')) {
+      await moveUpFromAbove(tx, tree, actor.id, input.userId, team.parentId, line ? 'Operations Manager' : 'Leader', line ? { moveFromTeam: input.moveFromTeam === true } : null);
+    }
     if (here?.position === 'HEAD') throw new AppError(400, 'This person is already the Lead');
 
     const current = mayHaveSeveralLeaders(tree, teamId)
