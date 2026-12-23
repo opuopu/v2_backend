@@ -12,6 +12,21 @@ permissions:
   contents: read
 
 jobs:
+  # ADR 0115: a new migration that can lose data stops CI unless the migration itself carries a written approval.
+  migration-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: No destructive migrations by accident
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: node .github/scripts/migration-guard.mjs "$BASE"
+
   check:
     runs-on: ubuntu-latest
     services:
