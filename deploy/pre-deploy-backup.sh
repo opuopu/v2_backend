@@ -51,10 +51,16 @@ docker exec -i "$DB_CONTAINER" pg_restore --list < "$part" > /dev/null || fail "
 tables=$(docker exec -i "$DB_CONTAINER" pg_restore --list < "$part" | grep -c ' TABLE DATA ' || true)
 [ "${tables:-0}" -gt 0 ] || fail "the dump has no table data"
 
+# 82 empty tables alone dump to well over 10 KB, so a smaller file is not a real dump.
+bytes=$(wc -c < "$part" | tr -d ' ')
+[ "${bytes:-0}" -ge "${MIN_DUMP_BYTES:-10240}" ] || fail "the dump is only ${bytes} bytes"
+live=$(docker exec -e PGDB="$db_name" "$DB_CONTAINER" sh -c \
+  'psql -U "${POSTGRES_USER:-postgres}" -d "$PGDB" -tAc "SELECT pg_size_pretty(pg_database_size(current_database()))"' 2>/dev/null || echo '?')
+
 mv "$part" "$out"
 trap - EXIT
 chmod 600 "$out"
-echo "pre-deploy backup: ok, $(du -h "$out" | cut -f1), $tables tables, $(( $(date +%s) - start )) s"
+echo "pre-deploy backup: ok, $bytes bytes ($(awk -v b="$bytes" 'BEGIN {printf "%.1f MB", b / 1048576}')), database $live on disk, $tables tables, $(( $(date +%s) - start )) s"
 
 # Keep the newest $KEEP pre-deploy dumps; the nightly off-server backup is separate.
 ls -1t "$BACKUP_DIR"/pre-deploy-*.dump 2>/dev/null | tail -n +"$((KEEP + 1))" | while read -r old; do
