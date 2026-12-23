@@ -14,6 +14,8 @@ async function startApi() {
   const { default: app } = await import('./app');
   const { default: config } = await import('./config');
   const { prisma } = await import('./lib/prisma');
+  const { initSentry, reportError, flushSentry } = await import('./lib/sentry');
+  initSentry('api');
   let server: Server | undefined;
   let closing = false;
 
@@ -22,6 +24,7 @@ async function startApi() {
     closing = true;
     console.log(`🛑 ${why}, shutting down gracefully...`);
     const done = async () => {
+      await flushSentry();
       await prisma.$disconnect();
       console.log('👋 Server closed');
       process.exit(code);
@@ -32,10 +35,13 @@ async function startApi() {
 
   process.on('unhandledRejection', (err) => {
     console.log(`😈 Unhandled Rejection detected, shutting down...`, err);
+    reportError(err);
     shutdown('Unhandled rejection', 1);
   });
   process.on('uncaughtException', async (err) => {
     console.log(`😈 Uncaught Exception detected, shutting down...`, err);
+    reportError(err);
+    await flushSentry();
     await prisma.$disconnect();
     process.exit(1);
   });
