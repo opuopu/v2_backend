@@ -179,9 +179,10 @@ describe('adding members (P-055 to P-069)', () => {
     for (const u of tree.keys()) expect(add(sa, u)).toBe(true);
     expect(add(sa, 'T1', { target: null })).toBe(true);
   });
-  it('ADR 0102 §9 (was P-056 to P-064): no Manager, Leader or Co-leader adds anybody, not even to their own unit', () => {
-    for (const a of [salesLead, opsHead, fsdMgr, smmMgr, tl1, co1, stl1]) {
-      expect(r.canAddPeople(a)).toBe(false);
+  it('ADR 0102 §9: only the Super Admin invites; ADR 0112 lets Managers and Leaders add to their own teams (add-people-0112.test.ts)', () => {
+    for (const a of [salesLead, opsHead, fsdMgr, smmMgr, tl1, co1, stl1]) expect(r.canAddPeople(a)).toBe(false);
+    // A legacy department Head and a Co-leader still add nobody.
+    for (const a of [salesLead, opsHead, co1]) {
       for (const u of tree.keys()) for (const position of ['MEMBER', 'HEAD'] as const) expect(add(a, u, { position })).toBe(false);
     }
     expect(r.canAddPeople(sa)).toBe(true);
@@ -266,7 +267,7 @@ describe('block, unblock, delete and restore (P-089 to P-106)', () => {
   const both: Person = person('mixedOps', [mem('T1', 'MEMBER'), mem('T3', 'MEMBER')]);
   const salesAndOps: Person = person('mixed', [mem('ST1', 'MEMBER'), mem('T1', 'MEMBER')]);
   const all = [r.canBlock, r.canUnblock, r.canDeleteUser];
-  // ADR 0036: soft delete is Super Admin only; block, unblock and purge follow the member rule.
+  // ADR 0112: soft delete now follows the member rule too, like block, unblock and purge.
   const memberRule = [r.canBlock, r.canUnblock, r.canPurgeUser];
 
   it('P-089, P-090, P-091 Super Admin blocks, unblocks and deletes any other user', () => {
@@ -276,8 +277,8 @@ describe('block, unblock, delete and restore (P-089 to P-106)', () => {
       expect(fn(sa, tree, person('v', [], { systemRole: 'VIEWER' }))).toBe(true);
     }
   });
-  it('P-092, P-093, P-094 a Manager acts on a user wholly inside their scope; only Super Admin soft deletes', () => {
-    expect(r.canDeleteUser(opsHead, tree, dev3) || r.canDeleteUser(fsdMgr, tree, dev1)).toBe(false);
+  it('P-092, P-093, P-094 a Manager acts on a user wholly inside their scope (ADR 0112: soft delete too)', () => {
+    expect(r.canDeleteUser(opsHead, tree, dev3) && r.canDeleteUser(fsdMgr, tree, dev1)).toBe(true);
     for (const fn of memberRule) {
       expect(fn(salesLead, tree, salesMember)).toBe(true);
       expect(fn(opsHead, tree, dev3)).toBe(true);

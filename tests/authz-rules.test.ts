@@ -293,15 +293,23 @@ describe('Adding and inviting members', () => {
     expect(R.canAddMember(sa, tree, designated('T1', fresh)) && R.canAddMember(sa, tree, designated('ST1', null))).toBe(
       true,
     ));
-  it('ADR 0102 §9 (was P-056 to P-064): Managers, Leaders and Co-leaders may not add to their own units', () =>
+  it('ADR 0112 (was P-058, P-060, P-062): a Manager adds to the teams of their line, a Leader to their own team', () =>
+    expect(
+      [
+        R.canAddMember(fsdMgr, tree, designated('T1', null)),
+        R.canAddMember(tl1, tree, designated('T1', fresh)),
+        R.canAddMember(stl1, tree, designated('ST1', fresh)),
+      ].every(Boolean),
+    ).toBe(true));
+  it('ADR 0112 (was P-056, P-057, P-059, P-061, P-063, P-064): no adding outside own teams, to a department, or by a Co-leader', () =>
     expect(
       [
         R.canAddMember(salesLead, tree, designated('SALES', fresh)),
         R.canAddMember(opsHead, tree, designated('FSD', fresh)),
-        R.canAddMember(fsdMgr, tree, designated('T1', null)),
-        R.canAddMember(tl1, tree, designated('T1', fresh)),
+        R.canAddMember(fsdMgr, tree, designated('T3', fresh)),
+        R.canAddMember(tl1, tree, designated('T2', fresh)),
         R.canAddMember(co1, tree, designated('T1', null)),
-        R.canAddMember(stl1, tree, designated('ST1', fresh)),
+        R.canAddMember(stl1, tree, designated('ST2', fresh)),
       ].some(Boolean),
     ).toBe(false));
   it('P-065 members may not add', () =>
@@ -393,17 +401,17 @@ describe('Block, unblock and delete', () => {
   it('P-089 Super Admin blocks any other user', () => expect(R.canBlock(sa, tree, dev1)).toBe(true));
   it('P-090 Super Admin unblocks a blocked user', () => expect(R.canUnblock(sa, tree, blockedUser)).toBe(true));
   it('P-091 Super Admin soft-deletes any other user', () => expect(R.canDeleteUser(sa, tree, dev1)).toBe(true));
-  it('P-092 Sales Lead blocks, unblocks, deletes a user wholly in Sales', () =>
+  it('P-092 Sales Lead blocks, unblocks, deletes a user wholly in Sales (ADR 0112: soft delete too)', () =>
     expect(
-      R.canBlock(salesLead, tree, sm1) && R.canUnblock(salesLead, tree, sm1) && R.canPurgeUser(salesLead, tree, sm1) && !R.canDeleteUser(salesLead, tree, sm1),
+      R.canBlock(salesLead, tree, sm1) && R.canUnblock(salesLead, tree, sm1) && R.canPurgeUser(salesLead, tree, sm1) && R.canDeleteUser(salesLead, tree, sm1),
     ).toBe(true));
-  it('P-093 Ops Head does so for a user wholly under Operation', () =>
+  it('P-093 Ops Head does so for a user wholly under Operation (ADR 0112: soft delete too)', () =>
     expect(
-      R.canBlock(opsHead, tree, dev1) && R.canUnblock(opsHead, tree, dev1) && R.canPurgeUser(opsHead, tree, dev1) && !R.canDeleteUser(opsHead, tree, dev1),
+      R.canBlock(opsHead, tree, dev1) && R.canUnblock(opsHead, tree, dev1) && R.canPurgeUser(opsHead, tree, dev1) && R.canDeleteUser(opsHead, tree, dev1),
     ).toBe(true));
-  it('P-094 SL Manager does so for a user wholly in own line', () =>
+  it('P-094 SL Manager does so for a user wholly in own line (ADR 0112: soft delete too)', () =>
     expect(
-      R.canBlock(fsdMgr, tree, dev1) && R.canUnblock(fsdMgr, tree, dev1) && R.canPurgeUser(fsdMgr, tree, dev1) && !R.canDeleteUser(fsdMgr, tree, dev1),
+      R.canBlock(fsdMgr, tree, dev1) && R.canUnblock(fsdMgr, tree, dev1) && R.canPurgeUser(fsdMgr, tree, dev1) && R.canDeleteUser(fsdMgr, tree, dev1),
     ).toBe(true));
   it('P-095 SL Manager may not block a user also in another line', () =>
     expect(R.canBlock(fsdMgr, tree, t1AndT3)).toBe(false));
@@ -413,16 +421,16 @@ describe('Block, unblock and delete', () => {
     expect(R.canDeleteUser(opsHead, tree, salesAndOps)).toBe(false));
   it('P-098 SL Manager may not block or delete a user only in another line', () =>
     expect(R.canBlock(fsdMgr, tree, dev3) || R.canDeleteUser(fsdMgr, tree, dev3)).toBe(false));
-  // ADR 0036: a team Lead blocks the plain members of their own team; soft delete is Super Admin only.
-  it('P-099 Team Leader blocks own members but may not delete or act on other teams', () => {
-    expect(R.canBlock(tl1, tree, dev1) && R.canUnblock(tl1, tree, dev1) && R.canPurgeUser(tl1, tree, dev1)).toBe(true);
-    expect(R.canDeleteUser(tl1, tree, dev1) || R.canBlock(tl1, tree, dev2) || R.canBlock(tl1, tree, co1)).toBe(false);
+  // ADR 0112: a team Lead blocks and soft-deletes the plain members of their own team (ADR 0036 had soft delete Super Admin only).
+  it('P-099 Team Leader blocks and deletes own members but may not act on other teams (ADR 0112)', () => {
+    expect(R.canBlock(tl1, tree, dev1) && R.canUnblock(tl1, tree, dev1) && R.canPurgeUser(tl1, tree, dev1) && R.canDeleteUser(tl1, tree, dev1)).toBe(true);
+    expect(R.canDeleteUser(tl1, tree, dev2) || R.canBlock(tl1, tree, dev2) || R.canBlock(tl1, tree, co1) || R.canDeleteUser(tl1, tree, tl1)).toBe(false);
   });
   it('P-100 Co-leader may not block, unblock or delete', () =>
     expect(R.canBlock(co1, tree, dev1) || R.canUnblock(co1, tree, dev1) || R.canDeleteUser(co1, tree, dev1)).toBe(false));
-  it('P-101 Sales Team Lead blocks own members but may not delete or act on another team', () => {
-    expect(R.canBlock(stl1, tree, sm1) && R.canUnblock(stl1, tree, sm1)).toBe(true);
-    expect(R.canDeleteUser(stl1, tree, sm1) || R.canBlock(stl1, tree, sm2)).toBe(false);
+  it('P-101 Sales Team Lead blocks and deletes own members but may not act on another team (ADR 0112)', () => {
+    expect(R.canBlock(stl1, tree, sm1) && R.canUnblock(stl1, tree, sm1) && R.canDeleteUser(stl1, tree, sm1)).toBe(true);
+    expect(R.canDeleteUser(stl1, tree, sm2) || R.canBlock(stl1, tree, sm2)).toBe(false);
   });
   it('P-102 members may not block, unblock or delete', () =>
     expect(R.canBlock(sm1, tree, sm2) || R.canDeleteUser(dev1, tree, dev2)).toBe(false));

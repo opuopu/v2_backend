@@ -328,17 +328,24 @@ describe('delete', () => {
   });
 
   it.each([
-    ['P-077 Super Admin deletes self', SA, SA],
-    // ADR 0036: soft delete is Super Admin only.
     ['P-093 Ops Head deletes someone in scope', OPS_HEAD, MEMBER],
     ['P-094 SL Manager deletes someone in scope', SLM, MEMBER],
     ['P-092 Sales Lead deletes someone in scope', SALES_LEAD, SMEMBER],
+    ['P-099 Team Leader deletes a member of their team', TL, MEMBER],
+    ['P-101 Sales Team Lead deletes a member of their team', STL, SMEMBER],
+  ])('ADR 0112 %s: allowed', async (_n, actor, target) => {
+    const res = await del(actor, target);
+    expect(res.status).toBe(200);
+    expect(row(target).deletedAt).toBeInstanceOf(Date);
+  });
+
+  it.each([
+    ['P-077 Super Admin deletes self', SA, SA],
+    // ADR 0112: soft delete follows the block rule; these stay out of scope.
     ['P-097 Ops Head deletes a user in ops and sales', OPS_HEAD, SPLIT_SALES_OPS],
     ['P-098 SL Manager deletes a user of another line', SLM, B_MEMBER],
     ['SL Manager deletes the Ops Head (higher)', SLM, OPS_HEAD],
-    ['P-099 Team Leader', TL, MEMBER],
     ['P-100 Co-leader', CO, MEMBER],
-    ['P-101 Sales Team Lead', STL, SMEMBER],
     ['P-102 member', MEMBER, B_MEMBER],
     ['P-103 Viewer', VIEWER, MEMBER],
     ['P-104 Head deletes a user with no memberships (U-10)', OPS_HEAD, NOBODY],

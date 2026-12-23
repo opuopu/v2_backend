@@ -164,10 +164,13 @@ describe('a person in any unit, with or without email', () => {
     expect((await headsOf(salesTeam)).slice(0, 2)).toEqual([lead1.id, lead2.id]);
     expect((await post(admin, `/teams/${opsTeam}/members`, body({ position: 'MANAGER' }))).status).toBe(400);
   });
-  it('a team leader or Manager adds nobody (ADR 0102)', async () => {
-    expect((await post(lead2, `/teams/${salesTeam}/members`, body())).status).toBe(403);
-    expect((await post(opsMgr, `/teams/${opsTeam}/members`, body())).status).toBe(403);
-    expect((await post(subHead, `/teams/${salesTeam}/members`, body())).status).toBe(403);
+  it('ADR 0112: a team leader adds members to their own team, a Manager to the teams they run; nobody else', async () => {
+    expect(await headsOf(salesTeam)).toContain(lead2.id);
+    expect((await post(lead2, `/teams/${salesTeam}/members`, body())).status).toBe(201);
+    expect((await post(opsMgr, `/teams/${opsTeam}/members`, body())).status).toBe(201);
+    expect((await post(subHead, `/teams/${salesTeam}/members`, body())).status).toBe(201);
+    expect((await post(opsLead, `/teams/${salesTeam}/members`, body())).status).toBe(403);
+    expect((await post(opsMgr, `/teams/${salesTeam}/members`, body())).status).toBe(403);
     expect((await post(lead2, `/teams/${salesTeam}/members`, body({ position: 'HEAD' }))).status).toBe(403);
     for (const id of [bdt, opsTeam, salesSub]) expect((await post(lead2, `/teams/${id}/members`, body())).status).toBe(403);
     expect((await post(seller, `/teams/${salesTeam}/members`, body())).status).toBe(403);

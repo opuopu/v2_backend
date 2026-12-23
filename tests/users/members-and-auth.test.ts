@@ -177,18 +177,21 @@ describe('add member', () => {
     expect(logs).toEqual([expect.objectContaining({ actorId: admin.id, meta: expect.objectContaining({ via: 'ADD_MEMBER', unitId: teamA }) })]);
   });
 
-  it('refuses every Manager, Leader and member, in their own units too (ADR 0102)', async () => {
-    const refused = await addMember(opsMgr, teamA, newMemberBody('x5'));
-    expect([refused.status, refused.body.message]).toEqual([403, 'Only the Super Admin can add new people. Ask the Super Admin.']);
-    expect((await addMember(salesMgr, salesTeam, newMemberBody('x6'))).status).toBe(403);
-    expect((await addMember(leadA, teamA, newMemberBody('x7'))).status).toBe(403);
-    expect((await addMember(salesLead, salesTeam, newMemberBody('x8'))).status).toBe(403);
+  it('ADR 0112: a Manager adds to the teams they run and a Leader to their own team; everyone else is refused', async () => {
+    expect((await addMember(opsMgr, teamA, newMemberBody('ok1'))).status).toBe(201);
+    expect((await addMember(salesMgr, salesTeam, newMemberBody('ok2'))).status).toBe(201);
+    expect((await addMember(leadA, teamA, newMemberBody('ok3'))).status).toBe(201);
+    expect((await addMember(salesLead, salesTeam, newMemberBody('ok4'))).status).toBe(201);
     expect((await addMember(admin, teamB, newMemberBody('admin'))).status).toBe(201);
+    expect(await prisma.user.count({ where: { employeeId: { startsWith: `MA-${tag}-NEW-ok` } } })).toBe(4);
 
-    expect((await addMember(memberA, teamA, newMemberBody('x1'))).status).toBe(403);
+    const refused = await addMember(memberA, teamA, newMemberBody('x1'));
+    expect([refused.status, refused.body.message]).toEqual([403, 'You can add people only to the teams you lead or manage.']);
     expect((await addMember(leadB, teamA, newMemberBody('x2'))).status).toBe(403);
     expect((await addMember(salesMgr, teamA, newMemberBody('x3'))).status).toBe(403);
     expect((await addMember(outsider, teamA, newMemberBody('x4'))).status).toBe(403);
+    expect((await addMember(opsMgr, salesTeam, newMemberBody('x5'))).status).toBe(403);
+    expect((await addMember(salesLead, teamA, newMemberBody('x6'))).status).toBe(403);
     expect(await prisma.user.count({ where: { employeeId: { startsWith: `MA-${tag}-NEW-x` } } })).toBe(0);
   });
 
@@ -351,13 +354,22 @@ describe('block and unblock per role', () => {
   });
 });
 
-describe('soft delete is Super Admin only', () => {
-  it('refuses a Lead and a Manager; Super Admin deletes and restores', async () => {
+describe('soft delete follows the member rule (ADR 0112)', () => {
+  it('a Lead and a Manager delete their own members; others are refused; only Super Admin restores', async () => {
+    const del = (as: U, id: string) => request(app).delete(`/api/v1/users/${id}`).set(auth(as.id));
+    const restore = (as: U, id: string) => request(app).post(`/api/v1/users/${id}/restore`).set(auth(as.id));
     const u = await freshMemberA();
-    expect((await request(app).delete(`/api/v1/users/${u.id}`).set(auth(leadA.id))).status).toBe(403);
-    expect((await request(app).delete(`/api/v1/users/${u.id}`).set(auth(opsMgr.id))).status).toBe(403);
-    expect((await request(app).delete(`/api/v1/users/${u.id}`).set(auth(admin.id))).status).toBe(200);
-    expect((await request(app).post(`/api/v1/users/${u.id}/restore`).set(auth(admin.id))).status).toBe(200);
+    expect((await del(leadB, u.id)).status).toBe(403);
+    expect((await del(salesMgr, u.id)).status).toBe(403);
+    expect((await del(memberA, u.id)).status).toBe(403);
+    expect((await del(leadA, leadA.id)).status).toBe(403);
+    expect((await del(leadA, u.id)).status).toBe(200);
+    expect((await restore(leadA, u.id)).status).toBe(403);
+    expect((await restore(admin, u.id)).status).toBe(200);
+    expect((await del(opsMgr, u.id)).status).toBe(200);
+    expect((await restore(admin, u.id)).status).toBe(200);
+    expect((await del(admin, u.id)).status).toBe(200);
+    expect((await restore(admin, u.id)).status).toBe(200);
   });
 });
 
