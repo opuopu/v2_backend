@@ -22,7 +22,7 @@ umask 077
 mkdir -p "$BACKUP_DIR" || fail "cannot create $BACKUP_DIR (it must belong to the deploy user)"
 [ -w "$BACKUP_DIR" ] || fail "$BACKUP_DIR is not writable by $(id -un)"
 
-free_mb=$(df -Pm "$BACKUP_DIR" | awk 'NR==2 {print $4}')
+free_mb=$(df -Pk "$BACKUP_DIR" | awk 'NR==2 {print int($4 / 1024)}')  # -k is POSIX; some servers' df has no -m
 [ "${free_mb:-0}" -ge "$MIN_FREE_MB" ] || fail "only ${free_mb} MB free in $BACKUP_DIR (need $MIN_FREE_MB)"
 
 # The database the API really uses: the name from the running API's DATABASE_URL (only the name is read, never the
