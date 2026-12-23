@@ -169,25 +169,25 @@ describe('structure refusals', () => {
     for (const parentId of [lineA, sales, bdt]) expect((await createTeam(admin, parentId, (await free()).id)).status).toBe(201);
   });
 
-  it('allows MANAGER only on the BDT department, one at a time (ADR 0099); Sales has none (ADR 0075)', async () => {
+  it('ADR 0112: allows MANAGER only on the Sales and BDT departments, one at a time (ADR 0099)', async () => {
     for (const unitId of [ops, lineA, teamA1]) {
-      expect((await addMember(admin, unitId, (await free()).id, 'MANAGER')).status).toBe(400);
+      const res = await addMember(admin, unitId, (await free()).id, 'MANAGER');
+      expect([res.status, res.body.message]).toEqual([400, 'A Manager can only be set on the Sales or BDT department']);
     }
-    const refused = await addMember(admin, sales, salesMgr2.id, 'MANAGER');
-    expect(refused.status).toBe(400);
-    expect(refused.body.message).toBe('Sales has no Manager. The Super Admin manages Sales; give the person a team as Lead or member.');
-    // The dev database's own BDT Manager and the one of this file get their post back, whatever happens.
-    const managers = (await prisma.membership.findMany({ where: { unitId: bdt, position: 'MANAGER' }, select: { id: true } })).map((m) => m.id);
-    const second = await free();
+    // The dev database's own Managers and the ones of this file get their post back, whatever happens.
+    const managers = (await prisma.membership.findMany({ where: { unitId: { in: [sales, bdt] }, position: 'MANAGER' }, select: { id: true } })).map((m) => m.id);
     try {
-    expect((await addMember(admin, bdt, (await free()).id, 'MANAGER')).status).toBe(201);
-    expect((await addMember(admin, bdt, second.id, 'MANAGER')).status).toBe(201);
-    expect((await prisma.membership.findMany({ where: { unitId: bdt, position: 'MANAGER' }, select: { userId: true } })).map((m) => m.userId)).toEqual([second.id]);
+      for (const dept of [sales, bdt]) {
+        const second = await free();
+        expect((await addMember(admin, dept, (await free()).id, 'MANAGER')).status).toBe(201);
+        expect((await addMember(admin, dept, second.id, 'MANAGER')).status).toBe(201);
+        expect((await prisma.membership.findMany({ where: { unitId: dept, position: 'MANAGER' }, select: { userId: true } })).map((m) => m.userId)).toEqual([second.id]);
+      }
     } finally {
       await prisma.membership.updateMany({ where: { id: { in: managers } }, data: { position: 'MANAGER' } });
+      await prisma.membership.updateMany({ where: { unitId: { in: [sales, bdt] }, position: 'MANAGER', id: { notIn: managers } }, data: { position: 'MEMBER' } });
       invalidateOrgTree();
     }
-    expect(await prisma.membership.count({ where: { unitId: sales, position: 'MANAGER', userId: salesMgr2.id } })).toBe(0);
   });
 
   it('refuses HEAD and DEPUTY on any department', async () => {

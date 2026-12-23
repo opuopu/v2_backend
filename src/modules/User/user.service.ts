@@ -4,9 +4,9 @@ import config from '../../config';
 import AppError from '../../errors/AppError';
 import { invalidateOrgTree } from '../../authz/orgTree';
 import {
-  ADD_PEOPLE_ONLY,
+  ADD_TO_OWN_TEAMS,
   canAddMember,
-  canAddPeople,
+  canAddPeopleTo,
   canBlock,
   canDeleteUser,
   canPurgeUser,
@@ -242,7 +242,7 @@ export type AddTeamMemberResult = { user: SafeUser; temporaryPassword: string; t
 
 /**
  * Adds a new person to a unit with a temporary password, shown once. ADR 0099: any open unit, not only a team, with or
- * without an email, as a member or as its leader. Super Admin only (ADR 0102 §9). Only the hash is stored.
+ * without an email, as a member or as its leader. ADR 0112: also a Manager or a Leader inside their own teams. Only the hash is stored.
  */
 export const addTeamMember = async (
   actor: Actor,
@@ -250,7 +250,8 @@ export const addTeamMember = async (
   teamId: string,
   input: AddTeamMemberInput,
 ): Promise<AddTeamMemberResult> => {
-  if (!canAddPeople(actor)) throw new AppError(403, ADD_PEOPLE_ONLY);
+  // ADR 0112: the Super Admin anywhere, a Manager in their own area, a Leader in their own team.
+  if (!canAddPeopleTo(actor, tree, teamId)) throw new AppError(403, ADD_TO_OWN_TEAMS);
   const team = tree.get(teamId);
   const problem = team ? positionProblem(tree, teamId, input.position) : null;
   if (!team) throw new AppError(404, 'Team not found');

@@ -269,22 +269,29 @@ describe('adding a member', () => {
   });
 
   it.each([
-    ['P-056 Sales Lead, a sales team', SALES_LEAD, SALES_TEAM],
-    ['P-057 Ops Head, a sub-team', OPS_HEAD, TEAM_B1],
     ['P-058 SL Manager, own sub-team', SLM, TEAM_A1],
     ['P-060 Team Leader, own team', TL, TEAM_A1],
-    ['P-061 Co-leader, own team', CO, TEAM_A1],
     ['P-062 Sales Team Lead, own team', STL, SALES_TEAM],
+  ])('ADR 0112 %s: added as a member', async (_l, as, unitId) => {
+    const res = await add(as, body(unitId));
+    expect(res.status).toBe(201);
+    expect(res.body.data).toMatchObject({ userId: FREE, unitId, position: 'MEMBER' });
+  });
+
+  it.each([
+    ['P-056 Sales Lead (legacy department Head), a sales team', SALES_LEAD, SALES_TEAM],
+    ['P-057 Ops Head (legacy department Head), a sub-team', OPS_HEAD, TEAM_B1],
+    ['P-061 Co-leader, own team', CO, TEAM_A1],
     ['P-059 SL Manager, another service line', SLM, TEAM_B1],
     ['P-063 Team Leader, another team', TL, TEAM_B1],
     ['P-064 Sales Team Lead, another sales team', STL, SALES_TEAM2],
     ['P-065 Ops member', MEMBER, TEAM_A1],
     ['P-065 Sales member', SMEMBER, SALES_TEAM],
     ['P-066 Viewer', VIEWER, TEAM_A1],
-  ])('%s: refused', async (_l, as, unitId) => {
+  ])('ADR 0112 %s: refused', async (_l, as, unitId) => {
     const res = await add(as, body(unitId));
     expect(res.status).toBe(403);
-    if (as !== VIEWER) expect(res.body.message).toBe('Only the Super Admin can add new people. Ask the Super Admin.');
+    if (as !== VIEWER) expect(res.body.message).toBe('You can add people only to the teams you lead or manage.');
     expect(db.memberships.some((m) => m.userId === FREE)).toBe(false);
   });
 

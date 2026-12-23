@@ -3,9 +3,11 @@ import AppError from '../../errors/AppError';
 import { invalidateOrgTree } from '../../authz/orgTree';
 import {
   ADD_PEOPLE_ONLY,
+  ADD_TO_OWN_TEAMS,
   ancestorsOf,
   canAddMember,
   canAddPeople,
+  canAddPeopleTo,
   canChangeLead,
   canChangePosition,
   canMoveMember,
@@ -100,7 +102,8 @@ export const makeRoomForLeader = async (
 };
 
 export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInput): Promise<MembershipView> => {
-  if (!canAddPeople(actor)) throw new AppError(403, ADD_PEOPLE_ONLY);
+  // ADR 0112: the same people who may add a new person to this unit.
+  if (!canAddPeopleTo(actor, tree, input.unitId)) throw new AppError(403, ADD_TO_OWN_TEAMS);
   // ADR 0036: MANAGER only on Sales or BDT, no Head or Deputy on a department.
   const problem = tree.has(input.unitId) ? positionProblem(tree, input.unitId, input.position) : null;
   if (problem) throw new AppError(400, problem);

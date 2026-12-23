@@ -6,6 +6,7 @@ import sendResponse from '../../utils/sendResponse';
 import { menuFor } from '../../authz/menu';
 import {
   canAddPeople,
+  canAddPeopleSomewhere,
   canMapTeamAlias,
   canReadAuditLog,
   canRegisterSheetTab,
@@ -79,6 +80,8 @@ const access = catchAsync(async (req, res) => {
       canAddPeople: canAddPeople(req.actor),
       ...(tree
         ? {
+            // ADR 0112: the People page for a Leader or Manager who may add people to their own teams.
+            canManagePeople: canAddPeopleSomewhere(req.actor, tree),
             canRegisterSheet: canRegisterSheetTab(req.actor, tree),
             canSyncNow: canSyncNow(req.actor, tree),
             // ADR 0058: "Sync status now".

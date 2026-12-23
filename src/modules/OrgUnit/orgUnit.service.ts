@@ -5,6 +5,8 @@ import {
   ancestorsOf,
   ADD_PEOPLE_ONLY,
   canAddPeople,
+  canAddPeopleSomewhere,
+  canAddPeopleTo,
   canAppointHead,
   canBlock,
   canChangeLead,
@@ -468,6 +470,8 @@ export type TreeUnit = UnitView & {
   canClose: boolean;
   /** Remove people from, or move people out of, this unit. */
   canRemoveMembers: boolean;
+  /** ADR 0112: bring a new person into this unit (Super Admin, a Manager above the team, the team's Leader). */
+  canAddMembers: boolean;
   /** ADR 0077: the actor leads this team, so may remove its plain members (not move them). */
   canRemoveTeamMembers: boolean;
   /** Teams in a Sales department: move profiles into this team (Super Admin or Sales Manager). */
@@ -490,6 +494,8 @@ export type TreeMe = {
   canEditDesignations: boolean;
   /** Create a department (Super Admin). */
   canCreateDepartment: boolean;
+  /** ADR 0112: may add people to at least one unit. */
+  canAddPeople: boolean;
 };
 
 const HEAD_SCOPE_TYPES = ['DEPARTMENT', 'SERVICE_LINE'];
@@ -554,6 +560,7 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
     canMove: unit.type === 'TEAM' && isSuperAdmin(actor),
     canClose: unit.type !== 'DEPARTMENT' && canEdit(actor, tree, unit),
     canRemoveMembers: headsAbove(actor, tree, unit.id),
+    canAddMembers: canAddPeopleTo(actor, tree, unit.id),
     canRemoveTeamMembers: unit.type === 'TEAM' && leadsTeam(actor, tree, unit.id),
     canMoveProfiles: unit.type === 'TEAM' && canMoveTeamProfiles(actor, tree, unit.id),
     canEditProfiles: unit.type === 'TEAM' && canEditTeamProfiles(actor, tree, unit.id),
@@ -590,20 +597,21 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
   }));
 
   const superAdmin = isSuperAdmin(actor);
-  const leadsScope =
-    superAdmin ||
-    actor.memberships.some(
-      (m) => (m.position === 'HEAD' || m.position === 'MANAGER') && HEAD_SCOPE_TYPES.includes(tree.get(m.unitId)?.type ?? ''),
-    );
+  const runsAs = (types: string[]) =>
+    superAdmin || actor.memberships.some((m) => (m.position === 'HEAD' || m.position === 'MANAGER') && types.includes(tree.get(m.unitId)?.type ?? ''));
+  const leadsScope = runsAs(HEAD_SCOPE_TYPES);
+  // ADR 0112: a team's Leader blocks and deletes their own members too.
+  const leadsTeamOrScope = runsAs([...HEAD_SCOPE_TYPES, 'TEAM']);
   const me: TreeMe = {
     systemRole: actor.systemRole,
     canInvite: canAddPeople(actor),
     canListUsers: superAdmin || actor.memberships.some((m) => m.position !== 'MEMBER'),
-    canBlock: leadsScope && isWriter(actor),
+    canBlock: leadsTeamOrScope && isWriter(actor),
     canGrantTools: leadsScope && isWriter(actor),
     canRestore: superAdmin,
     canEditDesignations: canEditDesignations(actor),
     canCreateDepartment: canCreateDepartmentOrServiceLine(actor),
+    canAddPeople: canAddPeopleSomewhere(actor, tree),
   };
   if (scope && !scope.all) {
     const kept = units.filter((u) => scope.unitIds.has(u.id));

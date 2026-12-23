@@ -163,16 +163,14 @@ export const unitParentProblem = (tree: OrgTree, type: UnitType, parentId: strin
 };
 
 /** Why a position may not be held in this unit, or null. MANAGER only on Sales or BDT; no Head or Deputy on a department. */
-/** ADR 0075 */
-export const SALES_NO_MANAGER = 'Sales has no Manager. The Super Admin manages Sales; give the person a team as Lead or member.';
-
 export const positionProblem = (tree: OrgTree, unitId: string, position: Position): string | null => {
   const unit = tree.get(unitId);
   if (!unit) return 'Unit not found';
   if (position === 'MANAGER') {
-    // ADR 0075: Sales has no Manager; the Super Admin manages Sales. BDT keeps its Managers (ADR 0036).
-    if (unit.departmentKind === 'SALES') return SALES_NO_MANAGER;
-    return unit.type === 'DEPARTMENT' && unit.departmentKind === 'BDT' ? null : 'A Manager can only be set on the BDT department';
+    // ADR 0112: Sales has Managers again (ADR 0075 had removed them); BDT keeps its Managers (ADR 0036).
+    return unit.type === 'DEPARTMENT' && (unit.departmentKind === 'SALES' || unit.departmentKind === 'BDT')
+      ? null
+      : 'A Manager can only be set on the Sales or BDT department';
   }
   if (unit.type === 'DEPARTMENT' && position !== 'MEMBER') return 'A department has Managers, not a Head or Deputy';
   return null;
@@ -262,6 +260,24 @@ export type AddMemberInput = {
 export const canAddPeople = (actor: Actor): boolean => isSuperAdmin(actor);
 
 export const ADD_PEOPLE_ONLY = 'Only the Super Admin can add new people. Ask the Super Admin.';
+export const ADD_TO_OWN_TEAMS = 'You can add people only to the teams you lead or manage.';
+
+/**
+ * ADR 0112: who may bring a new person into this unit. The Super Admin anywhere; whoever runs the teams under a team's
+ * parent (an Operation Manager for the teams of their service line, a Sales or BDT Manager for the teams of their
+ * department); a team's Leader for their own team, as a plain member only (`canAddMember` checks the position).
+ */
+export const canAddPeopleTo = (actor: Actor, tree: OrgTree, unitId: string): boolean => {
+  if (isSuperAdmin(actor)) return true;
+  if (!isWriter(actor)) return false;
+  const unit = tree.get(unitId);
+  if (!unit || !unit.isActive || unit.type !== 'TEAM' || !unit.parentId) return false;
+  return leadsTeam(actor, tree, unitId) || runsTeamsUnder(actor, tree, unit.parentId);
+};
+
+/** ADR 0112: may add people somewhere, so the People page and its Add member button show. */
+export const canAddPeopleSomewhere = (actor: Actor, tree: OrgTree): boolean =>
+  isSuperAdmin(actor) || (isWriter(actor) && [...tree.values()].some((u) => u.type === 'TEAM' && canAddPeopleTo(actor, tree, u.id)));
 
 /** An Operation service line, the unit an Operation Manager runs. */
 export const isOpsLine = (tree: OrgTree, unitId: string): boolean => tree.get(unitId)?.type === 'SERVICE_LINE' && departmentKindOf(tree, unitId) === 'OPERATION';
@@ -271,7 +287,7 @@ export const managesAnotherLine = (tree: OrgTree, target: Pick<Person, 'membersh
   position === 'HEAD' && isOpsLine(tree, unitId) && target.memberships.every((m) => m.unitId !== unitId && m.position === 'HEAD' && isOpsLine(tree, m.unitId));
 
 export const canAddMember = (actor: Actor, tree: OrgTree, input: AddMemberInput): boolean => {
-  if (!canAddPeople(actor)) return false;
+  if (!canAddPeopleTo(actor, tree, input.unitId)) return false;
   const unit = tree.get(input.unitId);
   if (!unit || !unit.isActive || !input.designationValid) return false;
   if (positionProblem(tree, input.unitId, input.position)) return false;
@@ -430,9 +446,9 @@ export const canUnblock = canBlock;
 export const canPurgeUser = canBlock;
 /** ADR 0036: a new temporary password, for the people who may add and block the member. */
 export const canResetPassword = canBlock;
-/** ADR 0036: the restorable soft delete is Super Admin only, never on themselves. */
-export const canDeleteUser = (actor: Actor, _tree: OrgTree, target: Person): boolean =>
-  isSuperAdmin(actor) && target.id !== actor.id;
+/** ADR 0112: the restorable soft delete, for the same people as block (ADR 0036 had it Super Admin only). Never on themselves. */
+export const canDeleteUser = (actor: Actor, tree: OrgTree, target: Person): boolean =>
+  target.id !== actor.id && (isSuperAdmin(actor) || actsOnMember(actor, tree, target));
 
 export const canRestoreUser = (actor: Actor, deletedAt: Date, now: Date = new Date()): boolean =>
   // U-11: undecided, denied until decided (Heads restoring accounts).
