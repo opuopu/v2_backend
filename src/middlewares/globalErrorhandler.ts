@@ -9,6 +9,7 @@ import { isOverloadError, OVERLOAD_MESSAGE, RETRY_AFTER_SECONDS } from '../error
 import handlePrismaError from '../errors/handlePrismaError';
 import handlePrismaValidationError from '../errors/handlePrismaValidationError';
 import handleZodError from '../errors/handleZodError';
+import { reportError } from '../lib/sentry';
 import { TErrorSources } from '../interface/error';
 
 const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
@@ -87,6 +88,15 @@ const globalErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
         message: err?.message,
       },
     ];
+  }
+
+  // ADR 0114: only what we did not expect (5xx) goes to Sentry; a refused request is not an error of ours.
+  if (statusCode >= 500) {
+    reportError(err, {
+      method: req.method,
+      path: req.route?.path ? `${req.baseUrl}${req.route.path}` : req.originalUrl.split('?')[0],
+      userId: (req as unknown as { user?: { id?: string } }).user?.id,
+    });
   }
 
   // Ultimate return

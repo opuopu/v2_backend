@@ -37,6 +37,7 @@ import { ToolPermissionRoutes } from '../modules/ToolPermission/toolPermission.r
 import { UpdateSheetRoutes } from '../modules/UpdateSheet/updateSheet.route';
 import { TeamMemberRoutes, UserRoutes } from '../modules/User/user.route';
 import { WorkRoutes } from '../modules/Work/work.route';
+import { prisma } from '../lib/prisma';
 
 type TModuleRoutes = {
   path: string;
@@ -92,8 +93,23 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/work', route: MeetingRecordingRoutes }, // T-316
 ];
 
-router.get('/health', (_req, res) => {
-  res.status(200).json({ status: 'ok' });
+/** ADR 0114: healthy only when the database answers within 3 seconds. Docker and uptime checks read this. */
+const HEALTH_DB_TIMEOUT_MS = 3000;
+router.get('/health', async (_req, res) => {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      prisma.$queryRaw`SELECT 1`,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), HEALTH_DB_TIMEOUT_MS);
+      }),
+    ]);
+    res.status(200).json({ status: 'ok', db: 'ok', uptime: Math.round(process.uptime()) });
+  } catch {
+    res.status(503).json({ status: 'error', db: 'down' });
+  } finally {
+    clearTimeout(timer);
+  }
 });
 
 moduleRoutes.forEach((route) => router.use(route.path, route.route));

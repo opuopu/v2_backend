@@ -1,5 +1,6 @@
 import { PgBoss } from 'pg-boss';
 import config from './config';
+import { flushSentry, initSentry, reportError } from './lib/sentry';
 import { notifyAlertHook } from './jobs/notifyAlertHook';
 import { getJobs } from './jobs/registry';
 import { startJobs, type JobQueue } from './jobs/runner';
@@ -20,9 +21,13 @@ import { startChatPushWorker } from './modules/Push/push.job';
 import { startAiWorker } from './modules/Ai/ai.job';
 
 async function main() {
+  initSentry('worker');
   // ADR 0051 (T-236): an explicit pool, counted in the connection budget (runbook).
   const boss = new PgBoss({ connectionString: config.database_url, max: config.pgboss_pool_max });
-  boss.on('error', (err) => console.error('Job queue error', err));
+  boss.on('error', (err) => {
+    console.error('Job queue error', err);
+    reportError(err, { job: 'pg-boss' });
+  });
   await boss.start();
 
   const queue: JobQueue = {
@@ -47,6 +52,7 @@ async function main() {
 
   const stop = async () => {
     await boss.stop();
+    await flushSentry();
     process.exit(0);
   };
   process.on('SIGTERM', stop);
@@ -55,5 +61,6 @@ async function main() {
 
 main().catch((err) => {
   console.error('Worker failed to start', err);
-  process.exit(1);
+  reportError(err, { job: 'start' });
+  void flushSentry().finally(() => process.exit(1));
 });
