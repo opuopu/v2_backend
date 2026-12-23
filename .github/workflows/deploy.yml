@@ -78,18 +78,32 @@ jobs:
           port: ${{ secrets.VPS_PORT || 22 }}
           script: mkdir -p ${{ env.APP_DIR }}
 
-      # Only the compose file and Centrifugo's config are copied. Env files on the server belong to Ansible.
+      # Only the compose file, Centrifugo's config and the backup script are copied. Env files belong to Ansible.
       - if: steps.check.outputs.ready == 'true'
-        name: Copy docker-compose.yml and centrifugo.json
+        name: Copy docker-compose.yml, centrifugo.json and the backup script
         uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1.0.0
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT || 22 }}
-          source: deploy/docker-compose.yml,deploy/centrifugo.json
+          source: deploy/docker-compose.yml,deploy/centrifugo.json,deploy/pre-deploy-backup.sh
           target: ${{ env.APP_DIR }}
           strip_components: 1
+
+      # ADR 0115: real data is live. Dump the database before the new image (and its migrations) can start;
+      # if the dump fails, this step fails and nothing is pulled or restarted.
+      - if: steps.check.outputs.ready == 'true'
+        name: Back up the database
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          script: |
+            set -euo pipefail
+            bash ${{ env.APP_DIR }}/pre-deploy-backup.sh ${{ github.sha }}
 
       - if: steps.check.outputs.ready == 'true'
         name: Pull and restart
