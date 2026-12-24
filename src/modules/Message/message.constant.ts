@@ -1,5 +1,7 @@
 export const MESSAGE_MAX_LENGTH = 4000;
 export const MESSAGES_PER_MINUTE = 30;
+/** ADR 0119: one chat, every member together. */
+export const THREAD_MESSAGES_PER_MINUTE = 60;
 export const PAGE_SIZE = 50;
 export const AROUND_SIDE = 25;
 export const CHANGES_LIMIT = 200;

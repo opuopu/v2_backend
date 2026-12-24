@@ -18,6 +18,9 @@ const envSchema = z.object({
   CORS_ORIGINS: z.string().min(1),
   // Number of reverse proxies in front of the API, so req.ip is the client's address (ADR 0011).
   TRUST_PROXY: z.coerce.number().int().min(0).default(0),
+  // ADR 0119: requests per minute on /api/v1, per signed-in person and per IP without a session. 0 turns one off.
+  API_USER_LIMIT_PER_MIN: z.coerce.number().int().min(0).default(300),
+  API_IP_LIMIT_PER_MIN: z.coerce.number().int().min(0).default(120),
   // Frontend base URL for links in emails, such as invites.
   APP_URL: z.string().url().default('http://localhost:3001'),
   // Resend is required in production; without it, development prints mail to the console.
@@ -123,6 +126,8 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
       .map((o) => o.trim())
       .filter(Boolean),
     trust_proxy: e.TRUST_PROXY,
+    api_user_limit_per_min: e.API_USER_LIMIT_PER_MIN,
+    api_ip_limit_per_min: e.API_IP_LIMIT_PER_MIN,
     s3_endpoint: e.S3_ENDPOINT?.trim() || null,
     s3_region: e.S3_REGION,
     s3_bucket: e.S3_BUCKET,

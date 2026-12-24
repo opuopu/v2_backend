@@ -15,6 +15,9 @@ process.env.S3_BUCKET = 'portal-test';
 process.env.S3_ACCESS_KEY_ID = 'test_access_key';
 process.env.S3_SECRET_ACCESS_KEY = 'test_secret_key';
 process.env.SYNC_WEBHOOK_SECRET = 'test_sync_secret';
+// ADR 0119: the general request limits are off in the suite; tests/security/api-rate-limit.test.ts builds its own.
+process.env.API_USER_LIMIT_PER_MIN = '0';
+process.env.API_IP_LIMIT_PER_MIN = '0';
 // ADR 0052: chat tests run with chat on; tests/chat/chat-off.test.ts covers it off.
 process.env.CHAT_ENABLED = 'true';
 // Push stays off unless a test turns it on itself. dotenv never overrides a set variable, so a developer's

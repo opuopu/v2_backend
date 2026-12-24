@@ -23,14 +23,14 @@ export type RequireActorOptions = {
   allowMustChangePassword?: boolean;
 };
 
-const readToken = (req: Request): string | null => {
+export const readToken = (req: Request): string | null => {
   const header = req.headers.authorization;
   if (!header) return null;
   const token = header.startsWith('Bearer ') ? header.slice(7) : header;
   return token.trim() || null;
 };
 
-const verifyToken = (token: string): AccessTokenPayload | null => {
+export const verifyToken = (token: string): AccessTokenPayload | null => {
   try {
     const decoded = jwt.verify(token, config.jwt_access_secret);
     if (typeof decoded !== 'object' || decoded === null) return null;

@@ -31,6 +31,8 @@ export const addTeamMemberBodySchema = z.object({
   designationId: z.string().uuid().nullish(),
   /** ADR 0099: add the person as the unit's leader straight away (MANAGER on BDT). */
   position: z.enum(['MEMBER', 'HEAD', 'MANAGER']).default('MEMBER'),
+  /** ADR 0117: Super Admin only. The ID or email belongs to a deleted account: permanently delete it first. */
+  replaceDeleted: z.boolean().optional(),
 });
 
 /** ADR 0102 §18: a person's name is the only thing edited here. */

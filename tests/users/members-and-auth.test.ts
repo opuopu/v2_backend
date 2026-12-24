@@ -204,6 +204,26 @@ describe('add member', () => {
     expect(byId.body.message).toBe(`Already used by ${memberA.fullName}`);
   });
 
+  it('ADR 0117: an ID of a deleted account says so; only the Super Admin may permanently delete it and add', async () => {
+    const old = await mk('OLDGONE', { deletedAt: new Date() });
+    purged.push(old.id);
+    const body = newMemberBody('reuse', { employeeId: old.employeeId });
+    const byLead = await addMember(leadA, teamA, body);
+    expect(byLead.status).toBe(409);
+    expect(byLead.body.message).toBe(`Already used by ${old.fullName}, whose account was deleted. Ask a Super Admin to permanently delete that account, then try again.`);
+    expect(byLead.body.code).toBeUndefined();
+    expect((await addMember(leadA, teamA, { ...body, replaceDeleted: true })).status).toBe(409);
+    const byAdmin = await addMember(admin, teamA, body);
+    expect(byAdmin.status).toBe(409);
+    expect(byAdmin.body.code).toBe('DELETED_ACCOUNT');
+    expect(byAdmin.body.message).toContain('whose account was deleted. Permanently delete that account');
+    const replaced = await addMember(admin, teamA, { ...body, replaceDeleted: true });
+    expect(replaced.status, JSON.stringify(replaced.body)).toBe(201);
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: old.id }, select: { purgedAt: true } })).purgedAt).toBeInstanceOf(Date);
+    // A live account is never replaced.
+    expect((await addMember(admin, teamA, newMemberBody('reuse2', { employeeId: memberA.employeeId, replaceDeleted: true }))).status).toBe(409);
+  });
+
   it('ADR 0099: takes any unit, refuses an unknown one and a body without the required fields', async () => {
     expect((await addMember(admin, line, newMemberBody('line'))).status).toBe(201);
     expect((await addMember(admin, '00000000-0000-4000-8000-000000000000', newMemberBody('none'))).status).toBe(404);

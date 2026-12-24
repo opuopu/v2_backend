@@ -8,7 +8,7 @@ import { activeMemberIds, OPEN_CHAT, requireMember } from '../Conversation/conve
 import { lastSeenOf } from '../Chat/lastSeen';
 import { queueChatPush } from '../Push/push.deliver';
 import { publishChat } from './chatPublish';
-import { AROUND_SIDE, CHANGES_LIMIT, MESSAGES_PER_MINUTE } from './message.constant';
+import { AROUND_SIDE, CHANGES_LIMIT, MESSAGES_PER_MINUTE, THREAD_MESSAGES_PER_MINUTE } from './message.constant';
 import type { ListMessagesQuery, SendMessageInput } from './message.validation';
 import { checkAttachments } from './attachment';
 import { createSharedRateLimiter } from '../../lib/sharedRateLimit';
@@ -20,6 +20,7 @@ const FORBIDDEN = 'You are not allowed to do this';
 
 const typingLimiter = createSharedRateLimiter(chatRateLimitStore, 'chat-typing', { max: 5, windowMs: 10_000 });
 const sendLimiter = createSharedRateLimiter(chatRateLimitStore, 'chat-send', { max: MESSAGES_PER_MINUTE, windowMs: 60_000 });
+const threadSendLimiter = createSharedRateLimiter(chatRateLimitStore, 'chat-thread-send', { max: THREAD_MESSAGES_PER_MINUTE, windowMs: 60_000 });
 
 const existingFor = (senderId: string, clientId: string) =>
   prisma.message.findUnique({
@@ -44,6 +45,12 @@ export const sendMessage = async (actor: Actor, conversationId: string, input: S
 
   const limit = await sendLimiter.consume(actor.id);
   if (!limit.allowed) throw new AppError(429, 'You are sending messages too fast. Try again in a moment.');
+  // ADR 0119: the chat as a whole, so several accounts together cannot flood one thread.
+  const thread = await threadSendLimiter.consume(conversationId);
+  if (!thread.allowed) {
+    await sendLimiter.refund(actor.id);
+    throw new AppError(429, `This chat is getting too many messages. Try again in ${Math.max(1, thread.retryAfterSeconds)} seconds.`);
+  }
 
   const replyToId = input.replyToId === undefined ? null : BigInt(input.replyToId);
   if (replyToId !== null) await checkReplyTarget(conversationId, replyToId);

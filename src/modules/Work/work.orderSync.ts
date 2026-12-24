@@ -1,6 +1,6 @@
 import type { Request } from 'express';
 import { z } from 'zod';
-import { betterLink } from '../../lib/webUrl';
+import { betterLink, isWebUrl } from '../../lib/webUrl';
 import type { OpsStage, Prisma } from '../../../generated/prisma/client';
 import { getOrgTree } from '../../authz/orgTree';
 import type { Actor, OrgTree } from '../../authz/types';
@@ -23,6 +23,7 @@ import { parseRow, type Lookups, type ParsedRow } from '../Sync/kam.row';
 import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
 import { projectKeyOf } from '../Sync/project.name';
 import { groupsOf, keysInPortal, placeOrders, readCurrentTab, requireImporter, requireOwnProfile, worthAThread } from './work.kamImport';
+import { addPlaced, emptyImportLog, logImportRun, type FieldChange } from '../Sync/sync.importLog';
 import { noticeProjectSelect, projectEventPeople, workNotice, type NoticeProject } from './work.notify';
 import { isClosedStatus, mergePhases, orderKeyOf, pickCurrentOrder, type MergedOrder, type PhaseRow } from './work.orders';
 
@@ -117,7 +118,16 @@ export type OrderUpdate = {
   status: { from: string; to: string } | null;
   dates: { field: 'startDate' | 'deadlineAt'; from: Date | null; to: Date }[];
   filled: string[];
+  /** ADR 0120: the sync's fields that changed, old → new, for the sync log. */
+  changes: FieldChange[];
 };
+
+/** A sheet link replaces the stored one when it is a different real address, or the stored one is empty or only words. */
+export const linkChanged = (stored: string | null | undefined, next: string | null | undefined): boolean =>
+  betterLink(stored, next) || (!!next && isWebUrl(next) && next.trim() !== (stored ?? '').trim());
+
+const money = (cents: bigint | null): string | null => (cents === null ? null : `$${(Number(cents) / 100).toFixed(2)}`);
+const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 
 export type OrderPlan = {
   adds: Group[];
@@ -137,9 +147,10 @@ export const kamStageFor = (status: string, current: OpsStage): OpsStage | undef
 };
 
 /**
- * What the sheet asks of a project's orders. No database and no clock. T-271: status, start date and deadline follow
- * KAM (a blank or unreadable date changes nothing); value and sheet are filled only when empty.
- * `brief` (ADR 0107, the automatic run): only the status and the deadline follow; the rest waits for a sync by hand.
+ * What the sheet asks of a project's orders. No database and no clock. Status, deadline, amount (Delivered Amount)
+ * and Instruction Sheet follow the sheet; a blank or unreadable cell changes nothing. Fill from KAM also moves the
+ * start date. `brief` (ADR 0120, the KAM sync: the 10-minute run, Update order statuses and the webhook): exactly
+ * those four fields and nothing else.
  */
 export const planOrders = (existing: readonly ExistingOrder[], rows: readonly KeyRow[], brief = false): OrderPlan => {
   const byKey = new Map(existing.map((o) => [o.orderKey, o]));
@@ -153,13 +164,14 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       continue;
     }
     const data: Prisma.OrderUncheckedUpdateInput = {};
-    const u: OrderUpdate = { order: o, data, status: null, dates: [], filled: [] };
+    const u: OrderUpdate = { order: o, data, status: null, dates: [], filled: [], changes: [] };
     const m = g.merged;
     if (m.status && m.status !== o.kamStatus) {
       data.kamStatus = m.status;
       const stage = kamStageFor(m.status, o.opsStage as OpsStage);
       if (stage) data.opsStage = stage;
       u.status = { from: o.kamStatus, to: m.status };
+      u.changes.push({ field: 'Order status', from: o.kamStatus, to: m.status });
     }
     if (!brief && m.startDate && dayOf(m.startDate) !== dayOf(o.startDate)) {
       data.startDate = m.startDate;
@@ -168,15 +180,18 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
     if (m.deadlineAt && m.deadlineAt.getTime() !== o.deadlineAt?.getTime()) {
       data.deadlineAt = m.deadlineAt;
       u.dates.push({ field: 'deadlineAt', from: o.deadlineAt, to: m.deadlineAt });
+      u.changes.push({ field: 'Deadline', from: iso(o.deadlineAt), to: iso(m.deadlineAt) });
     }
-    // ADR 0083: the order's amount follows the sheet when it changes, not only when blank.
-    if (!brief && m.valueCents !== null && m.valueCents !== o.valueCents) {
+    // ADR 0083: the order's amount follows the sheet when it changes, not only when blank (ADR 0120: in the sync too).
+    if (m.valueCents !== null && m.valueCents !== o.valueCents) {
       data.valueCents = m.valueCents;
       u.filled.push('valueCents');
+      u.changes.push({ field: 'Amount', from: money(o.valueCents), to: money(m.valueCents) });
     }
-    if (!brief && betterLink(o.instructionUrl, m.instructionUrl)) {
+    if (linkChanged(o.instructionUrl, m.instructionUrl)) {
       data.instructionUrl = m.instructionUrl;
       u.filled.push('instructionUrl');
+      u.changes.push({ field: 'Instruction Sheet', from: o.instructionUrl, to: m.instructionUrl });
     }
     // ADR 0106: Delivered By is not read here. The team of an order is set only by a person (Sync from KAM or Assign).
     if (Object.keys(data).length > 0) plan.updates.push(u);
@@ -202,8 +217,11 @@ export type SyncProject = NoticeProject & { workOpen: boolean; workClosedAt: Dat
 export const syncProjectSelect = { ...noticeProjectSelect, workOpen: true, workClosedAt: true } as const;
 
 export type AddedOrder = { id: string; orderNumber: string; url: string };
+export type UpdatedOrder = { orderId: string; orderNumber: string; changes: FieldChange[] };
 export type OrderSyncResult = {
   added: AddedOrder[];
+  /** ADR 0120: the thread's own orders whose sync fields changed. */
+  updated: UpdatedOrder[];
   blocked: { orderNumber: string; missing: Missing[] }[];
   statusChanged: number;
   datesChanged: number;
@@ -225,7 +243,7 @@ export type OrderSyncInput = {
   now: Date;
 };
 
-const EMPTY: Omit<OrderSyncResult, 'publish'> = { added: [], blocked: [], statusChanged: 0, datesChanged: 0, filled: 0 };
+const EMPTY: Omit<OrderSyncResult, 'publish'> = { added: [], updated: [], blocked: [], statusChanged: 0, datesChanged: 0, filled: 0 };
 
 /**
  * The shared function. Call inside a transaction that holds the KAM lock, with the project's rows from a fresh read.
@@ -245,11 +263,13 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
   const out: Omit<OrderSyncResult, 'publish'> = {
     ...EMPTY,
     added: [],
+    updated: [],
     blocked: plan.blocked.filter((b) => wanted(b.group)).map((b) => ({ orderNumber: b.group.merged.latest.orderNumber ?? b.group.key, missing: b.missing })),
   };
 
   for (const u of plan.updates) {
     const label = orderLabel(u.order);
+    if (u.changes.length > 0) out.updated.push({ orderId: u.order.id, orderNumber: label, changes: u.changes });
     const { opsStage: wantedStage, ...rest } = u.data;
     await tx.order.update({ where: { id: u.order.id }, data: { ...rest, lastSyncedAt: now } });
     // T-325: the stage goes through setOpsStage (the STAGE_CHANGED line, and stage.changed after commit).
@@ -436,7 +456,9 @@ export const createImportOrders = async (tx: Tx, projectId: string, teamId: stri
 
 // ───────────────────────── The 5-minute job ─────────────────────────
 
-export type JobOrderCounts = { projects: number; added: number; blocked: number; statusChanged: number; datesChanged: number; filled: number; failed: number };
+/** ADR 0120: an order the sync updated, with where it is, for the sync log. */
+export type SyncedOrder = UpdatedOrder & { projectId: string; teamId: string | null; client: string; profile: string | null };
+export type JobOrderCounts = { projects: number; added: number; blocked: number; statusChanged: number; datesChanged: number; filled: number; failed: number; updated: SyncedOrder[] };
 
 /**
  * The job's part (ADR 0060 §3.3): the tab it has just read, grouped by client + profile. Only projects whose orders
@@ -444,7 +466,7 @@ export type JobOrderCounts = { projects: number; added: number; blocked: number;
  * stops the rest. Never creates a project.
  */
 export const syncOrdersFromTab = async (sourceId: string, rows: string[][], columns: ColumnMap, now: Date, brief = false, lookups?: Lookups): Promise<JobOrderCounts> => {
-  const counts: JobOrderCounts = { projects: 0, added: 0, blocked: 0, statusChanged: 0, datesChanged: 0, filled: 0, failed: 0 };
+  const counts: JobOrderCounts = { projects: 0, added: 0, blocked: 0, statusChanged: 0, datesChanged: 0, filled: 0, failed: 0, updated: [] };
   const look = lookups ?? (await loadLookups());
   const byKey = new Map<string, KeyRow[]>();
   rows.slice(1).forEach((raw, i) => {
@@ -478,11 +500,16 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
           await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
           const project = await tx.project.findUnique({ where: { id: f.id }, select: syncProjectSelect });
           if (!project) return null;
-          return syncProjectOrders(tx, tree, { project, rows: byKey.get(f.projectKey) ?? [], sourceId, actorId: null, trigger: 'JOB', brief, now });
+          const res = await syncProjectOrders(tx, tree, { project, rows: byKey.get(f.projectKey) ?? [], sourceId, actorId: null, trigger: 'JOB', brief, now });
+          return { ...res, teamId: project.teamId };
         },
         { timeout: 60_000, maxWait: 60_000 },
       );
       if (!res) continue;
+      const first = (byKey.get(f.projectKey) ?? [])[0]?.row;
+      for (const u of res.updated) {
+        counts.updated.push({ ...u, projectId: f.id, teamId: res.teamId, client: first?.clientUserId ?? f.projectKey, profile: first?.profileName || null });
+      }
       counts.projects++;
       counts.added += res.added.length;
       counts.statusChanged += res.statusChanged;
@@ -550,11 +577,15 @@ export const addOrderToProject = async (actor: Actor, tree: OrgTree, body: AddOr
       if (news.length === 0) throw new AppError(409, ALREADY_IN);
       const ready = news.filter((o) => missingOf(o.latest).length === 0);
       if (ready.length === 0) throw new AppError(422, fillFirst(missingOf(news[0].latest)));
-      return placeOrders(tx, tree, tab, g, ready, profiles, actor.id, now);
+      return { g, ...(await placeOrders(tx, tree, tab, g, ready, profiles, actor.id, now)) };
     },
     { timeout: 60_000, maxWait: 60_000 },
   );
   await placed.publish();
+  // ADR 0118: a row in the sync log, started by this person.
+  const log = emptyImportLog();
+  addPlaced(log, placed.g, placed);
+  await logImportRun({ startedAt: now, trigger: 'MANUAL', userId: actor.id, log, message: 'New order from KAM' });
   const client = body.clientUserId;
   return {
     project: placed.projects[0],

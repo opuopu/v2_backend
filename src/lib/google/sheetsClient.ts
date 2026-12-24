@@ -18,6 +18,10 @@ const credentialsSchema = z.object({
 export type ServiceAccount = z.infer<typeof credentialsSchema>;
 
 export class SheetsError extends Error {}
+/** Google answered 403: the sheet is not shared with the service account. The message is safe to show. */
+export class SheetNotSharedError extends SheetsError {}
+
+export const notSharedMessage = (email: string): string => `The KAM sheet is not shared with the portal. Share it as Viewer with ${email}, then try again.`;
 
 /** Parses the key from GOOGLE_SERVICE_ACCOUNT_JSON. The message never contains the key. */
 export const parseServiceAccount = (json: string | null | undefined): ServiceAccount => {
@@ -98,9 +102,8 @@ export const createSheetsClient = (account: ServiceAccount, deps: Deps = {}): Sh
       const range = encodeURIComponent(`'${tabName.replace(/'/g, "''")}'`);
       const url = `${SHEETS_URL}/${encodeURIComponent(spreadsheetId)}/values/${range}?valueRenderOption=FORMATTED_VALUE&majorDimension=ROWS`;
       const res = await fetchFn(url, { headers: { Authorization: `Bearer ${await accessToken()}` } });
-      if (res.status === 403 || res.status === 404) {
-        throw new SheetsError(`The sheet or tab cannot be read (${res.status}); check the link, the tab name and sharing`);
-      }
+      if (res.status === 403) throw new SheetNotSharedError(notSharedMessage(account.client_email));
+      if (res.status === 404) throw new SheetsError('The sheet or tab cannot be found (404); check the link and the tab name');
       if (!res.ok) throw new SheetsError(`Google Sheets returned ${res.status}`);
       const body = (await res.json()) as { values?: unknown[][] };
       const rows = (body.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));

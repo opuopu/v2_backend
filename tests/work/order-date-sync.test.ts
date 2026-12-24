@@ -188,11 +188,13 @@ describe('dates from KAM', () => {
 });
 
 describe('fill-empty rule', () => {
-  it('ADR 0083: a changed amount follows the sheet; a filled sheet link is never overwritten', async () => {
+  it('ADR 0083 / ADR 0120: a changed amount and a changed sheet link follow the sheet; words never replace a link', async () => {
     const c = client(5);
     const p = await imported({ order: num(5), client: c, amount: '$100', sheet: 'https://docs.example/one' });
     await run([{ order: num(5), client: c, amount: '$999', sheet: 'https://docs.example/two' }]);
-    expect(await orderOf(p.id, num(5))).toMatchObject({ valueCents: BigInt(99900), instructionUrl: 'https://docs.example/one' });
+    expect(await orderOf(p.id, num(5))).toMatchObject({ valueCents: BigInt(99900), instructionUrl: 'https://docs.example/two' });
+    await run([{ order: num(5), client: c, amount: '$999', sheet: 'see the brief' }]);
+    expect(await orderOf(p.id, num(5))).toMatchObject({ instructionUrl: 'https://docs.example/two' });
   });
 
   it('an empty value and sheet are filled, with no log line; the team is left for a person (ADR 0106)', async () => {

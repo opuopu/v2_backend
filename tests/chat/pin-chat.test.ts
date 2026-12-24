@@ -113,8 +113,9 @@ describe('pin a chat', () => {
   it('holds the limit when pins arrive at the same moment', async () => {
     await unpinAll();
     const results = await Promise.all(g.map((id) => pin(owner, id)));
-    expect(results.filter((r) => r.status === 200)).toHaveLength(3);
-    expect(results.filter((r) => r.status === 409)).toHaveLength(2);
+    // The messages are printed on failure, so a lost pin that is not a 409 shows why.
+    const seen = JSON.stringify(results.map((r) => [r.status, r.body.message]));
+    expect(results.map((r) => r.status).sort(), seen).toEqual([200, 200, 200, 409, 409]);
     expect(await prisma.conversationMember.count({ where: { userId: owner.id, pinnedAt: { not: null } } })).toBe(3);
   });
 
