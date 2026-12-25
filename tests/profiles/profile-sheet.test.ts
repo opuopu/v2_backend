@@ -88,11 +88,14 @@ describe('a new profile must be in the KAM sheet', () => {
     expect(await count(N('Brand New'))).toBe(1);
   });
 
-  it('a profile the portal has already needs no sheet row; an unreadable sheet says so', async () => {
+  it('a profile the portal has already needs no sheet row; an unreadable sheet falls back to the typed name (ADR 0117)', async () => {
     live.mockRejectedValue(new AppError(503, 'The sheet cannot be read'));
     expect((await add(N('Brand New'))).status).toBe(200);
-    expect((await add(N('Other'))).status).toBe(503);
-    expect(await count(N('Other'))).toBe(0);
+    expect((await add(N('Other'))).status).toBe(200);
+    expect(await count(N('Other'))).toBe(1);
+    live.mockRejectedValue(new AppError(409, 'No KAM sheet is set for this month yet.'));
+    expect((await request(app).post('/api/v1/profiles').set(auth(admin.id)).send({ name: N('Typed Here') })).status).toBe(201);
+    expect(await count(N('Typed Here'))).toBe(1);
   });
 });
 

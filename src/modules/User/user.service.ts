@@ -229,13 +229,33 @@ const tempPassword = async () => {
   };
 };
 
-/** 409 "Already used by <name>" when the email or employee ID belongs to someone else. */
-const assertUnused = async (email: string | null, employeeId: string): Promise<void> => {
-  const existing = await prisma.user.findFirst({
+export const DELETED_ACCOUNT = 'DELETED_ACCOUNT';
+
+/**
+ * 409 "Already used by <name>" when the email or employee ID belongs to someone else. ADR 0117: when it belongs to a
+ * deleted account the message says so; the Super Admin gets `code: DELETED_ACCOUNT` and may resend with
+ * `replaceDeleted`, which permanently deletes that account (as "Permanently delete" does) to free the ID.
+ */
+const assertUnused = async (actor: Actor, tree: OrgTree, email: string | null, employeeId: string, replaceDeleted: boolean): Promise<void> => {
+  const found = await prisma.user.findMany({
     where: { OR: [...(email ? [{ email }] : []), { employeeId: { equals: employeeId, mode: 'insensitive' } }] },
-    select: { fullName: true },
+    select: { id: true, fullName: true, deletedAt: true },
   });
-  if (existing) throw new AppError(409, `Already used by ${existing.fullName}`);
+  const live = found.find((u) => u.deletedAt === null);
+  if (live) throw new AppError(409, `Already used by ${live.fullName}`);
+  if (found.length === 0) return;
+  const admin = isSuperAdmin(actor);
+  if (admin && replaceDeleted) {
+    for (const u of found) await purgeUser(actor, tree, u.id);
+    return;
+  }
+  const names = found.map((u) => u.fullName).join(', ');
+  throw new AppError(
+    409,
+    `Already used by ${names}, whose account was deleted. ${admin ? 'Permanently delete that account to free it, then add this person.' : 'Ask a Super Admin to permanently delete that account, then try again.'}`,
+    '',
+    admin ? DELETED_ACCOUNT : undefined,
+  );
 };
 
 export type AddTeamMemberResult = { user: SafeUser; temporaryPassword: string; tempPasswordExpiresAt: Date };
@@ -268,7 +288,7 @@ export const addTeamMember = async (
     if (!designation) throw new AppError(400, 'Choose an active designation');
   }
   const email = input.email ?? null;
-  await assertUnused(email, input.employeeId);
+  await assertUnused(actor, tree, email, input.employeeId, input.replaceDeleted === true);
 
   const temp = await tempPassword();
   const now = new Date();

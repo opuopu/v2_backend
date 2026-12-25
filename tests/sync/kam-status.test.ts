@@ -72,7 +72,7 @@ vi.mock('../../src/modules/Notification/notification.service', async (orig) => (
   notifyNow: vi.fn(async () => undefined),
 }));
 
-const newOrders = vi.hoisted(() => vi.fn(async () => ({ status: 'done', created: 0, joined: 0, closed: 0, skipped: [] })));
+const newOrders = vi.hoisted(() => vi.fn(async () => ({ status: 'done', created: 0, joined: 0, skipped: [], log: { source: 'sync', created: 0, joined: 0, skipped: 0, items: [] } })));
 vi.mock('../../src/modules/Work/work.kamImport', async (orig) => ({ ...(await orig<object>()), autoImportNew: newOrders }));
 
 import app from '../../src/app';
@@ -276,7 +276,8 @@ describe('the shared 5-minute slot', () => {
     clock += 60_000;
     await kamAutoSync();
     expect(readTab).toHaveBeenCalledTimes(1);
-    expect(newOrders).toHaveBeenCalledTimes(1);
+    // ADR 0120: the button's run looked for new orders too, and the job looks again.
+    expect(newOrders).toHaveBeenCalledTimes(2);
     clock += 4 * 60_000;
     await kamAutoSync();
     expect(readTab).toHaveBeenCalledTimes(2);

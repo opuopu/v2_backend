@@ -790,6 +790,8 @@ model SyncRun {
   filled     Int         @default(0)
   errors     Int         @default(0)
   message    String?
+  /// ADR 0118: the import part of the run: new threads, orders joined, skipped orders with the reason.
+  details    Json?
 
   @@index([startedAt])
   @@map("sync_runs")

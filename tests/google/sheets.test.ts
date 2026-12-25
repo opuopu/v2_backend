@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { describe, expect, it } from 'vitest';
 import { findHeaders } from '../../src/lib/google/headers';
-import { createSheetsClient, parseServiceAccount, SheetsError } from '../../src/lib/google/sheetsClient';
+import { createSheetsClient, parseServiceAccount, SheetNotSharedError, SheetsError } from '../../src/lib/google/sheetsClient';
 
 const HEADERS = [
   'Order Number',
@@ -149,8 +149,12 @@ describe('sheets client', () => {
 
   it('turns an empty tab into no rows and access errors into a clear message', async () => {
     expect(await createSheetsClient(account, { fetchFn: makeFetch(undefined).fetchFn }).readTab('s', 't')).toEqual([]);
+    // ADR 0117: a 403 means the sheet is not shared, and names the account to share it with.
+    const denied = createSheetsClient(account, { fetchFn: makeFetch(undefined, 403).fetchFn }).readTab('s', 't');
+    await expect(denied).rejects.toBeInstanceOf(SheetNotSharedError);
+    await expect(denied).rejects.toThrow(`The KAM sheet is not shared with the portal. Share it as Viewer with ${account.client_email}, then try again.`);
     await expect(
-      createSheetsClient(account, { fetchFn: makeFetch(undefined, 403).fetchFn }).readTab('s', 't'),
-    ).rejects.toThrow('cannot be read');
+      createSheetsClient(account, { fetchFn: makeFetch(undefined, 404).fetchFn }).readTab('s', 't'),
+    ).rejects.toThrow('cannot be found (404)');
   });
 });

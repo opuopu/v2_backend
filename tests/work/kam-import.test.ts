@@ -115,6 +115,7 @@ beforeEach(() => {
 afterAll(async () => {
   const userIds = (await prisma.user.findMany({ where: { employeeId: { startsWith: `KI-${tag}-` } }, select: { id: true } })).map((u) => u.id);
   await dropHolds(prisma, userIds, holdShifts);
+  await prisma.syncRun.deleteMany({ where: { userId: { in: userIds } } });
   const ids = (await prisma.project.findMany({ where: { clientUserId: { startsWith: `KI${tag}-` } }, select: { id: true } })).map((p) => p.id);
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   const convs = (await prisma.conversation.findMany({ where: { projectId: { in: ids } }, select: { id: true } })).map((c) => c.id);
@@ -278,6 +279,26 @@ describe('create', () => {
     expect(await byClient(c)).toHaveLength(0);
   });
 
+  it("ADR 0118: a person's import is a row in the sync log, started by them, with the order, its team and the thread", async () => {
+    tab = [HEADER, row({ client: client(90), order: `KI-${tag}-O90` }), row({ client: client(90), order: `KI-${tag}-O91` })];
+    const res = await create(salesA, client(90));
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [p] = await byClient(client(90));
+    const run = await prisma.syncRun.findFirst({ where: { userId: salesA.id, message: 'Import from KAM' }, orderBy: { startedAt: 'desc' } });
+    expect(run).toMatchObject({ trigger: 'MANUAL', ok: true, created: 1, rowsRead: 0 });
+    const item = { kind: 'created', client: client(90), profile: alpha, teamId: squad, team: squadName, projectId: p.id, reason: null };
+    expect(run!.details).toEqual({
+      created: 1,
+      joined: 0,
+      skipped: 0,
+      items: expect.arrayContaining([{ ...item, orderNumber: `KI-${tag}-O90` }, { ...item, orderNumber: `KI-${tag}-O91` }]),
+    });
+    // Finding a project that is there already adds nothing, so no row.
+    const before = await prisma.syncRun.count({ where: { userId: salesA.id } });
+    expect((await create(salesA, client(90))).status).toBe(200);
+    expect(await prisma.syncRun.count({ where: { userId: salesA.id } })).toBe(before);
+  });
+
   it('creates without a team when Delivered By is empty or not linked, and tells the Managers (ADR 0106)', async () => {
     const boss = await mk('OpsBoss');
     const { parentId } = await prisma.orgUnit.findUniqueOrThrow({ where: { id: squad }, select: { parentId: true } });
@@ -378,7 +399,7 @@ describe('a row added after the last mirror refresh (ADR 0076)', () => {
   });
 });
 
-describe('automatic import (ADR 0103)', () => {
+describe('automatic import (ADR 0103, ADR 0120)', () => {
   it('creates every new project with its orders, skips rows it cannot use, and never makes one twice', async () => {
     tab = [
       HEADER,
@@ -401,11 +422,11 @@ describe('automatic import (ADR 0103)', () => {
     expect(first.skipped.map((s) => s.key).some((k) => k.startsWith(client(43).toLowerCase()))).toBe(true);
     expect(await prisma.order.count({ where: { projectId: { in: mine.map((p) => p.id) } } })).toBe(2);
     expect(await prisma.workEvent.count({ where: { projectId: { in: mine.map((p) => p.id) }, type: 'INSTRUCTION_SHEET' } })).toBe(2);
-    // Only running work comes in by itself; Import from KAM can still bring in the others.
-    expect(await byClient(client(44))).toHaveLength(0);
-    expect(await byClient(client(45))).toHaveLength(0);
-    expect(first.closed).toBe(2);
+    // ADR 0120: delivered and cancelled orders come in too, with their own status.
+    expect(await byClient(client(44))).toEqual([expect.objectContaining({ status: 'DELIVERED' })]);
+    expect(await byClient(client(45))).toEqual([expect.objectContaining({ status: 'CANCELLED' })]);
     expect(await byClient(client(46))).toHaveLength(1);
+    expect(await prisma.order.count({ where: { project: { clientUserId: client(46) } } })).toBe(2);
     // Manual import of one it already made finds it instead of making another.
     const again = await create(salesA, client(40));
     expect(again.status, JSON.stringify(again.body)).toBe(200);

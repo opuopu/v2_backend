@@ -1,4 +1,5 @@
 import { findHeaders, type ColumnMap } from '../../lib/google/headers';
+import { SheetNotSharedError } from '../../lib/google/sheetsClient';
 import { PgRateLimitStore } from '../../lib/pgRateLimitStore';
 import { prisma } from '../../lib/prisma';
 import type { RateLimitHit, RateLimitStore } from '../../lib/rateLimiter';
@@ -9,7 +10,7 @@ import { keepsMaintenance, latestStatus } from './kam.plan';
 import { parseRow, type Lookups, type ParsedRow } from './kam.row';
 import { refreshMirrorSafely } from './kam.mirror';
 import { orderKeyOf } from '../Work/work.orders';
-import { syncOrdersFromTabSafely } from '../Work/work.orderSync';
+import { syncOrdersFromTabSafely, type SyncedOrder } from '../Work/work.orderSync';
 
 // ADR 0058 §4, ADR 0107: moves the status of projects that came from KAM, and the status and deadline of their orders
 // (by hand also start date, amount and sheet link). It never creates a project or an order and never sets a team.
@@ -49,12 +50,25 @@ export const statusSlotFreeAt = async (store: StatusSlotStore = slotStore, key =
 
 export type StatusTrigger = 'SCHEDULE' | 'MANUAL';
 export type StatusDeps = { readTab: (spreadsheetId: string, tabName: string) => Promise<string[][]>; now?: () => Date };
-export type StatusOptions = { trigger?: StatusTrigger; userId?: string | null };
+/** `defer`: a run that reads the sheet fine does not write its log row; the caller writes it (ADR 0118, the automatic run). */
+export type StatusOptions = { trigger?: StatusTrigger; userId?: string | null; defer?: boolean };
+
+/** The log row a deferred run did not write. `quiet`: it changed nothing. `updated`: the orders it changed (ADR 0120). */
+export type PendingRun = {
+  startedAt: Date;
+  rowsRead: number;
+  changed: number;
+  message: string;
+  quiet: boolean;
+  updated: SyncedOrder[];
+  /** The tab as read, so new orders are looked for in the same read. */
+  tab: { source: { id: string; spreadsheetId: string; tabName: string }; rows: string[][]; headers: Extract<ReturnType<typeof findHeaders>, { ok: true }> };
+};
 
 export type StatusOutcome =
   | { status: 'no-source' }
-  | { status: 'failed'; message: string }
-  | { status: 'done'; changed: number; rowsRead: number; syncedAt: Date };
+  | { status: 'failed'; message: string; notShared?: boolean }
+  | { status: 'done'; changed: number; rowsRead: number; syncedAt: Date; pending?: PendingRun };
 
 const NO_LOOKUPS: Lookups = { employees: new Map(), aliases: new Map(), profiles: new Map() };
 
@@ -92,6 +106,7 @@ const fail = async (
   startedAt: Date,
   now: Date,
   opts: StatusOptions,
+  notShared = false,
 ): Promise<StatusOutcome> => {
   try {
     if (source.lastError !== message) {
@@ -110,7 +125,7 @@ const fail = async (
     console.error('Recording a status sync failure failed', (err as Error).message);
   }
   await logRun(startedAt, now, opts, false, 0, 0, message);
-  return { status: 'failed', message };
+  return notShared ? { status: 'failed', message, notShared } : { status: 'failed', message };
 };
 
 /** One status run over the current tab. Does not take the slot; see runStatusSyncInSlot. */
@@ -127,7 +142,7 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
   try {
     rows = await deps.readTab(source.spreadsheetId, source.tabName);
   } catch (err) {
-    return fail(source, (err as Error).message, startedAt, clock(), opts);
+    return fail(source, (err as Error).message, startedAt, clock(), opts, err instanceof SheetNotSharedError);
   }
   const headers = findHeaders(rows[0] ?? []);
   if (!headers.ok) return fail(source, `Missing required column(s): ${headers.missing.join(', ')}`, startedAt, clock(), opts);
@@ -183,13 +198,18 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
   // ADR 0060 §3.1: the same read refreshes the KAM mirror. A mirror failure is logged and does not undo the statuses.
   const mirror = await refreshMirrorSafely(source.id, rows, headers.columns, now);
   const mirrorNote = mirror ? `; mirror ${mirror.inserted} new, ${mirror.updated} changed, ${mirror.deleted} removed` : '; mirror not refreshed';
-  // T-271: order status and dates. Never a new order, a team or a project (ADR 0106).
-  // ADR 0107: the automatic run moves order status and deadline only; the Super Admin's button also dates, amount and sheet.
-  const orders = await syncOrdersFromTabSafely(source.id, rows, headers.columns, now, opts.trigger !== 'MANUAL');
+  // ADR 0120: every KAM sync (the 10-minute run, Update order statuses, the webhook) moves exactly the order status,
+  // deadline, amount and Instruction Sheet of orders the portal has. Never a team, a client, a profile or another field.
+  const orders = await syncOrdersFromTabSafely(source.id, rows, headers.columns, now, true);
   const orderNote = orders
     ? `; orders ${orders.statusChanged + orders.datesChanged + orders.filled} changed${orders.failed ? `, ${orders.failed} failed` : ''}`
     : '; orders not synced';
-  await logRun(startedAt, clock(), opts, true, rowsRead, changed, `Status sync: ${changed} changed${mirrorNote}${orderNote}`);
+  const message = `Status sync: ${changed} changed${mirrorNote}${orderNote}`;
+  if (opts.defer) {
+    const quiet = changed === 0 && !!mirror && !!orders && orders.statusChanged + orders.datesChanged + orders.filled === 0 && !orders.failed;
+    return { status: 'done', changed, rowsRead, syncedAt: now, pending: { startedAt, rowsRead, changed, message, quiet, updated: orders?.updated ?? [], tab: { source: { id: source.id, spreadsheetId: source.spreadsheetId, tabName: source.tabName }, rows, headers } } };
+  }
+  await logRun(startedAt, clock(), opts, true, rowsRead, changed, message);
   return { status: 'done', changed, rowsRead, syncedAt: now };
 };
 

@@ -4,14 +4,25 @@ import { canRegisterSheetTab, canSyncStatus, isSuperAdmin } from '../../authz/ru
 import type { Actor, OrgTree } from '../../authz/types';
 import config from '../../config';
 import { readSheetTab } from '../../lib/google/readTab';
+import { parseServiceAccount } from '../../lib/google/sheetsClient';
 import { prisma } from '../../lib/prisma';
 import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
-import { dhakaClock, runStatusSyncInSlot, statusSlotFreeAt, type StatusDeps } from './kam.status';
+import { dhakaClock, statusSlotFreeAt, type StatusDeps } from './kam.status';
+import { runKamSync } from './kam.run';
 
 const FORBIDDEN = 'You are not allowed to do this';
 export const SHEET_DOWN = 'KAM sheet not reachable, try again later.';
 export const NO_TAB = 'No KAM sheet is set for this month yet.';
 const defaultDeps: StatusDeps = { readTab: readSheetTab };
+
+/** ADR 0117: the address the KAM sheet must be shared with, or null when no key is set. Not a secret. */
+export const serviceAccountEmail = (): string | null => {
+  try {
+    return parseServiceAccount(config.google_service_account_json).client_email;
+  } catch {
+    return null;
+  }
+};
 /** KAM-10: data older than this shows a warning. */
 export const STALE_AFTER_MS = 10 * 60 * 1000;
 
@@ -37,12 +48,14 @@ export const syncStatusNow = async (actor: Actor, tree: OrgTree, deps: StatusDep
   if (!canSyncStatus(actor, tree)) throw new AppError(403, FORBIDDEN);
   const source = await prisma.sheetSource.findFirst({ where: { isCurrent: true }, select: { id: true } });
   if (!source) throw new AppError(409, NO_TAB);
-  const out = await runStatusSyncInSlot(deps, { trigger: 'MANUAL', userId: actor.id });
+  // ADR 0120: the whole KAM sync, the same as the 10-minute run.
+  const { outcome: out } = await runKamSync(deps, { trigger: 'MANUAL', userId: actor.id });
   if (out.status === 'busy') {
     throw new AppError(429, `Synced at ${dhakaClock(out.syncedAt)}. You can sync again at ${dhakaClock(out.nextAt)}.`);
   }
   if (out.status === 'no-source') throw new AppError(409, NO_TAB);
-  if (out.status === 'failed') throw new AppError(503, SHEET_DOWN);
+  // ADR 0117: a sheet that is not shared says so, with the address to share it with.
+  if (out.status === 'failed') throw new AppError(503, out.notShared ? out.message : SHEET_DOWN);
   return { changed: out.changed, syncedAt: out.syncedAt };
 };
 
@@ -54,7 +67,7 @@ export const handleWebhook = async (
   if (!secretMatches(secret, config.sync_webhook_secret)) throw new AppError(401, 'Wrong or missing secret');
   const { allowed, retryAfterSeconds } = await webhookLimiter.consume('sync-webhook');
   if (!allowed) throw new AppError(429, `Too many calls; try again in ${retryAfterSeconds} seconds`);
-  const out = await runStatusSyncInSlot(deps, { trigger: 'SCHEDULE' });
+  const { outcome: out } = await runKamSync(deps, { trigger: 'SCHEDULE' });
   if (out.status === 'busy') return { ran: false, changed: 0 };
   if (out.status === 'no-source') throw new AppError(409, NO_TAB);
   if (out.status === 'failed') throw new AppError(503, SHEET_DOWN);
@@ -76,13 +89,15 @@ export const syncStatus = async (actor: Actor, tree: OrgTree, _now: Date = new D
   }
   // The store answers by its own clock, so an ended window is already null here.
   const nextAllowedAt = freeAt ? freeAt.toISOString() : null;
-  if (!source) return { registered: false, lastSyncAt: null, stale: true, canSyncStatus: canSync, nextAllowedAt };
+  // ADR 0117: whoever registers the tab sees the address the sheet must be shared with, before the first tab too.
+  const shareWith = canRegisterSheetTab(actor, tree) ? { serviceAccountEmail: serviceAccountEmail() } : {};
+  if (!source) return { registered: false, lastSyncAt: null, stale: true, canSyncStatus: canSync, nextAllowedAt, ...shareWith };
   // ADR 0082: no automatic sync any more, so an old time is normal; only "never synced" counts as stale.
   const stale = !source.lastSyncAt;
   // ADR 0058 §4.5: lastSyncAt is the status sync's time.
   const base = { registered: true, month: source.month, lastSyncAt: source.lastSyncAt, stale, canSyncStatus: canSync, nextAllowedAt };
   if (!canRegisterSheetTab(actor, tree)) return base;
-  return { ...base, tabName: source.tabName, lastError: source.lastError };
+  return { ...base, tabName: source.tabName, lastError: source.lastError, ...shareWith };
 };
 
 /** ADR 0035: the sync log, newest first. Super Admin only. */
@@ -104,6 +119,7 @@ export const listRuns = async (actor: Actor, page: number, limit: number) => {
         filled: true,
         errors: true,
         message: true,
+        details: true,
         user: { select: { id: true, fullName: true } },
       },
     }),

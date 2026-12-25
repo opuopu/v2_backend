@@ -3,6 +3,7 @@ import type { Prisma } from '../../../generated/prisma/client';
 import type { ColumnMap, HeaderResult } from '../../lib/google/headers';
 import { findHeaders } from '../../lib/google/headers';
 import { readSheetTab } from '../../lib/google/readTab';
+import { SheetNotSharedError } from '../../lib/google/sheetsClient';
 import { prisma } from '../../lib/prisma';
 import { getOrgTree } from '../../authz/orgTree';
 import { isSuperAdmin, isWriter } from '../../authz/rules';
@@ -25,6 +26,7 @@ import { createImportOrders, missingOf as missingOfRow, orderGroupsOf, syncProje
 import { isClosedStatus } from './work.orders';
 import { deletedOrders } from './work.deleteThread';
 import { teamThread } from './work.thread';
+import { addPlaced, addSkipped, emptyImportLog, logImportRun, type ImportLog } from '../Sync/sync.importLog';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 
 // ADR 0058 §1: Sales imports a project from the current KAM tab by Client User ID + Profile. Nothing is created
@@ -66,7 +68,8 @@ export const readCurrentTab = async (): Promise<CurrentTab> => {
     rows = await kamSheet.readTab(source.spreadsheetId, source.tabName);
   } catch (err) {
     console.error('Reading the KAM sheet failed', (err as Error).message);
-    throw new AppError(503, KAM_DOWN);
+    // ADR 0117: a sheet that is not shared says so, with the address to share it with.
+    throw new AppError(503, err instanceof SheetNotSharedError ? err.message : KAM_DOWN);
   }
   const headers = findHeaders(rows[0] ?? []);
   if (!headers.ok) throw new AppError(503, KAM_DOWN);
@@ -328,8 +331,8 @@ const createThread = async (
 export type Placed = {
   /** The threads the orders are in now, in the order they were placed. */
   projects: { id: string; name: string }[];
-  /** `joined`: the team already had a thread with this client. */
-  orders: { id: string; orderNumber: string; joined: boolean }[];
+  /** `joined`: the team already had a thread with this client. `projectId`: the thread it is in now. */
+  orders: { id: string; orderNumber: string; joined: boolean; projectId: string; teamId: string | null }[];
   /** After the commit. */
   publish: () => Promise<void>;
 };
@@ -337,7 +340,7 @@ export type Placed = {
 /**
  * ADR 0106: puts orders the portal does not have into their threads. Orders whose Delivered By names the same team
  * share that team's thread, the one it has already or a new one; an order with no team gets a thread of its own.
- * `setTeams` false (the automatic import): Delivered By is left for a person to sync, so no order gets a team.
+ * The automatic import places them the same way (ADR 0117).
  */
 export const placeOrders = async (
   tx: Prisma.TransactionClient,
@@ -348,31 +351,30 @@ export const placeOrders = async (
   profiles: Awaited<ReturnType<typeof loadProfiles>>,
   actorId: string | null,
   now: Date,
-  setTeams = true,
 ): Promise<Placed> => {
   const threads = new Map<string, OrderGroup[]>();
   for (const o of orders) {
-    const id = setTeams && o.latest.team ? o.latest.team.teamId : `order:${o.key}`;
+    const id = o.latest.team ? o.latest.team.teamId : `order:${o.key}`;
     threads.set(id, [...(threads.get(id) ?? []), o]);
   }
   const placed: Placed['projects'] = [];
   const list: Placed['orders'] = [];
   const after: (() => Promise<void>)[] = [];
   for (const group of threads.values()) {
-    const team = setTeams ? group[0].latest.team : null;
+    const team = group[0].latest.team;
     const there = team ? await teamThread(tx, g.key, team.teamId) : null;
     if (there) {
       const project = await tx.project.findUniqueOrThrow({ where: { id: there.id }, select: syncProjectSelect });
       const res = await syncProjectOrders(tx, tree, { project, rows: g.rows, sourceId: tab.source.id, actorId, trigger: 'ADD_ORDER', addKeys: new Set(group.map((o) => o.key)), brief: actorId === null, now });
       placed.push({ id: project.id, name: project.name });
-      list.push(...res.added.map((a) => ({ id: a.id, orderNumber: a.orderNumber, joined: true })));
+      list.push(...res.added.map((a) => ({ id: a.id, orderNumber: a.orderNumber, joined: true, projectId: project.id, teamId: team?.teamId ?? null })));
       after.push(res.publish);
       continue;
     }
     const made = await createThread(tx, tree, tab, g, group, team, profiles, actorId, now);
     placed.push(made.project);
     const rows = await tx.order.findMany({ where: { projectId: made.project.id }, orderBy: { orderKey: 'asc' }, select: { id: true, orderKey: true, orderNumber: true } });
-    list.push(...rows.map((o) => ({ id: o.id, orderNumber: o.orderNumber ?? o.orderKey, joined: false })));
+    list.push(...rows.map((o) => ({ id: o.id, orderNumber: o.orderNumber ?? o.orderKey, joined: false, projectId: made.project.id, teamId: made.teamId })));
     after.push(() => afterCreate(made, actorId));
   }
   return {
@@ -438,91 +440,48 @@ export const importProject = async (actor: Actor, tree: OrgTree, body: KamImport
       if (ready.length === 0 || missingOf(g).length > 0) throw new AppError(422, `Fill these in the KAM sheet first, then try again: ${missingOf(g).join(', ')}.`);
       if (!withBlanksFilled(g.latest.row, g.rows).profileId) throw new AppError(422, PROFILE_UNKNOWN);
       const worth = ready.filter(worthAThread);
-      return { created: true as const, placed: await placeOrders(tx, tree, tab, g, worth.length ? worth : ready, profiles, actor.id, now) };
+      return { created: true as const, g, placed: await placeOrders(tx, tree, tab, g, worth.length ? worth : ready, profiles, actor.id, now) };
     },
     { timeout: 60_000, maxWait: 60_000 },
   );
   if (!out.created) return { created: false, project: out.project };
   await out.placed.publish();
+  // ADR 0118: a person's import is a row in the sync log too, started by that person.
+  const log = emptyImportLog();
+  addPlaced(log, out.g, out.placed);
+  await logImportRun({ startedAt: now, trigger: 'MANUAL', userId: actor.id, log, message: 'Import from KAM' });
   return { created: true, project: out.placed.projects[0], threads: out.placed.projects.length };
 };
 
-// ───────────────────────── ADR 0103: automatic import of new projects ─────────────────────────
+// ───────────────────────── ADR 0120: new orders in the KAM sync ─────────────────────────
 
 export type AutoImportResult =
   | { status: 'no-source' | 'failed'; message: string }
-  | { status: 'done'; created: number; joined: number; closed: number; skipped: { key: string; reason: string }[] };
+  | { status: 'done'; created: number; joined: number; skipped: { key: string; reason: string }[]; log: ImportLog };
 
-const CLOSED_STATUS: readonly string[] = ['DELIVERED', 'CANCELLED'];
+/** Lists a skipped order (or the whole client + profile when `o` is null) for the worker console and the sync log. */
+type Skip = (g: KamGroup, o: OrderGroup | null, reason: string) => void;
 
-/** Only running work comes in by itself: a group whose every known status is Delivered or Cancelled is left out. */
-export const isRunningGroup = (rows: readonly KeyRow[]): boolean => {
-  const known = rows.flatMap((r) => (r.row.status ? [r.row.status as string] : []));
-  return known.length === 0 || known.some((s) => !CLOSED_STATUS.includes(s));
-};
+const noTeamReason = (deliveredBy: string | null): string =>
+  deliveredBy ? `Delivered By "${deliveredBy}" is not linked to a team` : 'Delivered By is empty';
 
-type Tab = { tab: CurrentTab; tree: OrgTree; now: Date };
+export const NO_ORDERS_YET = 'This client has a thread with no orders yet; add its orders by hand first';
 
 /**
- * ADR 0107: a new running order of a client the portal has joins the thread of the team its Delivered By names, when
- * that team works with this client and profile already. With a blank Delivered By, or a team that has no thread with
- * the client, nothing is written: a person adds it with Create new thread.
+ * The new-order part of every KAM sync (ADR 0120: the 10-minute run, Update order statuses and the webhook).
+ * Every order of the current tab the portal does not have, whatever its status:
+ *  - an empty or unknown Delivered By is skipped with the reason; there is no thread without a team;
+ *  - otherwise it goes into the thread of the same client + profile + team, or a new thread for that team with the
+ *    order's own status (placeOrders, the same as Import from KAM).
+ * An order the portal has, in any thread of the client, is never added again. Also skipped with the reason: an empty
+ * Amount or Instruction Sheet, a profile the portal does not know, and orders of a thread the Super Admin deleted
+ * (ADR 0109). Each client + profile is one transaction under the KAM lock, so a person's import at the same moment
+ * never makes it twice.
  */
-const joinNewOrders = async ({ tab, tree, now }: Tab, groups: KamGroup[], skipped: { key: string; reason: string }[]): Promise<number> => {
-  const threads = await prisma.project.findMany({
-    where: { projectKey: { in: groups.map((g) => g.key) } },
-    select: { projectKey: true, teamId: true, orders: { select: { orderKey: true } } },
-  });
-  const of = new Map<string, { teams: Set<string>; orders: Set<string> }>();
-  for (const t of threads) {
-    const e = of.get(t.projectKey) ?? { teams: new Set(), orders: new Set() };
-    if (t.teamId) e.teams.add(t.teamId);
-    for (const o of t.orders) e.orders.add(o.orderKey);
-    of.set(t.projectKey, e);
-  }
-  let joined = 0;
-  for (const g of groups) {
-    const there = of.get(g.key);
-    if (!there) continue;
-    const wanted = orderGroupsOf(g.rows).filter((o) => !there.orders.has(o.key) && !isClosedStatus(o.merged.status ?? 'WIP') && !!o.latest.team && there.teams.has(o.latest.team.teamId));
-    if (wanted.length === 0) continue;
-    const ready = wanted.filter((o) => missingOfRow(o.latest).length === 0);
-    for (const o of wanted.filter((w) => !ready.includes(w))) skipped.push({ key: `${g.key} ${o.key}`, reason: `Missing: ${missingOfRow(o.latest).join(', ')}` });
-    if (ready.length === 0) continue;
-    try {
-      const placed = await prisma.$transaction(
-        async (tx) => {
-          await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
-          // Read again under the lock: a person may have added the order, or changed the team, a moment ago.
-          const inPortal = await keysInPortal(tx, g.key);
-          const still: OrderGroup[] = [];
-          for (const o of ready) if (!inPortal.has(o.key) && (await teamThread(tx, g.key, o.latest.team!.teamId))) still.push(o);
-          return still.length ? placeOrders(tx, tree, tab, g, still, await loadProfiles(tx), null, now) : null;
-        },
-        { timeout: 60_000, maxWait: 60_000 },
-      );
-      if (!placed) continue;
-      joined += placed.orders.length;
-      await placed.publish();
-    } catch (err) {
-      skipped.push({ key: g.key, reason: (err as Error).message.slice(0, 200) });
-    }
-  }
-  return joined;
-};
-
-/**
- * Part of the automatic KAM run (ADR 0107). Creates a thread for every group of the current tab the portal does not
- * have yet, the same way Import from KAM does, but without a team (ADR 0106): it goes to the Managers of its service
- * line. New orders of clients the portal has: joinNewOrders. A group with an empty required field or a profile the portal does not know is skipped and listed, so Sales
- * or a Manager can fix the sheet or import it by hand. Delivered and cancelled projects are left out (counted in
- * `closed`); Import from KAM still takes them. Each project is made in its own transaction under the KAM
- * lock, so a manual import running at the same time never makes it twice.
- */
-export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportResult> => {
+export const autoImportNew = async (now: Date = new Date(), read?: CurrentTab): Promise<AutoImportResult> => {
   let tab: CurrentTab;
   try {
-    tab = await readCurrentTab();
+    tab = read ?? (await readCurrentTab());
   } catch (err) {
     const message = (err as Error).message;
     return { status: message === NO_TAB ? 'no-source' : 'failed', message };
@@ -531,46 +490,71 @@ export const autoImportNew = async (now: Date = new Date()): Promise<AutoImportR
   const lookups = await loadLookups();
   const first = await loadProfiles(prisma as unknown as Prisma.TransactionClient);
   const groups = groupsOf(tab, { ...lookups, profiles: first.byKey }, () => true);
-  const known = new Set((await prisma.project.findMany({ where: { projectKey: { in: groups.map((g) => g.key) } }, select: { projectKey: true } })).map((p) => p.projectKey));
-  const skipped: { key: string; reason: string }[] = [];
-  const joined = await joinNewOrders({ tab, tree, now }, groups.filter((g) => known.has(g.key)), skipped);
+  const threads = await prisma.project.findMany({
+    where: { projectKey: { in: groups.map((g) => g.key) } },
+    select: { projectKey: true, orders: { select: { orderKey: true } } },
+  });
+  const inPortal = new Map<string, Set<string>>();
+  const emptyThread = new Set<string>();
+  for (const t of threads) {
+    const keys = inPortal.get(t.projectKey) ?? new Set<string>();
+    for (const o of t.orders) keys.add(o.orderKey);
+    inPortal.set(t.projectKey, keys);
+    if (t.orders.length === 0) emptyThread.add(t.projectKey);
+  }
   const deleted = await deletedOrders(now);
+
+  const skipped: { key: string; reason: string }[] = [];
+  const log: ImportLog = { ...emptyImportLog(), source: 'sync' };
+  const skip: Skip = (g, o, reason) => {
+    skipped.push({ key: o ? `${g.key} ${o.key}` : g.key, reason });
+    const row = o ? o.latest : g.latest.row;
+    addSkipped(log, { client: row.clientUserId, profile: row.profileName || null, orderNumber: o ? (o.latest.orderNumber ?? o.key) : null, teamId: o?.latest.team?.teamId ?? null, reason });
+  };
+
   let created = 0;
-  let closed = 0;
+  let joined = 0;
   for (const g of groups) {
-    if (known.has(g.key)) continue;
-    if (!isRunningGroup(g.rows)) {
-      closed += 1;
+    const have = inPortal.get(g.key) ?? new Set<string>();
+    // ADR 0109: an order of a thread the Super Admin deleted comes back only by hand.
+    const news = orderGroupsOf(g.rows).filter((o) => !have.has(o.key) && !deleted.has(`${g.key} ${o.key}`));
+    if (news.length === 0) continue;
+    // A thread made before orders existed: its orders are not known, so nothing is matched or added for it.
+    if (emptyThread.has(g.key)) {
+      for (const o of news) skip(g, o, NO_ORDERS_YET);
       continue;
     }
-    // ADR 0109: a thread the Super Admin deleted comes back only by hand.
-    const running = orderGroupsOf(g.rows).filter((o) => !isClosedStatus(o.merged.status ?? 'WIP') && !deleted.has(`${g.key} ${o.key}`));
-    if (running.length === 0 && orderGroupsOf(g.rows).some((o) => deleted.has(`${g.key} ${o.key}`))) continue;
-    const ready = running.filter((o) => missingOfRow(o.latest).length === 0);
-    if (ready.length === 0) {
-      const missing = running.length ? missingOfRow(running[running.length - 1].latest) : missingOf(g);
-      skipped.push({ key: g.key, reason: `Missing: ${missing.join(', ')}` });
-      continue;
+    const ready: OrderGroup[] = [];
+    for (const o of news) {
+      if (!o.latest.team) skip(g, o, noTeamReason(o.latest.deliveredBy));
+      else if (missingOfRow(o.latest).length > 0) skip(g, o, `Missing: ${missingOfRow(o.latest).join(', ')}`);
+      else ready.push(o);
     }
+    if (ready.length === 0) continue;
     if (!withBlanksFilled(g.latest.row, g.rows).profileId) {
-      skipped.push({ key: g.key, reason: PROFILE_UNKNOWN });
+      for (const o of ready) skip(g, o, PROFILE_UNKNOWN);
       continue;
     }
     try {
-      const made = await prisma.$transaction(
+      const placed = await prisma.$transaction(
         async (tx) => {
           await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
-          if (await tx.project.findFirst({ where: { projectKey: g.key }, select: { id: true } })) return null;
-          return placeOrders(tx, tree, tab, g, ready, await loadProfiles(tx), null, now, false);
+          // Read again under the lock: a person may have added the order a moment ago.
+          const known = await keysInPortal(tx, g.key);
+          const still = ready.filter((o) => !known.has(o.key));
+          return still.length ? placeOrders(tx, tree, tab, g, still, await loadProfiles(tx), null, now) : null;
         },
         { timeout: 60_000, maxWait: 60_000 },
       );
-      if (!made) continue;
-      created += made.projects.length;
-      await made.publish();
+      if (!placed) continue;
+      const before = { created: log.created, joined: log.joined };
+      addPlaced(log, g, placed);
+      created += log.created - before.created;
+      joined += log.joined - before.joined;
+      await placed.publish();
     } catch (err) {
-      skipped.push({ key: g.key, reason: (err as Error).message.slice(0, 200) });
+      for (const o of ready) skip(g, o, (err as Error).message.slice(0, 200));
     }
   }
-  return { status: 'done', created, joined, closed, skipped };
+  return { status: 'done', created, joined, skipped, log };
 };

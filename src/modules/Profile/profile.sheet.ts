@@ -39,13 +39,21 @@ export const notInSheet = (names: string[]): string =>
 
 /**
  * The sheet's spelling of each name, by name key. The saved copy answers first; a name it does not have is looked up
- * in the sheet itself, so a row typed a minute ago counts. 400 when the sheet does not have it, 503 when it cannot be read.
+ * in the sheet itself, so a row typed a minute ago counts. 400 when the sheet does not have it.
+ * ADR 0117: when the sheet cannot be read (no tab for this month, not shared, Google down) the typed name is used.
  */
 export const namesInSheet = async (names: string[]): Promise<Map<string, string>> => {
   if (names.length === 0) return new Map();
   let known = await profileSheet.saved();
   const missing = () => names.filter((n) => !known.has(normaliseProfileName(n)));
-  if (missing().length > 0) known = await profileSheet.live();
+  if (missing().length > 0) {
+    try {
+      known = await profileSheet.live();
+    } catch (err) {
+      console.warn('KAM sheet not readable, profile names kept as typed:', (err as Error).message);
+      return new Map(names.map((n) => [normaliseProfileName(n), known.get(normaliseProfileName(n))?.name ?? n]));
+    }
+  }
   if (missing().length > 0) throw new AppError(400, notInSheet(missing()));
   return new Map(names.map((n) => [normaliseProfileName(n), known.get(normaliseProfileName(n))!.name]));
 };

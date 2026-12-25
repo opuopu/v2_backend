@@ -12,7 +12,9 @@ export const createTestPrisma = () => {
   if (!connectionString) {
     throw new Error('DATABASE_URL is missing from .env');
   }
-  return new PrismaClient({ adapter: new PrismaPg({ connectionString, ...PG_SESSION_OPTIONS }) });
+  // The same transaction limits as src/lib/prisma.ts. With Prisma's defaults (2 s to get a connection, 5 s to run),
+  // transactions that queue on a row lock (pin-chat "at the same moment") could time out under load and fail with 500.
+  return new PrismaClient({ adapter: new PrismaPg({ connectionString, ...PG_SESSION_OPTIONS }), transactionOptions: { maxWait: 10_000, timeout: 10_000 } });
 };
 
 // Resolves to the text of the database error, or fails if the write was accepted.
