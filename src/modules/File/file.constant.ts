@@ -26,6 +26,8 @@ export const FILE_PURPOSES = {
   ORDER_FILE: IMAGES_AND_PDF,
   // ADR 0103: the screenshot Sales adds when it marks a message or delivery as sent to the client.
   SENT_PROOF: IMAGES_AND_PDF,
+  // ADR 0123: the file BDT sends with an update, and the proof the holder adds when it is sent.
+  BDT_UPDATE_FILE: IMAGES_AND_PDF,
 } as const satisfies Record<string, readonly string[]>;
 
 export type FilePurpose = keyof typeof FILE_PURPOSES;

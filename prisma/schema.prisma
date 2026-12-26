@@ -16,8 +16,8 @@
 // - ADR 0010: announcements added; ToolPermission gains ANNOUNCEMENT_CREATE.
 
 generator client {
-  provider = "prisma-client"
-  output   = "../generated/prisma"
+  provider        = "prisma-client"
+  output          = "../generated/prisma"
   // 2026-12-22 (ADR 0110): a relation (include / nested select) loads in the same SQL query, not one query per table.
   previewFeatures = ["relationJoins"]
 }
@@ -231,6 +231,7 @@ enum AuditEntity {
   LEAD_BACKUP
   OPS_OFF_DAY
   APP_SETTING
+  BDT_UPDATE // ADR 0123
 }
 
 enum AuditAction {
@@ -432,6 +433,9 @@ model User {
   opsOffDaysSet       OpsOffDay[]        @relation("OffDaySetBy")
   meetingRecordings   MeetingRecording[] @relation("MeetingRecordingUploadedBy") // T-316
   meetingTasks        MeetingTask[]      @relation("MeetingTaskAssignee")
+  bdtUpdatesSent      BdtUpdate[]        @relation("BdtUpdateCreatedBy") // ADR 0123
+  bdtUpdatesReceived  BdtUpdate[]        @relation("BdtUpdateRecipient")
+  bdtUpdatesMarked    BdtUpdate[]        @relation("BdtUpdateSentBy")
 
   @@index([accountStatus])
   @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_name_trgm")
@@ -570,6 +574,7 @@ model Profile {
   holds         ProfileHold[] // ADR 0060
   allows        ProfileAllow[] // ADR 0060
   tickets       Ticket[] // ADR 0060 Phase 3
+  bdtUpdates    BdtUpdate[] // ADR 0123
 
   // ADR 0060 Q3: routes a new order to one Ops Lead when Delivered By names no team.
   defaultOpsTeamId String?  @db.Uuid
@@ -2048,4 +2053,52 @@ model ThreadTurn {
 
   @@index([side, since])
   @@map("thread_turns")
+}
+
+// ───────────────────── BDT Send update (ADR 0123, T-406) ─────────────────────
+
+enum BdtUpdateKind {
+  UPDATE
+  DELIVERY
+}
+
+enum BdtUpdateStatus {
+  OPEN
+  SENT
+}
+
+/// One-way note from BDT to the person who holds the profile (or the team's Head). Marked Sent with a proof file.
+model BdtUpdate {
+  id               String          @id @default(uuid()) @db.Uuid
+  kind             BdtUpdateKind
+  profileId        String          @db.Uuid
+  profile          Profile         @relation(fields: [profileId], references: [id], onDelete: Restrict)
+  clientName       String
+  orderRef         String // BDT's own order ID
+  amountCents      BigInt?
+  message          String
+  fileKey          String?
+  fileName         String?
+  fileContentType  String?
+  fileSize         Int?
+  createdById      String          @db.Uuid
+  createdBy        User            @relation("BdtUpdateCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  recipientId      String          @db.Uuid // the holder at send time, else the team's Head
+  recipient        User            @relation("BdtUpdateRecipient", fields: [recipientId], references: [id], onDelete: Restrict)
+  status           BdtUpdateStatus @default(OPEN)
+  sentAt           DateTime?       @db.Timestamptz(3)
+  sentById         String?         @db.Uuid
+  sentBy           User?           @relation("BdtUpdateSentBy", fields: [sentById], references: [id], onDelete: Restrict)
+  proofKey         String?
+  proofName        String?
+  proofContentType String?
+  proofSize        Int?
+  proofNote        String?
+  createdAt        DateTime        @default(now()) @db.Timestamptz(3)
+
+  @@index([recipientId, status])
+  @@index([createdById, createdAt])
+  @@index([profileId, status])
+  @@index([status, createdAt])
+  @@map("bdt_updates")
 }

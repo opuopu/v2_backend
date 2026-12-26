@@ -200,6 +200,9 @@ const checkMeeting = (kind: PostKind, m: PostBody['meeting'], now: Date): Meetin
 
 /** `noticeType` replaces the usual notification (ADR 0040: a new maintenance project sends one notice, not two). */
 /** ADR 0095 §4 (2026-12-14): one person may post at most 10 messages a minute in one project thread. */
+export const BDT_THREADS_CLOSED = 'BDT now sends updates from Send update.';
+/** ADR 0123: BDT order threads take no new posts. Only the ADR 0104 tests switch it off to build old threads. */
+export const bdtThreads = { closed: true };
 export const POST_RATE: { max: number; windowMs: number } = { max: 10, windowMs: 60_000 };
 export const FOLLOWER_MESSAGES_ONLY = 'This project moved to another team. You can send messages here; its new team handles the work.';
 export const TOO_FAST = 'You can send up to 10 messages a minute. Wait a moment and try again.';
@@ -219,6 +222,8 @@ export const adminPostSide = (kind: PostKind, updateType: UpdateType): { side: S
 export const post = async (actor: Actor, tree: OrgTree, projectId: string, body: PostInput, opts: { noticeType?: NotificationType } = {}) => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId, { noTeam: true });
+  // ADR 0123: the old BDT order threads are read-only; BDT sends updates from Send update.
+  if (bdtThreads.closed && isBdtProject(scope, sidesOf(p))) throw new AppError(403, BDT_THREADS_CLOSED);
   const admin = adminActs(actor, scope, sidesOf(p));
   const asAdmin = admin ? adminPostSide(body.kind, body.updateType ?? 'UPDATE') : null;
   const side = asAdmin ? asAdmin.side : requireSide(actor, tree, p);

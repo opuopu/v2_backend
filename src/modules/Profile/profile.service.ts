@@ -136,7 +136,8 @@ export const deleteProfile = async (actor: Actor, tree: OrgTree, id: string): Pr
     // Lock the row so a sync linking a project waits, then count inside the same transaction.
     await tx.$queryRaw`SELECT 1 FROM "profiles" WHERE "id" = ${id}::uuid FOR UPDATE`;
     const projects = await tx.project.count({ where: { profileId: id } });
-    const updates = await tx.updateSheetEntry.count({ where: { profileId: id } });
+    // ADR 0123: BDT updates keep their profile too.
+    const updates = (await tx.updateSheetEntry.count({ where: { profileId: id } })) + (await tx.bdtUpdate.count({ where: { profileId: id } }));
     if (projects > 0 || updates > 0) {
       if (p.isActive) {
         await tx.profile.update({ where: { id }, data: { isActive: false } });

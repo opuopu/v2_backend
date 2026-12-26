@@ -26,6 +26,7 @@ import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
 import { filesDue, removeOldFiles } from '../../src/modules/File/file.retention';
 import { deliveredBdtDue, removeDeliveredBdt } from '../../src/modules/Work/work.bdtCleanup';
+import { bdtThreads } from '../../src/modules/Work/work.actions';
 import { dropHolds, holdProfile } from '../helpers/hold';
 
 const tag = randomUUID().slice(0, 8);
@@ -76,6 +77,14 @@ const names = async (as: U, query: string) => {
   return { text: JSON.stringify(res.body.data), meta: res.body.meta, body: res.body };
 };
 const has = async (as: U, query: string, projectId: string) => (await names(as, query)).text.includes(projectId);
+
+// ADR 0123 closed BDT order threads to new posts; these ADR 0104 tests build old threads, so they reopen them.
+beforeAll(() => {
+  bdtThreads.closed = false;
+});
+afterAll(() => {
+  bdtThreads.closed = true;
+});
 
 beforeAll(async () => {
   [bela, babu, nadia, otto, rafi, admin, viewer] = await Promise.all([

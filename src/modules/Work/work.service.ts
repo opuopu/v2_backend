@@ -1,3 +1,4 @@
+import { toSendCount as bdtToSendCount } from '../BdtUpdate/bdtUpdate.service';
 import type { Prisma } from '../../../generated/prisma/client';
 import { departmentKindOf } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
@@ -623,7 +624,7 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
   const issueProjects = projectWhere(scope, { followers: false });
   const is = seen?.issuesSeenAt ?? null;
   const dayStart = new Date(dhakaDay(now).getTime() - 6 * 3_600_000);
-  const [myWork, openIssues, meetingsToday, unread, meetings, issues] = await Promise.all([
+  const [myWork, openIssues, meetingsToday, unread, meetings, issues, bdtToSend] = await Promise.all([
     // ADR 0059 point 8: the menu badge is the Open tab's number (open projects this person can see, no filters).
     // T-279: for a Sales member, only the projects of the profiles they hold now.
     prisma.project.count({ where: { AND: [{ workOpen: true }, projectListWhere(scope)] } }),
@@ -644,6 +645,8 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
           }
         : { status: { in: [...OPEN_ISSUE] }, project: issueProjects },
     }),
+    // ADR 0123: BDT updates waiting for this person to send to the client (the Messages badge adds them).
+    bdtToSendCount(actor, tree),
   ]);
   return {
     myWork,
@@ -652,6 +655,7 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
     openIssues,
     meetingsToday,
     unreadMessages: unreadTotal(unread),
+    bdtToSend,
     // T-325 / ADR 0068 §3: the one ticket count. The Operation badge shows Waiting on us only.
     myTickets: tickets ? tickets.waitingOnUs : null,
     waitingOnUs: tickets ? tickets.waitingOnUs : null,
