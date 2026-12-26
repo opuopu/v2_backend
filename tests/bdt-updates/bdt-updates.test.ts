@@ -116,13 +116,19 @@ afterAll(async () => {
 });
 
 describe('sending', () => {
-  it('only BDT members send; Sales, the Super Admin and no session are refused', async () => {
-    for (const u of [holder, head, admin]) expect((await send(u, profA)).status).toBe(403);
+  it('BDT members and the Super Admin send; Sales and no session are refused', async () => {
+    for (const u of [holder, head]) expect((await send(u, profA)).status).toBe(403);
+    const bySa = await send(admin, profA, { orderRef: `SA-${tag}` });
+    expect([bySa.status, bySa.body.data?.to?.id]).toEqual([201, holder.id]);
     expect((await request(app).post('/api/v1/bdt-updates').send({})).status).toBe(401);
     const res = await send(bdt1, profA, { kind: 'DELIVERY', file: fileOf(bdt1) });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.data).toMatchObject({ kind: 'DELIVERY', status: 'OPEN', amount: 150, orderRef: `FO-${tag}`, via: 'HOLDER' });
-    expect(await prisma.auditLog.count({ where: { entity: 'BDT_UPDATE', entityId: res.body.data.id, action: 'CREATE' } })).toBe(1);
+    const audit = await prisma.auditLog.findMany({ where: { entity: 'BDT_UPDATE', entityId: res.body.data.id, action: 'CREATE' }, select: { meta: true, changes: true } });
+    expect(audit).toHaveLength(1);
+    // ADR 0124: no message, client name or order text in the audit line.
+    const text = JSON.stringify(audit);
+    for (const t of ['Logo first draft', `Client ${tag}`, `FO-${tag}`]) expect(text).not.toContain(t);
   });
 
   it('checks the fields, the profile and the file', async () => {
@@ -206,12 +212,132 @@ describe('the holder side', () => {
     // The files open for the sender and the holder side, not for other Sales.
     const dl = (u: U, key: string) => request(app).get('/api/v1/files/download-url').query({ key }).set(auth(u.id));
     const file = res.body.data.file.key as string;
-    for (const u of [bdt1, holder, head, admin]) expect((await dl(u, file)).status).toBe(200);
-    for (const u of [bdt1, head]) expect((await dl(u, proof.key)).status).toBe(200);
-    for (const u of [otherSales, bdt2]) {
+    for (const u of [bdt1, bdt2, holder, head, admin]) expect((await dl(u, file)).status).toBe(200);
+    for (const u of [bdt1, bdt2, head]) expect((await dl(u, proof.key)).status).toBe(200);
+    for (const u of [otherSales, headB]) {
       expect((await dl(u, file)).status).toBe(403);
       expect((await dl(u, proof.key)).status).toBe(403);
     }
+  });
+});
+
+describe('ADR 0124: the Updates list', () => {
+  type Row = { id: string; orderRef: string; canDelete: boolean };
+  const list = async (u: U, query = '') => get(u, `/bdt-updates?limit=50&q=${tag}${query}`);
+  const ids = (res: { body: { data: Row[] } }) => res.body.data.map((r) => r.id);
+
+  it('the Super Admin and every BDT member see every update; Sales and no session do not', async () => {
+    const a = (await send(bdt1, profA, { orderRef: `LIST-${tag}` })).body.data.id as string;
+    for (const u of [admin, bdt1, bdt2]) {
+      const res = await list(u);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(ids(res)).toContain(a);
+    }
+    for (const u of [holder, head, otherSales, headB]) expect((await list(u)).status).toBe(403);
+    expect((await request(app).get('/api/v1/bdt-updates')).status).toBe(401);
+    expect((await get(bdt2, '/bdt-updates/profile-options')).body.data.some((p: { id: string }) => p.id === profA)).toBe(true);
+    expect((await get(holder, '/bdt-updates/profile-options')).status).toBe(403);
+    const mine = (await list(bdt1)).body.data.find((r: Row) => r.id === a);
+    const theirs = (await list(bdt2)).body.data.find((r: Row) => r.id === a);
+    expect([mine.canDelete, theirs.canDelete]).toEqual([true, false]);
+  });
+
+  it('filters by status, kind, profile, search and date, 30 a page', async () => {
+    const upd = (await send(bdt1, profA, { orderRef: `F1-${tag}`, message: `needle-${tag}` })).body.data.id as string;
+    const del = (await send(bdt1, profA, { kind: 'DELIVERY', orderRef: `F2-${tag}` })).body.data.id as string;
+    const onB = (await send(bdt1, profB, { orderRef: `F3-${tag}` })).body.data.id as string;
+    await post(holder, `/bdt-updates/${upd}/sent`, { proof: fileOf(holder) });
+    await post(holder, `/bdt-updates/${del}/sent`, { proof: fileOf(holder) });
+    const first = await list(admin);
+    expect(first.body.meta.limit).toBe(50);
+    expect((await get(admin, '/bdt-updates')).body.meta.limit).toBe(30);
+    expect(ids(await list(admin, '&status=SENT'))).toContain(upd);
+    expect(ids(await list(admin, '&status=SENT'))).not.toContain(del);
+    expect(ids(await list(admin, '&status=DELIVERED'))).toEqual([del]);
+    expect(ids(await list(admin, '&status=WIP'))).toContain(onB);
+    expect(ids(await list(admin, '&status=WIP'))).not.toContain(upd);
+    expect(ids(await list(admin, '&kind=DELIVERY'))).toContain(del);
+    expect(ids(await list(admin, '&kind=DELIVERY'))).not.toContain(upd);
+    expect(ids(await list(admin, `&profileId=${profB}`)).every((id) => id !== upd)).toBe(true);
+    expect(ids(await list(admin, `&profileId=${profB}`))).toContain(onB);
+    expect(ids(await get(admin, `/bdt-updates?q=needle-${tag}`))).toEqual([upd]);
+    expect(ids(await get(admin, `/bdt-updates?q=F2-${tag}`))).toEqual([del]);
+    expect((await list(admin, '&from=2000-01-01&to=2000-01-02')).body.data).toEqual([]);
+    const today = new Date(Date.now() + 6 * 3_600_000).toISOString().slice(0, 10);
+    expect(ids(await list(admin, `&from=${today}&to=${today}`))).toContain(upd);
+    expect((await list(admin, '&status=NOPE')).status).toBe(400);
+  });
+});
+
+describe('ADR 0124: delete while WIP', () => {
+  it('only the person who added it, only while WIP; the row, its notices and its file go', async () => {
+    const removed: string[] = [];
+    const { deleteUpdate } = await import('../../src/modules/BdtUpdate/bdtUpdate.service');
+    const file = fileOf(bdt1);
+    const id = (await send(bdt1, profA, { orderRef: `DEL-${tag}`, file })).body.data.id as string;
+    for (const u of [bdt2, admin, holder]) expect((await request(app).delete(`/api/v1/bdt-updates/${id}`).set(auth(u.id))).status).toBe(403);
+    expect((await request(app).delete(`/api/v1/bdt-updates/${randomUUID()}`).set(auth(bdt1.id))).status).toBe(404);
+    const actor = { id: bdt1.id, systemRole: 'USER', accountStatus: 'ACTIVE', deleted: false, memberships: [] } as never;
+    await deleteUpdate(actor, id, async (k) => void removed.push(k));
+    expect(removed).toEqual([file.key]);
+    expect(await prisma.bdtUpdate.count({ where: { id } })).toBe(0);
+    expect(await prisma.notification.count({ where: { payload: { path: ['bdtUpdateId'], equals: id } } })).toBe(0);
+    const audit = await prisma.auditLog.findMany({ where: { entity: 'BDT_UPDATE', entityId: id, action: 'DELETE' }, select: { meta: true, changes: true } });
+    expect(audit).toEqual([{ meta: null, changes: null }]);
+
+    const viaApi = (await send(bdt1, profA, { orderRef: `DEL2-${tag}` })).body.data.id as string;
+    expect((await request(app).delete(`/api/v1/bdt-updates/${viaApi}`).set(auth(bdt1.id))).status).toBe(200);
+    expect(await prisma.bdtUpdate.count({ where: { id: viaApi } })).toBe(0);
+  });
+
+  it('nobody deletes it once it is Sent', async () => {
+    const id = (await send(bdt1, profA, { orderRef: `LOCK-${tag}` })).body.data.id as string;
+    await post(holder, `/bdt-updates/${id}/sent`, { proof: fileOf(holder) });
+    const res = await request(app).delete(`/api/v1/bdt-updates/${id}`).set(auth(bdt1.id));
+    expect([res.status, res.body.message]).toEqual([409, 'This update is already sent to the client, so it stays.']);
+    for (const u of [bdt2, admin]) expect((await request(app).delete(`/api/v1/bdt-updates/${id}`).set(auth(u.id))).status).toBe(403);
+    expect(await prisma.bdtUpdate.count({ where: { id } })).toBe(1);
+  });
+});
+
+describe('ADR 0124: 30 days after Sent or Delivered', () => {
+  it('removes old Sent and Delivered updates completely and keeps WIP and recent ones', async () => {
+    const { removeOldBdtUpdates } = await import('../../src/modules/BdtUpdate/bdtUpdate.service');
+    const mkSent = async (ref: string, kind = 'UPDATE') => {
+      const id = (await send(bdt1, profA, { orderRef: `${ref}-${tag}`, kind, file: fileOf(bdt1) })).body.data.id as string;
+      await post(holder, `/bdt-updates/${id}/sent`, { proof: fileOf(holder) });
+      return id;
+    };
+    const oldUpd = await mkSent('OLD1');
+    const oldDel = await mkSent('OLD2', 'DELIVERY');
+    const recent = await mkSent('NEW1');
+    const wip = (await send(bdt1, profA, { orderRef: `WIP-${tag}` })).body.data.id as string;
+    const longAgo = new Date(Date.now() - 31 * 86_400_000);
+    await prisma.bdtUpdate.updateMany({ where: { id: { in: [oldUpd, oldDel] } }, data: { sentAt: longAgo } });
+    await prisma.bdtUpdate.updateMany({ where: { id: wip }, data: { createdAt: longAgo } });
+    const keys = (await prisma.bdtUpdate.findMany({ where: { id: { in: [oldUpd, oldDel] } }, select: { fileKey: true, proofKey: true } })).flatMap((r) => [r.fileKey, r.proofKey]);
+    const removed: string[] = [];
+    const out = await removeOldBdtUpdates(new Date(), 30, { only: [oldUpd, oldDel, recent, wip], remove: async (k) => void removed.push(k) });
+    expect(out).toEqual({ removed: 2, failed: 0 });
+    expect(removed.sort()).toEqual((keys as string[]).sort());
+    expect((await prisma.bdtUpdate.findMany({ where: { id: { in: [oldUpd, oldDel, recent, wip] } }, select: { id: true } })).map((r) => r.id).sort()).toEqual([recent, wip].sort());
+    expect(await prisma.notification.count({ where: { payload: { path: ['bdtUpdateId'], equals: oldUpd } } })).toBe(0);
+    const audit = await prisma.auditLog.findMany({ where: { entity: 'BDT_UPDATE', entityId: { in: [oldUpd, oldDel] } }, select: { action: true, meta: true, changes: true } });
+    expect(audit.filter((a) => a.action === 'PURGE')).toHaveLength(2);
+    const text = JSON.stringify(audit);
+    for (const t of ['Logo first draft', `Client ${tag}`, `OLD1-${tag}`]) expect(text).not.toContain(t);
+  });
+
+  it('a failed file removal keeps the row for the next night', async () => {
+    const { removeOldBdtUpdates } = await import('../../src/modules/BdtUpdate/bdtUpdate.service');
+    const id = (await send(bdt1, profA, { orderRef: `FAIL-${tag}`, file: fileOf(bdt1) })).body.data.id as string;
+    await post(holder, `/bdt-updates/${id}/sent`, { proof: fileOf(holder) });
+    await prisma.bdtUpdate.update({ where: { id }, data: { sentAt: new Date(Date.now() - 40 * 86_400_000) } });
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const out = await removeOldBdtUpdates(new Date(), 30, { only: [id], remove: async () => Promise.reject(new Error('S3 down')) });
+    spy.mockRestore();
+    expect(out).toEqual({ removed: 0, failed: 1 });
+    expect(await prisma.bdtUpdate.count({ where: { id } })).toBe(1);
   });
 });
 

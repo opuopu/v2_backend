@@ -4,7 +4,7 @@ import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import * as Service from './bdtUpdate.service';
-import { inboxQuerySchema, listQuerySchema, markSentBodySchema, profilesQuerySchema, sendBodySchema } from './bdtUpdate.validation';
+import { allQuerySchema, inboxQuerySchema, listQuerySchema, markSentBodySchema, profilesQuerySchema, sendBodySchema } from './bdtUpdate.validation';
 
 // ADR 0123: BDT Send update.
 
@@ -46,4 +46,21 @@ const profiles = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Profiles', data: await Service.suggestProfiles(actor, tree, q) });
 });
 
-export const BdtUpdateController = { send, mine, inbox, markSent, profiles };
+// ADR 0124: the one Updates list, its profile filter, and delete while WIP.
+const list = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  const { rows, meta } = await Service.listAll(actor, tree, allQuerySchema.parse(req.query));
+  sendResponse(res, { statusCode: 200, success: true, message: 'BDT updates', meta, data: rows });
+});
+
+const profileOptions = catchAsync(async (req, res) => {
+  const { actor, tree } = caller(req);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profiles', data: await Service.profileOptions(actor, tree) });
+});
+
+const remove = catchAsync(async (req, res) => {
+  const { actor } = caller(req);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Update deleted', data: await Service.deleteUpdate(actor, idOf(req)) });
+});
+
+export const BdtUpdateController = { send, mine, inbox, markSent, profiles, list, profileOptions, remove };

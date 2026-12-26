@@ -38,8 +38,27 @@ export const inboxQuerySchema = listQuerySchema.extend({
   status: z.enum(['OPEN', 'SENT']).optional().default('OPEN'),
 });
 
+const day = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date like 2026-12-31')
+  .optional()
+  .transform((v) => v || undefined);
+
+/** ADR 0124: GET /bdt-updates, the one Updates list for the Super Admin and BDT. */
+export const allQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).max(10_000).optional().default(1),
+  limit: z.coerce.number().int().min(1).max(50).optional().default(30),
+  from: day,
+  to: day,
+  q: z.string().trim().max(100).optional().default(''),
+  profileId: z.string().uuid().optional().or(z.literal('').transform(() => undefined)),
+  status: z.enum(['ALL', 'WIP', 'SENT', 'DELIVERED']).optional().default('ALL'),
+  kind: z.enum(['UPDATE', 'DELIVERY']).optional().or(z.literal('').transform(() => undefined)),
+});
+
 export const profilesQuerySchema = z.object({ q: z.string().max(100).optional().default('') });
 
+export type AllQuery = z.infer<typeof allQuerySchema>;
 export type SendBody = z.infer<typeof sendBodySchema>;
 export type MarkSentBody = z.infer<typeof markSentBodySchema>;
 export type BdtFile = z.infer<typeof bdtFileSchema>;

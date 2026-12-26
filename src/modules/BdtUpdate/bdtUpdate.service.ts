@@ -1,21 +1,25 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import { getOrgTree } from '../../authz/orgTree';
-import { isBdtMember, isSalesTeam, isSuperAdmin, isWriter } from '../../authz/rules';
+import { isBdtMember, isLive, isSalesTeam, isSuperAdmin, isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
+import { deleteObject } from '../../lib/storage';
 import { parseKey, registerDownloadCheck } from '../File/file.service';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
-import type { BdtFile, MarkSentBody, SendBody } from './bdtUpdate.validation';
+import type { AllQuery, BdtFile, MarkSentBody, SendBody } from './bdtUpdate.validation';
 
 // ADR 0123: BDT sends a one-way update (or delivery) about a profile's order. It goes to whoever holds the profile at
 // send time, or to the Head of the profile's Sales team when nobody holds it. The holder copies it to the client and
 // marks it Sent with a proof file. The old BDT order threads (ADR 0104) are read-only from now on.
 
-export const BDT_ONLY = 'Only BDT can send updates';
+export const BDT_ONLY = 'Only BDT and the Super Admin can send updates';
+export const LIST_ONLY = 'Only BDT and the Super Admin see the updates list';
+export const OWN_ONLY = 'Only the person who added this update can delete it.';
+export const LOCKED = 'This update is already sent to the client, so it stays.';
 export const NO_RECIPIENT = 'This profile has no holder or team leader yet.';
 export const PICK_PROFILE = 'Pick a profile from the list';
 export const ALREADY_SENT = 'This update is already marked sent.';
@@ -30,9 +34,13 @@ type Person = { id: string; name: string };
 type Recipient = Person & { via: 'HOLDER' | 'TEAM_HEAD' };
 const active = { accountStatus: 'ACTIVE', deletedAt: null } satisfies Prisma.UserWhereInput;
 
+/** ADR 0124: BDT members and the Super Admin send updates, for any profile. */
 const requireBdtSender = (actor: Actor, tree: OrgTree): void => {
-  if (!isWriter(actor) || !isBdtMember(actor, tree)) throw new AppError(403, BDT_ONLY);
+  if (!isWriter(actor) || !(isSuperAdmin(actor) || isBdtMember(actor, tree))) throw new AppError(403, BDT_ONLY);
 };
+
+/** ADR 0124: the Super Admin and every BDT member see every update. */
+export const seesAllUpdates = (actor: Actor, tree: OrgTree): boolean => isSuperAdmin(actor) || (isLive(actor) && isBdtMember(actor, tree));
 
 /** Who holds the profile now (an open hold of an active person), or null. */
 const holderOf = async (db: Prisma.TransactionClient | typeof prisma, profileId: string): Promise<Person | null> => {
@@ -165,7 +173,7 @@ export const sendUpdate = async (actor: Actor, tree: OrgTree, body: SendBody) =>
       },
       select: rowSelect,
     });
-    await writeAudit(tx, { entity: 'BDT_UPDATE', entityId: created.id, action: 'CREATE', actorId: actor.id, meta: { kind: body.kind, profileId: profile.id, recipientId: to.id, via: to.via, orderRef: created.orderRef } });
+    await writeAudit(tx, { entity: 'BDT_UPDATE', entityId: created.id, action: 'CREATE', actorId: actor.id, meta: { kind: body.kind, profileId: profile.id, recipientId: to.id, via: to.via } });
     const text = `${me.fullName} (BDT) sent ${kindWords(body.kind)} for ${clientName} on ${profile.name}`;
     const url = `/messages?bdt=1&update=${created.id}`;
     const notice = await notify(
@@ -244,8 +252,8 @@ export const markSent = async (actor: Actor, tree: OrgTree, id: string, body: Ma
             tx,
             [row.createdBy.id],
             NOTIFICATION_TYPE.BDT_UPDATE_SENT,
-            { bdtUpdateId: id, profileId: row.profile.id, profileName: row.profile.name, byId: actor.id, byName: me.fullName, text, href: '/my-updates' },
-            { push: { userIds: [row.createdBy.id], notice: { title: 'Update sent to the client', body: text, tag: `bdt-update-${id}`, url: '/my-updates', type: NOTIFICATION_TYPE.BDT_UPDATE_SENT } } },
+            { bdtUpdateId: id, profileId: row.profile.id, profileName: row.profile.name, byId: actor.id, byName: me.fullName, text, href: '/bdt' },
+            { push: { userIds: [row.createdBy.id], notice: { title: 'Update sent to the client', body: text, tag: `bdt-update-${id}`, url: '/bdt', type: NOTIFICATION_TYPE.BDT_UPDATE_SENT } } },
           );
     return { row, publish: notice.publish };
   });
@@ -281,6 +289,113 @@ export const suggestProfiles = async (actor: Actor, tree: OrgTree, q: string) =>
 registerDownloadCheck('BDT_UPDATE_FILE', async (actor, file) => {
   const row = await prisma.bdtUpdate.findFirst({ where: { OR: [{ fileKey: file.key }, { proofKey: file.key }] }, select: { id: true, createdById: true } });
   if (!row) return actor.id === file.uploaderId;
-  if (isSuperAdmin(actor) || row.createdById === actor.id) return true;
-  return handles(actor, await getOrgTree(), row.id);
+  if (row.createdById === actor.id) return true;
+  const tree = await getOrgTree();
+  // ADR 0124: every BDT member and the Super Admin see every update, so its files too.
+  return seesAllUpdates(actor, tree) || handles(actor, tree, row.id);
 });
+
+// ADR 0124: the one Updates list, delete while WIP, and the 30-day removal after Sent or Delivered.
+
+const DAY_MS = 86_400_000;
+const dhakaStart = (d: string) => new Date(`${d}T00:00:00+06:00`);
+
+/** WIP is OPEN; Sent is a SENT update; Delivered is a SENT delivery. */
+const statusWhere = (status: AllQuery['status']): Prisma.BdtUpdateWhereInput => {
+  if (status === 'WIP') return { status: 'OPEN' };
+  if (status === 'SENT') return { status: 'SENT', kind: 'UPDATE' };
+  if (status === 'DELIVERED') return { status: 'SENT', kind: 'DELIVERY' };
+  return {};
+};
+
+/** GET /bdt-updates: every update, for the Super Admin and BDT, newest first, with the filters. */
+export const listAll = async (actor: Actor, tree: OrgTree, f: AllQuery) => {
+  if (!seesAllUpdates(actor, tree)) throw new AppError(403, LIST_ONLY);
+  const and: Prisma.BdtUpdateWhereInput[] = [statusWhere(f.status)];
+  if (f.kind) and.push({ kind: f.kind });
+  if (f.profileId) and.push({ profileId: f.profileId });
+  if (f.from) and.push({ createdAt: { gte: dhakaStart(f.from) } });
+  if (f.to) and.push({ createdAt: { lt: new Date(dhakaStart(f.to).getTime() + DAY_MS) } });
+  const q = f.q.trim();
+  if (q) {
+    const has = { contains: q, mode: 'insensitive' } as const;
+    and.push({ OR: [{ clientName: has }, { orderRef: has }, { message: has }] });
+  }
+  const where: Prisma.BdtUpdateWhereInput = { AND: and };
+  const [rows, total] = await Promise.all([
+    prisma.bdtUpdate.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (f.page - 1) * f.limit, take: f.limit, select: rowSelect }),
+    prisma.bdtUpdate.count({ where }),
+  ]);
+  return { rows: rows.map((r) => ({ ...rowOut(r), canDelete: r.status === 'OPEN' && r.createdBy.id === actor.id })), meta: paged(f.page, f.limit, total) };
+};
+
+/** GET /bdt-updates/profile-options: the profiles that have updates, for the list's profile filter. */
+export const profileOptions = async (actor: Actor, tree: OrgTree) => {
+  if (!seesAllUpdates(actor, tree)) throw new AppError(403, LIST_ONLY);
+  return prisma.profile.findMany({ where: { bdtUpdates: { some: {} } }, orderBy: { name: 'asc' }, select: { id: true, name: true } });
+};
+
+/** Every notification about the update: their text names the client, so they go with it. */
+const dropNotices = (tx: Prisma.TransactionClient, id: string) => tx.notification.deleteMany({ where: { payload: { path: ['bdtUpdateId'], equals: id } } });
+
+const removeFiles = async (keys: (string | null)[], remove: (key: string) => Promise<void>) => {
+  for (const key of keys) if (key) await remove(key);
+};
+
+/** DELETE /bdt-updates/:id: only the person who added it, and only while it is WIP. The row, its notices and its file go. */
+export const deleteUpdate = async (actor: Actor, id: string, remove: (key: string) => Promise<void> = deleteObject) => {
+  const row = await prisma.bdtUpdate.findUnique({ where: { id }, select: { id: true, status: true, createdById: true, fileKey: true } });
+  if (!row) throw new AppError(404, NOT_FOUND);
+  if (!isWriter(actor) || row.createdById !== actor.id) throw new AppError(403, OWN_ONLY);
+  if (row.status !== 'OPEN') throw new AppError(409, LOCKED);
+  await prisma.$transaction(async (tx) => {
+    const gone = await tx.bdtUpdate.deleteMany({ where: { id, status: 'OPEN', createdById: actor.id } });
+    if (gone.count === 0) throw new AppError(409, LOCKED);
+    await dropNotices(tx, id);
+    // No message, client or order text: only who did what to which id.
+    await writeAudit(tx, { entity: 'BDT_UPDATE', entityId: id, action: 'DELETE', actorId: actor.id });
+  });
+  try {
+    await removeFiles([row.fileKey], remove);
+  } catch (err) {
+    console.error('Removing a deleted BDT update file failed', id, (err as Error).message);
+  }
+  return { id };
+};
+
+const PURGE_PER_RUN = 500;
+
+/** Sent or Delivered updates past BDT_RETENTION_DAYS (30) since they were marked done. WIP is never picked. */
+export const bdtUpdatesDue = async (now: Date, days: number, only?: string[]) =>
+  prisma.bdtUpdate.findMany({
+    where: { status: 'SENT', sentAt: { lt: new Date(now.getTime() - days * DAY_MS) }, ...(only ? { id: { in: only } } : {}) },
+    orderBy: { sentAt: 'asc' },
+    take: PURGE_PER_RUN,
+    select: { id: true, fileKey: true, proofKey: true },
+  });
+
+/**
+ * Deletes each one completely: its file and proof first (a failure leaves the row to try again the next night), then
+ * the row and its notifications. The audit line keeps only the id.
+ */
+export const removeOldBdtUpdates = async (now: Date, days: number, opts: { only?: string[]; remove?: (key: string) => Promise<void> } = {}) => {
+  const remove = opts.remove ?? deleteObject;
+  let removed = 0;
+  let failed = 0;
+  for (const r of await bdtUpdatesDue(now, days, opts.only)) {
+    try {
+      await removeFiles([r.fileKey, r.proofKey], remove);
+      await prisma.$transaction(async (tx) => {
+        const gone = await tx.bdtUpdate.deleteMany({ where: { id: r.id, status: 'SENT' } });
+        if (gone.count === 0) return;
+        await dropNotices(tx, r.id);
+        await writeAudit(tx, { entity: 'BDT_UPDATE', entityId: r.id, action: 'PURGE', actorId: null });
+      });
+      removed++;
+    } catch (err) {
+      failed++;
+      console.error('Removing an old BDT update failed', r.id, (err as Error).message);
+    }
+  }
+  return { removed, failed };
+};
