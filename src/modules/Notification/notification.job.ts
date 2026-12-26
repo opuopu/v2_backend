@@ -3,7 +3,7 @@ import { registerJob } from '../../jobs/registry';
 import { broadcastFanout, NOTICE_PUSH_QUEUE, REALTIME_FANOUT_QUEUE, runNoticePush, type FanoutJob, type NoticePushJob } from './notification.fanout';
 import { deleteOldNotifications } from './notification.service';
 
-// ADR 0047: daily at 04:45 (Asia/Dhaka), notifications older than 90 days go. Work history is not touched.
+// ADR 0047, ADR 0129: daily at 04:45 (Asia/Dhaka), notifications older than 60 days go. Work history is not touched.
 registerJob({
   name: 'notificationRetention',
   cron: '45 4 * * *',

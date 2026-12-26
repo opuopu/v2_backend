@@ -320,22 +320,22 @@ describe('notification loading (T-216, ADR 0047)', () => {
     expect(meetings.data.every((r: { type: string }) => r.type === 'MEETING_SCHEDULED')).toBe(true);
   });
 
-  it('the retention job deletes only notifications older than 90 days', async () => {
+  it('the retention job deletes only notifications older than 60 days', async () => {
     const { deleteOldNotifications } = await import('../../src/modules/Notification/notification.service');
     const old = await mk('Old');
     const now = new Date();
     const day = 24 * 60 * 60 * 1000;
     await prisma.notification.createMany({
       data: [
-        { recipientId: old.id, type: 'WORK_ITEM_NEW', payload: { age: 91 }, createdAt: new Date(now.getTime() - 91 * day) },
+        { recipientId: old.id, type: 'WORK_ITEM_NEW', payload: { age: 61 }, createdAt: new Date(now.getTime() - 61 * day) },
         { recipientId: old.id, type: 'WORK_ITEM_NEW', payload: { age: 200 }, createdAt: new Date(now.getTime() - 200 * day) },
-        { recipientId: old.id, type: 'WORK_ITEM_NEW', payload: { age: 89 }, createdAt: new Date(now.getTime() - 89 * day) },
+        { recipientId: old.id, type: 'WORK_ITEM_NEW', payload: { age: 59 }, createdAt: new Date(now.getTime() - 59 * day) },
         { recipientId: old.id, type: 'WORK_ITEM_NEW', payload: { age: 0 }, createdAt: now },
       ],
     });
     expect(await deleteOldNotifications(now, 1, { recipientIds: [old.id] })).toBe(2);
     const left = await prisma.notification.findMany({ where: { recipientId: old.id }, select: { payload: true } });
-    expect(left.map((r) => (r.payload as { age: number }).age).sort((a, b) => a - b)).toEqual([0, 89]);
+    expect(left.map((r) => (r.payload as { age: number }).age).sort((a, b) => a - b)).toEqual([0, 59]);
   });
 });
 
