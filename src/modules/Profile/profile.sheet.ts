@@ -78,12 +78,18 @@ export const kamCheck = {
   rename: async (oldName: string, newName: string): Promise<string> => {
     const sheet = await readLive();
     const found = sheet.get(normaliseProfileName(newName));
-    if (!found || sheet.has(normaliseProfileName(oldName))) throw new AppError(409, KAM_RENAME_FIRST);
+    // T-408: say which half is missing.
+    if (!found) throw new AppError(409, `${newName.trim()} is not in the KAM sheet. ${KAM_RENAME_FIRST}`);
+    if (sheet.has(normaliseProfileName(oldName))) throw new AppError(409, `The KAM sheet still uses ${oldName}. ${KAM_RENAME_FIRST}`);
     return found.name;
   },
   /** 409 while the current tab still has the name or any of its other KAM names. */
   remove: async (names: string[]): Promise<void> => {
+    if (await kamCheck.inSheet(names)) throw new AppError(409, KAM_REMOVE_FIRST);
+  },
+  /** T-408: the current tab still has the name or one of its other KAM names (503 when the sheet cannot be read). */
+  inSheet: async (names: string[]): Promise<boolean> => {
     const sheet = await readLive();
-    if (names.some((n) => sheet.has(normaliseProfileName(n)))) throw new AppError(409, KAM_REMOVE_FIRST);
+    return names.some((n) => sheet.has(normaliseProfileName(n)));
   },
 };

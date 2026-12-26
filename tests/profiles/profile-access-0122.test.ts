@@ -85,7 +85,7 @@ const profile = (name: string, salesTeamId: string | null = team) =>
     .create({ data: { name, salesTeamId }, select: { id: true } })
     .then((r) => r.id);
 let n = 0;
-const project = (profileName: string, profileId: string) =>
+const project = (profileName: string, profileId: string, status: 'WIP' | 'DELIVERED' = 'WIP') =>
   prisma.project.create({
     data: {
       orderNumber: `PA-${tag}-${++n}`,
@@ -95,7 +95,7 @@ const project = (profileName: string, profileId: string) =>
       profileName,
       profileId,
       clientUserId: `PA-${tag}-c${n}`,
-      status: 'WIP',
+      status,
       orderDate: new Date('2026-11-01'),
       valueCents: 1n,
       lastSyncedAt: new Date(),
@@ -306,12 +306,12 @@ describe('rename and delete follow the KAM sheet', () => {
     let res = await api(admin).patch(`/profiles/${id}`, { name: N('new') });
     expect(res.status).toBe(409);
     expect(res.body.message).toBe(
-      'Change the name in the KAM sheet first, then edit it here.',
+      `The KAM sheet still uses ${N('old')}. Change the name in the KAM sheet first, then edit it here.`,
     );
     inSheet = [];
-    expect(
-      (await api(admin).patch(`/profiles/${id}`, { name: N('new') })).status,
-    ).toBe(409);
+    res = await api(admin).patch(`/profiles/${id}`, { name: N('new') });
+    expect(res.status).toBe(409);
+    expect(res.body.message).toBe(`${N('new')} is not in the KAM sheet. Change the name in the KAM sheet first, then edit it here.`);
     sheetDown = true;
     res = await api(admin).patch(`/profiles/${id}`, { name: N('new') });
     expect(res.status).toBe(503);
@@ -335,9 +335,7 @@ describe('rename and delete follow the KAM sheet', () => {
     inSheet = [N('gone alias')];
     const res = await api(admin).del(`/profiles/${id}`);
     expect(res.status).toBe(409);
-    expect(res.body.message).toBe(
-      'Remove this profile from the KAM sheet first, then delete it here.',
-    );
+    expect(res.body.message).toBe(`Can't delete ${N('gone')} yet. It is still in the KAM sheet. Remove it from the KAM sheet first.`);
     sheetDown = true;
     expect((await api(admin).del(`/profiles/${id}`)).status).toBe(503);
     sheetDown = false;
@@ -348,9 +346,39 @@ describe('rename and delete follow the KAM sheet', () => {
     expect(await prisma.profile.count({ where: { id } })).toBe(0);
   });
 
-  it('a profile with projects is hidden, not removed, and leaves the list', async () => {
+  it('T-408: WIP projects and the KAM sheet both block a delete, and the check lists every reason', async () => {
+    const id = await profile(N('wip'));
+    await project(N('wip'), id, 'WIP');
+    await project(N('wip'), id, 'WIP');
+    inSheet = [N('wip')];
+    let check = await api(admin).get(`/profiles/${id}/delete-check`);
+    expect(check.status).toBe(200);
+    expect(check.body.data).toMatchObject({ wipProjects: 2, inKamSheet: true });
+    expect(check.body.data.reasons).toEqual([
+      'It has 2 WIP projects in the portal. Deliver them first.',
+      'It is still in the KAM sheet. Remove it from the KAM sheet first.',
+    ]);
+    let res = await api(admin).del(`/profiles/${id}`);
+    expect(res.status).toBe(409);
+    expect(res.body.message).toBe(
+      `Can't delete ${N('wip')} yet. It has 2 WIP projects in the portal. Deliver them first. It is still in the KAM sheet. Remove it from the KAM sheet first.`,
+    );
+    // Out of the sheet but still WIP: still refused.
+    inSheet = [];
+    res = await api(admin).del(`/profiles/${id}`);
+    expect(res.status).toBe(409);
+    expect(res.body.message).toBe(`Can't delete ${N('wip')} yet. It has 2 WIP projects in the portal. Deliver them first.`);
+    await prisma.project.updateMany({ where: { profileId: id }, data: { status: 'DELIVERED' } });
+    check = await api(admin).get(`/profiles/${id}/delete-check`);
+    expect(check.body.data.reasons).toEqual([]);
+    // Only people who may change the profile can ask.
+    expect((await api(salesMember).get(`/profiles/${id}/delete-check`)).status).toBe(403);
+    expect((await api(admin).del(`/profiles/${id}`)).status).toBe(200);
+  });
+
+  it('a profile with delivered projects is hidden, not removed, and leaves the list', async () => {
     const id = await profile(N('busy'));
-    await project(N('busy'), id);
+    await project(N('busy'), id, 'DELIVERED');
     const res = await api(admin).del(`/profiles/${id}`);
     expect(res.status).toBe(200);
     expect(res.body.data.hidden).toBe(true);

@@ -228,6 +228,8 @@ describe('delete', () => {
     const id = await profile(p('used'), teamA);
     await project(p('used'), id);
     await project(p('used'), id);
+    // T-408: WIP projects block a delete, so these are delivered.
+    await prisma.project.updateMany({ where: { profileId: id }, data: { status: 'DELIVERED' } });
     const res = await del(leadA, id);
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({ hidden: true });

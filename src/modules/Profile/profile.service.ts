@@ -123,14 +123,41 @@ export const updateProfile = async (actor: Actor, tree: OrgTree, id: string, inp
 export type DeleteResult = { id: string; name: string; hidden: boolean };
 
 /**
+ * T-408: why a profile cannot be deleted yet. Both are checked and every reason is listed: it still has WIP projects
+ * in the portal (deliver them first), and the KAM sheet still has its name (remove it there first).
+ */
+export type DeleteCheck = { wipProjects: number; inKamSheet: boolean; reasons: string[] };
+
+export const deleteBlockers = async (p: { id: string; name: string; names: { name: string }[] }): Promise<DeleteCheck> => {
+  const [wipProjects, inKamSheet] = await Promise.all([
+    prisma.project.count({ where: { profileId: p.id, status: 'WIP' } }),
+    kamCheck.inSheet([p.name, ...p.names.map((n) => n.name)]),
+  ]);
+  const reasons: string[] = [];
+  if (wipProjects > 0) reasons.push(`It has ${wipProjects} WIP ${wipProjects === 1 ? 'project' : 'projects'} in the portal. Deliver ${wipProjects === 1 ? 'it' : 'them'} first.`);
+  if (inKamSheet) reasons.push('It is still in the KAM sheet. Remove it from the KAM sheet first.');
+  return { wipProjects, inKamSheet, reasons };
+};
+
+const loadForDelete = async (actor: Actor, tree: OrgTree, id: string) => {
+  const p = await prisma.profile.findUnique({ where: { id }, select: { id: true, name: true, salesTeamId: true, isActive: true, names: { select: { name: true } } } });
+  if (!p) throw new AppError(404, 'Profile not found');
+  if (!canChangeProfile(actor, tree, p.salesTeamId)) throw new AppError(403, FORBIDDEN);
+  return p;
+};
+
+/** GET /profiles/:id/delete-check: what the delete popup shows before anything is deleted. */
+export const deleteCheck = async (actor: Actor, tree: OrgTree, id: string): Promise<DeleteCheck> => deleteBlockers(await loadForDelete(actor, tree, id));
+
+/**
  * ADR 0048, 0122: only once the KAM sheet has neither the name nor its other KAM names. A profile that projects or
  * update entries use is hidden (isActive false) and keeps every link; an unused one is deleted with its names.
  */
 export const deleteProfile = async (actor: Actor, tree: OrgTree, id: string): Promise<DeleteResult> => {
-  const p = await prisma.profile.findUnique({ where: { id }, select: { id: true, name: true, salesTeamId: true, isActive: true, names: { select: { name: true } } } });
-  if (!p) throw new AppError(404, 'Profile not found');
-  if (!canChangeProfile(actor, tree, p.salesTeamId)) throw new AppError(403, FORBIDDEN);
-  await kamCheck.remove([p.name, ...p.names.map((n) => n.name)]);
+  const p = await loadForDelete(actor, tree, id);
+  // T-408: refused while it has WIP projects or the KAM sheet still has it; every reason in one message.
+  const check = await deleteBlockers(p);
+  if (check.reasons.length) throw new AppError(409, `Can't delete ${p.name} yet. ${check.reasons.join(' ')}`);
 
   return prisma.$transaction(async (tx) => {
     // Lock the row so a sync linking a project waits, then count inside the same transaction.

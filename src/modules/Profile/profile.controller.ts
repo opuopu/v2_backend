@@ -58,6 +58,14 @@ const remove = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: data.hidden ? 'Profile hidden' : 'Profile deleted', data });
 });
 
+const deleteCheck = catchAsync(async (req, res) => {
+  const actor = actorOf(req);
+  const parsed = profileIdSchema.safeParse(req.params.id);
+  if (!parsed.success) throw new AppError(404, 'Profile not found');
+  const data = await ProfileService.deleteCheck(actor, treeOf(req), parsed.data);
+  sendResponse(res, { statusCode: 200, success: true, message: data.reasons.length ? 'Not yet' : 'Ready to delete', data });
+});
+
 const manage = catchAsync(async (req, res) => {
   const q = manageQuerySchema.parse(req.query);
   const { data, nextCursor, total } = await listManagedProfiles(actorOf(req), treeOf(req), q);
@@ -106,4 +114,4 @@ const setAccessFor = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Profile access saved', data });
 });
 
-export const ProfileController = { list, create, update, remove, manage, log, assign, options, importCsv, access, setAccessFor };
+export const ProfileController = { list, create, update, remove, deleteCheck, manage, log, assign, options, importCsv, access, setAccessFor };

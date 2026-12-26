@@ -18,6 +18,7 @@ router.post('/', requireActor(), ProfileController.create);
 router.patch('/:id', requireActor(), ProfileController.update);
 // T-292 / ADR 0060 Q3: the profile's default Ops team.
 router.patch('/:id/default-ops-team', requireActor(), defaultOpsTeamHandler);
+router.get('/:id/delete-check', requireActor(), ProfileController.deleteCheck);
 router.delete('/:id', requireActor(), ProfileController.remove);
 
 export const ProfileRoutes = router;
