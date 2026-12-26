@@ -4,7 +4,7 @@ import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import * as Service from './bdtUpdate.service';
-import { allQuerySchema, inboxQuerySchema, listQuerySchema, markSentBodySchema, profilesQuerySchema, sendBodySchema } from './bdtUpdate.validation';
+import { allQuerySchema, markSentBodySchema, profilesQuerySchema, sendBodySchema } from './bdtUpdate.validation';
 
 // ADR 0123: BDT Send update.
 
@@ -20,23 +20,9 @@ const send = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 201, success: true, message: 'Update sent', data });
 });
 
-const mine = catchAsync(async (req, res) => {
-  const { actor } = caller(req);
-  const { page, limit } = listQuerySchema.parse(req.query);
-  const { rows, meta } = await Service.myUpdates(actor, page, limit);
-  sendResponse(res, { statusCode: 200, success: true, message: 'My updates', meta, data: rows });
-});
-
-const inbox = catchAsync(async (req, res) => {
-  const { actor, tree } = caller(req);
-  const { status, page, limit } = inboxQuerySchema.parse(req.query);
-  const { rows, meta } = await Service.inbox(actor, tree, status, page, limit);
-  sendResponse(res, { statusCode: 200, success: true, message: 'BDT updates', meta, data: rows });
-});
-
 const markSent = catchAsync(async (req, res) => {
-  const { actor, tree } = caller(req);
-  const data = await Service.markSent(actor, tree, idOf(req), markSentBodySchema.parse(req.body));
+  const { actor } = caller(req);
+  const data = await Service.markSent(actor, idOf(req), markSentBodySchema.parse(req.body));
   sendResponse(res, { statusCode: 200, success: true, message: 'Marked sent', data });
 });
 
@@ -63,4 +49,4 @@ const remove = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Update deleted', data: await Service.deleteUpdate(actor, idOf(req)) });
 });
 
-export const BdtUpdateController = { send, mine, inbox, markSent, profiles, list, profileOptions, remove };
+export const BdtUpdateController = { send, markSent, profiles, list, profileOptions, remove };

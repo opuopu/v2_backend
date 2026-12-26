@@ -4,6 +4,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // ADR 0123: BDT's one-way Send update. Who sends, who it goes to, who sees and marks it Sent, and the closed BDT threads.
+// ADR 0125: only BDT sends; the holder sees and marks their profiles' updates on the same list; the Super Admin only looks.
 
 vi.mock('../../src/lib/prisma', async () => {
   const { createTestPrisma } = await import('../helpers/db');
@@ -116,10 +117,11 @@ afterAll(async () => {
 });
 
 describe('sending', () => {
-  it('BDT members and the Super Admin send; Sales and no session are refused', async () => {
+  it('BDT members send; Sales, the Super Admin and no session are refused', async () => {
     for (const u of [holder, head]) expect((await send(u, profA)).status).toBe(403);
     const bySa = await send(admin, profA, { orderRef: `SA-${tag}` });
-    expect([bySa.status, bySa.body.data?.to?.id]).toEqual([201, holder.id]);
+    expect([bySa.status, bySa.body.message]).toEqual([403, 'Only BDT can send updates']);
+    expect((await get(admin, `/bdt-updates/profiles?q=${tag}`)).status).toBe(403);
     expect((await request(app).post('/api/v1/bdt-updates').send({})).status).toBe(401);
     const res = await send(bdt1, profA, { kind: 'DELIVERY', file: fileOf(bdt1) });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
@@ -161,63 +163,72 @@ describe('sending', () => {
     expect(byId.get(profC)).toMatchObject({ goesTo: null });
     expect(byId.has(profOff)).toBe(false);
   });
-
-  it('My updates lists only the sender’s own, newest first', async () => {
-    await send(bdt2, profA, { orderRef: `MINE-${tag}` });
-    const mine = await get(bdt2, '/bdt-updates/mine');
-    expect(mine.status).toBe(200);
-    expect(mine.body.data.map((r: { orderRef: string }) => r.orderRef)).toEqual([`MINE-${tag}`]);
-    expect(mine.body.meta).toMatchObject({ page: 1, total: 1 });
-    const all = await get(bdt1, '/bdt-updates/mine?limit=50');
-    const times = all.body.data.map((r: { createdAt: string }) => r.createdAt);
-    expect([...times].sort().reverse()).toEqual(times);
-  });
 });
 
-describe('the holder side', () => {
-  it('the recipient, the holder, the team Head and Deputy and the Super Admin see it; other Sales and BDT do not', async () => {
-    const res = await send(bdt1, profA, { orderRef: `SEE-${tag}` });
-    const id = res.body.data.id as string;
-    const sees = async (u: U) => ((await get(u, '/bdt-updates/inbox?status=OPEN&limit=50')).body.data as { id: string }[]).some((r) => r.id === id);
-    for (const u of [holder, head, deputy, admin]) expect(await sees(u)).toBe(true);
-    for (const u of [otherSales, bdt1, bdt2, headB]) expect(await sees(u)).toBe(false);
-    const forB = await send(bdt1, profB);
-    expect(((await get(headB, '/bdt-updates/inbox')).body.data as { id: string }[]).some((r) => r.id === forB.body.data.id)).toBe(true);
-    const counts = await get(holder, '/work/counts');
-    expect(counts.body.data.bdtToSend).toBeGreaterThan(0);
+describe('ADR 0125: the holder side', () => {
+  type Row = { id: string; profile: { id: string }; file: { key: string } | null; files: { key: string }[]; to: { id: string } };
+  const rowsOf = async (u: U) => {
+    const res = await get(u, `/bdt-updates?limit=50&q=${tag}`);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    return res.body.data as Row[];
+  };
+
+  it('a Sales holder sees only the updates of the profiles they hold; others on the team see none', async () => {
+    const a = (await send(bdt1, profA, { orderRef: `SEE-${tag}`, file: fileOf(bdt1) })).body.data.id as string;
+    const b = (await send(bdt1, profB, { orderRef: `SEEB-${tag}` })).body.data.id as string;
+    const mine = await rowsOf(holder);
+    expect(mine.map((r) => r.id)).toContain(a);
+    expect(mine.every((r) => r.profile.id === profA)).toBe(true);
+    const row = mine.find((r) => r.id === a)!;
+    expect(row.files.map((f) => f.key)).toEqual([row.file!.key]);
+    for (const u of [head, deputy, otherSales]) expect((await rowsOf(u)).map((r) => r.id)).not.toContain(a);
+    // Nobody holds profile B, so it went to its team Head, who sees it and nothing of profile A.
+    const forHeadB = await rowsOf(headB);
+    expect(forHeadB.map((r) => r.id)).toEqual(expect.arrayContaining([b]));
+    expect(forHeadB.some((r) => r.profile.id === profA)).toBe(false);
+    for (const u of [admin, bdt1, bdt2]) expect((await rowsOf(u)).map((r) => r.id)).toEqual(expect.arrayContaining([a, b]));
+    expect((await get(holder, '/work/counts')).body.data.bdtToSend).toBeGreaterThan(0);
     expect((await get(otherSales, '/work/counts')).body.data.bdtToSend).toBe(0);
+    expect((await get(admin, '/work/counts')).body.data.bdtToSend).toBe(0);
   });
 
-  it('Mark sent needs a proof file of the caller, only the people who see it, and only once', async () => {
+  it('Mark sent: only the holder, with a proof file of their own, only once; the Super Admin cannot', async () => {
     const res = await send(bdt1, profA, { orderRef: `SENT-${tag}`, file: fileOf(bdt1) });
     const id = res.body.data.id as string;
-    expect((await post(head, `/bdt-updates/${id}/sent`, {})).status).toBe(400);
-    expect((await post(head, `/bdt-updates/${id}/sent`, { proof: fileOf(holder) })).status).toBe(400);
-    expect((await post(head, `/bdt-updates/${id}/sent`, { proof: fileOf(head, 'SENT_PROOF') })).status).toBe(400);
-    for (const u of [otherSales, bdt1, headB]) expect((await post(u, `/bdt-updates/${id}/sent`, { proof: fileOf(u) })).status).toBe(403);
-    expect((await post(head, `/bdt-updates/${randomUUID()}/sent`, { proof: fileOf(head) })).status).toBe(404);
+    expect((await post(holder, `/bdt-updates/${id}/sent`, {})).status).toBe(400);
+    expect((await post(holder, `/bdt-updates/${id}/sent`, { proof: fileOf(head) })).status).toBe(400);
+    expect((await post(holder, `/bdt-updates/${id}/sent`, { proof: fileOf(holder, 'SENT_PROOF') })).status).toBe(400);
+    for (const u of [head, deputy, otherSales, bdt1, headB, admin]) expect((await post(u, `/bdt-updates/${id}/sent`, { proof: fileOf(u) })).status).toBe(403);
+    expect((await post(holder, `/bdt-updates/${randomUUID()}/sent`, { proof: fileOf(holder) })).status).toBe(404);
 
     const proof = fileOf(holder);
     const ok = await post(holder, `/bdt-updates/${id}/sent`, { proof, note: 'Sent on Fiverr' });
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
     expect(ok.body.data).toMatchObject({ status: 'SENT', sentBy: { id: holder.id }, proof: { key: proof.key }, proofNote: 'Sent on Fiverr' });
-    const again = await post(head, `/bdt-updates/${id}/sent`, { proof: fileOf(head) });
+    const again = await post(holder, `/bdt-updates/${id}/sent`, { proof: fileOf(holder) });
     expect([again.status, again.body.message]).toEqual([409, 'This update is already marked sent.']);
     expect(await prisma.notification.count({ where: { recipientId: bdt1.id, type: 'BDT_UPDATE_SENT', payload: { path: ['bdtUpdateId'], equals: id } } })).toBe(1);
     expect(await prisma.auditLog.count({ where: { entity: 'BDT_UPDATE', entityId: id, action: 'STATUS_CHANGE' } })).toBe(1);
-    const sent = await get(head, '/bdt-updates/inbox?status=SENT&limit=50');
-    expect(sent.body.data.some((r: { id: string }) => r.id === id)).toBe(true);
-    expect(sent.body.meta.counts.sent).toBeGreaterThan(0);
+    const listed = (await rowsOf(admin)).find((r) => r.id === id) as unknown as Record<string, unknown>;
+    expect(listed).toMatchObject({ status: 'SENT', from: { id: bdt1.id }, to: { id: holder.id }, sentBy: { id: holder.id }, proof: { key: proof.key } });
+    expect(listed.sentAt).toBeTruthy();
 
-    // The files open for the sender and the holder side, not for other Sales.
+    // The files open for BDT, the Super Admin and the holder; not for other Sales, even the team Head.
     const dl = (u: U, key: string) => request(app).get('/api/v1/files/download-url').query({ key }).set(auth(u.id));
     const file = res.body.data.file.key as string;
-    for (const u of [bdt1, bdt2, holder, head, admin]) expect((await dl(u, file)).status).toBe(200);
-    for (const u of [bdt1, bdt2, head]) expect((await dl(u, proof.key)).status).toBe(200);
-    for (const u of [otherSales, headB]) {
+    for (const u of [bdt1, bdt2, holder, admin]) {
+      expect((await dl(u, file)).status).toBe(200);
+      expect((await dl(u, proof.key)).status).toBe(200);
+    }
+    for (const u of [head, otherSales, headB]) {
       expect((await dl(u, file)).status).toBe(403);
       expect((await dl(u, proof.key)).status).toBe(403);
     }
+  });
+
+  it('the old inbox and mine routes are gone', async () => {
+    expect((await get(holder, '/bdt-updates/inbox')).status).not.toBe(200);
+    expect((await get(bdt1, '/bdt-updates/mine')).status).not.toBe(200);
   });
 });
 
@@ -226,14 +237,14 @@ describe('ADR 0124: the Updates list', () => {
   const list = async (u: U, query = '') => get(u, `/bdt-updates?limit=50&q=${tag}${query}`);
   const ids = (res: { body: { data: Row[] } }) => res.body.data.map((r) => r.id);
 
-  it('the Super Admin and every BDT member see every update; Sales and no session do not', async () => {
+  it('the Super Admin and every BDT member see every update; other Sales and no session do not', async () => {
     const a = (await send(bdt1, profA, { orderRef: `LIST-${tag}` })).body.data.id as string;
     for (const u of [admin, bdt1, bdt2]) {
       const res = await list(u);
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(ids(res)).toContain(a);
     }
-    for (const u of [holder, head, otherSales, headB]) expect((await list(u)).status).toBe(403);
+    for (const u of [head, otherSales, headB]) expect(ids(await list(u))).not.toContain(a);
     expect((await request(app).get('/api/v1/bdt-updates')).status).toBe(401);
     expect((await get(bdt2, '/bdt-updates/profile-options')).body.data.some((p: { id: string }) => p.id === profA)).toBe(true);
     expect((await get(holder, '/bdt-updates/profile-options')).status).toBe(403);

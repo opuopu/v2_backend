@@ -1,7 +1,7 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import { getOrgTree } from '../../authz/orgTree';
-import { isBdtMember, isLive, isSalesTeam, isSuperAdmin, isWriter } from '../../authz/rules';
+import { isBdtMember, isLive, isSuperAdmin, isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -15,9 +15,10 @@ import type { AllQuery, BdtFile, MarkSentBody, SendBody } from './bdtUpdate.vali
 // ADR 0123: BDT sends a one-way update (or delivery) about a profile's order. It goes to whoever holds the profile at
 // send time, or to the Head of the profile's Sales team when nobody holds it. The holder copies it to the client and
 // marks it Sent with a proof file. The old BDT order threads (ADR 0104) are read-only from now on.
+// ADR 0125: one BDT updates page for BDT, the holders and the Super Admin (view only); no more inbox in Messages.
 
-export const BDT_ONLY = 'Only BDT and the Super Admin can send updates';
-export const LIST_ONLY = 'Only BDT and the Super Admin see the updates list';
+export const BDT_ONLY = 'Only BDT can send updates';
+export const LIST_ONLY = 'Only BDT and the Super Admin see the profile filter';
 export const OWN_ONLY = 'Only the person who added this update can delete it.';
 export const LOCKED = 'This update is already sent to the client, so it stays.';
 export const NO_RECIPIENT = 'This profile has no holder or team leader yet.';
@@ -34,9 +35,9 @@ type Person = { id: string; name: string };
 type Recipient = Person & { via: 'HOLDER' | 'TEAM_HEAD' };
 const active = { accountStatus: 'ACTIVE', deletedAt: null } satisfies Prisma.UserWhereInput;
 
-/** ADR 0124: BDT members and the Super Admin send updates, for any profile. */
+/** ADR 0125: only BDT members send updates, for any profile. The Super Admin only looks. */
 const requireBdtSender = (actor: Actor, tree: OrgTree): void => {
-  if (!isWriter(actor) || !(isSuperAdmin(actor) || isBdtMember(actor, tree))) throw new AppError(403, BDT_ONLY);
+  if (!isWriter(actor) || !isBdtMember(actor, tree)) throw new AppError(403, BDT_ONLY);
 };
 
 /** ADR 0124: the Super Admin and every BDT member see every update. */
@@ -72,21 +73,18 @@ export const recipientOf = async (db: Prisma.TransactionClient | typeof prisma, 
 };
 
 /**
- * Who sees an update on the holder side: its recipient, whoever holds its profile now, and the Head or Deputy of the
- * profile's Sales team. The Super Admin sees every one.
+ * ADR 0125: the Sales side of an update: the profiles this person holds now, plus the updates that went to them as the
+ * team Head while nobody holds the profile. Nobody else on the Sales side sees or marks it.
  */
-export const inboxWhere = async (actor: Actor, tree: OrgTree): Promise<Prisma.BdtUpdateWhereInput> => {
-  if (isSuperAdmin(actor)) return {};
-  const leadTeams = actor.memberships.filter((m) => (m.position === 'HEAD' || m.position === 'DEPUTY') && isSalesTeam(tree, m.unitId)).map((m) => m.unitId);
+export const holderWhere = async (actor: Actor): Promise<Prisma.BdtUpdateWhereInput> => {
   const held = (await prisma.profileHold.findMany({ where: { userId: actor.id, endedAt: null }, select: { profileId: true } })).map((h) => h.profileId);
-  const or: Prisma.BdtUpdateWhereInput[] = [{ recipientId: actor.id }];
+  const or: Prisma.BdtUpdateWhereInput[] = [{ recipientId: actor.id, profile: { holds: { none: { endedAt: null } } } }];
   if (held.length) or.push({ profileId: { in: held } });
-  if (leadTeams.length) or.push({ profile: { salesTeamId: { in: leadTeams } } });
   return { OR: or };
 };
 
-/** OPEN updates this person can mark sent: the Messages badge. */
-export const toSendCount = async (actor: Actor, tree: OrgTree): Promise<number> => prisma.bdtUpdate.count({ where: { AND: [{ status: 'OPEN' }, await inboxWhere(actor, tree)] } });
+/** WIP updates this person can mark: the BDT updates menu badge. */
+export const toSendCount = async (actor: Actor): Promise<number> => prisma.bdtUpdate.count({ where: { AND: [{ status: 'OPEN' }, await holderWhere(actor)] } });
 
 const rowSelect = {
   id: true,
@@ -116,7 +114,9 @@ type Row = Prisma.BdtUpdateGetPayload<{ select: typeof rowSelect }>;
 
 const fileOut = (key: string | null, name: string | null, contentType: string | null, size: number | null) => (key ? { key, name: name ?? 'file', contentType: contentType ?? '', size: size ?? 0 } : null);
 
-export const rowOut = (r: Row) => ({
+export const rowOut = (r: Row) => {
+  const file = fileOut(r.fileKey, r.fileName, r.fileContentType, r.fileSize);
+  return {
   id: r.id,
   kind: r.kind,
   status: r.status,
@@ -126,7 +126,8 @@ export const rowOut = (r: Row) => ({
   orderRef: r.orderRef,
   amount: r.amountCents === null ? null : Number(r.amountCents) / 100,
   message: r.message,
-  file: fileOut(r.fileKey, r.fileName, r.fileContentType, r.fileSize),
+  file,
+  files: file ? [file] : [],
   from: { id: r.createdBy.id, name: r.createdBy.fullName },
   to: { id: r.recipient.id, name: r.recipient.fullName },
   createdAt: r.createdAt,
@@ -134,7 +135,8 @@ export const rowOut = (r: Row) => ({
   sentBy: r.sentBy ? { id: r.sentBy.id, name: r.sentBy.fullName } : null,
   proof: fileOut(r.proofKey, r.proofName, r.proofContentType, r.proofSize),
   proofNote: r.proofNote,
-});
+  };
+};
 
 /** The file must be the caller's own BDT_UPDATE_FILE upload. */
 const checkFile = (actorId: string, f: BdtFile): void => {
@@ -175,7 +177,7 @@ export const sendUpdate = async (actor: Actor, tree: OrgTree, body: SendBody) =>
     });
     await writeAudit(tx, { entity: 'BDT_UPDATE', entityId: created.id, action: 'CREATE', actorId: actor.id, meta: { kind: body.kind, profileId: profile.id, recipientId: to.id, via: to.via } });
     const text = `${me.fullName} (BDT) sent ${kindWords(body.kind)} for ${clientName} on ${profile.name}`;
-    const url = `/messages?bdt=1&update=${created.id}`;
+    const url = `/bdt?update=${created.id}`;
     const notice = await notify(
       tx,
       [to.id],
@@ -191,38 +193,14 @@ export const sendUpdate = async (actor: Actor, tree: OrgTree, body: SendBody) =>
 
 const paged = (page: number, limit: number, total: number) => ({ page, limit, total, totalPage: Math.max(1, Math.ceil(total / limit)) });
 
-/** GET /bdt-updates/mine: the sender's own, newest first. */
-export const myUpdates = async (actor: Actor, page: number, limit: number) => {
-  const where: Prisma.BdtUpdateWhereInput = { createdById: actor.id };
-  const [rows, total] = await Promise.all([
-    prisma.bdtUpdate.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * limit, take: limit, select: rowSelect }),
-    prisma.bdtUpdate.count({ where }),
-  ]);
-  return { rows: rows.map(rowOut), meta: paged(page, limit, total) };
-};
+/** True when the person is on the Sales side of the update (ADR 0125). */
+const handles = async (actor: Actor, id: string): Promise<boolean> => (await prisma.bdtUpdate.count({ where: { AND: [{ id }, await holderWhere(actor)] } })) > 0;
 
-/** GET /bdt-updates/inbox?status: To send (oldest first, so nothing waits too long) or Sent (newest first). */
-export const inbox = async (actor: Actor, tree: OrgTree, status: 'OPEN' | 'SENT', page: number, limit: number) => {
-  const seen = await inboxWhere(actor, tree);
-  const where: Prisma.BdtUpdateWhereInput = { AND: [{ status }, seen] };
-  const orderBy: Prisma.BdtUpdateOrderByWithRelationInput[] = status === 'OPEN' ? [{ createdAt: 'asc' }, { id: 'asc' }] : [{ sentAt: 'desc' }, { id: 'desc' }];
-  const [rows, total, open, sent] = await Promise.all([
-    prisma.bdtUpdate.findMany({ where, orderBy, skip: (page - 1) * limit, take: limit, select: rowSelect }),
-    prisma.bdtUpdate.count({ where }),
-    prisma.bdtUpdate.count({ where: { AND: [{ status: 'OPEN' }, seen] } }),
-    prisma.bdtUpdate.count({ where: { AND: [{ status: 'SENT' }, seen] } }),
-  ]);
-  return { rows: rows.map(rowOut), meta: { ...paged(page, limit, total), counts: { open, sent } } };
-};
-
-/** True when the person sees the update on the holder side. */
-const handles = async (actor: Actor, tree: OrgTree, id: string): Promise<boolean> => (await prisma.bdtUpdate.count({ where: { AND: [{ id }, await inboxWhere(actor, tree)] } })) > 0;
-
-/** POST /bdt-updates/:id/sent: the holder side copied it to the client; the proof file is required. */
-export const markSent = async (actor: Actor, tree: OrgTree, id: string, body: MarkSentBody) => {
+/** POST /bdt-updates/:id/sent: the holder sent it to the client; the proof file is required. Only the holder side marks. */
+export const markSent = async (actor: Actor, id: string, body: MarkSentBody) => {
   const exists = await prisma.bdtUpdate.findUnique({ where: { id }, select: { id: true } });
   if (!exists) throw new AppError(404, NOT_FOUND);
-  if (!isWriter(actor) || !(await handles(actor, tree, id))) throw new AppError(403, FORBIDDEN);
+  if (!isWriter(actor) || !(await handles(actor, id))) throw new AppError(403, FORBIDDEN);
   checkFile(actor.id, body.proof);
   const me = await prisma.user.findUniqueOrThrow({ where: { id: actor.id }, select: { fullName: true } });
   const now = new Date();
@@ -292,7 +270,7 @@ registerDownloadCheck('BDT_UPDATE_FILE', async (actor, file) => {
   if (row.createdById === actor.id) return true;
   const tree = await getOrgTree();
   // ADR 0124: every BDT member and the Super Admin see every update, so its files too.
-  return seesAllUpdates(actor, tree) || handles(actor, tree, row.id);
+  return seesAllUpdates(actor, tree) || handles(actor, row.id);
 });
 
 // ADR 0124: the one Updates list, delete while WIP, and the 30-day removal after Sent or Delivered.
@@ -308,10 +286,13 @@ const statusWhere = (status: AllQuery['status']): Prisma.BdtUpdateWhereInput => 
   return {};
 };
 
-/** GET /bdt-updates: every update, for the Super Admin and BDT, newest first, with the filters. */
+/**
+ * GET /bdt-updates, newest first, with the filters. The Super Admin and BDT see every update; anyone else (ADR 0125)
+ * sees the Sales side: the profiles they hold now, which is empty for someone holding nothing.
+ */
 export const listAll = async (actor: Actor, tree: OrgTree, f: AllQuery) => {
-  if (!seesAllUpdates(actor, tree)) throw new AppError(403, LIST_ONLY);
   const and: Prisma.BdtUpdateWhereInput[] = [statusWhere(f.status)];
+  if (!seesAllUpdates(actor, tree)) and.push(await holderWhere(actor));
   if (f.kind) and.push({ kind: f.kind });
   if (f.profileId) and.push({ profileId: f.profileId });
   if (f.from) and.push({ createdAt: { gte: dhakaStart(f.from) } });

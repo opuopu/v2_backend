@@ -645,8 +645,8 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
           }
         : { status: { in: [...OPEN_ISSUE] }, project: issueProjects },
     }),
-    // ADR 0123: BDT updates waiting for this person to send to the client (the Messages badge adds them).
-    bdtToSendCount(actor, tree),
+    // ADR 0125: WIP BDT updates for the profiles this person holds (the BDT updates menu badge).
+    bdtToSendCount(actor),
   ]);
   return {
     myWork,

@@ -29,22 +29,13 @@ export const markSentBodySchema = z
   })
   .strict();
 
-export const listQuerySchema = z.object({
-  page: z.coerce.number().int().min(1).max(10_000).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(50).optional().default(20),
-});
-
-export const inboxQuerySchema = listQuerySchema.extend({
-  status: z.enum(['OPEN', 'SENT']).optional().default('OPEN'),
-});
-
 const day = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date like 2026-12-31')
   .optional()
   .transform((v) => v || undefined);
 
-/** ADR 0124: GET /bdt-updates, the one Updates list for the Super Admin and BDT. */
+/** ADR 0124, 0125: GET /bdt-updates, the one list for the Super Admin, BDT and the profile holders. */
 export const allQuerySchema = z.object({
   page: z.coerce.number().int().min(1).max(10_000).optional().default(1),
   limit: z.coerce.number().int().min(1).max(50).optional().default(30),
