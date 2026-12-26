@@ -279,3 +279,43 @@ describe('create', () => {
     expect((await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { status: true } })).status).toBe('MAINTENANCE');
   });
 });
+
+describe('ADR 0126: the Super Admin adds like Sales', () => {
+  it('options list every active Sales profile with its team and holder; a profile with no Sales team is left out', async () => {
+    const admin = await mk('Admin', { systemRole: 'SUPER_ADMIN' });
+    const loose = await prisma.profile.create({ data: { name: `wm_${tag}_loose` }, select: { id: true } });
+    const res = await get(admin, '/maintenance/options');
+    await prisma.profile.delete({ where: { id: loose.id } });
+    expect(res.status).toBe(200);
+    const mine = res.body.data.profiles.find((p: { id: string }) => p.id === profileId);
+    expect(mine.label).toBe(`wm_${tag}_a · Sales Team A ${tag} · Nadia`);
+    expect(res.body.data.profiles.some((p: { id: string }) => p.id === loose.id)).toBe(false);
+    expect(res.body.data.teams.some((t: { id: string }) => t.id === teamId)).toBe(true);
+  });
+
+  it('creates on a profile they do not hold; the project stays with the holder, the event names the Super Admin as Sales', async () => {
+    const admin = await prisma.user.findFirstOrThrow({ where: { employeeId: `WM-${tag}-Admin` }, select: { id: true } });
+    const look = await get(admin, `/maintenance/lookup?clientUserId=${encodeURIComponent(newClient(20))}&profileId=${profileId}`);
+    expect([look.status, look.body.data.existing]).toEqual([200, null]);
+    const res = await create(admin, 20);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const id = res.body.data.projectId;
+    const p = await prisma.project.findUniqueOrThrow({ where: { id }, select: { profileId: true, createdById: true, status: true } });
+    expect(p).toEqual({ profileId, createdById: admin.id, status: 'MAINTENANCE' });
+    const holder = await prisma.profileHold.findFirstOrThrow({ where: { profileId, endedAt: null }, select: { userId: true } });
+    expect(holder.userId).toBe(nadia.id);
+    expect((await get(nadia, '/projects?tab=MAINTENANCE')).body.data.some((r: { id: string }) => r.id === id)).toBe(true);
+    const ev = await prisma.workEvent.findFirstOrThrow({ where: { projectId: id, type: 'PROJECT_CREATED' }, select: { actorId: true, meta: true } });
+    expect(ev).toMatchObject({ actorId: admin.id, meta: { side: 'SALES' } });
+  });
+
+  it('Sales rules stay: a member who does not hold the profile is still refused; Operation and viewers get 403', async () => {
+    expect((await create(tanvir, 21)).status).toBe(403);
+    expect((await get(rakib, '/maintenance/options')).status).toBe(403);
+    expect((await create(rakib, 21)).status).toBe(403);
+    const viewer = await mk('Viewer2', { systemRole: 'VIEWER' });
+    expect((await get(viewer, '/maintenance/options')).status).toBe(403);
+    expect((await create(viewer, 21)).status).toBe(403);
+    expect(await prisma.project.count({ where: { clientUserId: newClient(21) } })).toBe(0);
+  });
+});

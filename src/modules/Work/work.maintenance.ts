@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { departmentKindOf } from '../../authz/rules';
+import { departmentKindOf, isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { holdersOf, namedProfilesWhere, PROFILE_NOT_HELD } from './work.holding';
 import AppError from '../../errors/AppError';
@@ -43,9 +43,12 @@ export const lookupQuerySchema = z.object({
   profileId: z.string().uuid().optional(),
 });
 
+// ADR 0126: the Super Admin adds orders the way Sales does, on any active profile with a Sales team. Viewers never do.
+const isAdminAdder = (actor: Actor, scope: ReturnType<typeof workScope>) => scope.superAdmin && isWriter(actor);
+
 const requireSales = (actor: Actor, tree: OrgTree) => {
   const scope = workScope(actor, tree);
-  if (scope.salesTeams.size === 0) throw new AppError(403, SALES_ONLY);
+  if (scope.salesTeams.size === 0 && !isAdminAdder(actor, scope)) throw new AppError(403, SALES_ONLY);
   return scope;
 };
 
@@ -53,16 +56,30 @@ const requireSales = (actor: Actor, tree: OrgTree) => {
 export const options = async (actor: Actor, tree: OrgTree) => {
   const scope = requireSales(actor, tree);
   const opsTeamIds = [...tree.values()].filter((u) => u.type === 'TEAM' && u.isActive && departmentKindOf(tree, u.id) === 'OPERATION').map((u) => u.id);
-  const [profiles, teams] = await Promise.all([
-    prisma.profile.findMany({ where: { isActive: true, ...namedProfilesWhere(scope) }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
+  const admin = isAdminAdder(actor, scope);
+  const [rows, teams] = await Promise.all([
+    prisma.profile.findMany({
+      where: { isActive: true, ...(admin ? { salesTeamId: { not: null } } : namedProfilesWhere(scope)) },
+      orderBy: { name: 'asc' },
+      select: { id: true, name: true, salesTeamId: true },
+    }),
     prisma.orgUnit.findMany({ where: { id: { in: opsTeamIds } }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
   ]);
+  if (!admin) return { profiles: rows.map((p) => ({ id: p.id, name: p.name })), teams };
+  // The Super Admin picks from every Sales profile, so the label also names the Sales team and who holds it now.
+  const holders = await holdersOf(rows.map((p) => p.id));
+  const profiles = rows.map((p) => {
+    const team = p.salesTeamId ? tree.get(p.salesTeamId)?.name : undefined;
+    const holder = holders.get(p.id)?.name;
+    return { id: p.id, name: p.name, label: [p.name, team, holder ?? 'No holder'].filter(Boolean).join(' · ') };
+  });
   return { profiles, teams };
 };
 
-const loadProfile = async (scope: ReturnType<typeof workScope>, profileId: string) => {
+const loadProfile = async (actor: Actor, scope: ReturnType<typeof workScope>, profileId: string) => {
   const profile = await prisma.profile.findUnique({ where: { id: profileId }, select: { id: true, name: true, salesTeamId: true, isActive: true } });
-  if (!profile || !profile.isActive || !profile.salesTeamId || !scope.salesTeams.has(profile.salesTeamId)) throw new AppError(403, 'Pick one of your own profiles');
+  const allowed = !!profile?.salesTeamId && (scope.salesTeams.has(profile.salesTeamId) || isAdminAdder(actor, scope));
+  if (!profile || !profile.isActive || !allowed) throw new AppError(403, 'Pick one of your own profiles');
   return profile;
 };
 
@@ -91,7 +108,7 @@ export const lookup = async (actor: Actor, tree: OrgTree, q: z.infer<typeof look
     : [];
   let existing = null;
   if (text && q.profileId) {
-    const profile = await loadProfile(scope, q.profileId);
+    const profile = await loadProfile(actor, scope, q.profileId);
     await requireHeld(actor, scope, profile);
     existing = await existingByKey(projectKeyOf(text, profile.name));
   }
@@ -101,7 +118,7 @@ export const lookup = async (actor: Actor, tree: OrgTree, q: z.infer<typeof look
 /** Creates the Maintenance project, then posts the first message as a client message from the creator. */
 export const create = async (actor: Actor, tree: OrgTree, body: MaintenanceBody) => {
   const scope = requireSales(actor, tree);
-  const profile = await loadProfile(scope, body.profileId);
+  const profile = await loadProfile(actor, scope, body.profileId);
   // ADR 0060 / 0071: a Sales member writes only on a profile they hold. Check before anything is created, so a refused
   // first message never leaves a project behind without it.
   await requireHeld(actor, scope, profile);
