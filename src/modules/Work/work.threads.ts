@@ -377,7 +377,9 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
     ? { ticketId: issue.id, itemId: issue.itemId, text: issueText, openedAt: issue.openedAt, ageMinutes: Math.max(0, Math.floor((now.getTime() - issue.openedAt.getTime()) / MINUTE)) }
     : null;
   let canResolveIssue = false;
-  if (issue && side === 'OPERATION') {
+  // ADR 0121: the Super Admin may resolve a client issue in any thread.
+  if (issue && actor.systemRole === 'SUPER_ADMIN' && side) canResolveIssue = true;
+  else if (issue && side === 'OPERATION') {
     const owner = await ownerOf(prisma, issue);
     canResolveIssue = owner.userIds.includes(actor.id) || (await canLeadTeam(actor, tree, opsTeamOf(issue), now));
   }

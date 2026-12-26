@@ -1,3 +1,4 @@
+import { toSendCount as bdtToSendCount } from '../BdtUpdate/bdtUpdate.service';
 import type { Prisma } from '../../../generated/prisma/client';
 import { departmentKindOf } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
@@ -9,6 +10,7 @@ import { prisma } from '../../lib/prisma';
 import { LATE_MS, QUICK_PHRASE_ACTIONS, QUICK_PHRASES, TAB_STATUSES, type Tab } from './work.constant';
 import {
   actingSide,
+  adminActs,
   canChangeTeam,
   canKamFill,
   canMarkMaintenance,
@@ -487,8 +489,10 @@ export const getProject = async (actor: Actor, tree: OrgTree, id: string, opts: 
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, id, { noTeam: true });
   const side = actingSide(actor, scope, sidesOf(p));
+  const admin = adminActs(actor, scope, sidesOf(p));
   const now = new Date();
-  if (!opts.peek) await markRead(actor, id, side, now);
+  // ADR 0121: a Super Admin looking in does not count as Sales having opened Operation's messages.
+  if (!opts.peek) await markRead(actor, id, admin ? null : side, now);
   // Read the newest event id first: anything written after it comes back through /changes (the client dedupes).
   const lastEventId = await lastEventIdOf(id);
   const [archive, header, win, holding] = await Promise.all([prisma.threadArchive.findUnique({ where: { userId_projectId: { userId: actor.id, projectId: id } }, select: { projectId: true } }), projectHeader(actor, scope, p, side, now), historyWindow(id, { latest: true }, undefined, seesHeld(actor, scope, sidesOf(p))), holdingOf(actor, scope, id)]);
@@ -537,6 +541,8 @@ export const projectHeader = async (actor: Actor, scope: WorkScope, p: ProjectRo
   return {
     project: projectHead(p),
     mySide: side,
+    // ADR 0121: a Super Admin on neither team: the composer offers both sides' kinds.
+    adminActs: adminActs(actor, scope, sidesOf(p)),
     readOnly: side === null || locked,
     archived: locked,
     lockAt,
@@ -618,7 +624,7 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
   const issueProjects = projectWhere(scope, { followers: false });
   const is = seen?.issuesSeenAt ?? null;
   const dayStart = new Date(dhakaDay(now).getTime() - 6 * 3_600_000);
-  const [myWork, openIssues, meetingsToday, unread, meetings, issues] = await Promise.all([
+  const [myWork, openIssues, meetingsToday, unread, meetings, issues, bdtToSend] = await Promise.all([
     // ADR 0059 point 8: the menu badge is the Open tab's number (open projects this person can see, no filters).
     // T-279: for a Sales member, only the projects of the profiles they hold now.
     prisma.project.count({ where: { AND: [{ workOpen: true }, projectListWhere(scope)] } }),
@@ -639,6 +645,8 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
           }
         : { status: { in: [...OPEN_ISSUE] }, project: issueProjects },
     }),
+    // ADR 0125: WIP BDT updates for the profiles this person holds (the BDT updates menu badge).
+    bdtToSendCount(actor),
   ]);
   return {
     myWork,
@@ -647,6 +655,7 @@ export const counts = async (actor: Actor, tree: OrgTree, now: Date = new Date()
     openIssues,
     meetingsToday,
     unreadMessages: unreadTotal(unread),
+    bdtToSend,
     // T-325 / ADR 0068 §3: the one ticket count. The Operation badge shows Waiting on us only.
     myTickets: tickets ? tickets.waitingOnUs : null,
     waitingOnUs: tickets ? tickets.waitingOnUs : null,

@@ -60,6 +60,9 @@ export const NOTIFICATION_TYPE = {
   REQUEST_DELIVERY: 'REQUEST_DELIVERY',
   // T-316 (ADR 0063): the one morning reminder for a past project meeting with no recording.
   MEETING_RECORDING_MISSING: 'MEETING_RECORDING_MISSING',
+  // ADR 0123: BDT sent an update (to its recipient), and it was marked Sent (to the BDT sender).
+  BDT_UPDATE_NEW: 'BDT_UPDATE_NEW',
+  BDT_UPDATE_SENT: 'BDT_UPDATE_SENT',
 } as const;
 
 export type NotificationType = (typeof NOTIFICATION_TYPE)[keyof typeof NOTIFICATION_TYPE];

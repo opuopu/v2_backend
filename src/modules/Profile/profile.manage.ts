@@ -1,7 +1,6 @@
 import { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import {
-  canChangeProfile,
   canEditTeamProfiles,
   canManageAllProfiles,
   canManageUnassignedProfiles,
@@ -43,6 +42,10 @@ export type ManagedProfile = {
   /** T-305 / ADR 0060 Q3: where this profile's new orders go when Delivered By names no team. */
   defaultOpsTeamId: string | null;
   projectCount: number;
+  /** ADR 0122: projects of this profile with status WIP. */
+  wipCount: number;
+  /** ADR 0122: who holds the profile now (the open hold), or null. */
+  holder: { id: string; name: string } | null;
   updateCount: number;
   createdAt: Date;
   updatedAt: Date;
@@ -59,6 +62,8 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
   if (q.teamId && teams !== null && !teams.includes(q.teamId)) return { data: [] as ManagedProfile[], nextCursor: null, total: 0 };
   const where: Prisma.ProfileWhereInput = {
     AND: [
+      // ADR 0122: a hidden profile (deleted while projects use it) leaves the list.
+      { isActive: true },
       teams === null ? {} : { OR: [...(unassigned ? [{ salesTeamId: null }] : []), { salesTeamId: { in: teams } }] },
       q.teamId ? { salesTeamId: q.teamId } : {},
       q.unassigned ? { salesTeamId: null } : {},
@@ -84,9 +89,14 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
       salesTeam: { select: { id: true, name: true } },
       names: { select: { name: true, key: true }, orderBy: { createdAt: 'asc' } },
       _count: { select: { projects: true, updateEntries: true } },
+      holds: { where: { endedAt: null }, orderBy: { startedAt: 'desc' }, take: 1, select: { user: { select: { id: true, fullName: true } } } },
     },
   });
   const page = rows.slice(0, q.limit);
+  const wipRows = page.length
+    ? await prisma.project.groupBy({ by: ['profileId'], where: { profileId: { in: page.map((r) => r.id) }, status: 'WIP' }, _count: { _all: true } })
+    : [];
+  const wip = new Map(wipRows.map((w) => [w.profileId as string, w._count._all]));
   const last = page[page.length - 1];
   const nextCursor = !q.page && rows.length > q.limit && last ? encodeCursor({ p: 0, t: last.createdAt.toISOString(), id: last.id }) : null;
   const data: ManagedProfile[] = page.map((r) => ({
@@ -97,10 +107,13 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
     team: r.salesTeam,
     defaultOpsTeamId: r.defaultOpsTeamId,
     projectCount: r._count.projects,
+    wipCount: wip.get(r.id) ?? 0,
+    holder: r.holds[0] ? { id: r.holds[0].user.id, name: r.holds[0].user.fullName } : null,
     updateCount: r._count.updateEntries,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
-    canDelete: r._count.projects === 0 && r._count.updateEntries === 0 && canChangeProfile(actor, tree, r.salesTeamId),
+    // ADR 0122: a used profile is hidden instead, so the button is there whenever the person may change it.
+    canDelete: actor.systemRole === 'SUPER_ADMIN',
     canMove: r.salesTeamId === null ? unassigned : canMoveProfileFrom(actor, tree, r.salesTeamId),
   }));
   return { data, nextCursor, total };
@@ -113,6 +126,8 @@ export type ProfileOptions = {
   /** May add a profile with no team yet and see the unassigned ones in the list. */
   canAddWithoutTeam: boolean;
   canSetOpsTeam: boolean;
+  /** ADR 0122: Upload CSV (Super Admin, or a BDT member with profile access). */
+  canImport: boolean;
   /** Names the KAM sync found that no team has yet, most projects first. */
   unassigned: { id: string; name: string; projectCount: number }[];
   /** ADR 0102 §17: names in the current KAM sheet the portal has no profile for yet, most orders first. */
@@ -144,6 +159,7 @@ export const profileOptions = async (actor: Actor, tree: OrgTree): Promise<Profi
     moveTeams: names.filter((t) => canMoveTeamProfiles(actor, tree, t.id)),
     canAddWithoutTeam: canManageUnassignedProfiles(actor, tree),
     canSetOpsTeam: canManageUnassignedProfiles(actor, tree),
+    canImport: canManageAllProfiles(actor, tree),
     unassigned: free.map((p) => ({ id: p.id, name: p.name, projectCount: p._count.projects })),
     newInSheet: [...sheet]
       .filter(([key]) => !known.has(key))

@@ -4,6 +4,8 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import * as ProfileService from './profile.service';
 import { listManagedProfiles, profileLog, profileOptions } from './profile.manage';
+import { accessBodySchema, listAccess, setAccess } from './profile.access';
+import { importBodySchema, importProfiles } from './profile.import';
 import { moveTeamProfiles } from '../TeamProfile/teamProfile.service';
 import {
   assignBodySchema,
@@ -53,7 +55,15 @@ const remove = catchAsync(async (req, res) => {
   const parsed = profileIdSchema.safeParse(req.params.id);
   if (!parsed.success) throw new AppError(404, 'Profile not found');
   const data = await ProfileService.deleteProfile(actor, treeOf(req), parsed.data);
-  sendResponse(res, { statusCode: 200, success: true, message: 'Profile deleted', data });
+  sendResponse(res, { statusCode: 200, success: true, message: data.hidden ? 'Profile hidden' : 'Profile deleted', data });
+});
+
+const deleteCheck = catchAsync(async (req, res) => {
+  const actor = actorOf(req);
+  const parsed = profileIdSchema.safeParse(req.params.id);
+  if (!parsed.success) throw new AppError(404, 'Profile not found');
+  const data = await ProfileService.deleteCheck(actor, treeOf(req), parsed.data);
+  sendResponse(res, { statusCode: 200, success: true, message: data.reasons.length ? 'Not yet' : 'Ready to delete', data });
 });
 
 const manage = catchAsync(async (req, res) => {
@@ -82,4 +92,26 @@ const assign = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Profiles assigned', data });
 });
 
-export const ProfileController = { list, create, update, remove, manage, log, assign, options };
+/** ADR 0122: add profiles from CSV rows; dryRun answers first. */
+const importCsv = catchAsync(async (req, res) => {
+  const body = importBodySchema.parse(req.body);
+  const data = await importProfiles(actorOf(req), treeOf(req), body);
+  sendResponse(res, { statusCode: 200, success: true, message: body.dryRun ? 'Profiles checked' : 'Profiles imported', data });
+});
+
+/** ADR 0122: BDT members and their profile access (Super Admin only). */
+const access = catchAsync(async (req, res) => {
+  const data = await listAccess(actorOf(req), treeOf(req));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profile access', data });
+});
+
+const setAccessFor = catchAsync(async (req, res) => {
+  const actor = actorOf(req);
+  const id = profileIdSchema.safeParse(req.params.userId);
+  if (!id.success) throw new AppError(400, 'Invalid user');
+  const body = accessBodySchema.parse(req.body);
+  const data = await setAccess(actor, treeOf(req), id.data, body.on);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profile access saved', data });
+});
+
+export const ProfileController = { list, create, update, remove, deleteCheck, manage, log, assign, options, importCsv, access, setAccessFor };

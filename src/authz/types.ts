@@ -31,6 +31,8 @@ export type Person = {
 export type Actor = Person & {
   toolPermissions: ToolPermission[];
   isComplaintManager: boolean;
+  /** ADR 0122: a BDT member the Super Admin lets manage profiles. Left out means no. */
+  profileAccess?: boolean;
 };
 
 export type OrgNode = {

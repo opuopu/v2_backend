@@ -135,9 +135,10 @@ afterAll(async () => {
 
 
 describe('raise issue', () => {
-  it('only Sales raises, and Custom needs remarks', async () => {
+  it('only Sales (and the Super Admin, ADR 0121) raises, and Custom needs remarks', async () => {
     expect((await post(rakib, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL', attachments: [shotBy(rakib)] })).status).toBe(403);
-    expect((await post(admin, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL', attachments: [shotBy(admin)] })).status).toBe(403);
+    // ADR 0121: the Super Admin passes the Sales check; the missing remarks stop it before anything is saved.
+    expect((await post(admin, `/projects/${harbor}/issues`, { reason: 'CUSTOM', attachments: [shotBy(admin)] })).status).toBe(400);
     expect((await post(lina, `/projects/${harbor}/issues`, { reason: 'CUSTOM', attachments: [shotBy(lina)] })).status).toBe(400);
   });
 

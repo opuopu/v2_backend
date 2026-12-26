@@ -6,6 +6,7 @@ import { prisma } from '../../lib/prisma';
 import { deleteObject } from '../../lib/storage';
 import { issuesDue, meetingsDue, removeOldIssues, removeOldMeetings } from './issueMeeting.retention';
 import { deliveredBdtDue, removeDeliveredBdt } from '../Work/work.bdtCleanup';
+import { bdtUpdatesDue, removeOldBdtUpdates } from '../BdtUpdate/bdtUpdate.service';
 
 // ADR 0104, 0105: how long screenshots and PDFs stay in storage. The days come from the env.
 //
@@ -17,6 +18,9 @@ import { deliveredBdtDue, removeDeliveredBdt } from '../Work/work.bdtCleanup';
 // Only images and PDFs, and only the stored file: the message, the issue and the file's name stay. Required order files,
 // photos of people, complaint papers and old group chat files are not touched. The same job removes a BDT order with its
 // whole conversation after its days (Work/work.bdtCleanup.ts).
+//
+// ADR 0124: a BDT update (Send update) goes completely BDT_RETENTION_DAYS after it was marked Sent or Delivered: the row,
+// its file, its proof and its notifications. A WIP update is never removed by the job.
 //
 // Deleting cannot be undone. It is on in production and off elsewhere, where the job only says how much it would delete;
 // FILE_RETENTION=true or false decides it by hand.
@@ -122,13 +126,17 @@ export const fileRetention = async (): Promise<void> => {
   const now = new Date();
   const closed = daysBefore(now, config.retention_days.issueMeeting);
   if (!config.file_retention) {
-    const [files, orders, issues, meetings] = await Promise.all([filesDue(now), deliveredBdtDue(now), issuesDue(closed), meetingsDue(closed)]);
-    if (files.length || orders.length || issues.length || meetings.length)
-      console.warn(`Old files: ${files.length} files, ${orders.length} delivered BDT orders, ${issues.length} resolved issues and ${meetings.length} past meetings are past their days. FILE_RETENTION is off, so they stay.`);
+    const [files, orders, issues, meetings, updates] = await Promise.all([filesDue(now), deliveredBdtDue(now), issuesDue(closed), meetingsDue(closed), bdtUpdatesDue(now, config.retention_days.bdt)]);
+    if (files.length || orders.length || issues.length || meetings.length || updates.length)
+      console.warn(
+        `Old files: ${files.length} files, ${orders.length} delivered BDT orders, ${updates.length} sent BDT updates, ${issues.length} resolved issues and ${meetings.length} past meetings are past their days. FILE_RETENTION is off, so they stay.`,
+      );
     return;
   }
   const bdt = await removeDeliveredBdt();
   if (bdt.removed || bdt.failed) console.warn(`Delivered BDT orders: ${bdt.removed} removed, ${bdt.failed} failed`);
+  const updates = await removeOldBdtUpdates(now, config.retention_days.bdt);
+  if (updates.removed || updates.failed) console.warn(`Sent BDT updates: ${updates.removed} removed, ${updates.failed} failed`);
   const issues = await removeOldIssues(closed);
   if (issues.removed || issues.failed) console.warn(`Resolved issues: ${issues.removed} removed, ${issues.failed} failed`);
   const meetings = await removeOldMeetings(closed);

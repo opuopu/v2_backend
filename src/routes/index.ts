@@ -4,6 +4,7 @@ import { AnnouncementRoutes } from '../modules/Announcement/announcement.route';
 import { AuditLogRoutes } from '../modules/AuditLog/auditLog.route';
 import { TeamActivityRoutes } from '../modules/AuditLog/teamActivity.route';
 import { AuthRoutes } from '../modules/Auth/auth.route';
+import { BdtUpdateRoutes } from '../modules/BdtUpdate/bdtUpdate.route';
 import config from '../config';
 import { ChatRoutes, ChatTokenRoutes } from '../modules/Chat/chat.route';
 import { ConversationRoutes } from '../modules/Conversation/conversation.route';
@@ -71,6 +72,7 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/update-sheet', route: UpdateSheetRoutes },
   { path: '/work', route: WorkRoutes },
   { path: '/flow', route: FlowRoutes }, // ADR 0102
+  { path: '/bdt-updates', route: BdtUpdateRoutes }, // ADR 0123
   { path: '/ops-teams', route: OpsTeamRoutes },
   { path: '/announcements', route: AnnouncementRoutes },
   { path: '/profiles', route: ProfileRoutes },

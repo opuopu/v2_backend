@@ -138,10 +138,9 @@ describe('who sees what', () => {
     expect(maint.map((p) => p.id)).not.toContain(harbor);
   });
 
-  it('lets Super Admin and Viewer read but not act', async () => {
-    const v = await view(admin);
-    expect(v.readOnly).toBe(true);
-    expect((await post(admin, `/projects/${harbor}/quick`, { phrase: 0 })).status).toBe(403);
+  it('lets Viewer read but not act; Super Admin writes (ADR 0121)', async () => {
+    expect((await view(admin)).readOnly).toBe(false);
+    expect((await view(viewer)).readOnly).toBe(true);
     expect((await post(viewer, `/projects/${harbor}/quick`, { phrase: 0 })).status).toBe(403);
   });
 });

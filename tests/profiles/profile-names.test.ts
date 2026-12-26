@@ -224,22 +224,25 @@ describe('rename', () => {
 });
 
 describe('delete', () => {
-  it('refuses while projects use the profile, with the count', async () => {
+  it('ADR 0122: hides a profile that projects use instead of deleting it', async () => {
     const id = await profile(p('used'), teamA);
     await project(p('used'), id);
     await project(p('used'), id);
-    const res = await del(leadA, id);
-    expect(res.status).toBe(409);
-    expect(res.body.message).toBe("Can't delete: 2 projects use this profile. Remove it from the team instead.");
-    expect(await prisma.profile.count({ where: { id } })).toBe(1);
+    // T-408: WIP projects block a delete, so these are delivered.
+    await prisma.project.updateMany({ where: { profileId: id }, data: { status: 'DELIVERED' } });
+    const res = await del(admin, id);
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({ hidden: true });
+    expect((await prisma.profile.findUniqueOrThrow({ where: { id } })).isActive).toBe(false);
   });
 
-  it('a Lead deletes an unused profile of their own team only, and the log keeps the name', async () => {
+  it('T-408: only the Super Admin deletes; a Lead gets 403 even for their own team, and the log keeps the name', async () => {
     const theirs = await profile(p('del_theirs'), teamB);
     expect((await del(leadA, theirs)).status).toBe(403);
     const id = await profile(p('del_me'), teamA);
     await rename(leadA, id, p('del_me2'));
-    const res = await del(leadA, id);
+    expect((await del(leadA, id)).status).toBe(403);
+    const res = await del(admin, id);
     expect(res.status).toBe(200);
     expect(await prisma.profile.count({ where: { id } })).toBe(0);
     expect(await prisma.profileName.count({ where: { profileId: id } })).toBe(0);
