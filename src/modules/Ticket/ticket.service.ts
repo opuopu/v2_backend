@@ -549,8 +549,9 @@ export const resolve = async (actor: Actor, tree: OrgTree, ticketId: string) => 
     if (t.type === 'ESCALATION') {
       if (actor.systemRole !== 'SUPER_ADMIN' && (!owner.userId || owner.userId !== actor.id)) throw new AppError(403, ONLY_MANAGER);
     } else if (!owner.userIds.includes(actor.id)) {
-      // ADR 0070 §4: the Lead of the order's team may also resolve a Client issue.
-      if (t.type !== 'CLIENT_ISSUE' || !(await canLeadTeam(actor, tree, opsTeamOf(t), now))) throw new AppError(403, ONLY_OWNER);
+      // ADR 0070 §4: the Lead of the order's team may also resolve a Client issue; ADR 0121: so may the Super Admin.
+      const clientIssue = t.type === 'CLIENT_ISSUE';
+      if (!clientIssue || !(actor.systemRole === 'SUPER_ADMIN' || (await canLeadTeam(actor, tree, opsTeamOf(t), now)))) throw new AppError(403, ONLY_OWNER);
     }
     const done = await closeTicket(tx, t, actor.id, t.ownerSide as Side, 'RESOLVE', now, null);
     if (!done) throw new AppError(409, TICKET_CLOSED_ALREADY);

@@ -9,6 +9,7 @@ import { prisma } from '../../lib/prisma';
 import { LATE_MS, QUICK_PHRASE_ACTIONS, QUICK_PHRASES, TAB_STATUSES, type Tab } from './work.constant';
 import {
   actingSide,
+  adminActs,
   canChangeTeam,
   canKamFill,
   canMarkMaintenance,
@@ -487,8 +488,10 @@ export const getProject = async (actor: Actor, tree: OrgTree, id: string, opts: 
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, id, { noTeam: true });
   const side = actingSide(actor, scope, sidesOf(p));
+  const admin = adminActs(actor, scope, sidesOf(p));
   const now = new Date();
-  if (!opts.peek) await markRead(actor, id, side, now);
+  // ADR 0121: a Super Admin looking in does not count as Sales having opened Operation's messages.
+  if (!opts.peek) await markRead(actor, id, admin ? null : side, now);
   // Read the newest event id first: anything written after it comes back through /changes (the client dedupes).
   const lastEventId = await lastEventIdOf(id);
   const [archive, header, win, holding] = await Promise.all([prisma.threadArchive.findUnique({ where: { userId_projectId: { userId: actor.id, projectId: id } }, select: { projectId: true } }), projectHeader(actor, scope, p, side, now), historyWindow(id, { latest: true }, undefined, seesHeld(actor, scope, sidesOf(p))), holdingOf(actor, scope, id)]);
@@ -537,6 +540,8 @@ export const projectHeader = async (actor: Actor, scope: WorkScope, p: ProjectRo
   return {
     project: projectHead(p),
     mySide: side,
+    // ADR 0121: a Super Admin on neither team: the composer offers both sides' kinds.
+    adminActs: adminActs(actor, scope, sidesOf(p)),
     readOnly: side === null || locked,
     archived: locked,
     lockAt,

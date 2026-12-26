@@ -46,6 +46,8 @@ export type WorkScope = {
   bdtTeam: string | null;
   /** ADR 0104: the person is in BDT, so they act for the Operation side on every BDT order. */
   bdtMember: boolean;
+  /** ADR 0121: a live Super Admin; writes in every thread where they are on neither team. */
+  superAdmin: boolean;
 };
 
 export const bdtTeamOf = (tree: OrgTree): string | null => [...tree.values()].find((u) => u.type === 'DEPARTMENT' && u.departmentKind === 'BDT')?.id ?? null;
@@ -68,6 +70,7 @@ export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
     otherCategories: [],
     bdtTeam: bdtTeamOf(tree),
     bdtMember: false,
+    superAdmin: isLive(actor) && actor.systemRole === 'SUPER_ADMIN',
   };
   if (!isLive(actor)) return scope;
   const lines = new Set<string>();
@@ -218,9 +221,15 @@ export const canSeeWorkProject = (scope: WorkScope, p: ProjectSides, opts: { noT
   reachesSales(scope, p) ||
   (!!opts.noTeam && scope.opsManager && !p.teamId);
 
+/**
+ * ADR 0121: a Super Admin on neither team of the project writes in its thread. They act for Sales (issues, meetings,
+ * replies), post Draft and Delivery as Operation, and their plain messages move no turn (`adminPostSide`).
+ */
+export const adminActs = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => isWriter(actor) && scope.superAdmin && sideOn(scope, p) === null;
+
 /** The person can act (post, tap a status) for a side on this project. Viewers never act. */
 export const actingSide = (actor: Actor, scope: WorkScope, p: ProjectSides): Side | null =>
-  isWriter(actor) ? sideOn(scope, p) : null;
+  isWriter(actor) ? (sideOn(scope, p) ?? (scope.superAdmin ? 'SALES' : null)) : null;
 
 /** Leader or manager of the team that receives the item. */
 export const canTakeOver = (scope: WorkScope, receivingTeamId: string | null): boolean =>

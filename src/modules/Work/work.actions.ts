@@ -6,7 +6,7 @@ import { stripTags } from '../../lib/sanitize';
 import { parseKey } from '../File/file.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { closeTicketsByCause, closeTicketsOnReply, openTicketForItem } from '../Ticket/ticket.service';
-import { actingSide, isBdtProject, canTakeOver, follows, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
+import { actingSide, adminActs, isBdtProject, canTakeOver, follows, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
 import { BDT_MESSAGES_ONLY, KIND_SIDE, MEETING_LINK_MAX, MIN_TEXT, NO_TEXT_KINDS, PROGRESS_STEP, QUICK_PHRASE_ACTIONS, REAL_KINDS, REQUEST_KINDS, sendsKind, TICKET_KINDS, UNDO_WINDOW_MS, type PostKind, type UpdateType } from './work.constant';
 import { eventSelect, eventView, getProject, itemFor, itemSelect, loadProject, NOT_FOUND, sidesOf, withJoinNames, type ProjectRow } from './work.service';
 import { keepNotHeld } from './work.holding';
@@ -208,10 +208,21 @@ const requirePostRate = async (projectId: string, actorId: string) => {
   if (recent >= POST_RATE.max) throw new AppError(429, TOO_FAST);
 };
 
+/**
+ * ADR 0121: the side a Super Admin's post counts for when they are on neither team. Draft, Delivery, Daily log and
+ * Request info are Operation posts; the Sales kinds are Sales posts; a plain message is `neutral`: it moves no turn,
+ * answers no ticket or request and waits on nobody (saved as Done).
+ */
+export const adminPostSide = (kind: PostKind, updateType: UpdateType): { side: Side; neutral: boolean } =>
+  kind === 'WORK_UPDATE' && updateType === 'UPDATE' ? { side: 'SALES', neutral: true } : { side: KIND_SIDE[kind], neutral: false };
+
 export const post = async (actor: Actor, tree: OrgTree, projectId: string, body: PostInput, opts: { noticeType?: NotificationType } = {}) => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId, { noTeam: true });
-  const side = requireSide(actor, tree, p);
+  const admin = adminActs(actor, scope, sidesOf(p));
+  const asAdmin = admin ? adminPostSide(body.kind, body.updateType ?? 'UPDATE') : null;
+  const side = asAdmin ? asAdmin.side : requireSide(actor, tree, p);
+  const neutral = !!asAdmin?.neutral;
   // ADR 0078: no posts 14 days after delivery.
   await requireThreadOpen(p);
   await requirePostRate(projectId, actor.id);
@@ -287,7 +298,9 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
         meetingId: meetingRow?.id ?? null,
         updateType,
         // T-338 / ADR 0072: a held message has no status (it waits on nobody) until QC passes.
-        status: held ? null : 'NEW',
+        // ADR 0121: a Super Admin's plain message is Done from the start, so it waits on nobody either.
+        status: held ? null : neutral ? 'DONE' : 'NEW',
+        ...(neutral ? { statusChangedAt: now } : {}),
         qcState: held ? 'PENDING' : null,
         createdById: actor.id,
         createdAt: now,
@@ -345,6 +358,11 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
         meta: { meetingId: meetingRow.id, scheduledAt: meeting.when.toISOString(), note, link: meeting.link, joinIds: meeting.joinIds },
       }, now);
     }
+    // ADR 0121: a Super Admin's plain message is seen by both sides and changes nothing else.
+    if (neutral) {
+      const n = await workNotice(tx, tree, p, { type: opts.noticeType ?? NOTIFICATION_TYPE.WORK_ITEM_NEW, to: ['OPERATION', 'SALES'], fromSide: side, actorId: actor.id, itemId: item.id, popup: true, kind: body.kind, updateType, preview: text }, now);
+      return n.publish;
+    }
     // T-333 / ADR 0070: every post moves the thread's turn to the other side.
     for (const a of await moveTurn(tx, { projectId, side, itemId, kind: body.kind, orderId: item.orderId, actorId: actor.id, at: now })) ticketPublish.push(a.publish);
     // T-290: the poster's post answers the open tickets of their side that they own now; a ticket kind opens its own.
@@ -392,7 +410,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   for (const send of ticketPublish) await send();
   // ADR 0056: a reopen changes the Open count for both sides; otherwise only the actor's own side needs the list update.
   // T-338: a held message is announced to Operation only, and reaches the group only when QC passes.
-  await announceWorkChange(tree, p, actor.id, held ? ['OPERATION'] : reopened ? undefined : [side]);
+  await announceWorkChange(tree, p, actor.id, held ? ['OPERATION'] : reopened || admin ? undefined : [side]);
   if (body.kind === 'WORK_UPDATE' && !held) await postToGroup(projectId, actor.id, itemId, text);
   // ADR 0054: answer with what this post wrote (the item, the requests it closed, their events), not the project.
   const [rows, written] = await Promise.all([
