@@ -7,6 +7,7 @@ import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
 import { checkIssueFiles, ISSUE_FILE_NEEDED, issueFilesSelect, presentFiles, saveIssueFiles } from '../Issue/issue.files';
 import { statusChoices } from '../Issue/issue.service';
+import { canSeeOffPortal, noOffPortal, offPortalExtras, offPortalWhere } from '../Issue/issue.offportal';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { isWriter } from '../../authz/rules';
 import { actingSide, isBdtProject, canSetRecordingLink, projectWhere, workFilterWhere, workScope } from './work.access';
@@ -98,6 +99,10 @@ const issueListSelect = {
   teamId: true,
   serviceLineId: true,
   orderNumber: true,
+  // ADR 0128: an issue raised without a project.
+  offPortal: true,
+  clientName: true,
+  members: { select: { userId: true } },
   // The status changes, the newest first. The last note is shown as "what was done" on a resolved issue.
   activities: { where: { type: 'STATUS_CHANGE' }, orderBy: { createdAt: 'desc' }, take: 20, select: { note: true, meta: true, createdAt: true, actor: person } },
   createdBy: person,
@@ -151,8 +156,13 @@ export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | '
   const scope = workScope(actor, tree);
   const narrow = await workFilterWhere(prisma, scope, f);
   const ofSales: Prisma.ProjectWhereInput[] = salesTeamId ? [{ profile: { salesTeamId } }] : [];
-  const base: Prisma.IssueEntryWhereInput = {
+  const onProjects: Prisma.IssueEntryWhereInput = {
     project: { AND: [projectWhere(scope, { followers: false }), narrow, ...ofSales, ...(projectId ? [{ id: projectId }] : [])] },
+  };
+  // ADR 0128: issues raised without a project join the list unless it is narrowed to a project, profile or Sales team.
+  const off = projectId || salesTeamId || f.profileIds?.length || f.salesTeamIds?.length ? null : offPortalWhere(actor, tree, [...(f.teamIds ?? []), ...(f.opsTeamIds ?? [])]);
+  const base: Prisma.IssueEntryWhereInput = {
+    ...(off ? { OR: [onProjects, off] } : onProjects),
     ...(raised ? { createdAt: raised } : {}),
   };
   const statusWhere: Prisma.IssueEntryWhereInput =
@@ -203,7 +213,23 @@ export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | '
     counts: { open, resolved },
     nextCursor: page.nextCursor,
     total,
-    items: page.rows.map((r) => ({
+    items: await presentIssueRows(actor, tree, page.rows),
+  };
+};
+
+type IssueListRow = Prisma.IssueEntryGetPayload<{ select: typeof issueListSelect }>;
+
+/** ADR 0128: one issue as a list row, for the replies of the no-project writes. 404 when the person may not see it. */
+export const issueListRow = async (actor: Actor, tree: OrgTree, id: string) => {
+  const row = await prisma.issueEntry.findUnique({ where: { id }, select: issueListSelect });
+  if (!row || !row.offPortal || !canSeeOffPortal(actor, tree, row)) throw new AppError(404, 'Issue not found');
+  return (await presentIssueRows(actor, tree, [row]))[0];
+};
+
+const presentIssueRows = async (actor: Actor, tree: OrgTree, rows: IssueListRow[]) => {
+  const extras = await offPortalExtras(actor, tree, rows);
+  return rows.map((r) => ({
+      ...(extras.get(r.id) ?? noOffPortal()),
       id: r.id,
       reason: r.reason,
       reasonLabel: r.reason ? REASON_LABEL[r.reason] : null,
@@ -223,8 +249,7 @@ export const listIssues = async (actor: Actor, tree: OrgTree, filter: 'open' | '
       files: presentFiles(r.attachments),
       statusChoices: statusChoices(actor, tree, r),
       canChangeStatus: statusChoices(actor, tree, r).length > 0,
-    })),
-  };
+    }));
 };
 
 // ───────────────────────── Meetings ─────────────────────────

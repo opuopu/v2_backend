@@ -61,6 +61,8 @@ const view = (r: Row, actorId: string) => ({
   lastSyncedAt: r.lastSyncedAt,
   notInSheetAt: r.notInSheetAt,
   team: r.team,
+  // ADR 0128: the Operation team's name, for the Raise an issue project search.
+  teamName: r.team?.name ?? null,
   serviceLine: r.serviceLine,
   salesPerson: r.salesPerson ? toSafeUser(r.salesPerson) : null,
   assignees: r.assignees.map((a) => toSafeUser(a.user)),

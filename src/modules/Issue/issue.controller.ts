@@ -4,6 +4,8 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { listIssues, summarizeIssues } from './issue.list';
 import * as Service from './issue.service';
+import * as Off from './issue.offportal';
+import { issueListRow } from '../Work/work.extras';
 import {
   autofillQuery,
   changeStatusBodySchema,
@@ -91,4 +93,30 @@ const comment = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 201, success: true, message: 'Comment added', data });
 });
 
-export const IssueController = { list, summary, lookup, create, get, update, status, activities, comment };
+// ADR 0128: an issue for a project that is not in the portal, and its routing to a team and members.
+const raiseOptions = catchAsync(async (req, res) => {
+  const { actor, tree } = context(req);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Raise options retrieved', data: await Off.raiseOptions(actor, tree) });
+});
+
+const raiseWithoutProject = catchAsync(async (req, res) => {
+  const { actor, tree } = context(req);
+  const id = await Off.raiseWithoutProject(actor, tree, Off.raiseWithoutProjectSchema.parse(req.body));
+  sendResponse(res, { statusCode: 201, success: true, message: 'Issue raised', data: await issueListRow(actor, tree, id) });
+});
+
+const assignTeam = catchAsync(async (req, res) => {
+  const { actor, tree } = context(req);
+  const id = idOf(req);
+  await Off.assignTeam(actor, tree, id, Off.assignTeamSchema.parse(req.body).teamId);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Team assigned', data: await issueListRow(actor, tree, id) });
+});
+
+const assignMembers = catchAsync(async (req, res) => {
+  const { actor, tree } = context(req);
+  const id = idOf(req);
+  await Off.assignMembers(actor, tree, id, Off.assignMembersSchema.parse(req.body).userIds);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Members assigned', data: await issueListRow(actor, tree, id) });
+});
+
+export const IssueController = { list, summary, lookup, create, get, update, status, activities, comment, raiseOptions, raiseWithoutProject, assignTeam, assignMembers };

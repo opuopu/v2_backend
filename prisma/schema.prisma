@@ -191,6 +191,7 @@ enum IssueActivityType {
   TEAM_ASSIGNED
   ISSUE_UPDATED
   ISSUE_CREATED
+  MEMBERS_ASSIGNED // ADR 0128: a team Lead gave an issue with no project to members
 }
 
 enum ComplaintPriority {
@@ -391,6 +392,7 @@ model User {
   updateEntriesDone             UpdateSheetEntry[]     @relation("UpdateDoneBy")
   updateActivities              UpdateActivity[]
   issuesCreated                 IssueEntry[]           @relation("IssueCreatedBy")
+  issueAssignments              IssueMember[]          @relation("IssueMemberUser")
   issueStatusChanges            IssueEntry[]           @relation("IssueStatusChangedBy")
   issueActivities               IssueActivity[]
   stationsLed                   ProfileStation[]       @relation("StationLeader")
@@ -854,11 +856,14 @@ model IssueEntry {
   statusChangedById String?      @db.Uuid
   statusChangedBy   User?        @relation("IssueStatusChangedBy", fields: [statusChangedById], references: [id], onDelete: Restrict)
   version           Int          @default(0)
+  // ADR 0128: raised from the Issues page for a project that is not in the portal; the line's managers route it.
+  offPortal         Boolean      @default(false)
   createdAt         DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime     @updatedAt @db.Timestamptz(3)
 
   activities  IssueActivity[]
   attachments IssueAttachment[]
+  members     IssueMember[]
 
   @@index([status, createdAt, id])
   @@index([serviceLineId, status])
@@ -868,6 +873,20 @@ model IssueEntry {
   @@index([orderNumber])
   @@index([clientName(ops: raw("gin_trgm_ops"))], type: Gin, map: "issues_client_trgm")
   @@map("issue_entries")
+}
+
+// ADR 0128: the members a team Lead gave an issue with no project to.
+model IssueMember {
+  issueId      String     @db.Uuid
+  issue        IssueEntry @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  userId       String     @db.Uuid
+  user         User       @relation("IssueMemberUser", fields: [userId], references: [id], onDelete: Cascade)
+  assignedById String     @db.Uuid
+  createdAt    DateTime   @default(now()) @db.Timestamptz(3)
+
+  @@id([issueId, userId])
+  @@index([userId])
+  @@map("issue_members")
 }
 
 // History of an issue: status changes with their note, comments, edits.
