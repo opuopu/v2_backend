@@ -1,7 +1,6 @@
 import { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
 import {
-  canChangeProfile,
   canEditTeamProfiles,
   canManageAllProfiles,
   canManageUnassignedProfiles,
@@ -114,7 +113,7 @@ export const listManagedProfiles = async (actor: Actor, tree: OrgTree, q: Manage
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
     // ADR 0122: a used profile is hidden instead, so the button is there whenever the person may change it.
-    canDelete: canChangeProfile(actor, tree, r.salesTeamId),
+    canDelete: actor.systemRole === 'SUPER_ADMIN',
     canMove: r.salesTeamId === null ? unassigned : canMoveProfileFrom(actor, tree, r.salesTeamId),
   }));
   return { data, nextCursor, total };

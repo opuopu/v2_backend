@@ -267,6 +267,9 @@ describe('profile access', () => {
         .canManageProfiles,
     ).toBe(true);
 
+    // T-408: BDT with profile access adds and edits, but only the Super Admin deletes.
+    expect((await api(bdtOn).del(`/profiles/${id}`)).status).toBe(403);
+    expect((await api(bdtOn).get(`/profiles/${id}/delete-check`)).status).toBe(403);
     for (const as of [bdtOff, salesMember]) {
       expect((await api(as).get('/profiles/manage')).status).toBe(403);
       expect(

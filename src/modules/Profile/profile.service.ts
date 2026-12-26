@@ -142,7 +142,8 @@ export const deleteBlockers = async (p: { id: string; name: string; names: { nam
 const loadForDelete = async (actor: Actor, tree: OrgTree, id: string) => {
   const p = await prisma.profile.findUnique({ where: { id }, select: { id: true, name: true, salesTeamId: true, isActive: true, names: { select: { name: true } } } });
   if (!p) throw new AppError(404, 'Profile not found');
-  if (!canChangeProfile(actor, tree, p.salesTeamId)) throw new AppError(403, FORBIDDEN);
+  // T-408: only the Super Admin deletes a profile; BDT with profile access and Sales leaders can still add and edit.
+  if (actor.systemRole !== 'SUPER_ADMIN') throw new AppError(403, 'Only the Super Admin can delete a profile');
   return p;
 };
 

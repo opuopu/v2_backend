@@ -163,7 +163,7 @@ describe('Profiles page list', () => {
     expect((await get(manager, '/profiles/manage')).status).toBe(200);
   });
 
-  it('filters by Unassigned, team, No projects and search, with aliases and canDelete', async () => {
+  it('filters by Unassigned, team, No projects and search, with aliases; T-408: only the Super Admin gets canDelete', async () => {
     const free = await profile(p('lonely'));
     await prisma.profile.update({ where: { id: free }, data: { name: p('lonely2') } });
     const used = await profile(p('busy'), teamB);
@@ -171,10 +171,10 @@ describe('Profiles page list', () => {
 
     const un = await get(manager, `/profiles/manage?unassigned=1&q=${p('lonely')}`);
     expect(un.body.data.map((r: { id: string }) => r.id)).toEqual([free]);
-    expect(un.body.data[0]).toMatchObject({ name: p('lonely2'), aliases: [p('lonely')], team: null, projectCount: 0, canDelete: true });
+    expect(un.body.data[0]).toMatchObject({ name: p('lonely2'), aliases: [p('lonely')], team: null, projectCount: 0, canDelete: false });
 
     const team = await get(manager, `/profiles/manage?teamId=${teamB}&q=${p('busy')}`);
-    expect(team.body.data[0]).toMatchObject({ id: used, projectCount: 1, wipCount: 1, holder: null, canDelete: true, team: { id: teamB } });
+    expect(team.body.data[0]).toMatchObject({ id: used, projectCount: 1, wipCount: 1, holder: null, canDelete: false, team: { id: teamB } });
 
     const none = await get(manager, `/profiles/manage?noProjects=1&q=pm_${tag}`);
     expect(none.body.data.map((r: { id: string }) => r.id)).not.toContain(used);
