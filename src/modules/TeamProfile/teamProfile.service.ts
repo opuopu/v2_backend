@@ -1,5 +1,5 @@
 import AppError from '../../errors/AppError';
-import { canEditTeamProfiles, canMoveProfileFrom, canMoveTeamProfiles, isSalesTeam } from '../../authz/rules';
+import { canEditTeamProfiles, canManageAllProfiles, canMoveProfileFrom, canMoveTeamProfiles, isSalesTeam } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -57,7 +57,11 @@ export const addTeamProfiles = async (actor: Actor, tree: OrgTree, teamId: strin
   // ADR 0102 §17: a name the portal does not know yet must be in the KAM sheet.
   const keys = typed.map(normaliseProfileName);
   const have = new Set((await prisma.profileName.findMany({ where: { key: { in: keys } }, select: { key: true } })).map((r) => r.key));
-  const spelling = await namesInSheet(typed.filter((n) => !have.has(normaliseProfileName(n))));
+  // T-410: the Super Admin and BDT with profile access may add names the sheet does not have; Sales leads may not.
+  const spelling = await namesInSheet(
+    typed.filter((n) => !have.has(normaliseProfileName(n))),
+    { allowMissing: canManageAllProfiles(actor, tree) },
+  );
 
   // A concurrent add of the same name fails on the unique key; the retry then sees it as already there.
   return retryOnNameClash(() => prisma.$transaction(async (tx) => {

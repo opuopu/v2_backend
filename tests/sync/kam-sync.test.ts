@@ -66,6 +66,8 @@ const { db, fake, notifyNow, notify, broadcast, counters, linkIssues, groupSync,
       findUnique: async () => null,
     },
     $executeRawUnsafe: async () => 0,
+    // ADR 0127: a profile made by the sync writes an audit row.
+    auditLog: { create: async () => ({ id: 'audit-1' }) },
     appSetting: { findMany: async () => db.leadSound.map((u) => ({ key: `notify.leadSoundAll.${u}`, value: true })) },
     // T-298: the team summary also reads the Lead's away backup; none here.
     leadBackup: { findMany: async () => [] },

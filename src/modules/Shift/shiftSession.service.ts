@@ -202,6 +202,17 @@ const takeHold = async (db: Tx, actorId: string, session: { id: string; shiftId:
   return hold;
 };
 
+/**
+ * ADR 0127: a Sales member who has just made a profile by adding an order holds it in their open shift session, so they
+ * can work on the order at once. Nobody held the new profile. False when they are not on shift.
+ */
+export const holdNewProfile = async (db: Tx, actorId: string, profile: ProfileRow, now: Date): Promise<boolean> => {
+  const session = await db.shiftSession.findFirst({ where: { userId: actorId, endedAt: null }, select: { id: true, shiftId: true } });
+  if (!session) return false;
+  await takeHold(db, actorId, session, profile, now);
+  return true;
+};
+
 type OpenHold = { id: string; profileId: string; userId: string; isTemporary: boolean; profile: { salesTeamId: string | null } };
 
 /** Ends open holds with a reason. Only rows still open are touched, so a hold ended meanwhile is skipped. */

@@ -8,6 +8,7 @@ const router = Router();
 router.get('/', requireActor(), ProfileController.list);
 router.get('/manage', requireActor(), ProfileController.manage);
 router.get('/options', requireActor(), ProfileController.options);
+router.get('/sheet-name', requireActor(), ProfileController.sheetName);
 router.get('/log', requireActor(), ProfileController.log);
 router.post('/assign', requireActor(), ProfileController.assign);
 // ADR 0122: CSV import and BDT profile access.

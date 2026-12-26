@@ -69,7 +69,26 @@ describe('a new profile must be in the KAM sheet', () => {
     expect(res.status).toBe(400);
     expect(res.body.message).toBe(`${N('Typo')} is not in the KAM sheet. Check the spelling, or add the order to the sheet first.`);
     expect(await count(N('Cake Fiverr'))).toBe(0);
-    expect((await request(app).post('/api/v1/profiles').set(auth(admin.id)).send({ name: N('Typo') })).status).toBe(400);
+  });
+
+  it('T-410: the Super Admin may add a name the sheet does not have, with or without a team; the hint says it is not there', async () => {
+    const hint = await request(app).get(`/api/v1/profiles/sheet-name?name=${encodeURIComponent(N('Off Sheet'))}`).set(auth(admin.id));
+    expect(hint.status).toBe(200);
+    expect(hint.body.data).toEqual({ found: false, name: null, inPortal: null });
+    const found = await request(app).get(`/api/v1/profiles/sheet-name?name=${encodeURIComponent(N('cake fiverr'))}`).set(auth(admin.id));
+    expect(found.body.data).toMatchObject({ found: true, name: N('Cake Fiverr') });
+    expect((await request(app).post('/api/v1/profiles').set(auth(admin.id)).send({ name: N('Off  Sheet') })).status).toBe(201);
+    expect(await count(N('Off Sheet'))).toBe(1);
+    // No duplicate: the same name again, in any case or spacing, is refused, and the hint names it.
+    expect((await request(app).post('/api/v1/profiles').set(auth(admin.id)).send({ name: N('off sheet') })).status).toBe(409);
+    expect(await count(N('Off Sheet'))).toBe(1);
+    const dup = await request(app).get(`/api/v1/profiles/sheet-name?name=${encodeURIComponent(N('OFF sheet'))}`).set(auth(admin.id));
+    expect(dup.body.data.inPortal).toBe(N('Off Sheet'));
+    expect((await add(N('Off Team'), admin)).status).toBe(200);
+    expect(await count(N('Off Team'))).toBe(1);
+    // A Sales lead still may not.
+    expect((await add(N('Lead Typo'))).status).toBe(400);
+    expect(await count(N('Lead Typo'))).toBe(0);
   });
 
   it('offers the sheet name, then adds it with the spelling of the sheet without reading the sheet again', async () => {

@@ -8,12 +8,10 @@ import { notifyNow } from '../Notification/notification.service';
 import { syncProjectGroupSafely } from '../Conversation/projectGroup';
 import { linkIssues } from '../Issue/issue.link';
 import { BULK_NOTICE_OVER, projectNotice, teamSummaryNotice } from '../Work/work.notify';
-import { applyUpdate, kamProjectData, loadLookups, loadProfiles, newProjectNotice, shownProfile, type ProfileLookups } from './kam.create';
+import { applyUpdate, ensureKnownProfile, kamProjectData, loadLookups, loadProfiles, newProjectNotice, shownProfile, type ProfileLookups } from './kam.create';
 import { planSync, type ExistingProject } from './kam.plan';
 import type { Lookups } from './kam.row';
 import { projectKeyOf, projectName } from './project.name';
-import { normaliseProfileName } from '../../lib/profileName';
-import { isUniqueViolation, relinkProjects } from '../../lib/profileNames';
 
 export type SyncTrigger = 'SCHEDULE' | 'MANUAL' | 'PROJECT';
 
@@ -95,32 +93,15 @@ const recordFailure = async (
 };
 
 /**
- * ADR 0048: a sheet profile name the portal does not know becomes a profile with no sales team (Unassigned),
- * once per run, and every project that already uses that name is linked. A name another writer takes at the
- * same moment is read back instead (savepoint, so the sync transaction survives). Returns how many were made.
+ * ADR 0048 / ADR 0127: a sheet profile name the portal does not know becomes a profile with no sales team
+ * (Unassigned), once per run, and every project that already uses that name is linked (ensureProfile). A name
+ * another writer takes at the same moment is read back instead. Returns how many were made.
  */
 const createUnknownProfiles = async (db: Prisma.TransactionClient, names: string[], lk: ProfileLookups): Promise<number> => {
   let made = 0;
   for (const name of names) {
-    const key = normaliseProfileName(name);
-    if (lk.byKey.has(key) || lk.inactiveKeys.has(key)) continue;
-    await db.$executeRawUnsafe('SAVEPOINT kam_profile');
-    try {
-      const created = await db.profile.create({ data: { name }, select: { id: true, name: true } });
-      await db.$executeRawUnsafe('RELEASE SAVEPOINT kam_profile');
-      lk.byKey.set(key, created.id);
-      lk.nameById.set(created.id, created.name);
-      await relinkProjects(db, created.id);
-      made++;
-    } catch (err) {
-      if (!isUniqueViolation(err)) throw err;
-      await db.$executeRawUnsafe('ROLLBACK TO SAVEPOINT kam_profile');
-      const owner = await db.profileName.findUnique({ where: { key }, select: { profileId: true, profile: { select: { name: true, isActive: true } } } });
-      if (owner?.profile.isActive) {
-        lk.byKey.set(key, owner.profileId);
-        lk.nameById.set(owner.profileId, owner.profile.name);
-      } else lk.inactiveKeys.add(key);
-    }
+    const got = await ensureKnownProfile(db, name, lk, { salesTeamId: null, actorId: null, source: 'sync' });
+    if (got.status === 'created') made++;
   }
   return made;
 };

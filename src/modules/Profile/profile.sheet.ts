@@ -42,7 +42,7 @@ export const notInSheet = (names: string[]): string =>
  * in the sheet itself, so a row typed a minute ago counts. 400 when the sheet does not have it.
  * ADR 0117: when the sheet cannot be read (no tab for this month, not shared, Google down) the typed name is used.
  */
-export const namesInSheet = async (names: string[]): Promise<Map<string, string>> => {
+export const namesInSheet = async (names: string[], opts: { allowMissing?: boolean } = {}): Promise<Map<string, string>> => {
   if (names.length === 0) return new Map();
   let known = await profileSheet.saved();
   const missing = () => names.filter((n) => !known.has(normaliseProfileName(n)));
@@ -54,8 +54,25 @@ export const namesInSheet = async (names: string[]): Promise<Map<string, string>
       return new Map(names.map((n) => [normaliseProfileName(n), known.get(normaliseProfileName(n))?.name ?? n]));
     }
   }
-  if (missing().length > 0) throw new AppError(400, notInSheet(missing()));
+  // T-410: the Super Admin and BDT with profile access may add a name the sheet does not have; it keeps the typed spelling.
+  if (missing().length > 0 && !opts.allowMissing) throw new AppError(400, notInSheet(missing()));
+  if (opts.allowMissing) return new Map(names.map((n) => [normaliseProfileName(n), known.get(normaliseProfileName(n))?.name ?? n.trim().replace(/\s+/g, ' ')]));
   return new Map(names.map((n) => [normaliseProfileName(n), known.get(normaliseProfileName(n))!.name]));
+};
+
+/** T-410: is this name in the current KAM tab (saved copy)? For the Add profile hint; never throws on a sheet problem. */
+export const sheetHas = async (name: string): Promise<{ found: boolean; name: string | null; inPortal: string | null }> => {
+  const key = normaliseProfileName(name);
+  if (!key) return { found: false, name: null, inPortal: null };
+  // Any current name or old name already in the portal, so the popup can say it before Add.
+  const known = await prisma.profileName.findFirst({ where: { key }, select: { profile: { select: { name: true } } } });
+  const inPortal = known?.profile.name ?? null;
+  try {
+    const hit = (await profileSheet.saved()).get(key);
+    return { found: !!hit, name: hit?.name ?? null, inPortal };
+  } catch {
+    return { found: false, name: null, inPortal };
+  }
 };
 
 // ADR 0122: a rename or delete follows the KAM sheet. The sheet changes first, then the portal.
