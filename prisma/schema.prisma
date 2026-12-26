@@ -348,6 +348,7 @@ model User {
   lastLoginAt           DateTime?     @db.Timestamptz(3)
   purgedAt              DateTime?     @db.Timestamptz(3) // ADR 0036: permanent delete (anonymised)
   isTest                Boolean       @default(false) // ADR 0049: test data, removed by npm run seed:test:remove
+  profileAccess         Boolean       @default(false) @map("profile_access") // ADR 0122: a BDT member who may manage profiles
   deletedAt             DateTime?     @db.Timestamptz(3)
   createdAt             DateTime      @default(now()) @db.Timestamptz(3)
   updatedAt             DateTime      @updatedAt @db.Timestamptz(3)

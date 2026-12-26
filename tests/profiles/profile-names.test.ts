@@ -224,14 +224,14 @@ describe('rename', () => {
 });
 
 describe('delete', () => {
-  it('refuses while projects use the profile, with the count', async () => {
+  it('ADR 0122: hides a profile that projects use instead of deleting it', async () => {
     const id = await profile(p('used'), teamA);
     await project(p('used'), id);
     await project(p('used'), id);
     const res = await del(leadA, id);
-    expect(res.status).toBe(409);
-    expect(res.body.message).toBe("Can't delete: 2 projects use this profile. Remove it from the team instead.");
-    expect(await prisma.profile.count({ where: { id } })).toBe(1);
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({ hidden: true });
+    expect((await prisma.profile.findUniqueOrThrow({ where: { id } })).isActive).toBe(false);
   });
 
   it('a Lead deletes an unused profile of their own team only, and the log keeps the name', async () => {

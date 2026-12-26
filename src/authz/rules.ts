@@ -733,9 +733,12 @@ const isSalesManagerOf = (actor: Actor, tree: OrgTree, teamId: string): boolean 
 export const isBdtMember = (actor: Actor, tree: OrgTree): boolean =>
   actor.memberships.some((m) => departmentKindOf(tree, m.unitId) === 'BDT');
 
-/** ADR 0098: Super Admin and everyone in BDT manage every Sales profile. */
+/** ADR 0122: a BDT member whose profile access the Super Admin has switched on. */
+export const hasBdtProfileAccess = (actor: Actor, tree: OrgTree): boolean => actor.profileAccess === true && isBdtMember(actor, tree);
+
+/** ADR 0098, 0122: Super Admin and the BDT members with profile access manage every Sales profile. */
 export const canManageAllProfiles = (actor: Actor, tree: OrgTree): boolean =>
-  isWriter(actor) && (isSuperAdmin(actor) || isBdtMember(actor, tree));
+  isWriter(actor) && (isSuperAdmin(actor) || hasBdtProfileAccess(actor, tree));
 
 /** ADR 0036: move profiles into a Sales team. Super Admin, BDT (ADR 0098), or a Sales department Manager. */
 export const canMoveTeamProfiles = (actor: Actor, tree: OrgTree, teamId: string): boolean =>

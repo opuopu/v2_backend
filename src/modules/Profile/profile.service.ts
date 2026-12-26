@@ -6,7 +6,7 @@ import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { isNameTaken, isUniqueViolation, NAME_TAKEN, refreshProjectNames, relinkProjects } from '../../lib/profileNames';
 import { normaliseProfileName } from '../../lib/profileName';
-import { namesInSheet } from './profile.sheet';
+import { kamCheck, namesInSheet } from './profile.sheet';
 import type { CreateProfileInput, UpdateProfileInput } from './profile.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -66,8 +66,10 @@ export const createProfile = async (actor: Actor, tree: OrgTree, input: CreatePr
  * ADR 0048: the old name stays as an alias (the trigger keeps every name in `profile_names`), and the names of
  * linked projects, their chats and stored notifications follow the new name.
  */
-const rename = async (actor: Actor, id: string, before: ProfileView & { salesTeamId: string | null }, name: string) => {
-  if (await isNameTaken(prisma, name, id)) throw new AppError(409, NAME_TAKEN);
+const rename = async (actor: Actor, id: string, before: ProfileView & { salesTeamId: string | null }, typed: string) => {
+  if (await isNameTaken(prisma, typed, id)) throw new AppError(409, NAME_TAKEN);
+  // ADR 0122: only once the KAM sheet has the new name and no longer the old one; the sheet's spelling is kept.
+  const name = await kamCheck.rename(before.name, typed);
   return prisma
     .$transaction(async (tx) => {
       const updated = await tx.profile.update({ where: { id }, data: { name }, select });
@@ -118,25 +120,38 @@ export const updateProfile = async (actor: Actor, tree: OrgTree, id: string, inp
   return current;
 };
 
-const inUseMessage = (n: number, what: 'projects' | 'updates'): string =>
-  `Can't delete: ${n} ${n === 1 ? what.slice(0, -1) : what} use${n === 1 ? 's' : ''} this profile. Remove it from the team instead.`;
+export type DeleteResult = { id: string; name: string; hidden: boolean };
 
-/** ADR 0048: only an unused profile is deleted (with its names). Nothing linked is ever deleted. */
-export const deleteProfile = async (actor: Actor, tree: OrgTree, id: string): Promise<{ id: string; name: string }> => {
-  const p = await prisma.profile.findUnique({ where: { id }, select: { id: true, name: true, salesTeamId: true } });
+/**
+ * ADR 0048, 0122: only once the KAM sheet has neither the name nor its other KAM names. A profile that projects or
+ * update entries use is hidden (isActive false) and keeps every link; an unused one is deleted with its names.
+ */
+export const deleteProfile = async (actor: Actor, tree: OrgTree, id: string): Promise<DeleteResult> => {
+  const p = await prisma.profile.findUnique({ where: { id }, select: { id: true, name: true, salesTeamId: true, isActive: true, names: { select: { name: true } } } });
   if (!p) throw new AppError(404, 'Profile not found');
   if (!canChangeProfile(actor, tree, p.salesTeamId)) throw new AppError(403, FORBIDDEN);
+  await kamCheck.remove([p.name, ...p.names.map((n) => n.name)]);
 
   return prisma.$transaction(async (tx) => {
     // Lock the row so a sync linking a project waits, then count inside the same transaction.
     await tx.$queryRaw`SELECT 1 FROM "profiles" WHERE "id" = ${id}::uuid FOR UPDATE`;
     const projects = await tx.project.count({ where: { profileId: id } });
-    if (projects > 0) throw new AppError(409, inUseMessage(projects, 'projects'));
     const updates = await tx.updateSheetEntry.count({ where: { profileId: id } });
-    if (updates > 0) throw new AppError(409, inUseMessage(updates, 'updates'));
-    const aliases = (await tx.profileName.findMany({ where: { profileId: id }, select: { name: true } }))
-      .map((r) => r.name)
-      .filter((n) => n !== p.name);
+    if (projects > 0 || updates > 0) {
+      if (p.isActive) {
+        await tx.profile.update({ where: { id }, data: { isActive: false } });
+        await writeAudit(tx, {
+          entity: 'PROFILE',
+          entityId: id,
+          action: 'UPDATE',
+          actorId: actor.id,
+          changes: { before: { isActive: true }, after: { isActive: false } },
+          meta: { name: p.name, teamId: p.salesTeamId, hidden: true, projects, updates },
+        });
+      }
+      return { id: p.id, name: p.name, hidden: true };
+    }
+    const aliases = p.names.map((r) => r.name).filter((n) => n !== p.name);
     await tx.profile.delete({ where: { id } });
     await writeAudit(tx, {
       entity: 'PROFILE',
@@ -146,6 +161,6 @@ export const deleteProfile = async (actor: Actor, tree: OrgTree, id: string): Pr
       changes: { before: { name: p.name, salesTeamId: p.salesTeamId }, after: null },
       meta: { name: p.name, teamId: p.salesTeamId, aliases },
     });
-    return { id: p.id, name: p.name };
+    return { id: p.id, name: p.name, hidden: false };
   });
 };

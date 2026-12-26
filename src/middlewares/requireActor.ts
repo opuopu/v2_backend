@@ -66,6 +66,7 @@ export const requireActor = (options: RequireActorOptions = {}): RequestHandler 
           sessionVersion: true,
           mustChangePassword: true,
           isTest: true,
+          profileAccess: true,
           memberships: { select: { unitId: true, position: true } },
           toolPermissions: { select: { permission: true } },
           complaintManager: { select: { id: true } },
@@ -90,6 +91,7 @@ export const requireActor = (options: RequireActorOptions = {}): RequestHandler 
         memberships: user.memberships,
         toolPermissions: user.toolPermissions.map((t) => t.permission),
         isComplaintManager: user.complaintManager !== null,
+        profileAccess: user.profileAccess,
       };
 
       if (actor.systemRole === 'VIEWER' && !READ_METHODS.has(req.method)) {

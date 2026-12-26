@@ -57,3 +57,33 @@ export const namesInSheet = async (names: string[]): Promise<Map<string, string>
   if (missing().length > 0) throw new AppError(400, notInSheet(missing()));
   return new Map(names.map((n) => [normaliseProfileName(n), known.get(normaliseProfileName(n))!.name]));
 };
+
+// ADR 0122: a rename or delete follows the KAM sheet. The sheet changes first, then the portal.
+
+export const KAM_RENAME_FIRST = 'Change the name in the KAM sheet first, then edit it here.';
+export const KAM_REMOVE_FIRST = 'Remove this profile from the KAM sheet first, then delete it here.';
+export const KAM_UNREADABLE = "Couldn't read the KAM sheet. Try again.";
+
+const readLive = async (): Promise<Map<string, Found>> => {
+  try {
+    return await profileSheet.live();
+  } catch (err) {
+    console.warn('KAM sheet not readable for a profile check:', (err as Error).message);
+    throw new AppError(503, KAM_UNREADABLE);
+  }
+};
+
+export const kamCheck = {
+  /** The sheet's spelling of the new name. 409 unless the new name is in the current tab and the old one is gone. */
+  rename: async (oldName: string, newName: string): Promise<string> => {
+    const sheet = await readLive();
+    const found = sheet.get(normaliseProfileName(newName));
+    if (!found || sheet.has(normaliseProfileName(oldName))) throw new AppError(409, KAM_RENAME_FIRST);
+    return found.name;
+  },
+  /** 409 while the current tab still has the name or any of its other KAM names. */
+  remove: async (names: string[]): Promise<void> => {
+    const sheet = await readLive();
+    if (names.some((n) => sheet.has(normaliseProfileName(n)))) throw new AppError(409, KAM_REMOVE_FIRST);
+  },
+};
