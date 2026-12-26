@@ -13,7 +13,9 @@ import { syncProjectGroupSafely } from '../Conversation/projectGroup';
 import { linkIssues } from '../Issue/issue.link';
 import { postSystemMessage } from '../Message/systemMessage';
 import { queueFanout } from '../Notification/notification.fanout';
-import { kamProjectData, loadLookups, loadProfiles, newProjectNotice, shownProfile } from '../Sync/kam.create';
+import { ensureKnownProfile, kamProjectData, loadLookups, loadProfiles, newProjectNotice, shownProfile, type ProfileLookups } from '../Sync/kam.create';
+import { normaliseProfileName } from '../../lib/profileName';
+import { holdNewProfile } from '../Shift/shiftSession.service';
 import { latestStatus, type KeyRow, withBlanksFilled } from '../Sync/kam.plan';
 import { mirrorTabOf, refreshMirrorSafely } from '../Sync/kam.mirror';
 import { parseRow, type Lookups } from '../Sync/kam.row';
@@ -35,7 +37,8 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 export const KAM_DOWN = 'KAM sheet not reachable, try again later.';
 export const NO_TAB = 'No KAM sheet is set for this month yet.';
 const SALES_ONLY = 'Only Sales can import from KAM';
-const PROFILE_UNKNOWN = 'This profile is not set up in the portal yet. Ask an admin to add it.';
+/** ADR 0127: a name held by a hidden profile is not made again. */
+export const PROFILE_HIDDEN = 'This profile is hidden in the portal. Ask an admin to show it again.';
 const NOT_IN_SHEET = "No row in this month's KAM sheet has this Client User ID and profile.";
 export const OTHER_TEAM = 'This profile belongs to another team. Only its own team can import it.';
 
@@ -213,12 +216,15 @@ export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamI
   const allowed = await importableProfiles(prisma, actor, tree, all.map((g) => g.latest.row.profileId).filter((x): x is string => !!x));
   const scope = workScope(actor, tree);
   const plain = isPlainSales(scope);
-  const groups = all.filter((g) => (g.latest.row.profileId ? allowed.has(g.latest.row.profileId) : !plain));
+  // ADR 0127: a profile the portal does not have is nobody's, so a plain member sees it too (adding it makes it on
+  // their team); a name of a hidden profile stays hidden from them.
+  const hiddenName = (g: KamGroup) => profiles.inactiveKeys.has(normaliseProfileName(g.latest.row.profileName));
+  const groups = all.filter((g) => (g.latest.row.profileId ? allowed.has(g.latest.row.profileId) : !plain || !hiddenName(g)));
   const refused = all.map((g) => g.latest.row.profileId).filter((x): x is string => !!x && !allowed.has(x));
   const ownTeam = new Set(
     refused.length ? (await prisma.profile.findMany({ where: { id: { in: refused }, salesTeamId: { in: [...scope.salesMemberTeams] } }, select: { id: true } })).map((p) => p.id) : [],
   );
-  const notHeld = all.filter((g) => (g.latest.row.profileId ? ownTeam.has(g.latest.row.profileId) : plain)).length;
+  const notHeld = all.filter((g) => (g.latest.row.profileId ? ownTeam.has(g.latest.row.profileId) : plain && hiddenName(g))).length;
   const hidden = { notHeld, notHeldText: notHeld > 0 ? NOT_HELD_PLAIN : null };
   if (groups.length === 0) return { rows: [], ...hidden };
   const shown = shownProfile(profiles);
@@ -411,6 +417,31 @@ const afterCreate = async (made: Made, senderId: string | null): Promise<void> =
 };
 
 /**
+ * ADR 0127: the Sales team a profile made by this person's add goes to. The Super Admin and anyone not in Sales: none
+ * (Unassigned). A Sales member or Lead: the Sales team they belong to directly (the oldest membership when more than
+ * one); a Manager above several teams with no team of their own: none, unless only one team is below them.
+ */
+export const salesTeamForNewProfile = async (db: Pick<Prisma.TransactionClient, 'membership'>, actor: Actor, tree: OrgTree): Promise<string | null> => {
+  if (isSuperAdmin(actor)) return null;
+  const teams = [...workScope(actor, tree).salesTeams];
+  if (teams.length === 0) return null;
+  const own = await db.membership.findFirst({ where: { userId: actor.id, unitId: { in: teams } }, orderBy: [{ createdAt: 'asc' }, { unitId: 'asc' }], select: { unitId: true } });
+  return own?.unitId ?? (teams.length === 1 ? teams[0] : null);
+};
+
+/** ADR 0127: a plain Sales member holds the profile their add just made (when on shift), so they can open the order. */
+export const holdIfPlainMember = async (tx: Prisma.TransactionClient, actor: Actor, tree: OrgTree, profileId: string, now: Date): Promise<boolean> => {
+  const scope = workScope(actor, tree);
+  const p = await tx.profile.findUniqueOrThrow({ where: { id: profileId }, select: { id: true, name: true, salesTeamId: true } });
+  if (!p.salesTeamId || !scope.salesMemberTeams.has(p.salesTeamId)) return false;
+  return holdNewProfile(tx, actor.id, p, now);
+};
+
+/** The group again, after its profile was made, so every row carries the new profile id. */
+const regroup = (tab: CurrentTab, lookups: Lookups, profiles: ProfileLookups, key: string): KamGroup =>
+  groupsOf(tab, { ...lookups, profiles: profiles.byKey }, (r) => r.projectKey === key)[0];
+
+/**
  * POST /work/kam-import: reads the tab again, finds the group by its key and creates the project as the sync did.
  * Runs under the KAM lock, so two people (or the status job) never make the same project twice.
  * ADR 0103: kept as the manual way in, for when the automatic import below is off or the sheet could not be read.
@@ -432,13 +463,26 @@ export const importProject = async (actor: Actor, tree: OrgTree, body: KamImport
       }
 
       const profiles = await loadProfiles(tx);
-      const [g] = groupsOf(tab, { ...lookups, profiles: profiles.byKey }, (r) => r.projectKey === key);
+      let [g] = groupsOf(tab, { ...lookups, profiles: profiles.byKey }, (r) => r.projectKey === key);
       if (!g) throw new AppError(404, NOT_IN_SHEET);
-      // A profile the portal does not know is refused below with its own message.
+      // A profile the portal does not know is made below (ADR 0127).
       if (g.latest.row.profileId) await requireOwnProfile(tx, actor, tree, g.latest.row.profileId);
+      if (orderGroupsOf(g.rows).every((o) => missingOfRow(o.latest).length > 0) || missingOf(g).length > 0)
+        throw new AppError(422, `Fill these in the KAM sheet first, then try again: ${missingOf(g).join(', ')}.`);
+      if (!withBlanksFilled(g.latest.row, g.rows).profileId) {
+        const got = await ensureKnownProfile(tx, g.latest.row.profileName, profiles, {
+          salesTeamId: await salesTeamForNewProfile(tx, actor, tree),
+          actorId: actor.id,
+          source: 'manual',
+        });
+        if (got.status === 'hidden') throw new AppError(422, PROFILE_HIDDEN);
+        // A profile someone else made at the same moment is checked as any other. The one just made for this person
+        // is theirs to add, though a plain member does not hold it yet (ADR 0127).
+        if (got.status === 'existing') await requireOwnProfile(tx, actor, tree, got.profileId);
+        else await holdIfPlainMember(tx, actor, tree, got.profileId, now);
+        g = regroup(tab, lookups, profiles, key);
+      }
       const ready = orderGroupsOf(g.rows).filter((o) => missingOfRow(o.latest).length === 0);
-      if (ready.length === 0 || missingOf(g).length > 0) throw new AppError(422, `Fill these in the KAM sheet first, then try again: ${missingOf(g).join(', ')}.`);
-      if (!withBlanksFilled(g.latest.row, g.rows).profileId) throw new AppError(422, PROFILE_UNKNOWN);
       const worth = ready.filter(worthAThread);
       return { created: true as const, g, placed: await placeOrders(tx, tree, tab, g, worth.length ? worth : ready, profiles, actor.id, now) };
     },
@@ -471,10 +515,11 @@ export const NO_ORDERS_YET = 'This client has a thread with no orders yet; add i
  * The new-order part of every KAM sync (ADR 0120: the 10-minute run, Update order statuses and the webhook).
  * Every order of the current tab the portal does not have, whatever its status:
  *  - an empty or unknown Delivered By is skipped with the reason; there is no thread without a team;
+ *  - a profile the portal does not know is made first, Unassigned (ADR 0127);
  *  - otherwise it goes into the thread of the same client + profile + team, or a new thread for that team with the
  *    order's own status (placeOrders, the same as Import from KAM).
  * An order the portal has, in any thread of the client, is never added again. Also skipped with the reason: an empty
- * Amount or Instruction Sheet, a profile the portal does not know, and orders of a thread the Super Admin deleted
+ * Amount or Instruction Sheet, a profile name of a hidden profile, and orders of a thread the Super Admin deleted
  * (ADR 0109). Each client + profile is one transaction under the KAM lock, so a person's import at the same moment
  * never makes it twice.
  */
@@ -531,24 +576,36 @@ export const autoImportNew = async (now: Date = new Date(), read?: CurrentTab): 
       else ready.push(o);
     }
     if (ready.length === 0) continue;
-    if (!withBlanksFilled(g.latest.row, g.rows).profileId) {
-      for (const o of ready) skip(g, o, PROFILE_UNKNOWN);
-      continue;
-    }
     try {
-      const placed = await prisma.$transaction(
+      const out = await prisma.$transaction(
         async (tx) => {
           await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
           // Read again under the lock: a person may have added the order a moment ago.
           const known = await keysInPortal(tx, g.key);
-          const still = ready.filter((o) => !known.has(o.key));
-          return still.length ? placeOrders(tx, tree, tab, g, still, await loadProfiles(tx), null, now) : null;
+          let still = ready.filter((o) => !known.has(o.key));
+          if (still.length === 0) return null;
+          const profiles = await loadProfiles(tx);
+          let group = g;
+          // ADR 0127: a profile the portal does not know is made first, with no team (Unassigned).
+          if (!withBlanksFilled(g.latest.row, g.rows).profileId) {
+            const got = await ensureKnownProfile(tx, g.latest.row.profileName, profiles, { salesTeamId: null, actorId: null, source: 'sync' });
+            if (got.status === 'hidden') return 'hidden' as const;
+            group = regroup(tab, lookups, profiles, g.key);
+            const keys = new Set(still.map((o) => o.key));
+            still = orderGroupsOf(group.rows).filter((o) => keys.has(o.key));
+          }
+          return { group, placed: await placeOrders(tx, tree, tab, group, still, profiles, null, now) };
         },
         { timeout: 60_000, maxWait: 60_000 },
       );
-      if (!placed) continue;
+      if (!out) continue;
+      if (out === 'hidden') {
+        for (const o of ready) skip(g, o, PROFILE_HIDDEN);
+        continue;
+      }
+      const { placed } = out;
       const before = { created: log.created, joined: log.joined };
-      addPlaced(log, g, placed);
+      addPlaced(log, out.group, placed);
       created += log.created - before.created;
       joined += log.joined - before.joined;
       await placed.publish();

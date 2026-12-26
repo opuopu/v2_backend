@@ -26,7 +26,8 @@ import { linkOpsMembers } from '../helpers/opsLink';
 import { dropHolds, holdProfile } from '../helpers/hold';
 import { findHeaders } from '../../src/lib/google/headers';
 import { refreshMirrorSafely } from '../../src/modules/Sync/kam.mirror';
-import { autoImportNew, kamSheet, resetLiveMissRead } from '../../src/modules/Work/work.kamImport';
+import { autoImportNew, kamSheet, PROFILE_HIDDEN, resetLiveMissRead } from '../../src/modules/Work/work.kamImport';
+import { ensureProfile } from '../../src/lib/profileAutoCreate';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -42,6 +43,7 @@ let salesA: U, salesA2: U, salesB: U, salesLead: U, opsMember: U, admin: U, view
 const units: string[] = [];
 let sourceId = '';
 let squad = '';
+let teamA = '';
 const squadName = `Tech Squad ${tag}`;
 const alpha = `ki_${tag}_alpha`;
 const client = (n: number) => `KI${tag}-${n}`;
@@ -82,7 +84,7 @@ beforeAll(async () => {
   const opsLine = await unit(`KI ops line ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
   squad = await unit(squadName, 'TEAM', opsLine);
   const salesLine = await unit(`KI sales line ${tag}`, 'SERVICE_LINE', await dept('SALES'));
-  const teamA = await unit(`KI sales A ${tag}`, 'TEAM', salesLine);
+  teamA = await unit(`KI sales A ${tag}`, 'TEAM', salesLine);
   const teamB = await unit(`KI sales B ${tag}`, 'TEAM', salesLine);
   await prisma.membership.createMany({
     data: [
@@ -126,6 +128,8 @@ afterAll(async () => {
   await prisma.workProjectRead.deleteMany({ where: { userId: { in: userIds } } });
   await prisma.workEvent.deleteMany({ where: { projectId: { in: ids } } });
   await prisma.project.deleteMany({ where: { id: { in: ids } } });
+  const profileIds = (await prisma.profile.findMany({ where: { name: { startsWith: `ki_${tag}_` } }, select: { id: true } })).map((p) => p.id);
+  await prisma.auditLog.deleteMany({ where: { entity: 'PROFILE', entityId: { in: profileIds } } });
   await prisma.profile.deleteMany({ where: { name: { startsWith: `ki_${tag}_` } } });
   await prisma.sheetSource.deleteMany({ where: { id: sourceId } });
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
@@ -175,14 +179,15 @@ describe('search', () => {
     }
   });
 
-  it('ADR 0102: a plain member gets held profiles only, and a count with no name for the rest', async () => {
+  it('ADR 0102: a plain member gets held profiles only, and a count with no name for the rest; ADR 0127: a profile not in the portal is shown', async () => {
     tab = [HEADER, row({ client: client(1) }), row({ client: client(1), profile: 'Ghost Profile', team: '' })];
     const held = await get(salesA, client(1));
-    expect(held.body.data.rows.map((r: { profileName: string }) => r.profileName)).toEqual([alpha]);
-    expect(held.body.data).toMatchObject({ notHeld: 1, notHeldText: 'This client is on a profile you do not hold' });
-    expect(JSON.stringify(held.body)).not.toContain('Ghost');
+    expect(held.body.data.rows.map((r: { profileName: string }) => r.profileName)).toEqual([alpha, 'Ghost Profile']);
+    expect(held.body.data).toMatchObject({ notHeld: 0, notHeldText: null });
     const none = await get(salesA2, client(1));
-    expect(none.body.data).toEqual({ rows: [], notHeld: 2, notHeldText: 'This client is on a profile you do not hold' });
+    expect(none.body.data.rows.map((r: { profileName: string }) => r.profileName)).toEqual(['Ghost Profile']);
+    expect(none.body.data).toMatchObject({ notHeld: 1, notHeldText: 'This client is on a profile you do not hold' });
+    expect(JSON.stringify(none.body)).not.toContain(alpha);
   });
 
   it('ADR 0102: importing on a profile they do not hold is refused, new or already in the portal, with no name', async () => {
@@ -317,13 +322,69 @@ describe('create', () => {
     invalidateOrgTree();
   });
 
-  it('refuses a profile that is not set up in the portal and never creates it', async () => {
-    tab = [HEADER, row({ client: client(6), profile: `ki_${tag}_ghost` })];
-    const res = await create(salesA, client(6), `ki_${tag}_ghost`);
-    expect(res.status).toBe(422);
-    expect(res.body.message).toBe('This profile is not set up in the portal yet. Ask an admin to add it.');
-    expect(await byClient(client(6))).toHaveLength(0);
-    expect(await prisma.profile.count({ where: { name: `ki_${tag}_ghost` } })).toBe(0);
+  const autoAudit = (profileId: string) => prisma.auditLog.findFirst({ where: { entity: 'PROFILE', entityId: profileId, action: 'CREATE' }, select: { actorId: true, meta: true } });
+
+  it('ADR 0127: a Sales member adding a profile not in the portal makes it on their own team and links the project', async () => {
+    const name = `ki_${tag}_ghost`;
+    tab = [HEADER, row({ client: client(6), profile: name })];
+    const res = await create(salesA, client(6), name);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const profiles = await prisma.profile.findMany({ where: { name }, select: { id: true, salesTeamId: true } });
+    expect(profiles).toEqual([{ id: expect.any(String), salesTeamId: teamA }]);
+    const [p] = await byClient(client(6));
+    expect(p.profileId).toBe(profiles[0].id);
+    expect(p.name).toContain(name);
+    expect(await autoAudit(profiles[0].id)).toMatchObject({ actorId: salesA.id, meta: { auto: true, source: 'manual' } });
+    // On shift, the member holds the profile they just made, so they can open the order.
+    expect((await prisma.profileHold.findFirstOrThrow({ where: { profileId: profiles[0].id, endedAt: null }, select: { userId: true } })).userId).toBe(salesA.id);
+  });
+
+  it('ADR 0127: the Super Admin adding a profile not in the portal makes it Unassigned', async () => {
+    const name = `ki_${tag}_ghost_sa`;
+    tab = [HEADER, row({ client: client(60), profile: name })];
+    expect((await create(admin, client(60), name)).status).toBe(201);
+    const [profile] = await prisma.profile.findMany({ where: { name }, select: { id: true, salesTeamId: true } });
+    expect(profile.salesTeamId).toBeNull();
+    expect((await byClient(client(60)))[0].profileId).toBe(profile.id);
+    expect(await autoAudit(profile.id)).toMatchObject({ actorId: admin.id, meta: { auto: true, source: 'manual' } });
+  });
+
+  it('ADR 0127: another spelling or an old name reuses the profile; a hidden name is refused; nothing is duplicated', async () => {
+    const old = `ki_${tag}_oldname`;
+    const renamed = `ki_${tag}_newname`;
+    const p = await prisma.profile.create({ data: { name: old }, select: { id: true } });
+    await prisma.profile.update({ where: { id: p.id }, data: { name: renamed } });
+    const hidden = `ki_${tag}_hidden`;
+    await prisma.profile.create({ data: { name: hidden, isActive: false } });
+    const spelled = `  ${renamed.toUpperCase()} `;
+    tab = [HEADER, row({ client: client(61), profile: old }), row({ client: client(62), profile: spelled }), row({ client: client(63), profile: hidden })];
+    expect((await create(admin, client(61), old)).status).toBe(201);
+    expect((await create(admin, client(62), spelled.trim())).status).toBe(201);
+    expect((await byClient(client(61)))[0].profileId).toBe(p.id);
+    expect((await byClient(client(62)))[0].profileId).toBe(p.id);
+    const refused = await create(admin, client(63), hidden);
+    expect([refused.status, refused.body.message]).toEqual([422, PROFILE_HIDDEN]);
+    expect(await byClient(client(63))).toHaveLength(0);
+    const keys = [old, renamed, hidden];
+    expect(await prisma.profile.count({ where: { OR: keys.map((k) => ({ name: { equals: k, mode: 'insensitive' as const } })) } })).toBe(2);
+  });
+
+  it('ADR 0127: two adds of the same new profile at once make one profile', async () => {
+    const name = `ki_${tag}_twice`;
+    tab = [HEADER, row({ client: client(64), profile: name }), row({ client: client(65), profile: name })];
+    const [a, b] = await Promise.all([create(admin, client(64), name), create(admin, client(65), name)]);
+    expect([a.status, b.status].sort()).toEqual([201, 201]);
+    const made = await prisma.profile.findMany({ where: { name }, select: { id: true } });
+    expect(made).toHaveLength(1);
+    expect((await byClient(client(64)))[0].profileId).toBe(made[0].id);
+    expect((await byClient(client(65)))[0].profileId).toBe(made[0].id);
+    // Without the KAM lock, the unique name key decides: the second writer reads the first one's profile back.
+    const raw = `ki_${tag}_race`;
+    const [x, y] = await Promise.all(
+      [0, 1].map(() => prisma.$transaction((tx) => ensureProfile(tx, raw, { salesTeamId: null, actorId: null, source: 'sync' }))),
+    );
+    expect(x.status !== 'hidden' && y.status !== 'hidden' && x.profileId === y.profileId).toBe(true);
+    expect(await prisma.profile.count({ where: { name: raw } })).toBe(1);
   });
 
   it("refuses another Sales team's profile (ADR 0060); Operation users may not import", async () => {
@@ -434,6 +495,23 @@ describe('automatic import (ADR 0103, ADR 0120)', () => {
     const second = await autoImportNew();
     expect(second.status === 'done' && second.created).toBe(0);
     expect(await byClient(client(41))).toHaveLength(1);
+  });
+
+  it('ADR 0127: a profile not in the portal is made Unassigned and the new project is linked to it', async () => {
+    const name = `ki_${tag}_autosync`;
+    tab = [HEADER, row({ client: client(66), order: `FO${tag}66`, profile: name })];
+    const res = await autoImportNew();
+    expect(res.status).toBe('done');
+    const [profile] = await prisma.profile.findMany({ where: { name }, select: { id: true, salesTeamId: true } });
+    expect(profile.salesTeamId).toBeNull();
+    const [p] = await byClient(client(66));
+    expect(p.profileId).toBe(profile.id);
+    expect(await prisma.auditLog.findFirst({ where: { entity: 'PROFILE', entityId: profile.id, action: 'CREATE' }, select: { actorId: true, meta: true } })).toMatchObject({
+      actorId: null,
+      meta: { auto: true, source: 'sync' },
+    });
+    expect((await autoImportNew()).status).toBe('done');
+    expect(await prisma.profile.count({ where: { name } })).toBe(1);
   });
 
   it('reports a sheet that cannot be read or is not set, and creates nothing', async () => {

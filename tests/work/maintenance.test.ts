@@ -129,6 +129,8 @@ afterAll(async () => {
   await prisma.syncIssue.deleteMany({ where: { sourceId: { in: made.sources } } }).catch(() => undefined);
   await prisma.project.deleteMany({ where: { id: { in: ids2 } } });
   await prisma.project.deleteMany({ where: { orderNumber: { startsWith: `WM-${tag}-` } } });
+  const profileIds = (await prisma.profile.findMany({ where: { name: { startsWith: `wm_${tag}_` } }, select: { id: true } })).map((p) => p.id);
+  await prisma.auditLog.deleteMany({ where: { entity: 'PROFILE', entityId: { in: profileIds } } });
   await prisma.profile.deleteMany({ where: { name: { startsWith: `wm_${tag}_` } } });
   await prisma.sheetSource.deleteMany({ where: { id: { in: made.sources } } });
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
@@ -317,5 +319,58 @@ describe('ADR 0126: the Super Admin adds like Sales', () => {
     expect((await get(viewer, '/maintenance/options')).status).toBe(403);
     expect((await create(viewer, 21)).status).toBe(403);
     expect(await prisma.project.count({ where: { clientUserId: newClient(21) } })).toBe(0);
+  });
+});
+
+describe('ADR 0127: a new profile from the form', () => {
+  const salesTeamA = () => prisma.orgUnit.findFirstOrThrow({ where: { name: `Sales Team A ${tag}` }, select: { id: true } });
+  const admin = () => prisma.user.findFirstOrThrow({ where: { employeeId: `WM-${tag}-Admin` }, select: { id: true } });
+
+  it('options say where a new profile goes', async () => {
+    expect((await get(nadia, '/maintenance/options')).body.data.newProfile).toEqual({ allowed: true, teamName: `Sales Team A ${tag}` });
+    expect((await get(await admin(), '/maintenance/options')).body.data.newProfile).toEqual({ allowed: true, teamName: null });
+  });
+
+  it('a Sales member makes the profile on their own team, holds it, and the project is on it', async () => {
+    const name = `wm_${tag}_fresh`;
+    const res = await create(nadia, 30, { profileId: undefined, newProfileName: name });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const made = await prisma.profile.findMany({ where: { name }, select: { id: true, salesTeamId: true } });
+    expect(made).toEqual([{ id: expect.any(String), salesTeamId: (await salesTeamA()).id }]);
+    const p = await prisma.project.findUniqueOrThrow({ where: { id: res.body.data.projectId }, select: { profileId: true, status: true } });
+    expect(p).toEqual({ profileId: made[0].id, status: 'MAINTENANCE' });
+    expect((await prisma.profileHold.findFirstOrThrow({ where: { profileId: made[0].id, endedAt: null }, select: { userId: true } })).userId).toBe(nadia.id);
+    expect(await prisma.auditLog.findFirst({ where: { entity: 'PROFILE', entityId: made[0].id, action: 'CREATE' }, select: { actorId: true, meta: true } })).toMatchObject({
+      actorId: nadia.id,
+      meta: { auto: true, source: 'manual' },
+    });
+  });
+
+  it('a member not on shift is asked to start it, and nothing is made', async () => {
+    const name = `wm_${tag}_noshift`;
+    const res = await create(tanvir, 31, { profileId: undefined, newProfileName: name });
+    expect([res.status, res.body.message]).toEqual([409, 'Start your shift first, then add the new profile.']);
+    expect(await prisma.profile.count({ where: { name } })).toBe(0);
+    expect(await prisma.project.count({ where: { clientUserId: newClient(31) } })).toBe(0);
+  });
+
+  it('the Super Admin makes it with no team', async () => {
+    const name = `wm_${tag}_adminnew`;
+    const res = await create(await admin(), 32, { profileId: undefined, newProfileName: name });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const [made] = await prisma.profile.findMany({ where: { name }, select: { id: true, salesTeamId: true } });
+    expect(made.salesTeamId).toBeNull();
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: res.body.data.projectId }, select: { profileId: true } })).profileId).toBe(made.id);
+  });
+
+  it('a name the portal has in another case is that profile, with no duplicate; both or neither field is refused', async () => {
+    const res = await create(nadia, 33, { profileId: undefined, newProfileName: `  WM_${tag}_A ` });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: res.body.data.projectId }, select: { profileId: true } })).profileId).toBe(profileId);
+    expect(await prisma.profile.count({ where: { name: { equals: `wm_${tag}_a`, mode: 'insensitive' } } })).toBe(1);
+    // Tanvir does not hold it: an existing profile keeps the hold rule.
+    expect((await create(tanvir, 34, { profileId: undefined, newProfileName: `wm_${tag}_a` })).status).toBe(403);
+    expect((await create(nadia, 35, { newProfileName: 'x' })).status).toBe(400);
+    expect((await create(nadia, 35, { profileId: undefined })).status).toBe(400);
   });
 });

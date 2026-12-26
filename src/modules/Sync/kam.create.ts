@@ -5,6 +5,8 @@ import { prisma } from '../../lib/prisma';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import type { WorkNoticeInput } from '../Work/work.notify';
 import { normaliseAliasText } from '../TeamAlias/teamAlias.utils';
+import { normaliseProfileName } from '../../lib/profileName';
+import { ensureProfile, type AutoProfileOptions, type EnsuredProfile } from '../../lib/profileAutoCreate';
 import type { PlannedUpdate } from './kam.plan';
 import { hashOfRow, type Lookups, type ParsedRow } from './kam.row';
 import type { ProjectStatusValue } from './kam.values';
@@ -82,6 +84,21 @@ export const loadProfiles = async (db: Prisma.TransactionClient): Promise<Profil
     out.nameById.set(r.profileId, r.profile.name);
   }
   return out;
+};
+
+/** ADR 0127: ensureProfile for one sheet name, keeping the run's lookups current. */
+export const ensureKnownProfile = async (db: Prisma.TransactionClient, name: string, lk: ProfileLookups, opts: AutoProfileOptions): Promise<EnsuredProfile> => {
+  const key = normaliseProfileName(name);
+  if (lk.inactiveKeys.has(key)) return { status: 'hidden' };
+  const id = lk.byKey.get(key);
+  if (id) return { status: 'existing', profileId: id, name: lk.nameById.get(id) ?? name };
+  const got = await ensureProfile(db, name, opts);
+  if (got.status === 'hidden') lk.inactiveKeys.add(key);
+  else {
+    lk.byKey.set(key, got.profileId);
+    lk.nameById.set(got.profileId, got.name);
+  }
+  return got;
 };
 
 /** ADR 0048: a linked project shows the portal profile name; an unlinked one the sheet text. */
