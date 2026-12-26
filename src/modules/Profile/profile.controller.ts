@@ -6,6 +6,8 @@ import * as ProfileService from './profile.service';
 import { listManagedProfiles, profileLog, profileOptions } from './profile.manage';
 import { accessBodySchema, listAccess, setAccess } from './profile.access';
 import { importBodySchema, importProfiles } from './profile.import';
+import { sheetHas } from './profile.sheet';
+import { canOpenProfilesPage } from '../../authz/rules';
 import { moveTeamProfiles } from '../TeamProfile/teamProfile.service';
 import {
   assignBodySchema,
@@ -79,6 +81,15 @@ const options = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Profile options', data });
 });
 
+/** T-410: GET /profiles/sheet-name?name=: whether the KAM sheet has this name, for the Add profile hint. */
+const sheetName = catchAsync(async (req, res) => {
+  const actor = actorOf(req);
+  const tree = treeOf(req);
+  if (!canOpenProfilesPage(actor, tree)) throw new AppError(403, 'You are not allowed to do this');
+  const data = await sheetHas(String(req.query.name ?? '').slice(0, 200));
+  sendResponse(res, { statusCode: 200, success: true, message: 'KAM sheet name', data });
+});
+
 const log = catchAsync(async (req, res) => {
   const q = logQuerySchema.parse(req.query);
   const { data, nextCursor } = await profileLog(actorOf(req), treeOf(req), q);
@@ -114,4 +125,4 @@ const setAccessFor = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Profile access saved', data });
 });
 
-export const ProfileController = { list, create, update, remove, deleteCheck, manage, log, assign, options, importCsv, access, setAccessFor };
+export const ProfileController = { list, create, update, remove, deleteCheck, sheetName, manage, log, assign, options, importCsv, access, setAccessFor };

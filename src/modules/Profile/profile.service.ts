@@ -1,6 +1,6 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import AppError from '../../errors/AppError';
-import { canChangeProfile, canEditProfiles, canManageUnassignedProfiles, salesProfileNames } from '../../authz/rules';
+import { canChangeProfile, canEditProfiles, canManageAllProfiles, canManageUnassignedProfiles, salesProfileNames } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -44,7 +44,8 @@ export const createProfile = async (actor: Actor, tree: OrgTree, input: CreatePr
   // ADR 0098: BDT adds profiles too, like Super Admin.
   if (!canEditProfiles(actor, tree) && !canManageUnassignedProfiles(actor, tree)) throw new AppError(403, FORBIDDEN);
   if (await isNameTaken(prisma, input.name)) throw new AppError(409, NAME_TAKEN);
-  const name = (await namesInSheet([input.name])).get(normaliseProfileName(input.name)) as string;
+  // T-410: the Super Admin and BDT with profile access may add a name the KAM sheet does not have.
+  const name = (await namesInSheet([input.name], { allowMissing: canManageAllProfiles(actor, tree) })).get(normaliseProfileName(input.name)) as string;
   return prisma
     .$transaction(async (tx) => {
       const created = await tx.profile.create({ data: { name }, select });
