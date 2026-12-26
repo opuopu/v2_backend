@@ -25,6 +25,7 @@ import { checkIssueFiles, PROOF_IMAGE_NEEDED, saveIssueFiles } from './issue.fil
 import { registerDownloadCheck } from '../File/file.service';
 import { getOrgTree } from '../../authz/orgTree';
 import { projectWhere } from '../Work/work.access';
+import { canSeeOffPortal, offPortalMayChange, offPortalRecipients } from './issue.offportal';
 
 const FORBIDDEN = 'You are not allowed to do this';
 const NOT_FOUND = 'Issue not found';
@@ -74,6 +75,8 @@ export const issueSelect = {
   createdById: true,
   statusChangedAt: true,
   version: true,
+  offPortal: true,
+  members: { select: { userId: true } },
   createdAt: true,
   updatedAt: true,
   createdBy: { select: safeUserSelect },
@@ -186,9 +189,13 @@ const whoCanSee = async (tree: OrgTree, issue: IssueRef, createdById: string, id
 
 // ───────────────────────── Reads ─────────────────────────
 
+/** ADR 0128: an issue raised without a project is also seen by its assigned team's Lead and members. */
+const seesRow = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
+  row.offPortal ? canSeeOffPortal(actor, tree, row) : canSeeIssue(actor, tree, issueRef(row), row.createdById);
+
 const loadIssue = async (actor: Actor, tree: OrgTree, id: string): Promise<IssueRow> => {
   const row = await prisma.issueEntry.findUnique({ where: { id }, select: issueSelect });
-  if (!row || !canSeeIssue(actor, tree, issueRef(row), row.createdById)) throw new AppError(404, NOT_FOUND);
+  if (!row || !seesRow(actor, tree, row)) throw new AppError(404, NOT_FOUND);
   if (await hiddenFromMember(actor, tree, row.projectId && row.project ? { id: row.projectId, teamId: row.project.teamId } : null)) throw new AppError(404, NOT_FOUND);
   return row;
 };
@@ -286,11 +293,13 @@ const canEdit = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
 export const mayChangeStatus = (
   actor: Actor,
   tree: OrgTree,
-  row: Pick<IssueRow, 'createdById' | 'status' | 'teamId' | 'serviceLineId' | 'project'>,
+  row: OffFields,
   note: string | null | undefined,
   to?: string,
 ): boolean => {
   if (!note || !note.trim()) return false;
+  // ADR 0128: the line's managers and the assigned team's Lead route it; assigned members start work.
+  if (row.offPortal) return offPortalMayChange(actor, tree, { ...row, offPortal: true }, to);
   const ref: IssueRef = { teamId: row.teamId, serviceLineId: row.serviceLineId, project: row.project ? projectRef(row.project) : null };
   if (!canResolveIssue(actor, tree, ref, row.createdById)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
@@ -300,13 +309,15 @@ export const mayChangeStatus = (
   return isWriter(actor) && leadsOperation(workScope(actor, tree), row.project.teamId);
 };
 
+type OffFields = Pick<IssueRow, 'createdById' | 'status' | 'teamId' | 'serviceLineId' | 'project'> & { offPortal?: boolean; members?: { userId: string }[] | null };
+
 const ISSUE_STATUSES = ['OPEN', 'WIP', 'RESOLVED', 'CANCELLED', 'DISPUTE'] as const;
 
 /** The statuses this person may move the issue to (the raiser of an Open issue may only cancel it). */
 export const statusChoices = (
   actor: Actor,
   tree: OrgTree,
-  row: Pick<IssueRow, 'createdById' | 'status' | 'teamId' | 'serviceLineId' | 'project'>,
+  row: OffFields,
 ): string[] => ISSUE_STATUSES.filter((s) => s !== row.status && mayChangeStatus(actor, tree, row, 'note', s));
 
 export const present = (actor: Actor, tree: OrgTree, row: IssueRow) => {
@@ -371,18 +382,20 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
   if (input.status === 'RESOLVED' && input.attachments.length === 0) throw new AppError(400, PROOF_IMAGE_NEEDED);
   checkIssueFiles(actor.id, input.attachments);
 
-  const recipients = await whoCanSee(
-    tree,
-    issueRef(row),
-    row.createdById,
-    await recipientsFor(
-      row,
-      row.project?.assignees.map((a) => a.userId) ?? [],
-      row.project?.salesPersonId ? [row.project.salesPersonId] : [],
-      actor.id,
-    ),
-    row.projectId,
-  );
+  const recipients = row.offPortal
+    ? await offPortalRecipients(row, actor.id)
+    : await whoCanSee(
+        tree,
+        issueRef(row),
+        row.createdById,
+        await recipientsFor(
+          row,
+          row.project?.assignees.map((a) => a.userId) ?? [],
+          row.project?.salesPersonId ? [row.project.salesPersonId] : [],
+          actor.id,
+        ),
+        row.projectId,
+      );
 
   const result = await prisma.$transaction(async (tx) => {
     const done = await tx.issueEntry.updateMany({
@@ -422,7 +435,7 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
       changes: { status: { from: row.status, to: input.status } },
     });
     const type: NotificationType = NOTIFICATION_TYPE.ISSUE_STATUS_CHANGED;
-    const extra = { issueId: id, orderNumber: row.orderNumber, from: row.status, to: input.status };
+    const extra = { issueId: id, orderNumber: row.orderNumber, from: row.status, to: input.status, ...(row.offPortal ? { projectId: null, clientName: row.clientName, url: `/issues?issue=${id}` } : {}) };
     // ADR 0043: an issue on a project tells everyone active on both sides of it, the actor excepted.
     const sent = row.projectId
       ? await projectNotice(tx, tree, row.projectId, { type, to: ['OPERATION', 'SALES'], fromSide: null, actorId: actor.id, popup: true, status: input.status, extra })
@@ -465,7 +478,7 @@ registerDownloadCheck('ISSUE_ATTACHMENT', async (actor, file) => {
   const row = await prisma.issueEntry.findUnique({ where: { id: att.issueId }, select: issueSelect });
   if (!row) return false;
   const project = row.projectId && row.project ? { id: row.projectId, teamId: row.project.teamId } : null;
-  if (canSeeIssue(actor, tree, issueRef(row), row.createdById) && !(await hiddenFromMember(actor, tree, project))) return true;
+  if (seesRow(actor, tree, row) && !(await hiddenFromMember(actor, tree, project))) return true;
   if (!row.projectId) return false;
   return (await prisma.project.count({ where: { AND: [{ id: row.projectId }, projectWhere(workScope(actor, tree))] } })) > 0;
 });
