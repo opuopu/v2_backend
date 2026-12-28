@@ -117,6 +117,7 @@ const issueListSelect = {
       clientUserId: true,
       profileName: true,
       teamId: true,
+      serviceLineId: true,
       salesPersonId: true,
       team: { select: { name: true } },
       profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } }, holds: { where: { endedAt: null }, select: { userId: true } } } },
