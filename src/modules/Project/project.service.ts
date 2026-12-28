@@ -12,6 +12,7 @@ import { notify } from '../Notification/notification.service';
 import { workScope } from '../Work/work.access';
 import { deniedProject } from '../Work/work.holding';
 import type { CountProjectsInput, ListProjectsInput } from './project.validation';
+import { searchTerm } from '../../utils/searchTerm';
 
 const FORBIDDEN = 'You are not allowed to do this';
 const NOT_FOUND = 'Project not found';
@@ -170,12 +171,12 @@ const listWhere = (actor: Actor, tree: OrgTree, f: CountProjectsInput): Prisma.P
     f.due ? projectDueWhere(f.due) : {},
     f.waiting ? projectWaitingWhere(f.waiting) : {},
     f.mine ? { assignees: { some: { userId: actor.id } } } : {},
-    f.search
+    searchTerm(f.search)
       ? {
           OR: [
-            { orderNumber: { contains: f.search, mode: 'insensitive' } },
-            { profileName: { contains: f.search, mode: 'insensitive' } },
-            { clientUserId: { contains: f.search, mode: 'insensitive' } },
+            { orderNumber: { contains: searchTerm(f.search), mode: 'insensitive' } },
+            { profileName: { contains: searchTerm(f.search), mode: 'insensitive' } },
+            { clientUserId: { contains: searchTerm(f.search), mode: 'insensitive' } },
           ],
         }
       : {},

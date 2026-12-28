@@ -9,6 +9,7 @@ import catchAsync from '../../utils/catchAsync';
 import { buildRows, DUE_FIRST, rowSelect } from './flow.rows';
 import { callerOf, flowCtx, lineOfTeam, teamOrderWhere, type FlowCtx } from './flow.scope';
 import { NO_TEAM_WHERE, ORDERS_TABS, STATUS_KEYS, statusWhere, tabWhere, type OrdersTab, type StatusKey } from './flow.step';
+import { searchTerm } from '../../utils/searchTerm';
 
 // ADR 0102: the Orders page (GET /flow/orders). Every role reads the same list, cut to their own scope (flow.scope.ts).
 // `meta.tabs` counts each tab with the same filters and search as the rows, so a tab's number is its list.
@@ -35,8 +36,9 @@ type W = Prisma.OrderWhereInput;
 const contains = (q: string) => ({ contains: q, mode: 'insensitive' as const });
 
 /** Order number, client, profile, or a person on the order (the assignee or the sheet's Sales person). */
-const searchWhere = (q: string | undefined): W =>
-  q
+const searchWhere = (raw: string | undefined): W => {
+  const q = searchTerm(raw);
+  return q
     ? {
         OR: [
           { orderNumber: contains(q) },
@@ -48,6 +50,7 @@ const searchWhere = (q: string | undefined): W =>
         ],
       }
     : {};
+};
 
 /** The orders of a service line: those of its teams, and the orders with no team that belong to it. */
 const lineWhere = async (ctx: FlowCtx, lineId: string): Promise<W> => {

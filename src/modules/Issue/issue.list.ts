@@ -8,6 +8,7 @@ import { visibleWhere } from '../Project/project.service';
 import { projectWhere, workScope } from '../Work/work.access';
 import { issueSelect, present } from './issue.service';
 import type { IssueFilters, ListIssuesInput } from './issue.validation';
+import { searchTerm } from '../../utils/searchTerm';
 
 export const ACTIVE = ['OPEN', 'WIP', 'DISPUTE'] as const;
 
@@ -51,13 +52,13 @@ const where = (actor: Actor, tree: OrgTree, f: IssueFilters): Prisma.IssueEntryW
     f.salesTeamId ? { project: { profile: { salesTeamId: f.salesTeamId } } } : {},
     f.projectId ? { projectId: f.projectId } : {},
     f.from || f.to ? { createdAt: dhakaDayRange(f.from, f.to) } : {},
-    f.search
+    searchTerm(f.search)
       ? {
           OR: [
-            { orderNumber: { contains: f.search, mode: 'insensitive' } },
-            { clientName: { contains: f.search, mode: 'insensitive' } },
-            { profileName: { contains: f.search, mode: 'insensitive' } },
-            { summary: { contains: f.search, mode: 'insensitive' } },
+            { orderNumber: { contains: searchTerm(f.search), mode: 'insensitive' } },
+            { clientName: { contains: searchTerm(f.search), mode: 'insensitive' } },
+            { profileName: { contains: searchTerm(f.search), mode: 'insensitive' } },
+            { summary: { contains: searchTerm(f.search), mode: 'insensitive' } },
           ],
         }
       : {},

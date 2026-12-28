@@ -37,6 +37,7 @@ import { itemGateFor, notHeldWhere, seesHeld } from './work.qcgate';
 import { unreadByProject, unreadTotal } from './work.unread';
 import { lockAtOf } from './work.archive';
 import { canDeleteItem, canEditItem, editUntilOf } from './work.itemRules';
+import { searchTerm } from '../../utils/searchTerm';
 
 // ADR 0033: the read side of My Work: the Open queue, the project list by KAM tab, one project's history and
 // the menu counts. Scope is applied in the query, so a project outside it is simply not found.
@@ -98,8 +99,9 @@ export const projectHead = (p: ProjectRow) => ({
   salesTeam: p.profile?.salesTeam?.name ?? null,
 });
 
-export const searchWhere = (q: string | undefined): Prisma.ProjectWhereInput =>
-  q
+export const searchWhere = (raw: string | undefined): Prisma.ProjectWhereInput => {
+  const q = searchTerm(raw);
+  return q
     ? {
         OR: [
           { orderNumber: { contains: q, mode: 'insensitive' } },
@@ -110,6 +112,7 @@ export const searchWhere = (q: string | undefined): Prisma.ProjectWhereInput =>
         ],
       }
     : {};
+};
 
 export const itemSelect = {
   id: true,

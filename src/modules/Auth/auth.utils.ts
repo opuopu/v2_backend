@@ -70,20 +70,20 @@ export const EMAIL_CHANGE_TTL_MS = 24 * 60 * 60 * 1000;
 // Tokens go in the fragment, so they are not sent to servers or kept in access logs.
 export const resetEmail = (to: string, fullName: string, token: string): MailMessage => ({
   to,
-  subject: 'Reset your SAA Portal password',
+  subject: 'Reset your STA PORTAL password',
   text:
     `Hello ${fullName},\n\n` +
-    `Someone asked to reset the password of your SAA Portal account. Set a new one with this link:\n` +
+    `Someone asked to reset the password of your STA PORTAL account. Set a new one with this link:\n` +
     `${config.app_url}/reset-password#token=${token}\n\n` +
     'The link works once and expires in 15 minutes. If you did not ask for this, ignore this email.',
 });
 
 export const emailChangeEmail = (to: string, fullName: string, token: string): MailMessage => ({
   to,
-  subject: 'Confirm your new SAA Portal email',
+  subject: 'Confirm your new STA PORTAL email',
   text:
     `Hello ${fullName},\n\n` +
-    `Confirm this address as the email of your SAA Portal account with this link:\n` +
+    `Confirm this address as the email of your STA PORTAL account with this link:\n` +
     `${config.app_url}/confirm-email#token=${token}\n\n` +
     'The link works once and expires in 24 hours. Your email stays the same until you open it.',
 });
