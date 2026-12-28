@@ -176,8 +176,8 @@ export const listSystemNotices = async (userId: string, query: { cursor?: string
   return { data: page, nextCursor };
 };
 
-/** ADR 0047, ADR 0129: notifications are kept 60 days. Deleted in batches; work history and the audit log are separate tables. */
-export const RETENTION_DAYS = 60;
+/** ADR 0047: notifications are kept 90 days. Deleted in batches; work history and the audit log are separate tables. */
+export const RETENTION_DAYS = 90;
 export const deleteOldNotifications = async (now: Date = new Date(), batch = 5000, only?: { recipientIds: string[] }): Promise<number> => {
   const cutoff = new Date(now.getTime() - RETENTION_DAYS * 24 * 60 * 60 * 1000);
   const where: Prisma.NotificationWhereInput = { createdAt: { lt: cutoff }, ...(only ? { recipientId: { in: only.recipientIds } } : {}) };
