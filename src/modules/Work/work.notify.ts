@@ -164,7 +164,7 @@ export const noticeTitle = (type: NotificationType, projectName: string, kind?: 
   // v4 UI wording, Notifications: the push title of a new order is just "New order".
   if (type === NOTIFICATION_TYPE.ORDER_ADDED) return 'New order';
   if (type === NOTIFICATION_TYPE.WORK_ITEM_NEW && V4_TITLE[kind ?? '']) return `${client || projectName} · ${V4_TITLE[kind ?? '']}`;
-  const what = type === NOTIFICATION_TYPE.WORK_ITEM_NEW ? (POST_LINE[kind ?? ''] ?? 'New update') : (TITLE_WORD[type] ?? 'Portal');
+  const what = type === NOTIFICATION_TYPE.WORK_ITEM_NEW ? (POST_LINE[kind ?? ''] ?? 'New update') : (TITLE_WORD[type] ?? 'STA PORTAL');
   return `${what} · ${projectName}`;
 };
 

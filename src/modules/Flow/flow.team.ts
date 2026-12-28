@@ -60,21 +60,32 @@ export const mayAssignTeam = async (ctx: FlowCtx, o: { deliveredByTeamId: string
   return lines.length === 0 || lines.some((l) => ctx.lines.includes(l));
 };
 
-/** The teams the caller may pick for this order. A Manager's own teams come first; a team of another line has `line`, its name. */
+/** The teams the caller may pick for this order. A Manager's own teams come first; a team of another line has `line`, its name, and `manager`, that line's Manager(s), sorted by Manager. */
 const choicesFor = async (ctx: FlowCtx, o: Parameters<typeof mayAssignTeam>[1]) => {
   const all = await teamChoices(ctx.tree);
   if (ctx.actor.systemRole === 'SUPER_ADMIN') return all.map((t) => ({ ...t, line: null }));
   const mine = (id: string) => ctx.scope.opsManagedTeams.has(id);
   const own = all.filter((t) => mine(t.id)).map((t) => ({ ...t, line: null }));
   if (teamOf(o)) return own;
-  return [...own, ...all.filter((t) => !mine(t.id)).map((t) => ({ ...t, line: ctx.tree.get(t.serviceLineId)?.name ?? null }))];
+  const others = all.filter((t) => !mine(t.id));
+  // The other lines' Managers (Heads), so the list can be grouped by Manager.
+  const heads = await prisma.membership.findMany({
+    where: { unitId: { in: [...new Set(others.map((t) => t.serviceLineId))] }, position: 'HEAD', user: { deletedAt: null, accountStatus: 'ACTIVE' } },
+    orderBy: { user: { fullName: 'asc' } },
+    select: { unitId: true, user: { select: { fullName: true } } },
+  });
+  const managerOf = (lineId: string) => heads.filter((h) => h.unitId === lineId).map((h) => h.user.fullName).join(', ') || null;
+  const rest = others
+    .map((t) => ({ ...t, line: ctx.tree.get(t.serviceLineId)?.name ?? null, manager: managerOf(t.serviceLineId) }))
+    .sort((a, b) => Number(!a.manager) - Number(!b.manager) || (a.manager ?? '').localeCompare(b.manager ?? '') || (a.line ?? '').localeCompare(b.line ?? '') || a.name.localeCompare(b.name));
+  return [...own, ...rest];
 };
 
 export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: string) => {
   const ctx = await flowCtx(actor, tree);
   const o = await loadOrder(ctx, orderId);
   if (!(await mayAssignTeam(ctx, o))) throw new AppError(403, TEAM_NOT_ALLOWED);
-  return (await choicesFor(ctx, o)).map((t) => ({ id: t.id, name: t.name, ...(t.line ? { line: t.line } : {}) }));
+  return (await choicesFor(ctx, o)).map((t) => ({ id: t.id, name: t.name, ...(t.line ? { line: t.line } : {}), ...('manager' in t && t.manager ? { manager: t.manager } : {}) }));
 };
 
 export const assignTeamSchema = z.object({ teamId: z.string().uuid(), projectTypeId: z.string().uuid().nullish() }).strict();

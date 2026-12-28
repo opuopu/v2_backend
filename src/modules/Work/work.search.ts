@@ -19,6 +19,7 @@ import { tabOf } from './work.constant';
 import { holdersOf, NOT_HELD_PLAIN } from './work.holding';
 import { importableProfiles, kamSheet } from './work.kamImport';
 import { projectHead, projectSelect, searchWhere, type ProjectRow } from './work.service';
+import { searchTerm } from '../../utils/searchTerm';
 
 // T-280 / ADR 0060 §3.2, §5.3: one search in four groups, from the database only (projects, orders, kam_rows; never
 // the live sheet). Every group goes through the access rule of T-279, so another Sales team's project is in none.
@@ -65,9 +66,10 @@ export type AskSalesBody = z.infer<typeof askSalesBodySchema>;
 // ───────────────────────── Project groups ─────────────────────────
 
 /** Today's fields (Order Number, name, Client User ID, profile) plus any order's Order ID. */
-export const groupTextWhere = (q: string): Prisma.ProjectWhereInput => ({
-  OR: [searchWhere(q), { orders: { some: { orderNumber: { contains: q, mode: 'insensitive' } } } }],
-});
+export const groupTextWhere = (raw: string): Prisma.ProjectWhereInput => {
+  const q = searchTerm(raw) ?? '';
+  return { OR: [searchWhere(q), { orders: { some: { orderNumber: { contains: q, mode: 'insensitive' } } } }] };
+};
 
 /**
  * My team: T-334 / ADR 0071 §6 removed it. It listed a member's team projects on profiles they do not hold, and a

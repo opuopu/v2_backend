@@ -17,10 +17,10 @@ export const inviteEmail = (to: string, fullName: string, token: string): MailMe
   const link = inviteLink(token);
   return {
     to,
-    subject: 'You are invited to the SAA Portal',
+    subject: 'You are invited to the STA PORTAL',
     text:
       `Hello ${fullName},\n\n` +
-      `You have been invited to the SAA Portal. Set your password with this link:\n${link}\n\n` +
+      `You have been invited to the STA PORTAL. Set your password with this link:\n${link}\n\n` +
       'The link works once and expires in 48 hours.',
   };
 };

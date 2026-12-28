@@ -211,6 +211,27 @@ describe('GET /flow/orders', () => {
     expect(JSON.stringify(rows)).not.toMatch(/cents|amount|value/i);
   });
 
+  it('a needs-a-team card carries the sheet text and the team of the client\'s last other order', async () => {
+    const card = async () => {
+      const data = (await request(app).get('/api/v1/flow/overview').set(auth(mgrA.id))).body.data;
+      return data.assignTeam.find((c: Row) => c.orderId === orders.noTeamA);
+    };
+    expect(await card()).toMatchObject({ deliveredBy: null, earlierTeam: null });
+    await project('earlier', { teamId: tA, stage: 'DONE', kam: 'DELIVERED' });
+    try {
+      await prisma.project.update({ where: { id: projects.earlier }, data: { clientUserId: `noTeamA ${tag}` } });
+      await prisma.order.update({ where: { id: orders.noTeamA }, data: { deliveredBy: ' Somebody Else ' } });
+      expect(await card()).toMatchObject({ deliveredBy: 'Somebody Else', earlierTeam: { id: tA, name: `Flow team A ${tag}` } });
+    } finally {
+      await prisma.order.update({ where: { id: orders.noTeamA }, data: { deliveredBy: null } });
+      await prisma.project.update({ where: { id: projects.earlier }, data: { currentOrderId: null } });
+      await prisma.order.delete({ where: { id: orders.earlier } });
+      await prisma.project.delete({ where: { id: projects.earlier } });
+      delete projects.earlier;
+      delete orders.earlier;
+    }
+  });
+
   it('the overview counts equal the lists of the same person', async () => {
     for (const who of [mgrA, leadA, memA, viewer]) {
       const o = (await request(app).get('/api/v1/flow/overview').set(auth(who.id))).body.data;
@@ -327,7 +348,9 @@ describe('assign a team', () => {
     const mine = await choices(mgrA, 'noTeamA');
     expect(mine.status).toBe(200);
     expect(mine.body.data[0]).toEqual({ id: tA, name: `Flow team A ${tag}` });
-    expect(mine.body.data.find((t: { id: string }) => t.id === tB)).toMatchObject({ id: tB, line: expect.any(String) });
+    expect(mine.body.data.find((t: { id: string }) => t.id === tB)).toMatchObject({ id: tB, line: expect.any(String), manager: expect.stringContaining('') });
+    // The other line's Manager is named, so the picker can group by Manager.
+    expect(mine.body.data.find((t: { id: string }) => t.id === tB).manager).toBe((await prisma.user.findUniqueOrThrow({ where: { id: mgrB.id } })).fullName);
     expect((await choices(admin, 'noTeamA')).body.data.map((t: { id: string }) => t.id)).toEqual(expect.arrayContaining([tA, tB]));
     expect((await post(mgrA, 'noTeamA', { teamId: tA, projectTypeId: randomUUID() })).status).toBe(400);
     expect((await post(mgrA, 'noTeamA', { teamId: 'x' })).status).toBe(400);

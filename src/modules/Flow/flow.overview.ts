@@ -62,6 +62,28 @@ const kamFacts = async (rows: BuiltRow[]) => {
   });
 };
 
+/** Per order, the team of the latest other order of the same client; only teams that are still active. One read for all. */
+const earlierTeams = async (tree: OrgTree, rows: BuiltRow[]) => {
+  const clients = [...new Set(rows.map((b) => b.order.project.clientUserId))];
+  const others = clients.length
+    ? await prisma.order.findMany({
+        where: { project: { clientUserId: { in: clients } }, OR: [{ deliveredByTeamId: { not: null } }, { project: { teamId: { not: null } } }] },
+        orderBy: [{ startDate: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
+        select: { id: true, deliveredByTeamId: true, deliveredBy: true, project: { select: { clientUserId: true, teamId: true } } },
+      })
+    : [];
+  const found = others.flatMap((o) => {
+    const teamId = teamOf(o);
+    return teamId && tree.get(teamId)?.isActive ? [{ orderId: o.id, client: o.project.clientUserId, teamId }] : [];
+  });
+  const picked = new Map(
+    rows.map((b) => [b.row.orderId, found.find((f) => f.client === b.order.project.clientUserId && f.orderId !== b.row.orderId)?.teamId]),
+  );
+  const ids = [...new Set([...picked.values()].flatMap((id) => (id ? [id] : [])))];
+  const units = ids.length ? await prisma.orgUnit.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } }) : [];
+  return (b: BuiltRow): Unit | null => units.find((u) => u.id === picked.get(b.row.orderId)) ?? null;
+};
+
 export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date()) => {
   const ctx = await flowCtx(actor, tree, now);
   if (!OVERVIEW_ROLES.includes(ctx.role)) throw new AppError(403, OVERVIEW_NOT_ALLOWED);
@@ -118,7 +140,7 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     serviceLines: [] as GroupRow[],
     teams: [] as GroupRow[],
     members: [] as MemberRow[],
-    assignTeam: [] as (OrderRow & { salesPerson: string | null; sheetStatus: string; remarks: string | null; projectTypeId: string | null })[],
+    assignTeam: [] as (OrderRow & { salesPerson: string | null; sheetStatus: string; remarks: string | null; projectTypeId: string | null; deliveredBy: string | null; earlierTeam: Unit | null })[],
     assignMember: [] as (OrderRow & { salesPerson: string | null; sheetStatus: string; remarks: string | null; members: (Person & { inProgress: number })[] })[],
     issuesToResolve: [] as { issueId: string; projectId: string; title: string; client: string; orderNumber: string; at: string }[],
     nextSteps: [] as { orderId: string; projectId: string; client: string; orderNumber: string | null; text: string; urgent: boolean }[],
@@ -153,8 +175,14 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
       return group(u, lead ? { id: lead.id, name: lead.fullName } : null, byTeam.get(u.id));
     });
     const built = await buildRows(ctx, waiting);
-    const facts = await kamFacts(built);
-    out.assignTeam = built.map((b) => ({ ...b.row, ...facts(b), projectTypeId: b.order.projectTypeId ?? matchProjectType(types, b.order.project.category)?.id ?? null }));
+    const [facts, earlier] = await Promise.all([kamFacts(built), earlierTeams(tree, built)]);
+    out.assignTeam = built.map((b) => ({
+      ...b.row,
+      ...facts(b),
+      projectTypeId: b.order.projectTypeId ?? matchProjectType(types, b.order.project.category)?.id ?? null,
+      deliveredBy: b.order.deliveredBy?.trim() || null,
+      earlierTeam: earlier(b),
+    }));
   }
 
   // ADR 0102 §16: the Leader resolves the issues of the team; a member only sees the ones on their own orders.

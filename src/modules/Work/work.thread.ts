@@ -57,6 +57,19 @@ const moveTurn = async (tx: Tx, fromId: string, toId: string) => {
   await tx.threadTurn.update({ where: { projectId: fromId }, data: { projectId: toId } });
 };
 
+/**
+ * ADR 0130: the issues of a thread follow its team and service line, so their notifications and filters reach the
+ * team that has the work now. Issues raised without a project (ADR 0128) keep their own team.
+ */
+export const issuesFollowThread = async (tx: Tx, projectId: string) => {
+  const p = await tx.project.findUnique({ where: { id: projectId }, select: { teamId: true, serviceLineId: true } });
+  if (!p) return;
+  await tx.issueEntry.updateMany({
+    where: { projectId, offPortal: false },
+    data: { teamId: p.teamId, ...(p.serviceLineId ? { serviceLineId: p.serviceLineId } : {}) },
+  });
+};
+
 /** The whole thread `fromId` joins `toId` and is gone. */
 const joinThread = async (tx: Tx, fromId: string, toId: string) => {
   const where = { projectId: fromId };
@@ -71,6 +84,7 @@ const joinThread = async (tx: Tx, fromId: string, toId: string) => {
   await tx.updateMeeting.updateMany({ where, data });
   await tx.ticket.updateMany({ where, data });
   await tx.issueEntry.updateMany({ where, data });
+  await issuesFollowThread(tx, toId);
   await tx.updateRequest.updateMany({ where, data });
   await tx.aiQuestion.updateMany({ where, data });
   await tx.aiCall.updateMany({ where, data });
@@ -105,6 +119,7 @@ const moveOrder = async (tx: Tx, order: { id: string; orderKey: string; orderNum
   await tx.updateMeeting.updateMany({ where, data });
   await tx.ticket.updateMany({ where, data });
   if (order.orderNumber) await tx.issueEntry.updateMany({ where: { projectId: fromId, orderNumber: order.orderNumber }, data });
+  await issuesFollowThread(tx, toId);
   const turn = await tx.threadTurn.findUnique({ where: { projectId: fromId }, select: { latestItemId: true, holdOrderId: true } });
   if (turn && ((turn.latestItemId && items.includes(turn.latestItemId)) || turn.holdOrderId === order.id)) await moveTurn(tx, fromId, toId);
   await tx.$executeRaw`update "notifications" set "projectId" = ${toId}::uuid, "payload" = jsonb_set("payload", '{projectId}', to_jsonb(${toId}::text))
@@ -192,6 +207,7 @@ export const moveToTeam = async (tx: Tx, tree: OrgTree, input: MoveInput): Promi
         to = there.id;
       } else {
         await tx.project.update({ where: { id: projectId }, data: { teamId: team.id, serviceLineId: team.serviceLineId, deliveredBy: team.name } });
+        await issuesFollowThread(tx, projectId);
       }
     } else {
       to = there?.id ?? (await openThreadFor(tx, projectId, order!.id, team, now));

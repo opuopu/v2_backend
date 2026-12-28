@@ -82,7 +82,7 @@ export const issueSelect = {
   createdBy: { select: safeUserSelect },
   statusChangedBy: { select: safeUserSelect },
   project: {
-    select: { teamId: true, salesPersonId: true, profile: REF_PROFILE_SELECT, assignees: { select: { userId: true } }, currentOrder: { select: { assigneeId: true } } },
+    select: { teamId: true, serviceLineId: true, salesPersonId: true, profile: REF_PROFILE_SELECT, assignees: { select: { userId: true } }, currentOrder: { select: { assigneeId: true } } },
   },
 } satisfies Prisma.IssueEntrySelect;
 
@@ -90,9 +90,17 @@ type IssueRow = Prisma.IssueEntryGetPayload<{ select: typeof issueSelect }>;
 
 const projectRef = refOf;
 
+/**
+ * ADR 0130: an issue with a project goes to the project's current team and service line, even when the stored row
+ * is older than a team change. The line column cannot be empty, so the stored one stays when the project has none.
+ */
+const routeOf = (row: Pick<IssueRow, 'teamId' | 'serviceLineId' | 'project'>) =>
+  row.project
+    ? { teamId: row.project.teamId, serviceLineId: row.project.serviceLineId ?? row.serviceLineId }
+    : { teamId: row.teamId, serviceLineId: row.serviceLineId };
+
 export const issueRef = (row: IssueRow): IssueRef => ({
-  teamId: row.teamId,
-  serviceLineId: row.serviceLineId,
+  ...routeOf(row),
   project: row.project ? projectRef(row.project) : null,
 });
 
@@ -183,8 +191,7 @@ const whoCanSee = async (tree: OrgTree, issue: IssueRef, createdById: string, id
     .map((u) => ({ ...u, deleted: u.deletedAt !== null, toolPermissions: [], isComplaintManager: false }))
     .filter((a) => canSeeIssue(a, tree, issue, createdById));
   const project = projectId ? { id: projectId, teamId: issue.project?.teamId ?? null } : null;
-  const hidden = await Promise.all(actors.map((a) => hiddenFromMember(a, tree, project)));
-  return actors.filter((_, i) => !hidden[i]).map((a) => a.id);
+  const hidden = await Promise.all(actors.map((a) => hiddenFromMember(a, tree, project)));  return actors.filter((_, i) => !hidden[i]).map((a) => a.id);
 };
 
 // ───────────────────────── Reads ─────────────────────────
@@ -300,7 +307,7 @@ export const mayChangeStatus = (
   if (!note || !note.trim()) return false;
   // ADR 0128: the line's managers and the assigned team's Lead route it; assigned members start work.
   if (row.offPortal) return offPortalMayChange(actor, tree, { ...row, offPortal: true }, to);
-  const ref: IssueRef = { teamId: row.teamId, serviceLineId: row.serviceLineId, project: row.project ? projectRef(row.project) : null };
+  const ref: IssueRef = { ...routeOf(row), project: row.project ? projectRef(row.project) : null };
   if (!canResolveIssue(actor, tree, ref, row.createdById)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (row.createdById === actor.id && row.status === 'OPEN' && (to === undefined || to === 'CANCELLED')) return true;
@@ -389,7 +396,7 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
         issueRef(row),
         row.createdById,
         await recipientsFor(
-          row,
+          routeOf(row),
           row.project?.assignees.map((a) => a.userId) ?? [],
           row.project?.salesPersonId ? [row.project.salesPersonId] : [],
           actor.id,
