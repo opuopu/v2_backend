@@ -192,3 +192,20 @@ describe('T-340 · assign', () => {
     expect(await assigneeOf()).toBe(nusrat.id);
   });
 });
+
+describe('ADR 0136 · a delivered order still takes a member', () => {
+  it('the Lead gives a delivered order to a member, with no "New task" alert; a cancelled one stays closed', async () => {
+    await prisma.order.update({ where: { id: order }, data: { opsStage: 'DELIVERED', kamStatus: 'DELIVERED' } });
+    try {
+      const before = await prisma.notification.count({ where: { recipientId: nusrat.id } });
+      const res = await assign(imran, nusrat.id);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(await assigneeOf()).toBe(nusrat.id);
+      expect(await prisma.notification.count({ where: { recipientId: nusrat.id } })).toBe(before);
+      await prisma.order.update({ where: { id: order }, data: { assigneeId: null, opsStage: 'DONE', kamStatus: 'CANCELLED' } });
+      expect((await assign(imran, nusrat.id)).status).toBe(409);
+    } finally {
+      await prisma.order.update({ where: { id: order }, data: { kamStatus: 'WIP' } });
+    }
+  });
+});

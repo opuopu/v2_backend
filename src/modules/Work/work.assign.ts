@@ -95,6 +95,7 @@ const orderSelect = {
   deliveredByTeamId: true,
   deliveredBy: true,
   opsStage: true,
+  kamStatus: true,
   assigneeId: true,
   assignedAt: true,
   priority: true,
@@ -219,7 +220,8 @@ export const assignOrder = async (actor: Actor, tree: OrgTree, orderId: string, 
     // Checked again inside the transaction, on the row as it is now.
     const o = await loadOrder(tx, orderId);
     const teamId = await requireAssigner(actor, tree, o, now);
-    if (o.opsStage === 'DONE') throw new AppError(409, ORDER_CLOSED);
+    // ADR 0136: a delivered order can still get or change its member, so members see what they delivered. Only a cancelled order is closed.
+    if (o.kamStatus === 'CANCELLED') throw new AppError(409, ORDER_CLOSED);
     // ADR 0074 §2: an active person of the team, or the caller when the caller is a Manager above it. Anyone else 422.
     const members = await teamMembers(tx, teamId);
     const to = members.find((m) => m.id === body.assigneeId) ?? (body.assigneeId === actor.id ? await managerSelf(tx, actor, tree, teamId) : null);
@@ -284,13 +286,15 @@ export const assignOrder = async (actor: Actor, tree: OrgTree, orderId: string, 
     const base = { projectId: o.projectId, orderId: o.id, orderNumber: label, projectName: o.project.name, clientName: client, byId: actor.id, actorName: byName, time: now.toISOString() };
     const url = `/my-work?project=${o.projectId}`;
     const sends: { publish: () => Promise<void> }[] = [];
-    if (to.id !== actor.id) {
+    // ADR 0136: no "New task" or "Task moved" alert for work that is already delivered.
+    const delivered = o.opsStage === 'DELIVERED' || o.opsStage === 'DONE' || o.kamStatus === 'DELIVERED';
+    if (!delivered && to.id !== actor.id) {
       const text = `${byName} assigned you ${client} #${label}`;
       sends.push(
         await notify(tx, [to.id], NOTIFICATION_TYPE.ORDER_ASSIGNED, { ...base, text, popup: true }, { push: { userIds: [to.id], notice: { title: 'New task', body: text, tag: `order-${o.id}`, url, type: NOTIFICATION_TYPE.ORDER_ASSIGNED } } }),
       );
     }
-    if (fromId && fromId !== actor.id) {
+    if (!delivered && fromId && fromId !== actor.id) {
       const text = `${client} #${label} was given to ${to.fullName}`;
       sends.push(
         await notify(tx, [fromId], NOTIFICATION_TYPE.ORDER_REASSIGNED_AWAY, { ...base, text, popup: true }, { push: { userIds: [fromId], notice: { title: 'Task moved', body: text, tag: `order-${o.id}`, url, type: NOTIFICATION_TYPE.ORDER_REASSIGNED_AWAY } } }),

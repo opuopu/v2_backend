@@ -95,7 +95,8 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
     },
     can: {
       assignTeam: assignsTeam,
-      assignMember: !bdt && open && leads,
+      // ADR 0136: member and helpers stay editable after delivery; only a cancelled order is closed.
+      assignMember: !bdt && order.kamStatus !== 'CANCELLED' && leads,
       // A Manager or the Super Admin would only tell themselves.
       escalateToManager: !bdt && open && leads && actor.systemRole !== 'SUPER_ADMIN' && !isManagerAbove(actor, tree, teamId),
       confirmChecklist: !bdt && tasks && !confirmed && !closed && !!order.assigneeId,
