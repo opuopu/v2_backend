@@ -10,7 +10,7 @@ import { deleteObject } from '../../lib/storage';
 import { parseKey, registerDownloadCheck } from '../File/file.service';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
-import type { AllQuery, BdtFile, MarkSentBody, SendBody } from './bdtUpdate.validation';
+import type { AllQuery, BdtFile, BdtLink, MarkSentBody, SendBody } from './bdtUpdate.validation';
 
 // ADR 0123: BDT sends a one-way update (or delivery) about a profile's order. It goes to whoever holds the profile at
 // send time, or to the Head of the profile's Sales team when nobody holds it. The holder copies it to the client and
@@ -98,6 +98,7 @@ const rowSelect = {
   fileName: true,
   fileContentType: true,
   fileSize: true,
+  links: true,
   proofKey: true,
   proofName: true,
   proofContentType: true,
@@ -114,6 +115,10 @@ type Row = Prisma.BdtUpdateGetPayload<{ select: typeof rowSelect }>;
 
 const fileOut = (key: string | null, name: string | null, contentType: string | null, size: number | null) => (key ? { key, name: name ?? 'file', contentType: contentType ?? '', size: size ?? 0 } : null);
 
+/** ADR 0133: the stored links, read defensively (an older row has []). */
+const linksOut = (raw: Prisma.JsonValue): BdtLink[] =>
+  Array.isArray(raw) ? raw.flatMap((l) => (l && typeof l === 'object' && !Array.isArray(l) && typeof l.url === 'string' ? [{ title: typeof l.title === 'string' && l.title ? l.title : 'Link', url: l.url }] : [])) : [];
+
 export const rowOut = (r: Row) => {
   const file = fileOut(r.fileKey, r.fileName, r.fileContentType, r.fileSize);
   return {
@@ -128,6 +133,7 @@ export const rowOut = (r: Row) => {
   message: r.message,
   file,
   files: file ? [file] : [],
+  links: linksOut(r.links),
   from: { id: r.createdBy.id, name: r.createdBy.fullName },
   to: { id: r.recipient.id, name: r.recipient.fullName },
   createdAt: r.createdAt,
@@ -170,6 +176,7 @@ export const sendUpdate = async (actor: Actor, tree: OrgTree, body: SendBody) =>
         fileName: body.file ? stripTags(body.file.name) : null,
         fileContentType: body.file?.contentType ?? null,
         fileSize: body.file?.size ?? null,
+        links: body.links.map((l) => ({ title: stripTags(l.title).trim().slice(0, 80) || 'Link', url: l.url.trim() })),
         createdById: actor.id,
         recipientId: to.id,
       },

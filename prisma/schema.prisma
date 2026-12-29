@@ -2100,6 +2100,7 @@ model BdtUpdate {
   fileName         String?
   fileContentType  String?
   fileSize         Int?
+  links            Json            @default("[]") // ADR 0133: [{ title, url }], up to 10, http or https only
   createdById      String          @db.Uuid
   createdBy        User            @relation("BdtUpdateCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
   recipientId      String          @db.Uuid // the holder at send time, else the team's Head
