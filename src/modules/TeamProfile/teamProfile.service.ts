@@ -1,5 +1,5 @@
 import AppError from '../../errors/AppError';
-import { canEditTeamProfiles, canManageAllProfiles, canMoveProfileFrom, canMoveTeamProfiles, isSalesTeam } from '../../authz/rules';
+import { canEditTeamProfiles, canMoveProfileFrom, canMoveTeamProfiles, isSalesTeam } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -54,13 +54,12 @@ export const addTeamProfiles = async (actor: Actor, tree: OrgTree, teamId: strin
   const typed = parseProfileNames(names);
   if (typed.length === 0) throw new AppError(400, 'Enter at least one profile name');
 
-  // ADR 0102 §17: a name the portal does not know yet must be in the KAM sheet.
+  // ADR 0138 (was ADR 0102 §17): a name the KAM sheet does not have is added too; a name it has keeps the sheet's spelling.
   const keys = typed.map(normaliseProfileName);
   const have = new Set((await prisma.profileName.findMany({ where: { key: { in: keys } }, select: { key: true } })).map((r) => r.key));
-  // T-410: the Super Admin and BDT with profile access may add names the sheet does not have; Sales leads may not.
   const spelling = await namesInSheet(
     typed.filter((n) => !have.has(normaliseProfileName(n))),
-    { allowMissing: canManageAllProfiles(actor, tree) },
+    { allowMissing: true },
   );
 
   // A concurrent add of the same name fails on the unique key; the retry then sees it as already there.

@@ -63,12 +63,14 @@ afterAll(async () => {
 const add = (names: string, as = lead) => request(app).post(`/api/v1/teams/${team}/profiles`).set(auth(as.id)).send({ names });
 const count = (name: string) => prisma.profile.count({ where: { name } });
 
-describe('a new profile must be in the KAM sheet', () => {
-  it('refuses a name the sheet does not have, also next to a good one, and adds nothing', async () => {
-    const res = await add(`${N('Cake Fiverr')}, ${N('Typo')}`);
-    expect(res.status).toBe(400);
-    expect(res.body.message).toBe(`${N('Typo')} is not in the KAM sheet. Check the spelling, or add the order to the sheet first.`);
-    expect(await count(N('Cake Fiverr'))).toBe(0);
+describe('a new profile, in the KAM sheet or not (ADR 0138)', () => {
+  it('a Sales lead adds names the sheet does not have; the same name again is not added twice', async () => {
+    const res = await add(`${N('Off Sheet Lead')}, ${N('Off Sheet Two')}`);
+    expect(res.status, JSON.stringify(res.body)).toBeLessThan(300);
+    expect(await count(N('Off Sheet Lead'))).toBe(1);
+    expect(await count(N('Off Sheet Two'))).toBe(1);
+    await add(N('off sheet LEAD'));
+    expect(await prisma.profile.count({ where: { name: { equals: N('Off Sheet Lead'), mode: 'insensitive' } } })).toBe(1);
   });
 
   it('T-410: the Super Admin may add a name the sheet does not have, with or without a team; the hint says it is not there', async () => {
@@ -86,9 +88,9 @@ describe('a new profile must be in the KAM sheet', () => {
     expect(dup.body.data.inPortal).toBe(N('Off Sheet'));
     expect((await add(N('Off Team'), admin)).status).toBe(200);
     expect(await count(N('Off Team'))).toBe(1);
-    // A Sales lead still may not.
-    expect((await add(N('Lead Typo'))).status).toBe(400);
-    expect(await count(N('Lead Typo'))).toBe(0);
+    // ADR 0138: a Sales lead may too.
+    expect((await add(N('Lead Typo'))).status).toBe(200);
+    expect(await count(N('Lead Typo'))).toBe(1);
   });
 
   it('offers the sheet name, then adds it with the spelling of the sheet without reading the sheet again', async () => {
@@ -126,6 +128,16 @@ describe('PATCH /users/:id', () => {
     expect(res.body.data).toEqual({ id: lead.id, name: 'Rakib Hasan' });
     const row = await prisma.auditLog.findFirstOrThrow({ where: { entity: 'USER', entityId: lead.id, actorId: admin.id } });
     expect(row.changes).toEqual({ before: { fullName: 'PS lead' }, after: { fullName: 'Rakib Hasan' } });
+  });
+  it('ADR 0139: the Super Admin changes their own name', async () => {
+    const before = (await prisma.user.findUniqueOrThrow({ where: { id: admin.id }, select: { fullName: true } })).fullName;
+    try {
+      const res = await rename(admin, admin.id, { fullName: '  Md   Kamruzzaman ' });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.data).toEqual({ id: admin.id, name: 'Md Kamruzzaman' });
+    } finally {
+      await prisma.user.update({ where: { id: admin.id }, data: { fullName: before } });
+    }
   });
   it('nobody else may, an empty or extra field is refused, a deleted person is not found', async () => {
     expect((await rename(lead, lead.id, { fullName: 'X' })).status).toBe(403);

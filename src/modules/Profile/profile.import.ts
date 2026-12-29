@@ -163,24 +163,14 @@ const plan = async (
     fresh.push({ i: out.add.length - 1, key });
   });
 
-  // ADR 0102 §17: a new profile only when the KAM sheet has its name, in the sheet's spelling.
+  // ADR 0138: a new profile is added even when the KAM sheet does not have it; a name the sheet has takes the sheet's spelling.
   if (fresh.length) {
     const sheet = await sheetNames(fresh.map((f) => f.key));
-    if (sheet) {
-      const drop = new Set<number>();
+    if (sheet)
       for (const f of fresh) {
         const s = sheet.get(f.key);
         if (s) out.add[f.i].name = s.name;
-        else drop.add(f.i);
       }
-      for (const i of drop)
-        out.skipped.push({
-          row: out.add[i].row,
-          name: out.add[i].name,
-          reason: 'Not in the KAM sheet',
-        });
-      out.add = out.add.filter((_, i) => !drop.has(i));
-    }
   }
   out.skipped.sort((a, b) => a.row - b.row);
   return out;
