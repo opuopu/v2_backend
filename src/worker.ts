@@ -15,6 +15,7 @@ import './modules/Ticket/ticket.job';
 import './modules/Issue/issue.reminder';
 import './modules/File/file.retention';
 import './modules/MeetingRecording/meetingRecording.job';
+import './modules/DirectClient/dc.job'; // ADR 0140
 import { startRealtimeFanoutWorker } from './modules/Notification/notification.job';
 import { startChatPublishWorker } from './modules/Message/message.job';
 import { startChatPushWorker } from './modules/Push/push.job';

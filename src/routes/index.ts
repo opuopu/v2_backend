@@ -13,6 +13,7 @@ import { MessageActionRoutes } from '../modules/Message/messageAction.route';
 import { ComplaintRoutes } from '../modules/Complaint/complaint.route';
 import { DataToolRoutes } from '../modules/DataTool/dataTool.route';
 import { DesignationRoutes } from '../modules/Designation/designation.route';
+import { DirectClientRoutes } from '../modules/DirectClient/directClient.route';
 import { FileRoutes } from '../modules/File/file.route';
 import { InviteRoutes } from '../modules/Invite/invite.route';
 import { NotificationRoutes } from '../modules/Notification/notification.route';
@@ -93,6 +94,7 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/tickets', route: TicketRoutes },
   { path: '/ai', route: AiRoutes },
   { path: '/work', route: MeetingRecordingRoutes }, // T-316
+  { path: '/direct-clients', route: DirectClientRoutes }, // ADR 0140
 ];
 
 /** ADR 0114: healthy only when the database answers within 3 seconds. Docker and uptime checks read this. */
