@@ -215,7 +215,7 @@ export const createClient = async (ctx: DcCtx, body: CreateClientBody): Promise<
   const shape = { opsManagerId: null, teamId: null, salesTeamId: null, createdById: ctx.roles.userId, status: 'ACTIVE' as const };
   await checkRoutingRequest(ctx, shape, { opsManagerId: null, teamId: null, salesTeamId: null }, routing);
 
-  const template = 'templateId' in body.firstMessage ? await loadSendableTemplate(body.firstMessage.templateId, body.firstMessage.variables) : null;
+  const template = 'templateId' in body.firstMessage ? await loadSendableTemplate(body.firstMessage.templateId, body.firstMessage.variables, { name: body.name, projectName: body.projectName }) : null;
 
   let notices: RoutingNotices | null = null;
   let messageId: bigint | null = null;

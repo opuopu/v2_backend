@@ -229,14 +229,21 @@ export type SendableTemplate = { id: string; name: string; language: string; bod
 
 const templateVariables = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
+// ADR 0140 §4/§5: "[client name]" and the project are filled in by the server, so a sender who may not see the client's
+// name never has to know or type it. A placeholder left empty with one of these names takes the stored value.
+const NAME_VAR = /^(name|client_?name|customer_?name|first_?name)$/i;
+const PROJECT_VAR = /^(project|project_?name)$/i;
+export type TemplateKnown = { name?: string | null; projectName?: string | null };
+export const knownValue = (n: string, known: TemplateKnown): string => (NAME_VAR.test(n) ? (known.name ?? '') : PROJECT_VAR.test(n) ? (known.projectName ?? '') : '').trim();
+
 /** The approved template with every placeholder filled; 422 when one is missing. */
-export const loadSendableTemplate = async (templateId: string, variables: Record<string, string>): Promise<SendableTemplate> => {
+export const loadSendableTemplate = async (templateId: string, variables: Record<string, string>, known: TemplateKnown = {}): Promise<SendableTemplate> => {
   const t = await prisma.waTemplate.findUnique({ where: { id: templateId }, select: { id: true, name: true, language: true, body: true, status: true, variables: true } });
   if (!t || t.status !== 'APPROVED') throw new AppError(422, 'Pick an approved template');
   const names = templateVariables(t.variables);
   const values: Record<string, string> = {};
   for (const n of names) {
-    const v = (variables[n] ?? '').trim();
+    const v = (variables[n] ?? '').trim() || knownValue(n, known);
     if (!v) throw new AppError(422, `Fill in {{${n}}}`);
     values[n] = v;
   }
@@ -272,7 +279,7 @@ export const sendTemplate = async (ctx: DcCtx, clientId: string, body: TemplateS
     return sendResult(ctx, already.id, false, c.optedOut);
   }
   if (c.optedOut) throw new AppError(409, OPTED_OUT_TEMPLATE);
-  const t = await loadSendableTemplate(body.templateId, body.variables);
+  const t = await loadSendableTemplate(body.templateId, body.variables, { name: c.name, projectName: c.projectName });
   await limit(me);
   const id = await prisma.$transaction((tx) => createTemplateMessage(tx, ctx, clientId, t, body.clientKey));
   await queueSend(id);

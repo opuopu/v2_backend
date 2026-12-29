@@ -340,8 +340,10 @@ describe('sending', () => {
     const tpl = await post(tl, `/${mainId}/messages/template`, { clientKey: key(), templateId: templateIds[0], variables: { name: 'Farhana' } });
     expect(tpl.status).toBe(201);
     expect(tpl.body.data).toMatchObject({ kind: 'TEMPLATE', body: 'Hello Client, thanks for writing to us.', templateName: `welcome_${tag}` });
-    const missing = await post(tl, `/${mainId}/messages/template`, { clientKey: key(), templateId: templateIds[0], variables: {} });
-    expect(missing.status).toBe(422);
+    // ADR 0140 §4: an empty {{name}} is filled by the server from the client, so a Team Leader never types it.
+    const filled = await post(tl, `/${mainId}/messages/template`, { clientKey: key(), templateId: templateIds[0], variables: {} });
+    expect(filled.status).toBe(201);
+    expect(filled.body.data.body).toBe('Hello Client, thanks for writing to us.');
     await prisma.directClient.update({ where: { id: mainId }, data: { optedOut: true } });
     expect((await post(tl, `/${mainId}/messages/template`, { clientKey: key(), templateId: templateIds[0], variables: { name: 'F' } })).status).toBe(409);
     await prisma.directClient.update({ where: { id: mainId }, data: { optedOut: false, lastClientMessageAt: new Date() } });
