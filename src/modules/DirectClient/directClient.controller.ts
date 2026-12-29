@@ -75,6 +75,8 @@ export const DirectClientController = {
   limits: handle('Limits', async (_req, c) => Chat.getLimits(c)),
 
   access: paged('Access', (req, c) => Admin.listAccess(c, V.accessQuery.parse(req.query))),
+  accessAll: handle('Access', (req, c) => Admin.listAccessAll(c, V.accessAllQuery.parse(req.query))),
+  accessFilters: handle('Access filters', (req, c) => Admin.getAccessFilters(c, V.accessFiltersQuery.parse(req.query).tab)),
   putAccess: handle('Access saved', (req, c) => Admin.putAccess(c, V.putAccessBody.parse(req.body ?? {}).changes)),
   automation: handle('Automation', (_req, c) => Admin.getAutomation(c)),
   putAutomation: handle('Automation saved', (req, c) => Admin.putAutomation(c, V.putAutomationBody.parse(req.body ?? {}))),
