@@ -24,6 +24,9 @@ export const PUBLIC_ROUTES = [
   'POST /api/v1/auth/email-change/confirm',
   // Carries a shared secret instead of a login.
   'POST /api/v1/sync/webhook',
+  // ADR 0140: Meta's WhatsApp webhook (verify token on GET, X-Hub-Signature-256 on POST).
+  'GET /api/v1/whatsapp/webhook',
+  'POST /api/v1/whatsapp/webhook',
 ];
 
 type Layer = {

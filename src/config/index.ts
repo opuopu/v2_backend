@@ -70,7 +70,16 @@ const envSchema = z.object({
   AI_MODEL: z.string().optional(),
   AI_API_KEY: z.string().optional(),
   AI_KEY_TIER: z.string().optional(),
+  // ADR 0140 §3: 32 bytes, base64, for the WhatsApp keys (AES-256-GCM). Optional: without it the server starts and the
+  // WhatsApp settings page refuses to save keys.
+  WA_SECRETS_KEY: z.string().optional(),
+  // ADR 0140 §9: Graph API base URL. Empty: the current Graph version (tests point it at a mock server).
+  WA_GRAPH_BASE: z.string().optional(),
 });
+
+// ADR 0140 §9: checked against Meta's changelog on 2026-12-29 (v27.0 is current; v21.0 is removed on 2027-01-21).
+// https://developers.facebook.com/docs/graph-api/changelog
+export const WA_GRAPH_DEFAULT_BASE = 'https://graph.facebook.com/v27.0';
 
 export const AI_PROVIDERS = ['gemini', 'fake'] as const;
 export type AiProviderName = (typeof AI_PROVIDERS)[number];
@@ -108,6 +117,11 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
   const aiProvider = (e.AI_PROVIDER?.trim().toLowerCase() || (e.AI_API_KEY?.trim() ? 'gemini' : null)) as AiProviderName | null;
   if (aiProvider && !AI_PROVIDERS.includes(aiProvider)) throw new Error('Invalid environment configuration: AI_PROVIDER must be gemini or empty');
   if (aiProvider === 'fake' && e.NODE_ENV === 'production') throw new Error('Invalid environment configuration: AI_PROVIDER=fake is for tests only');
+  // ADR 0140: a key that is set but not 32 bytes is a mistake, not "off".
+  const waKeyText = e.WA_SECRETS_KEY?.trim() || null;
+  const waSecretsKey = waKeyText ? Buffer.from(waKeyText, 'base64') : null;
+  if (waSecretsKey && waSecretsKey.length !== 32) throw new Error('Invalid environment configuration: WA_SECRETS_KEY must be 32 bytes, base64');
+  const waGraphBase = (e.WA_GRAPH_BASE?.trim() || WA_GRAPH_DEFAULT_BASE).replace(/\/+$/, '');
   const aiKeyTier = e.AI_KEY_TIER?.trim().toLowerCase() || 'free';
   if (aiKeyTier !== 'free' && aiKeyTier !== 'paid') throw new Error('Invalid environment configuration: AI_KEY_TIER must be free or paid');
   return {
@@ -151,6 +165,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
       apiKey: e.AI_API_KEY?.trim() || null,
       keyTier: aiKeyTier as 'free' | 'paid',
     },
+    wa: { secretsKey: waSecretsKey, graphBase: waGraphBase },
     vapid: vapidPublic && vapidPrivate && vapidSubject ? { publicKey: vapidPublic, privateKey: vapidPrivate, subject: vapidSubject } : null,
   };
 };
