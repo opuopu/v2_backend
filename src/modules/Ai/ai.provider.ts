@@ -12,8 +12,8 @@ export const thinkingOff = (model: string) => (/^gemini-2\./.test(model) ? { thi
 export const RETRY_429_MS = [5_000, 15_000];
 
 export type AiFile = { mimeType: string; dataBase64: string };
-export type AiRequest = { model: string; system: string; prompt: string; maxOutputTokens: number; files?: AiFile[] };
-export type AiReply = { text: string; tokensIn: number; tokensOut: number };
+export type AiRequest = { model: string; system: string; prompt: string; maxOutputTokens: number; files?: AiFile[]; json?: boolean; temperature?: number };
+export type AiReply = { text: string; tokensIn: number; tokensOut: number; rateLimit?: { remainingTokens?: number; remainingRequests?: number } };
 
 export interface AiProvider {
   readonly name: string;

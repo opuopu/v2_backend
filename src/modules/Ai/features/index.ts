@@ -7,3 +7,4 @@ import './clientUpdate';
 import './deliveryProof';
 import './meetingRecording';
 import './threadBot';
+import './meetingSummary';

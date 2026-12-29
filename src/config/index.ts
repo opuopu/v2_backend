@@ -70,6 +70,10 @@ const envSchema = z.object({
   AI_MODEL: z.string().optional(),
   AI_API_KEY: z.string().optional(),
   AI_KEY_TIER: z.string().optional(),
+  // ADR 0141 §4: a Zoom Server-to-Server OAuth app for meeting transcripts. All three or none (meeting summary off).
+  ZOOM_ACCOUNT_ID: z.string().optional(),
+  ZOOM_CLIENT_ID: z.string().optional(),
+  ZOOM_CLIENT_SECRET: z.string().optional(),
   // ADR 0140 §3: 32 bytes, base64, for the WhatsApp keys (AES-256-GCM). Optional: without it the server starts and the
   // WhatsApp settings page refuses to save keys.
   WA_SECRETS_KEY: z.string().optional(),
@@ -122,6 +126,9 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
   const waSecretsKey = waKeyText ? Buffer.from(waKeyText, 'base64') : null;
   if (waSecretsKey && waSecretsKey.length !== 32) throw new Error('Invalid environment configuration: WA_SECRETS_KEY must be 32 bytes, base64');
   const waGraphBase = (e.WA_GRAPH_BASE?.trim() || WA_GRAPH_DEFAULT_BASE).replace(/\/+$/, '');
+  const zoomParts = [e.ZOOM_ACCOUNT_ID, e.ZOOM_CLIENT_ID, e.ZOOM_CLIENT_SECRET].map((v) => v?.trim() || null);
+  const zoomSet = zoomParts.filter(Boolean).length;
+  if (zoomSet > 0 && zoomSet < 3) throw new Error('Invalid environment configuration: set all of ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID and ZOOM_CLIENT_SECRET, or none');
   const aiKeyTier = e.AI_KEY_TIER?.trim().toLowerCase() || 'free';
   if (aiKeyTier !== 'free' && aiKeyTier !== 'paid') throw new Error('Invalid environment configuration: AI_KEY_TIER must be free or paid');
   return {
@@ -165,6 +172,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
       apiKey: e.AI_API_KEY?.trim() || null,
       keyTier: aiKeyTier as 'free' | 'paid',
     },
+    zoom: zoomSet === 3 ? { accountId: zoomParts[0]!, clientId: zoomParts[1]!, clientSecret: zoomParts[2]! } : null,
     wa: { secretsKey: waSecretsKey, graphBase: waGraphBase },
     vapid: vapidPublic && vapidPrivate && vapidSubject ? { publicKey: vapidPublic, privateKey: vapidPrivate, subject: vapidSubject } : null,
   };

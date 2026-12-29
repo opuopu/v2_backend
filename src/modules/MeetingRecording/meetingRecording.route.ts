@@ -3,7 +3,16 @@ import AppError from '../../errors/AppError';
 import { requireActor } from '../../middlewares/requireActor';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { getRecording, myMeetingTasks, recordingLinkSchema, setMeetingTaskDone, setRecordingLink, taskDoneSchema } from './meetingRecording.service';
+import {
+  getMeetingSummary,
+  getRecording,
+  myMeetingTasks,
+  recordingLinkSchema,
+  setMeetingTaskDone,
+  setRecordingLink,
+  startMeetingSummary,
+  taskDoneSchema,
+} from './meetingRecording.service';
 
 // T-316 / ADR 0063: meeting recordings and their action item tasks, mounted under /work. ADR 0092: a recording is a
 // link the Sales team adds; the two upload routes stay only to answer 410.
@@ -47,6 +56,25 @@ router.get(
   catchAsync(async (req, res) => {
     const { actor, tree } = caller(req);
     ok(res, 'Recording retrieved', await getRecording(actor, tree, String(req.params.id)));
+  }),
+);
+
+// ADR 0141: the meeting summary from the Zoom recording link (state + latest summary; queue a run).
+router.get(
+  '/meetings/:id/summary',
+  requireActor(),
+  catchAsync(async (req, res) => {
+    const { actor, tree } = caller(req);
+    ok(res, 'Meeting summary retrieved', await getMeetingSummary(actor, tree, String(req.params.id)));
+  }),
+);
+
+router.post(
+  '/meetings/:id/summary',
+  requireActor(),
+  catchAsync(async (req, res) => {
+    const { actor, tree } = caller(req);
+    ok(res, 'Meeting summary queued', await startMeetingSummary(actor, tree, String(req.params.id)));
   }),
 );
 
