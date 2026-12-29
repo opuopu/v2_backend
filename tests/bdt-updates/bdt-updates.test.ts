@@ -117,6 +117,15 @@ afterAll(async () => {
 });
 
 describe('sending', () => {
+  it('the Order ID is optional: left out or blank, the update is saved without one', async () => {
+    const blank = await send(bdt1, profA, { orderRef: '   ' });
+    expect(blank.status, JSON.stringify(blank.body)).toBe(201);
+    expect(blank.body.data.orderRef).toBe('');
+    const none = await post(bdt1, '/bdt-updates', { kind: 'UPDATE', profileId: profA, clientName: `Client ${tag}`, message: 'No order yet' });
+    expect(none.status, JSON.stringify(none.body)).toBe(201);
+    expect(none.body.data.orderRef).toBe('');
+  });
+
   it('BDT members send; Sales, the Super Admin and no session are refused', async () => {
     for (const u of [holder, head]) expect((await send(u, profA)).status).toBe(403);
     const bySa = await send(admin, profA, { orderRef: `SA-${tag}` });

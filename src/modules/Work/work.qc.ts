@@ -19,7 +19,6 @@ import { afterCommit, canMoveStage, deskFilterOf, deskTeamsOf, type DeskFilter, 
 import { moveTurn } from './work.turn';
 import { noticeProjectSelect, projectNotice, announceWorkChange } from './work.notify';
 import { postToGroup } from './work.group';
-import { requireOrderFiles } from '../Flow/flow.files';
 
 // T-296 / ADR 0060 §6: Submit for QC, QC pass, Send back. The assignee submits (stage QC, a QC_WAITING ticket for the
 // Ops Lead, or the backup standing in today). The Lead of the order's team, a Head or Manager above it (the Operation
@@ -198,8 +197,7 @@ export const submitForQc = async (actor: Actor, orderId: string, now: Date = new
   if (!isWriter(actor)) throw new AppError(403, VIEW_ONLY);
   const before = await loadOrder(prisma, orderId);
   if (before.assigneeId !== actor.id) throw new AppError(403, ONLY_ASSIGNEE);
-  // ADR 0102 §5: Submit for QC asks Sales to deliver once it passes, so it needs the required files as a Delivery does.
-  if (SUBMIT_FROM.includes(before.opsStage)) await requireOrderFiles(orderId);
+  // ADR 0132: the project type's files are optional; Submit for QC never waits for them.
   const later = afterCommit();
   const notices: { publish: () => Promise<void> }[] = [];
   await prisma.$transaction(async (tx) => {

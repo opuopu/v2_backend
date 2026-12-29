@@ -327,33 +327,35 @@ describe('checklist · tasks', () => {
   });
 });
 
-describe('required files', () => {
+describe('order files (ADR 0132: optional, titled by the member)', () => {
   const put = (as: U, body: object) => send('put', as, `/orders/${order}/files`, body);
   const download = (as: U, key: string) => request(app).get('/api/v1/files/download-url').query({ key }).set(auth(as.id));
 
-  it('lists what the project type asks for', async () => {
+  it('lists only the files added, nothing asked for by the project type', async () => {
     const res = await get(rakib, `/orders/${order}/files`);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.data).toEqual({ files: [{ label: 'Source code', file: null }, { label: 'Report', file: null }], missing: 2, canAdd: true });
-    expect((await get(lina, `/orders/${order}/files`)).body.data).toMatchObject({ missing: 2, canAdd: false });
+    expect(res.body.data).toEqual({ files: [], missing: 0, canAdd: true });
+    expect((await get(lina, `/orders/${order}/files`)).body.data).toMatchObject({ missing: 0, canAdd: false });
     expect((await get(viewer, `/orders/${order}/files`)).body.data.canAdd).toBe(false);
     expect((await get(otherHead, `/orders/${order}/files`)).status).toBe(404);
   });
 
-  it('the assignee adds a link; only http and https, only an asked-for label', async () => {
+  it('the assignee adds a link under any title; only http and https; a title already there is refused', async () => {
     const ok = await put(rakib, { label: 'Source code', url: 'https://github.com/acme/site' });
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
-    expect(ok.body.data.missing).toBe(1);
+    expect(ok.body.data.missing).toBe(0);
     expect(ok.body.data.files[0].file).toMatchObject({ url: 'https://github.com/acme/site', key: null, addedBy: 'Rakib' });
     expect(await lines('ORDER_FILE_ADDED')).toEqual(['Rakib added the file "Source code"']);
     for (const url of ['javascript:alert(1)', 'ftp://example.com/a.zip', 'example.com/a', 'data:text/html,hi', 'file:///etc/passwd']) {
       expect((await put(rakib, { label: 'Report', url })).status, url).toBe(400);
     }
-    expect((await put(rakib, { label: 'Something else', url: 'https://example.com' })).status).toBe(422);
-    // Adding the same label again replaces it.
-    const again = await put(imran, { label: 'Source code', url: 'http://example.com/v2' });
-    expect(again.body.data.files[0].file).toMatchObject({ url: 'http://example.com/v2', addedBy: 'Imran' });
-    expect(await prisma.orderFile.count({ where: { orderId: order } })).toBe(1);
+    const other = await put(rakib, { label: 'Design files', url: 'https://example.com/figma' });
+    expect(other.status, JSON.stringify(other.body)).toBe(200);
+    expect(other.body.data.files.map((f: { label: string }) => f.label)).toEqual(['Source code', 'Design files']);
+    // The same title again (any case) is refused, and the first file stays.
+    expect((await put(imran, { label: 'source code', url: 'http://example.com/v2' })).status).toBe(409);
+    expect((await put(rakib, { label: '   ', url: 'https://example.com' })).status).toBe(400);
+    expect(await prisma.orderFile.count({ where: { orderId: order } })).toBe(2);
   });
 
   it('is refused for another member, Sales, a Viewer, another team, and on a closed order', async () => {
@@ -375,21 +377,21 @@ describe('required files', () => {
     expect((await download(imran, key)).status).toBe(403);
     const ok = await put(rakib, { label: 'Report', key, ...file });
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
-    expect(ok.body.data.files[1].file).toMatchObject({ key, name: 'report.pdf', url: null });
+    expect(ok.body.data.files[0].file).toMatchObject({ key, name: 'report.pdf', url: null });
     for (const who of [rakib, imran, manager, lina, admin]) expect((await download(who, key)).status, who.id).toBe(200);
     expect((await download(otherHead, key)).status).toBe(404);
-    // The same upload cannot be given to another label.
+    // The same upload cannot be given to another title.
     expect((await put(rakib, { label: 'Source code', key, ...file })).status).toBe(400);
   });
 
   it('the same people remove a file', async () => {
     const added = await put(rakib, { label: 'Report', url: 'https://example.com/r' });
-    const id = added.body.data.files[1].file.id as string;
+    const id = added.body.data.files[0].file.id as string;
     expect([403, 404]).toContain((await send('delete', sumi, `/orders/${order}/files/${id}`)).status);
     expect((await send('delete', lina, `/orders/${order}/files/${id}`)).status).toBe(403);
     const gone = await send('delete', imran, `/orders/${order}/files/${id}`);
     expect(gone.status).toBe(200);
-    expect(gone.body.data.missing).toBe(2);
+    expect(gone.body.data.files).toEqual([]);
     expect((await send('delete', imran, `/orders/${order}/files/${id}`)).status).toBe(404);
   });
 });
@@ -399,16 +401,16 @@ describe('QC only for a Delivery, and required files', () => {
     await prisma.order.update({ where: { id: order }, data: { opsStage: 'IN_PROGRESS' } });
   });
 
-  it("a member's Delivery is refused while a required file is missing, naming the files", async () => {
-    await send('put', rakib, `/orders/${order}/files`, { label: 'Report', url: 'https://example.com/r' });
-    const res = await item(rakib, 'Final delivery is ready', 'DELIVERY');
-    expect(res.status).toBe(422);
-    expect(res.body.message).toContain('Source code');
-    expect(res.body.message).not.toContain('Report');
-    expect(await prisma.workItem.count({ where: { projectId: harbor } })).toBe(0);
-    expect(await stage()).toBe('IN_PROGRESS');
+  it("ADR 0132: files are optional, a member's Delivery goes without them", async () => {
+    const res = await item(rakib, 'Final delivery is ready, files are in the message', 'DELIVERY');
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data.held).toBe(true);
+    expect(await stage()).toBe('QC');
+  });
+
+  it('ADR 0132: Submit for QC goes without the files', async () => {
     const submit = await request(app).post(`/api/v1/work/orders/${order}/submit-qc`).set(auth(rakib.id)).send({});
-    expect(submit.status).toBe(422);
+    expect(submit.status, JSON.stringify(submit.body)).toBe(200);
   });
 
   it("with every file added a member's Delivery is held for QC", async () => {
