@@ -124,6 +124,7 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
   let prompt: { system: string; prompt: string };
   let maxOutputTokens = DEFAULT_MAX_OUTPUT;
   let files: AiPromptSpec['files'];
+  let tuning: { temperature?: number; json?: boolean } = {};
   try {
     if (!feature) throw new Error('unknown feature');
     const spec = await feature.build({ userId: row.userId, projectId: row.projectId, input: row.input, db: prisma });
@@ -136,6 +137,7 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
     prompt = composePrompt(spec);
     maxOutputTokens = spec.maxOutputTokens ?? DEFAULT_MAX_OUTPUT;
     files = spec.files;
+    tuning = { ...(spec.temperature !== undefined ? { temperature: spec.temperature } : {}), ...(spec.json ? { json: true } : {}) };
   } catch (err) {
     console.warn('AI prompt build failed', row.feature, (err as Error).name);
     await finish('FAILED', { ...base, model: config.ai.model, status: 'FAILED' });
@@ -143,13 +145,15 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
   }
   const started = Date.now();
   try {
-    const reply = await provider.generate({ model: config.ai.model, system: prompt.system, prompt: prompt.prompt, maxOutputTokens, ...(files?.length ? { files } : {}) });
+    const reply = await provider.generate({ model: config.ai.model, system: prompt.system, prompt: prompt.prompt, maxOutputTokens, ...tuning, ...(files?.length ? { files } : {}) });
+    // ADR 0141: a file request may be answered by another provider's model; it is logged and priced as that model.
+    const model = reply.model ?? config.ai.model;
     // T-314: a feature may check the text before it is stored (a failure here is FAILED, like a provider error).
     if (feature?.finish) reply.text = await feature.finish(reply.text, { userId: row.userId, projectId: row.projectId, input: row.input, db: prisma });
     const ms = Date.now() - started;
     await finish(
       'OK',
-      { ...base, model: config.ai.model, status: 'OK', tokensIn: reply.tokensIn, tokensOut: reply.tokensOut, costUsd: costUsd(config.ai.model, reply.tokensIn, reply.tokensOut), ms },
+      { ...base, model, status: 'OK', tokensIn: reply.tokensIn, tokensOut: reply.tokensOut, costUsd: costUsd(model, reply.tokensIn, reply.tokensOut), ms },
       reply.text,
     );
   } catch (err) {

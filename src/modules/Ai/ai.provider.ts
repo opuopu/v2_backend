@@ -12,8 +12,26 @@ export const thinkingOff = (model: string) => (/^gemini-2\./.test(model) ? { thi
 export const RETRY_429_MS = [5_000, 15_000];
 
 export type AiFile = { mimeType: string; dataBase64: string };
-export type AiRequest = { model: string; system: string; prompt: string; maxOutputTokens: number; files?: AiFile[] };
-export type AiReply = { text: string; tokensIn: number; tokensOut: number };
+export type AiRequest = {
+  model: string;
+  system: string;
+  prompt: string;
+  maxOutputTokens: number;
+  files?: AiFile[];
+  /** ADR 0141: optional; each adapter has its own default (0.3). */
+  temperature?: number;
+  /** ADR 0141: ask for one JSON object as the answer. */
+  json?: boolean;
+};
+export type AiReply = {
+  text: string;
+  tokensIn: number;
+  tokensOut: number;
+  /** ADR 0141: the model that answered when it is not the one asked for (a file request routed to Gemini). */
+  model?: string;
+  /** ADR 0141: what the provider says is left in its current window (Groq's x-ratelimit-remaining-* headers). */
+  rateLimit?: { remainingTokens?: number; remainingRequests?: number };
+};
 
 export interface AiProvider {
   readonly name: string;
@@ -57,7 +75,12 @@ export const createGeminiProvider = (apiKey: string, fetchImpl: typeof fetch = f
               },
             ],
             // Thinking off: on 2.5 models it spends the output budget and cut short drafts mid-sentence.
-            generationConfig: { maxOutputTokens: req.maxOutputTokens, temperature: 0.3, thinkingConfig: thinkingOff(req.model) },
+            generationConfig: {
+              maxOutputTokens: req.maxOutputTokens,
+              temperature: req.temperature ?? 0.3,
+              thinkingConfig: thinkingOff(req.model),
+              ...(req.json ? { responseMimeType: 'application/json' } : {}),
+            },
           }),
           signal: AbortSignal.timeout(AI_TIMEOUT_MS),
         });
@@ -80,6 +103,102 @@ export const createGeminiProvider = (apiKey: string, fetchImpl: typeof fetch = f
   },
 });
 
+// ───────────────────────── Groq (ADR 0141) ─────────────────────────
+// OpenAI-compatible chat completions. The key travels only in the Authorization header. As with Gemini, an error
+// carries the HTTP status only: the error body is never read into a message or a log. Groq takes no files.
+
+const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+
+/** 429 handling: the provider's retry-after wins; without one, backoff from baseMs. `sleep` is swapped in tests. */
+export const groqRetry = {
+  maxRetries: 5,
+  baseMs: 2_000,
+  maxWaitMs: 60_000,
+  sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+};
+
+type GroqReply = {
+  choices?: { message?: { content?: string | null }; finish_reason?: string }[];
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
+};
+
+const headerNumber = (h: Headers, name: string): number | undefined => {
+  const v = h.get(name);
+  if (v === null || v.trim() === '') return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+};
+
+/** How long a 429 asks us to wait, in ms: retry-after-ms, then retry-after (seconds), else null. */
+export const retryAfterMs = (h: Headers): number | null => {
+  const ms = headerNumber(h, 'retry-after-ms');
+  if (ms !== undefined && ms >= 0) return ms;
+  const sec = headerNumber(h, 'retry-after');
+  if (sec !== undefined && sec >= 0) return sec * 1000;
+  return null;
+};
+
+export const createGroqProvider = (apiKey: string, fetchImpl: typeof fetch = fetch): AiProvider => ({
+  name: 'groq',
+  async generate(req) {
+    if (req.files?.length) throw new AiProviderError(null, 'Groq does not take files');
+    let res: Response | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await fetchImpl(GROQ_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify({
+            model: req.model,
+            messages: [
+              { role: 'system', content: req.system },
+              { role: 'user', content: req.prompt },
+            ],
+            max_tokens: req.maxOutputTokens,
+            temperature: req.temperature ?? 0.3,
+            ...(req.json ? { response_format: { type: 'json_object' } } : {}),
+          }),
+          signal: AbortSignal.timeout(AI_TIMEOUT_MS),
+        });
+      } catch (err) {
+        const name = (err as Error).name;
+        throw new AiProviderError(null, name === 'TimeoutError' || name === 'AbortError' ? 'Groq timed out' : 'Groq not reachable');
+      }
+      if (res.status !== 429) break;
+      if (attempt >= groqRetry.maxRetries) throw new AiProviderError(429, 'Groq answered 429');
+      const wait = retryAfterMs(res.headers) ?? groqRetry.baseMs * 2 ** attempt;
+      await groqRetry.sleep(Math.min(wait, groqRetry.maxWaitMs));
+    }
+    if (!res.ok) throw new AiProviderError(res.status, `Groq answered ${res.status}`);
+    const json = (await res.json().catch(() => ({}))) as GroqReply;
+    const choice = json.choices?.[0];
+    const text = (choice?.message?.content ?? '').trim();
+    if (!text) throw new AiProviderError(res.status, `Groq gave no text (${choice?.finish_reason ?? 'no choice'})`);
+    const remainingTokens = headerNumber(res.headers, 'x-ratelimit-remaining-tokens');
+    const remainingRequests = headerNumber(res.headers, 'x-ratelimit-remaining-requests');
+    return {
+      text,
+      tokensIn: json.usage?.prompt_tokens ?? 0,
+      tokensOut: json.usage?.completion_tokens ?? 0,
+      ...(remainingTokens !== undefined || remainingRequests !== undefined ? { rateLimit: { remainingTokens, remainingRequests } } : {}),
+    };
+  },
+});
+
+/**
+ * ADR 0141: Groq for text. A request with files (proof images, T-316 audio) goes to Gemini when its key is set,
+ * on the Gemini model; otherwise it fails with a clear error.
+ */
+export const withFileFallback = (main: AiProvider, files: { provider: AiProvider; model: string } | null): AiProvider => ({
+  name: main.name,
+  async generate(req) {
+    if (!req.files?.length) return main.generate(req);
+    if (!files) throw new AiProviderError(null, 'Files need a Gemini key (AI_API_KEY); Groq does not take files');
+    const reply = await files.provider.generate({ ...req, model: files.model });
+    return { ...reply, model: files.model };
+  },
+});
+
 /** Tests only (AI_PROVIDER=fake, refused in production by config): a canned draft, no network. */
 export const fakeProvider: AiProvider = {
   name: 'fake',
@@ -95,10 +214,14 @@ export const setAiProviderForTests = (p: AiProvider | null): void => {
   override = p;
 };
 
-/** The configured provider, or null when AI is not set up (no provider, or Gemini without a key). */
+/** The configured provider, or null when AI is not set up (no provider, or the chosen one without a key). */
 export const getAiProvider = (): AiProvider | null => {
   if (override) return override;
   if (config.ai.provider === 'fake') return fakeProvider;
+  if (config.ai.provider === 'groq' && config.ai.groqApiKey) {
+    const files = config.ai.apiKey ? { provider: createGeminiProvider(config.ai.apiKey), model: config.ai.geminiModel } : null;
+    return withFileFallback(createGroqProvider(config.ai.groqApiKey), files);
+  }
   if (config.ai.provider === 'gemini' && config.ai.apiKey) return createGeminiProvider(config.ai.apiKey);
   return null;
 };
@@ -109,6 +232,9 @@ const PRICES: Record<string, [number, number]> = {
   'gemini-2.5-flash-lite': [0.1, 0.4],
   'gemini-3-flash': [0.5, 3],
   'gemini-3-flash-preview': [0.5, 3],
+  // Groq on-demand prices (ADR 0141).
+  'llama-3.3-70b-versatile': [0.59, 0.79],
+  'llama-3.1-8b-instant': [0.05, 0.08],
 };
 /** An unknown model is priced high, so a cap is never underestimated. */
 const FALLBACK_PRICE: [number, number] = [2, 12];

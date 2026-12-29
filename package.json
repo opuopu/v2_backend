@@ -27,7 +27,8 @@
     "test:parallel": "vitest run --file-parallelism",
     "seed:load": "tsx scripts/loadtest/seed.ts",
     "seed:load:remove": "tsx scripts/loadtest/remove.ts",
-    "loadtest": "tsx scripts/loadtest/run.ts"
+    "loadtest": "tsx scripts/loadtest/run.ts",
+    "ai:smoke": "tsx scripts/ai-smoke.ts"
   },
   "keywords": [
     "express",

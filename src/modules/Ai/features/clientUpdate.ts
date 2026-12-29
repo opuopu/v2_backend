@@ -8,6 +8,7 @@ import { clientUpdateAccess } from '../../Work/work.clientUpdate';
 import type { AiBuildContext } from '../ai.registry';
 import { notHeldWhere } from '../../Work/work.qcgate';
 import { registerAiFeature } from '../ai.registry';
+import { BASE_STYLE, CLIENT_UPDATE_MAX_WORDS, DATE_MARK, FEATURE_MARK, GUIDES, PRICE_MARK, SHORTER_MAX_WORDS, capWords } from './writingGuides';
 
 // T-310 / ADR 0063 §9 item 1, spec Part 8 item 1: the client update draft, for Sales of the project's profile only
 // (the holder, or a Lead or Manager of that Sales team). The prompt reads only the asked project's current order: the
@@ -15,18 +16,31 @@ import { registerAiFeature } from '../ai.registry';
 // 48 hours (or no current order) the safe line is stored and the model is never called. The model is told never to
 // add dates, prices or features; `finish` also replaces any date or money amount it wrote that is not in the sources
 // with a visible marker, and appends the source ids. "Shorter" re-runs from the asker's previous result only.
+// ADR 0141: a writing guide with examples, greeting → progress → next step → sign-off, at most 90 words; the markers
+// are the short [date?] / [price?] / [feature?]; mode 'calm' is "Calm a worried client" on the same sources and
+// checks; style 'shorter' asks for a shorter fresh draft; the view returns one `source` line.
 
 export const CLIENT_UPDATE = 'clientUpdate';
 export const SAFE_LINE = 'The team will share a detailed update tomorrow morning.';
-export const DATE_REMOVED = '[date removed]';
-export const PRICE_REMOVED = '[price removed]';
+export const DATE_REMOVED = DATE_MARK;
+export const PRICE_REMOVED = PRICE_MARK;
+export const FEATURE_FLAG = FEATURE_MARK;
 export const SOURCES = 'Sources:';
 const STALE_MS = 48 * 3_600_000;
 const LOGS = 3;
 const MEETINGS = 2;
 const BODY_MAX = 1000;
 
-export const clientUpdateInput = z.object({ shorterOf: z.string().uuid().optional() }).strict();
+export const clientUpdateInput = z
+  .object({
+    shorterOf: z.string().uuid().optional(),
+    /** ADR 0141: 'calm' = "Calm a worried client". */
+    mode: z.enum(['update', 'calm']).optional(),
+    /** ADR 0141: "Make shorter" on a fresh draft. */
+    style: z.enum(['shorter']).optional(),
+  })
+  .strict();
+export type ClientUpdateInput = z.infer<typeof clientUpdateInput>;
 
 type SourceKind = 'log' | 'meeting' | 'update' | 'ticket';
 type Source = { kind: SourceKind; id: string; label: string; text: string };
@@ -86,12 +100,6 @@ export const checkFacts = (draft: string, sourceText: string): { text: string; d
   const p = strip(draft, PRICE_RULES, keysOf(sourceText, PRICE_RULES), PRICE_REMOVED);
   const d = strip(p.text, DATE_RULES, keysOf(sourceText, DATE_RULES), DATE_REMOVED);
   return { text: d.text, dates: d.n, prices: p.n };
-};
-
-/** Keeps at most `max` sentences. */
-const sentences = (text: string, max: number) => {
-  const parts = text.replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s+/);
-  return parts.slice(0, max).join(' ');
 };
 
 /** The stored text is the draft, then one "Sources:" line of kind:id pairs. */
@@ -195,11 +203,31 @@ const previous = async (ctx: AiBuildContext, id: string) => {
   return splitStored(row.text);
 };
 
-const SYSTEM =
-  'You draft a short progress update that a Sales person may send to a client about their order. ' +
-  'Use only the facts in the data. Write plain, friendly, professional sentences with no greeting and no sign-off. ' +
-  'Never promise or mention any date, deadline, time, price, amount, discount or new feature that is not written in the data; when unsure, leave it out. ' +
-  'Do not name staff, teams, tickets or internal tools; describe the work and what is needed from the client, if anything.';
+/** The system prompt for a client message (exported for tests and the smoke check). */
+export const clientUpdateSystem = (mode: 'update' | 'calm' = 'update'): string =>
+  (mode === 'calm'
+    ? 'You draft one short message a Sales person may send to a client who is worried about their order. '
+    : 'You draft a short progress update a Sales person may send to a client about their order. ') +
+  'Use only the facts in the data. ' +
+  BASE_STYLE +
+  '\n' +
+  (mode === 'calm' ? GUIDES.CALM : GUIDES.CLIENT_UPDATE);
+
+/** The task line for a fresh draft. */
+export const clientUpdateTask = (mode: 'update' | 'calm' = 'update', style?: 'shorter'): string => {
+  const max = style === 'shorter' ? SHORTER_MAX_WORDS : CLIENT_UPDATE_MAX_WORDS;
+  const what = mode === 'calm' ? 'the message to the worried client' : 'the client update';
+  return `Write ${what} from the blocks above in at most ${max} words, following the writing guide. Use the sender's first name from the Writer block for the sign-off.`;
+};
+
+const writerBlock = async (ctx: AiBuildContext) => {
+  const [u, p] = await Promise.all([
+    ctx.db.user.findUnique({ where: { id: ctx.userId }, select: { fullName: true } }),
+    ctx.db.project.findUnique({ where: { id: ctx.projectId! }, select: { clientUserId: true } }),
+  ]);
+  const first = (u?.fullName ?? '').trim().split(/\s+/)[0] || 'the team';
+  return { label: 'Writer', text: `Sender first name: ${first}\nClient username (not a real name; greet by a real name only if the data gives one): ${p?.clientUserId ?? 'unknown'}` };
+};
 
 registerAiFeature({
   name: CLIENT_UPDATE,
@@ -210,26 +238,27 @@ registerAiFeature({
   },
   async build(ctx) {
     await requireAccess(ctx);
-    const { shorterOf } = clientUpdateInput.parse(ctx.input ?? {});
+    const { shorterOf, mode, style } = clientUpdateInput.parse(ctx.input ?? {});
     if (shorterOf) {
       const prev = await previous(ctx, shorterOf);
       if (prev.draft === SAFE_LINE) return { system: '', task: '', data: [], fixedText: joinStored(SAFE_LINE, prev.refs) };
       return {
-        system: SYSTEM,
-        task: 'Rewrite the draft in the Draft block shorter: at most 2 sentences. Keep only what it already says; add nothing.',
+        system: `${clientUpdateSystem(mode)}\n${GUIDES.SHORTER}`,
+        task: `Rewrite the message in the Draft block shorter: at most ${SHORTER_MAX_WORDS} words. Keep only what it already says; add nothing.`,
         data: [{ label: 'Draft', text: prev.draft }],
       };
     }
     const g = await gatherClientUpdate(ctx);
     if (g.stale) return { system: '', task: '', data: [], fixedText: joinStored(SAFE_LINE, []) };
     return {
-      system: SYSTEM,
-      task: 'Write the client update in 2 to 4 sentences from the blocks above.',
-      data: g.sources.map((s) => ({ label: s.label, text: s.text })),
+      system: style === 'shorter' ? `${clientUpdateSystem(mode)}\n${GUIDES.SHORTER}` : clientUpdateSystem(mode),
+      task: clientUpdateTask(mode, style),
+      data: [...g.sources.map((s) => ({ label: s.label, text: s.text })), await writerBlock(ctx)],
+      maxOutputTokens: 400,
     };
   },
   async finish(text, ctx) {
-    const { shorterOf } = clientUpdateInput.parse(ctx.input ?? {});
+    const { shorterOf, style } = clientUpdateInput.parse(ctx.input ?? {});
     let allowed: string;
     let refs: { kind: SourceKind; id: string }[];
     if (shorterOf) {
@@ -244,8 +273,10 @@ registerAiFeature({
     const body = text
       .split('\n')
       .filter((l) => !l.trim().toLowerCase().startsWith(SOURCES.toLowerCase()))
-      .join(' ');
-    const checked = checkFacts(sentences(body, shorterOf ? 2 : 4), allowed);
+      .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+    const checked = checkFacts(capWords(body, shorterOf || style === 'shorter' ? SHORTER_MAX_WORDS : CLIENT_UPDATE_MAX_WORDS), allowed);
     return joinStored(checked.text || SAFE_LINE, refs);
   },
   async view(text, ctx) {
@@ -256,7 +287,7 @@ registerAiFeature({
     const [items, tickets] = projectId
       ? await Promise.all([
           itemIds.length ? ctx.db.workItem.findMany({ where: { id: { in: itemIds }, projectId }, select: { id: true, createdAt: true } }) : [],
-          ticketIds.length ? ctx.db.ticket.findMany({ where: { id: { in: ticketIds }, projectId }, select: { id: true, type: true } }) : [],
+          ticketIds.length ? ctx.db.ticket.findMany({ where: { id: { in: ticketIds }, projectId }, select: { id: true, type: true, openedAt: true } }) : [],
         ])
       : [[], []];
     const day = (d: Date) => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'Asia/Dhaka' });
@@ -272,6 +303,18 @@ registerAiFeature({
       return at ? [{ kind: r.kind, id: r.id, label: `${KIND_LABEL[r.kind]} · ${day(at)}` }] : [];
     });
     const count = (m: string) => draft.split(m).length - 1;
-    return { text: draft, sources, flagged: { dates: count(DATE_REMOVED), prices: count(PRICE_REMOVED) }, safeLine: draft === SAFE_LINE };
+    // ADR 0141: one source line, the newest item the draft was written from.
+    const dated = [
+      ...refs.filter((r) => r.kind !== 'ticket' && itemAt.has(r.id)).map((r) => ({ label: KIND_LABEL[r.kind], at: itemAt.get(r.id)! })),
+      ...tickets.map((t) => ({ label: KIND_LABEL.ticket, at: t.openedAt })),
+    ].sort((a, b) => b.at.getTime() - a.at.getTime());
+    const source = dated[0] ? { label: dated[0].label, at: dated[0].at.toISOString() } : { label: 'No recent daily log', at: null };
+    return {
+      text: draft,
+      sources,
+      source,
+      flagged: { dates: count(DATE_REMOVED), prices: count(PRICE_REMOVED), features: count(FEATURE_FLAG) },
+      safeLine: draft === SAFE_LINE,
+    };
   },
 });
