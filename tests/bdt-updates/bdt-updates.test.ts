@@ -117,6 +117,19 @@ afterAll(async () => {
 });
 
 describe('sending', () => {
+  it('ADR 0133: titled links are saved (empty title becomes Link); only http(s), at most 10', async () => {
+    const ok = await send(bdt1, profA, { links: [{ title: 'Logo files', url: 'https://drive.google.com/drive/folders/abc' }, { title: '  ', url: 'http://dropbox.com/s/x' }] });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+    expect(ok.body.data.links).toEqual([
+      { title: 'Logo files', url: 'https://drive.google.com/drive/folders/abc' },
+      { title: 'Link', url: 'http://dropbox.com/s/x' },
+    ]);
+    for (const url of ['javascript:alert(1)', 'drive.google.com/x', 'ftp://a.com/f']) expect((await send(bdt1, profA, { links: [{ title: 'x', url }] })).status, url).toBe(400);
+    const many = Array.from({ length: 11 }, (_, i) => ({ title: `L${i}`, url: `https://example.com/${i}` }));
+    expect((await send(bdt1, profA, { links: many })).status).toBe(400);
+    expect((await send(bdt1, profA)).body.data.links).toEqual([]);
+  });
+
   it('the Order ID is optional: left out or blank, the update is saved without one', async () => {
     const blank = await send(bdt1, profA, { orderRef: '   ' });
     expect(blank.status, JSON.stringify(blank.body)).toBe(201);

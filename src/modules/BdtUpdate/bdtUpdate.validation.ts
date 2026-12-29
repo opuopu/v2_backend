@@ -10,6 +10,20 @@ export const bdtFileSchema = z.object({
   size: z.number().int().positive().max(MAX_FILE_BYTES, MAX_FILE_TEXT),
 });
 
+/** ADR 0133: a titled link (Google Drive, Dropbox or any web page). Only http and https. */
+const isWebLink = (v: string): boolean => {
+  try {
+    const u = new URL(v);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !!u.hostname && !/\s/.test(v);
+  } catch {
+    return false;
+  }
+};
+export const bdtLinkSchema = z.object({
+  title: z.string().trim().max(80).optional().default(''),
+  url: z.string().trim().max(2000).refine(isWebLink, 'Paste the full link, starting with https://'),
+});
+
 export const sendBodySchema = z
   .object({
     kind: z.enum(['UPDATE', 'DELIVERY']),
@@ -20,6 +34,7 @@ export const sendBodySchema = z
     amount: z.number().nonnegative('The amount cannot be negative').max(10_000_000).nullable().optional(),
     message: z.string().trim().min(1, 'Write the message').max(5000),
     file: bdtFileSchema.nullable().optional(),
+    links: z.array(bdtLinkSchema).max(10, 'Add at most 10 links').optional().default([]),
   })
   .strict();
 
@@ -54,3 +69,4 @@ export type AllQuery = z.infer<typeof allQuerySchema>;
 export type SendBody = z.infer<typeof sendBodySchema>;
 export type MarkSentBody = z.infer<typeof markSentBodySchema>;
 export type BdtFile = z.infer<typeof bdtFileSchema>;
+export type BdtLink = { title: string; url: string };
