@@ -226,7 +226,8 @@ describe('the draft', () => {
     expect(d.text).toContain('Dec 3');
     expect(d.text).toContain(`by ${DATE_REMOVED} for ${PRICE_REMOVED}`);
     expect(d.text).not.toMatch(/Friday|\$500|Sources:/);
-    expect(d.flagged).toEqual({ dates: 1, prices: 1 });
+    expect(d.flagged).toEqual({ dates: 1, prices: 1, features: 0 });
+    expect(d.source).toEqual({ label: expect.any(String), at: expect.any(String) });
     const ids = (d.sources as { id: string; kind: string; label: string }[]).map((s) => s.id);
     expect(ids).toContain(logA);
     expect(ids).toContain(ticketA);

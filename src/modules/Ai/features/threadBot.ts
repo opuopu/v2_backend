@@ -3,10 +3,14 @@ import { registerAiFeature, type AiBuildContext } from '../ai.registry';
 import { threadLinesFor } from './askThread';
 import { MEETING_RECORDING, readRecordingResult } from './meetingRecording';
 import { STAGE_LABEL } from '../../Work/work.stage';
+import { checkFacts } from './clientUpdate';
+import { BASE_STYLE, DATE_MARK, FEATURE_MARK, GUIDES, PRICE_MARK, SHORTER_MAX_WORDS, capWords, type GuideKey } from './writingGuides';
 
 // ADR 0078: the thread bot's quick questions. Each one is a fixed task with its own prompt, written from the same
 // facts: the project and its current order, open tickets and issues, meetings with their summaries, and the thread
 // items the asker may open (held QC items never). The bot only drafts; a person reads it and sends it.
+// ADR 0141: each quick question carries a writing guide with two examples. The drafts (next message, handover note)
+// get the same date/price check as the client update, an optional "Make shorter" style, and one source line.
 
 export const THREAD_BOT = 'threadBot';
 
@@ -17,6 +21,8 @@ export const threadBotInput = z
   .object({
     task: z.enum(THREAD_BOT_TASKS),
     side: z.enum(['SALES', 'OPERATION']).optional(),
+    /** ADR 0141: "Make shorter" on a draft. */
+    style: z.enum(['shorter']).optional(),
   })
   .strict();
 
@@ -141,6 +147,40 @@ const RULES =
   'files or promises, and never guess. If something is not in the blocks, say it is not recorded. Write plain text, short lines, no markdown headings, ' +
   'no item ids. Write in English. ';
 
+/** ADR 0141: the quick questions whose answer is a draft a person posts (date/price check, source line, Make shorter). */
+export const THREAD_BOT_DRAFTS: readonly ThreadBotTask[] = ['NEXT_UPDATE', 'HANDOVER'];
+export const SOURCE_LINE = 'Source:';
+
+const guideKey = (task: ThreadBotTask, side: string): GuideKey => (task === 'NEXT_UPDATE' ? (side === 'SALES' ? 'NEXT_UPDATE_SALES' : 'NEXT_UPDATE_OPERATION') : task);
+
+/** The full system and task for one quick question (exported for tests). */
+export const threadBotPrompt = (task: ThreadBotTask, side: string, style?: 'shorter'): { system: string; task: string; tokens: number } => {
+  const t = TASKS[task](side);
+  const draft = THREAD_BOT_DRAFTS.includes(task);
+  const shorter = draft && style === 'shorter';
+  return {
+    system: `${t.system}\n${draft ? `${BASE_STYLE}\n` : ''}${GUIDES[guideKey(task, side)]}${shorter ? `\n${GUIDES.SHORTER}` : ''}`,
+    task: shorter ? `${t.task} Make it shorter: at most ${SHORTER_MAX_WORDS} words.` : t.task,
+    tokens: shorter ? Math.min(t.tokens, 300) : t.tokens,
+  };
+};
+
+/** The newest thread item's time, from the first (newest) thread line. */
+const newestAt = (lines: string[]): string | null => {
+  const m = /^\[item [^\]]+\]\s+(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) UTC/.exec(lines[0] ?? '');
+  return m ? new Date(`${m[1]}T${m[2]}:00Z`).toISOString() : null;
+};
+
+/** Splits the stored draft from its last "Source: thread <iso|none>" line. */
+export const splitThreadDraft = (stored: string): { text: string; at: string | null; hasSource: boolean } => {
+  const lines = stored.split('\n');
+  const last = lines[lines.length - 1] ?? '';
+  const m = new RegExp(`^${SOURCE_LINE} thread (\\S+)$`).exec(last.trim());
+  if (!m) return { text: stored.trim(), at: null, hasSource: false };
+  const at = m[1] !== 'none' && !Number.isNaN(Date.parse(m[1])) ? new Date(m[1]).toISOString() : null;
+  return { text: lines.slice(0, -1).join('\n').trim(), at, hasSource: true };
+};
+
 const TASKS: Record<ThreadBotTask, (side: string) => { system: string; task: string; tokens: number }> = {
   SUMMARY: () => ({
     system: RULES + 'Write a summary of where this project stands.',
@@ -192,12 +232,12 @@ registerAiFeature({
   inputSchema: threadBotInput,
   async build(ctx) {
     if (!ctx.projectId) throw new Error('no project');
-    const { task, side } = threadBotInput.parse(ctx.input);
+    const { task, side, style } = threadBotInput.parse(ctx.input);
     // threadLinesFor checks the asker may still open the project (and is not a Viewer) before anything is read.
     const thread = (await threadLinesFor(ctx)).map((l) => l.replace(/^\[item [^\]]+\]\s*/, ''));
     const now = new Date();
     const facts = await factsFor(ctx, now);
-    const t = TASKS[task](side ?? 'OPERATION');
+    const t = threadBotPrompt(task, side ?? 'OPERATION', style);
     return {
       system: t.system,
       task: t.task,
@@ -210,5 +250,25 @@ registerAiFeature({
       ],
       maxOutputTokens: t.tokens,
     };
+  },
+  // ADR 0141: drafts only. A date or price not in the facts or thread becomes a marker, then one source line.
+  async finish(text, ctx) {
+    const { task, style } = threadBotInput.parse(ctx.input);
+    if (!THREAD_BOT_DRAFTS.includes(task)) return text;
+    const lines = await threadLinesFor(ctx);
+    const facts = await factsFor(ctx, new Date());
+    const body = text
+      .split('\n')
+      .filter((l) => !l.trim().startsWith(SOURCE_LINE))
+      .join('\n')
+      .trim();
+    const checked = checkFacts(style === 'shorter' ? capWords(body, SHORTER_MAX_WORDS) : body, `${facts}\n${lines.join('\n')}`);
+    return `${checked.text}\n${SOURCE_LINE} thread ${newestAt(lines) ?? 'none'}`;
+  },
+  async view(text) {
+    const d = splitThreadDraft(text);
+    if (!d.hasSource) return { text: d.text };
+    const count = (m: string) => d.text.split(m).length - 1;
+    return { text: d.text, source: { label: 'Thread', at: d.at }, flagged: { dates: count(DATE_MARK), prices: count(PRICE_MARK), features: count(FEATURE_MARK) } };
   },
 });

@@ -120,7 +120,7 @@ describe('config and cost', () => {
   };
   it('starts without any AI key, with a Flash model and the free tier', () => {
     const c = loadConfig({ ...env });
-    expect(c.ai).toEqual({ provider: null, model: 'gemini-3.5-flash', apiKey: null, keyTier: 'free' });
+    expect(c.ai).toMatchObject({ provider: null, model: 'gemini-3.5-flash', apiKey: null, groqApiKey: null, keyTier: 'free' });
     expect(loadConfig({ ...env, AI_API_KEY: 'k' }).ai.provider).toBe('gemini');
   });
   it('rejects a bad tier, an unknown provider and the fake provider in production', () => {

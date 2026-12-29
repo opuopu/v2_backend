@@ -70,6 +70,14 @@ const envSchema = z.object({
   AI_MODEL: z.string().optional(),
   AI_API_KEY: z.string().optional(),
   AI_KEY_TIER: z.string().optional(),
+  // ADR 0141: Groq for text answers.
+  GROQ_API_KEY: z.string().optional(),
+  GROQ_MODEL: z.string().optional(),
+  GROQ_FAST_MODEL: z.string().optional(),
+  // ADR 0141 §4: a Zoom Server-to-Server OAuth app for meeting transcripts. All three or none (meeting summary off).
+  ZOOM_ACCOUNT_ID: z.string().optional(),
+  ZOOM_CLIENT_ID: z.string().optional(),
+  ZOOM_CLIENT_SECRET: z.string().optional(),
   // ADR 0140 §3: 32 bytes, base64, for the WhatsApp keys (AES-256-GCM). Optional: without it the server starts and the
   // WhatsApp settings page refuses to save keys.
   WA_SECRETS_KEY: z.string().optional(),
@@ -81,9 +89,11 @@ const envSchema = z.object({
 // https://developers.facebook.com/docs/graph-api/changelog
 export const WA_GRAPH_DEFAULT_BASE = 'https://graph.facebook.com/v27.0';
 
-export const AI_PROVIDERS = ['gemini', 'fake'] as const;
+export const AI_PROVIDERS = ['groq', 'gemini', 'fake'] as const;
 export type AiProviderName = (typeof AI_PROVIDERS)[number];
 export const AI_DEFAULT_MODEL = 'gemini-3.5-flash';
+export const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
+export const GROQ_DEFAULT_FAST_MODEL = 'llama-3.1-8b-instant';
 
 export const loadConfig = (env: NodeJS.ProcessEnv) => {
   const parsed = envSchema.safeParse(env);
@@ -114,14 +124,22 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
   const originsProblem = e.NODE_ENV === 'production' ? allowedOriginsProblem(e.CENTRIFUGO_ALLOWED_ORIGINS) : null;
   if (originsProblem) throw new Error(`Invalid environment configuration: ${originsProblem}`);
   // ADR 0063: an unknown provider or tier is a typo, not "off". The fake provider exists for tests only.
-  const aiProvider = (e.AI_PROVIDER?.trim().toLowerCase() || (e.AI_API_KEY?.trim() ? 'gemini' : null)) as AiProviderName | null;
-  if (aiProvider && !AI_PROVIDERS.includes(aiProvider)) throw new Error('Invalid environment configuration: AI_PROVIDER must be gemini or empty');
+  // ADR 0141: empty means Groq when its key is set, else Gemini when its key is set (the old behaviour).
+  const aiProvider = (e.AI_PROVIDER?.trim().toLowerCase() || (e.GROQ_API_KEY?.trim() ? 'groq' : e.AI_API_KEY?.trim() ? 'gemini' : null)) as AiProviderName | null;
+  if (aiProvider && !AI_PROVIDERS.includes(aiProvider)) throw new Error('Invalid environment configuration: AI_PROVIDER must be groq, gemini or empty');
+  const geminiModel = e.AI_MODEL?.trim() || AI_DEFAULT_MODEL;
+  const groqModel = e.GROQ_MODEL?.trim() || GROQ_DEFAULT_MODEL;
+  const aiModel = aiProvider === 'groq' ? groqModel : geminiModel;
+  const aiFastModel = aiProvider === 'groq' ? e.GROQ_FAST_MODEL?.trim() || GROQ_DEFAULT_FAST_MODEL : aiModel;
   if (aiProvider === 'fake' && e.NODE_ENV === 'production') throw new Error('Invalid environment configuration: AI_PROVIDER=fake is for tests only');
   // ADR 0140: a key that is set but not 32 bytes is a mistake, not "off".
   const waKeyText = e.WA_SECRETS_KEY?.trim() || null;
   const waSecretsKey = waKeyText ? Buffer.from(waKeyText, 'base64') : null;
   if (waSecretsKey && waSecretsKey.length !== 32) throw new Error('Invalid environment configuration: WA_SECRETS_KEY must be 32 bytes, base64');
   const waGraphBase = (e.WA_GRAPH_BASE?.trim() || WA_GRAPH_DEFAULT_BASE).replace(/\/+$/, '');
+  const zoomParts = [e.ZOOM_ACCOUNT_ID, e.ZOOM_CLIENT_ID, e.ZOOM_CLIENT_SECRET].map((v) => v?.trim() || null);
+  const zoomSet = zoomParts.filter(Boolean).length;
+  if (zoomSet > 0 && zoomSet < 3) throw new Error('Invalid environment configuration: set all of ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID and ZOOM_CLIENT_SECRET, or none');
   const aiKeyTier = e.AI_KEY_TIER?.trim().toLowerCase() || 'free';
   if (aiKeyTier !== 'free' && aiKeyTier !== 'paid') throw new Error('Invalid environment configuration: AI_KEY_TIER must be free or paid');
   return {
@@ -161,10 +179,17 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     pgboss_pool_max: e.PGBOSS_POOL_MAX,
     ai: {
       provider: aiProvider,
-      model: e.AI_MODEL?.trim() || AI_DEFAULT_MODEL,
+      /** The active provider's main model. */
+      model: aiModel,
+      /** The active provider's small, fast model (the main model when the provider has no second one). */
+      fastModel: aiFastModel,
+      /** The Gemini key (also used for requests with files when Groq is active). */
       apiKey: e.AI_API_KEY?.trim() || null,
+      geminiModel,
+      groqApiKey: e.GROQ_API_KEY?.trim() || null,
       keyTier: aiKeyTier as 'free' | 'paid',
     },
+    zoom: zoomSet === 3 ? { accountId: zoomParts[0]!, clientId: zoomParts[1]!, clientSecret: zoomParts[2]! } : null,
     wa: { secretsKey: waSecretsKey, graphBase: waGraphBase },
     vapid: vapidPublic && vapidPrivate && vapidSubject ? { publicKey: vapidPublic, privateKey: vapidPrivate, subject: vapidSubject } : null,
   };

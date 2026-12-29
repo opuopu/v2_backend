@@ -6,6 +6,7 @@ import { loadProject } from '../../Work/work.service';
 import type { AiBuildContext } from '../ai.registry';
 import { notHeldWhere } from '../../Work/work.qcgate';
 import { registerAiFeature } from '../ai.registry';
+import { GUIDES } from './writingGuides';
 
 // T-314 / ADR 0063 §9 item 4: "Ask about this thread". The prompt holds only the asked project's thread items that
 // the asker may open (not cancelled), newest first and capped, each with its item id. The answer must end with the
@@ -101,7 +102,9 @@ registerAiFeature({
         "You answer a colleague's question about one project's work thread. Use only the thread items given; never use outside knowledge and never guess. " +
         'Items are listed newest first; each starts with [item <id>]. Answer in 1 to 4 short sentences. ' +
         `The last line must be "${SOURCES} " followed by the ids of the items you used, comma separated, copied exactly. ` +
-        `If the items do not answer the question, reply only "${NO_ANSWER}" and then "${SOURCES} none".`,
+        `If the items do not answer the question, reply only "${NO_ANSWER}" and then "${SOURCES} none".\n` +
+        // ADR 0141: writing guide and examples (the examples omit the Sources line, which is still required).
+        `${GUIDES.ASK}`,
       task: 'Answer the question in the Question block from the Thread block only, then give the Sources line.',
       data: [
         {

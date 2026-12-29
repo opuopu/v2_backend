@@ -5,7 +5,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import config from '../../config';
 import { requireFeature } from '../../config/features';
 import AppError from '../../errors/AppError';
-import { enqueueWithData } from '../../lib/jobQueue';
+import { enqueueWithData, sendJob } from '../../lib/jobQueue';
 import { prisma } from '../../lib/prisma';
 import type { RateLimiter } from '../../lib/rateLimiter';
 import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
@@ -14,7 +14,7 @@ import { REF_PROFILE_SELECT, refOf } from '../Project/project.service';
 import { deniedProject } from '../Work/work.holding';
 import { composePrompt, type AiPromptSpec } from './ai.privacy';
 import { AiProviderError, costUsd, getAiProvider } from './ai.provider';
-import { getAiFeature } from './ai.registry';
+import { AiFeatureFailure, getAiFeature, type AiCallFn, type AiFeature } from './ai.registry';
 import { AI_MESSAGES, checkAiGate, gateError } from './ai.settings';
 import './features';
 
@@ -92,6 +92,73 @@ const publish = async (r: { id: string; userId: string; projectId: string | null
   await queueFanout({ userIds: [r.userId], event: { type: REALTIME_EVENT.AI_RESULT, resultId: r.id, feature: r.feature, projectId: r.projectId } });
 };
 
+/** ADR 0141: a FAILED row keeps a feature's reason (`{"reason": ...}`); GET /ai/results/:id never returns it. */
+const failText = (err: unknown): string | null => (err instanceof AiFeatureFailure ? err.storedText : null);
+
+class GateBlocked extends Error {
+  constructor(readonly block: 'CAPPED' | 'REFUSED') {
+    super(`AI gate: ${block}`);
+    this.name = 'GateBlocked';
+  }
+}
+
+type RunRow = { id: string; userId: string; projectId: string | null; feature: string; input: Prisma.JsonValue };
+
+/**
+ * ADR 0141: a feature that makes its own calls. Every call checks the gate again (after the first), and writes its
+ * own ai_calls row (numbers only), so the daily cap and the spend log count every part. The result keeps the last call.
+ */
+const runOwnCalls = async (row: RunRow, feature: AiFeature): Promise<void> => {
+  const base = { userId: row.userId, projectId: row.projectId, feature: row.feature };
+  const ctx = { userId: row.userId, projectId: row.projectId, input: row.input, db: prisma };
+  const provider = getAiProvider()!;
+  let lastCallId: string | null = null;
+  let calls = 0;
+  const call: AiCallFn = async (req) => {
+    if (calls++ > 0) {
+      const gate = await checkAiGate();
+      if (!gate.ok) throw new GateBlocked(gate.block === 'CAPPED' ? 'CAPPED' : 'REFUSED');
+    }
+    const model = req.model ?? config.ai.model;
+    const started = Date.now();
+    try {
+      const reply = await provider.generate({ ...req, model, maxOutputTokens: req.maxOutputTokens ?? DEFAULT_MAX_OUTPUT });
+      const c = await prisma.aiCall.create({
+        data: { ...base, model, status: 'OK', tokensIn: reply.tokensIn, tokensOut: reply.tokensOut, costUsd: costUsd(model, reply.tokensIn, reply.tokensOut), ms: Date.now() - started },
+        select: { id: true },
+      });
+      lastCallId = c.id;
+      return reply;
+    } catch (err) {
+      lastCallId = (await prisma.aiCall.create({ data: { ...base, model, status: 'FAILED', ms: Date.now() - started }, select: { id: true } })).id;
+      throw err;
+    }
+  };
+  const requeue = async (input: unknown, delayMs: number) => {
+    const next = await prisma.aiResult.create({ data: { ...base, input: input as Prisma.InputJsonValue }, select: { id: true } });
+    try {
+      await sendJob(AI_RUN_QUEUE, { resultId: next.id } satisfies AiRunJob, { retryLimit: 0, startAfter: Math.max(1, Math.ceil(delayMs / 1000)) });
+    } catch {
+      await prisma.aiResult.update({ where: { id: next.id }, data: { status: 'FAILED', finishedAt: new Date() } });
+    }
+  };
+  try {
+    const text = await feature.run!({ ...ctx, call, requeue });
+    await prisma.aiResult.updateMany({ where: { id: row.id, status: 'PENDING' }, data: { status: 'OK', text, callId: lastCallId, finishedAt: new Date() } });
+    await publish(row);
+    if (feature.afterOk) await feature.afterOk(row.id, ctx).catch((err) => console.warn('AI after-OK step failed', row.feature, (err as Error).name));
+  } catch (err) {
+    if (err instanceof GateBlocked) {
+      lastCallId = (await recordBlocked(prisma, base, err.block)).id;
+    } else {
+      console.warn('AI run failed', row.feature, err instanceof AiFeatureFailure ? err.reason : err instanceof AiProviderError ? (err.statusCode ?? 'no status') : (err as Error).name);
+    }
+    const status = err instanceof GateBlocked ? err.block : 'FAILED';
+    await prisma.aiResult.updateMany({ where: { id: row.id, status: 'PENDING' }, data: { status, text: failText(err), callId: lastCallId, finishedAt: new Date() } });
+    await publish(row);
+  }
+};
+
 /** The worker job. Safe to run twice: only a PENDING result is worked on. */
 export const runAiJob = async (resultId: string, now: Date = new Date()): Promise<void> => {
   const row = await prisma.aiResult.findUnique({ where: { id: resultId }, select: { id: true, userId: true, projectId: true, feature: true, input: true, status: true } });
@@ -119,11 +186,16 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
     await finish(status, { ...base, model: config.ai.model, status });
     return;
   }
-  const provider = getAiProvider()!;
   const feature = getAiFeature(row.feature);
+  if (feature?.run) {
+    await runOwnCalls(row, feature);
+    return;
+  }
+  const provider = getAiProvider()!;
   let prompt: { system: string; prompt: string };
   let maxOutputTokens = DEFAULT_MAX_OUTPUT;
   let files: AiPromptSpec['files'];
+  let tuning: { temperature?: number; json?: boolean } = {};
   try {
     if (!feature) throw new Error('unknown feature');
     const spec = await feature.build({ userId: row.userId, projectId: row.projectId, input: row.input, db: prisma });
@@ -136,26 +208,29 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
     prompt = composePrompt(spec);
     maxOutputTokens = spec.maxOutputTokens ?? DEFAULT_MAX_OUTPUT;
     files = spec.files;
+    tuning = { ...(spec.temperature !== undefined ? { temperature: spec.temperature } : {}), ...(spec.json ? { json: true } : {}) };
   } catch (err) {
     console.warn('AI prompt build failed', row.feature, (err as Error).name);
-    await finish('FAILED', { ...base, model: config.ai.model, status: 'FAILED' });
+    await finish('FAILED', { ...base, model: config.ai.model, status: 'FAILED' }, failText(err));
     return;
   }
   const started = Date.now();
   try {
-    const reply = await provider.generate({ model: config.ai.model, system: prompt.system, prompt: prompt.prompt, maxOutputTokens, ...(files?.length ? { files } : {}) });
+    const reply = await provider.generate({ model: config.ai.model, system: prompt.system, prompt: prompt.prompt, maxOutputTokens, ...tuning, ...(files?.length ? { files } : {}) });
+    // ADR 0141: a file request may be answered by another provider's model; it is logged and priced as that model.
+    const model = reply.model ?? config.ai.model;
     // T-314: a feature may check the text before it is stored (a failure here is FAILED, like a provider error).
     if (feature?.finish) reply.text = await feature.finish(reply.text, { userId: row.userId, projectId: row.projectId, input: row.input, db: prisma });
     const ms = Date.now() - started;
     await finish(
       'OK',
-      { ...base, model: config.ai.model, status: 'OK', tokensIn: reply.tokensIn, tokensOut: reply.tokensOut, costUsd: costUsd(config.ai.model, reply.tokensIn, reply.tokensOut), ms },
+      { ...base, model, status: 'OK', tokensIn: reply.tokensIn, tokensOut: reply.tokensOut, costUsd: costUsd(model, reply.tokensIn, reply.tokensOut), ms },
       reply.text,
     );
   } catch (err) {
     const ms = Date.now() - started;
     console.warn('AI call failed', row.feature, err instanceof AiProviderError ? (err.statusCode ?? 'no status') : (err as Error).name);
-    await finish('FAILED', { ...base, model: config.ai.model, status: 'FAILED', ms });
+    await finish('FAILED', { ...base, model: config.ai.model, status: 'FAILED', ms }, failText(err));
   }
 };
 

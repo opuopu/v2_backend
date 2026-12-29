@@ -61,6 +61,10 @@ export type AiPromptSpec = {
   fixedText?: string;
   /** T-315: images sent with the prompt as inline data. Never stored or logged. */
   files?: { mimeType: string; dataBase64: string }[];
+  /** ADR 0141: optional sampling temperature for this prompt. */
+  temperature?: number;
+  /** ADR 0141: ask the provider for one JSON object. */
+  json?: boolean;
 };
 
 /** The final system text and prompt: every data piece redacted, then wrapped. */
