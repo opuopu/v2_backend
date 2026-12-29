@@ -13,6 +13,7 @@ import { buildRows, KAM_STATUS_LABEL, rowSelect, teamOf } from './flow.rows';
 import { callerOf, flowCtx } from './flow.scope';
 import { isOpen, STEP_LABEL, STEPS, type Step } from './flow.step';
 import { mayAssignTeam } from './flow.team';
+import { mayManageTasks } from './flow.checklist';
 import { mayWorkOnOrder } from './flow.files';
 import { isClosedStage } from '../Work/work.stage';
 
@@ -42,10 +43,12 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
   const bdt = isBdtProject(ctx.scope, { teamId });
   const open = isOpen(order);
   // The checklist and files flags are the rule of their own endpoints (flow.files.ts).
-  const [leads, assignsTeam, may] = await Promise.all([
+  const [leads, assignsTeam, may, tasks] = await Promise.all([
     writer && teamId ? canLeadTeam(actor, tree, teamId, now) : Promise.resolve(false),
     open ? mayAssignTeam(ctx, order) : Promise.resolve(false),
     mayWorkOnOrder(actor, tree, order, now),
+    // ADR 0134: the project's helpers manage the task list too.
+    mayManageTasks(actor, tree, order, now),
   ]);
   const closed = isClosedStage(order.opsStage);
   const confirmed = !!order.checklistConfirmedAt;
@@ -95,8 +98,8 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
       assignMember: !bdt && open && leads,
       // A Manager or the Super Admin would only tell themselves.
       escalateToManager: !bdt && open && leads && actor.systemRole !== 'SUPER_ADMIN' && !isManagerAbove(actor, tree, teamId),
-      confirmChecklist: !bdt && may && !confirmed && !closed && !!order.assigneeId,
-      editTasks: !bdt && may && confirmed && !closed,
+      confirmChecklist: !bdt && tasks && !confirmed && !closed && !!order.assigneeId,
+      editTasks: !bdt && tasks && confirmed && !closed,
       checkQc: leads && flow.step === 'QC',
       addFiles: !bdt && may && !closed,
       editBdt: bdt && writer && (ctx.scope.bdtMember || ctx.scope.all),

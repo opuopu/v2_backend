@@ -274,6 +274,27 @@ describe('checklist · confirm', () => {
 describe('checklist · tasks', () => {
   const tasks = async () => prisma.orderTask.findMany({ where: { orderId: order }, orderBy: { position: 'asc' } });
 
+  it("ADR 0134: a project helper manages the task list like the assignee: confirm, add, finish and remove anyone's tasks", async () => {
+    expect((await get(sumi, `/orders/${order}/checklist`)).body.data?.canConfirm ?? false).toBe(false);
+    await prisma.projectHelper.create({ data: { projectId: harbor, userId: sumi.id, addedById: imran.id } });
+    try {
+      expect((await get(sumi, `/orders/${order}/checklist`)).body.data).toMatchObject({ canConfirm: true });
+      const ok = await confirm(sumi);
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+      expect(ok.body.data.canEdit).toBe(true);
+      const added = await send('post', sumi, `/orders/${order}/checklist/tasks`, { part: 'Extra', task: 'Helper task', dueDate: null });
+      expect(added.status, JSON.stringify(added.body)).toBe(200);
+      const theirs = added.body.data.tasks[0].id as string;
+      expect((await send('post', sumi, `/orders/${order}/checklist/tasks/${theirs}/done`, { done: true })).status).toBe(200);
+      expect((await send('delete', sumi, `/orders/${order}/checklist/tasks/${theirs}`)).status).toBe(200);
+      // Only the task list: files stay with the assignee and the Lead.
+      expect([403, 404]).toContain((await send('put', sumi, `/orders/${order}/files`, { label: 'Report', url: 'https://example.com/r' })).status);
+    } finally {
+      await prisma.projectHelper.deleteMany({ where: { projectId: harbor, userId: sumi.id } });
+    }
+    expect((await send('post', sumi, `/orders/${order}/checklist/tasks`, { part: 'P', task: 'After removal', dueDate: null })).status).not.toBe(200);
+  });
+
   it('nothing is added before the checklist is confirmed', async () => {
     expect((await send('post', rakib, `/orders/${order}/checklist/tasks`, { part: 'P', task: 'Early task', dueDate: null })).status).toBe(409);
   });

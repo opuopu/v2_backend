@@ -2,6 +2,7 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import type { Prisma } from '../../../generated/prisma/client';
 import type { Actor, OrgTree } from '../../authz/types';
+import { isWriter } from '../../authz/rules';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
@@ -11,7 +12,7 @@ import sendResponse from '../../utils/sendResponse';
 import { dhakaToday } from '../Work/work.assign';
 import { announceWorkChange } from '../Work/work.notify';
 import { isClosedStage, setOpsStage, type StageChanged } from '../Work/work.stage';
-import { flowOrderForChange, flowOrderSelect, idParam, loadFlowOrder, logFlowEvent, mayWorkOnOrder, nameOf, NOT_YOUR_ORDER, ORDER_CLOSED, ORDER_NOT_FOUND, orderLabel, type FlowOrder } from './flow.files';
+import { flowOrderSelect, idParam, loadFlowOrder, logFlowEvent, mayWorkOnOrder, nameOf, NOT_YOUR_ORDER, ORDER_CLOSED, ORDER_NOT_FOUND, orderLabel, type FlowOrder } from './flow.files';
 import { activeProjectTypes, MAX_TASKS, pickProjectType } from './flow.projectTypes';
 
 // ADR 0102 §3: the checklist every order has. One format: Part, Task, Update date.
@@ -72,7 +73,7 @@ const fresh = async (orderId: string, may: boolean): Promise<Checklist> => {
 
 export const getChecklist = async (actor: Actor, tree: OrgTree, orderId: string, now: Date = new Date()): Promise<Checklist> => {
   const { order } = await loadFlowOrder(actor, tree, orderId);
-  return view(order, await mayWorkOnOrder(actor, tree, order, now));
+  return view(order, await mayManageTasks(actor, tree, order, now));
 };
 
 // ───────────────────────── Changes ─────────────────────────
@@ -94,18 +95,33 @@ const checkDates = (tasks: TaskDraft[], order: Pick<FlowOrder, 'deadlineAt'>, no
 };
 const toDate = (d: string | null) => (d ? new Date(`${d}T00:00:00.000Z`) : null);
 
+/** ADR 0134: the task list is managed by whoever may work on the order, and also by the project's helpers. */
+export const mayManageTasks = async (actor: Actor, tree: OrgTree, order: Pick<FlowOrder, 'projectId' | 'assigneeId' | 'deliveredByTeamId' | 'deliveredBy' | 'project'>, now: Date): Promise<boolean> => {
+  if (await mayWorkOnOrder(actor, tree, order, now)) return true;
+  if (!isWriter(actor)) return false;
+  return !!(await prisma.projectHelper.findUnique({ where: { projectId_userId: { projectId: order.projectId, userId: actor.id } }, select: { id: true } }));
+};
+
+/** Loads the order for a task list change: 403 for someone who may not manage it, 409 once it is closed. */
+const orderForTaskChange = async (actor: Actor, tree: OrgTree, orderId: string, now: Date) => {
+  const found = await loadFlowOrder(actor, tree, orderId);
+  if (!(await mayManageTasks(actor, tree, found.order, now))) throw new AppError(403, NOT_YOUR_ORDER);
+  if (isClosedStage(found.order.opsStage)) throw new AppError(409, ORDER_CLOSED);
+  return found;
+};
+
 /** Locks the order row and reads it again, so two changes at once run one after the other. */
 const lockOrder = async (tx: Tx, actor: Actor, tree: OrgTree, orderId: string, now: Date): Promise<FlowOrder> => {
   await tx.$executeRaw`SELECT 1 FROM "orders" WHERE "id" = ${orderId}::uuid FOR UPDATE`;
   const o = await tx.order.findUnique({ where: { id: orderId }, select: flowOrderSelect });
   if (!o) throw new AppError(404, ORDER_NOT_FOUND);
-  if (!(await mayWorkOnOrder(actor, tree, o, now))) throw new AppError(403, NOT_YOUR_ORDER);
+  if (!(await mayManageTasks(actor, tree, o, now))) throw new AppError(403, NOT_YOUR_ORDER);
   if (isClosedStage(o.opsStage)) throw new AppError(409, ORDER_CLOSED);
   return o;
 };
 
 export const confirmChecklist = async (actor: Actor, tree: OrgTree, orderId: string, tasks: TaskDraft[], now: Date = new Date()): Promise<Checklist> => {
-  const { order, project } = await flowOrderForChange(actor, tree, orderId, now);
+  const { order, project } = await orderForTaskChange(actor, tree, orderId, now);
   if (order.checklistConfirmedAt) throw new AppError(409, ALREADY_CONFIRMED);
   if (tasks.length === 0) throw new AppError(422, EMPTY_LIST);
   if (tasks.length > MAX_TASKS) throw new AppError(422, TOO_MANY);
@@ -137,7 +153,7 @@ export const confirmChecklist = async (actor: Actor, tree: OrgTree, orderId: str
 
 /** The shared frame of a change to a confirmed checklist. */
 const change = async (actor: Actor, tree: OrgTree, orderId: string, now: Date, run: (tx: Tx, o: FlowOrder) => Promise<void>): Promise<Checklist> => {
-  const { project } = await flowOrderForChange(actor, tree, orderId, now);
+  const { project } = await orderForTaskChange(actor, tree, orderId, now);
   await prisma.$transaction(async (tx) => {
     const o = await lockOrder(tx, actor, tree, orderId, now);
     if (!o.checklistConfirmedAt) throw new AppError(409, CONFIRM_FIRST);
