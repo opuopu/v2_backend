@@ -439,6 +439,18 @@ model User {
   bdtUpdatesReceived  BdtUpdate[]        @relation("BdtUpdateRecipient")
   bdtUpdatesMarked    BdtUpdate[]        @relation("BdtUpdateSentBy")
 
+  // ADR 0140: Direct Clients back-relations (no SQL)
+  dcClientsManaged  DirectClient[] @relation("DcOpsManager")
+  dcClientsCreated  DirectClient[] @relation("DcCreatedBy")
+  dcMemberships     DcMember[]     @relation("DcMemberUser")
+  dcMembersAdded    DcMember[]     @relation("DcMemberAddedBy")
+  dcMessagesSent    DcMessage[]    @relation("DcMessageSender")
+  dcAccess          DcAccess?      @relation("DcAccessUser")
+  dcAccessUpdated   DcAccess[]     @relation("DcAccessUpdatedBy")
+  dcSettingsUpdated DcSettings[]   @relation("DcSettingsUpdatedBy")
+  dcAuditLogs       DcAuditLog[]   @relation("DcAuditActor")
+  waConfigUpdated   WaConfig[]     @relation("WaConfigUpdatedBy")
+
   @@index([accountStatus])
   @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_name_trgm")
   @@index([employeeId(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_empid_trgm")
@@ -474,6 +486,8 @@ model OrgUnit {
   profileStations     ProfileStation[]   @relation("StationSalesTeam")
   defaultOpsProfiles  Profile[]          @relation("ProfileDefaultOpsTeam") // ADR 0060 Q3
   leadBackups         LeadBackup[]       @relation("BackupTeam")
+  dcClientsTeam       DirectClient[]     @relation("DcTeam") // ADR 0140, no SQL
+  dcClientsSalesTeam  DirectClient[]     @relation("DcSalesTeam")
 
   @@unique([parentId, name])
   @@index([type])
@@ -2121,4 +2135,296 @@ model BdtUpdate {
   @@index([profileId, status])
   @@index([status, createdAt])
   @@map("bdt_updates")
+}
+
+// ───────────────────────── Direct Clients and WhatsApp (ADR 0140) ─────────────────────────
+// All new and isolated: every table is dc_* or wa_*, every enum type dc_* (mapped). Nothing above changes;
+// the User and OrgUnit fields that point here are Prisma back-relations only (no SQL).
+
+enum DcStatus {
+  UNASSIGNED
+  ACTIVE
+  ARCHIVED
+
+  @@map("dc_status")
+}
+
+enum DcReachability {
+  UNKNOWN
+  WAITING
+  DELIVERED
+  VERIFIED
+  UNREACHABLE
+
+  @@map("dc_reachability")
+}
+
+enum DcSide {
+  OPERATION
+  SALES
+
+  @@map("dc_side")
+}
+
+enum DcMemberSource {
+  AUTO
+  MANUAL
+
+  @@map("dc_member_source")
+}
+
+enum DcMemberReason {
+  OPS_MANAGER
+  TEAM_LEADER
+  SALES_LEADER
+  TEAM_MEMBER
+  OTHER_TEAM
+  SALES_MEMBER
+
+  @@map("dc_member_reason")
+}
+
+enum DcDirection {
+  IN
+  OUT
+
+  @@map("dc_direction")
+}
+
+enum DcMessageKind {
+  TEXT
+  FILE
+  TEMPLATE
+  AUTO_REPLY
+  SYSTEM
+
+  @@map("dc_message_kind")
+}
+
+enum DcSendStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+
+  @@map("dc_send_status")
+}
+
+enum DcAttachmentState {
+  READY
+  PENDING
+  FAILED
+
+  @@map("dc_attachment_state")
+}
+
+/// A client outside Fiverr who writes to the official WhatsApp number. Name and number reach only some roles (dcClientView).
+model DirectClient {
+  id                  String         @id @default(uuid()) @db.Uuid
+  name                String
+  whatsappNumber      String         @unique // E.164
+  countryCode         String? // ISO 3166 alpha-2
+  projectName         String? // null only for an UNASSIGNED client from an unknown number
+  opsManagerId        String?        @db.Uuid
+  opsManager          User?          @relation("DcOpsManager", fields: [opsManagerId], references: [id], onDelete: SetNull)
+  teamId              String?        @db.Uuid
+  team                OrgUnit?       @relation("DcTeam", fields: [teamId], references: [id], onDelete: SetNull)
+  salesTeamId         String?        @db.Uuid
+  salesTeam           OrgUnit?       @relation("DcSalesTeam", fields: [salesTeamId], references: [id], onDelete: SetNull)
+  status              DcStatus       @default(ACTIVE)
+  reachability        DcReachability @default(UNKNOWN)
+  optedOut            Boolean        @default(false)
+  waProfileName       String?
+  createdById         String?        @db.Uuid // null for a client created from an unknown inbound number
+  createdBy           User?          @relation("DcCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  lastClientMessageAt DateTime?      @db.Timestamptz(3)
+  lastOurReplyAt      DateTime?      @db.Timestamptz(3)
+  lastAutoReplyAt     DateTime?      @db.Timestamptz(3)
+  lastMessageId       BigInt? // dc_messages.id, kept without a foreign key
+  lastMessageAt       DateTime?      @db.Timestamptz(3)
+  archivedAt          DateTime?      @db.Timestamptz(3)
+  createdAt           DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime       @updatedAt @db.Timestamptz(3)
+
+  members   DcMember[]
+  messages  DcMessage[]
+  auditLogs DcAuditLog[]
+
+  @@index([status])
+  @@index([opsManagerId])
+  @@index([teamId])
+  @@index([salesTeamId])
+  @@index([lastMessageAt(sort: Desc)])
+  @@map("dc_clients")
+}
+
+/// Who is in a client's chat. A removed person keeps the row with leftAt set.
+model DcMember {
+  id                String         @id @default(uuid()) @db.Uuid
+  clientId          String         @db.Uuid
+  client            DirectClient   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  userId            String         @db.Uuid
+  user              User           @relation("DcMemberUser", fields: [userId], references: [id], onDelete: Restrict)
+  side              DcSide
+  source            DcMemberSource
+  reason            DcMemberReason
+  lastReadMessageId BigInt?
+  unreadCount       Int            @default(0)
+  addedById         String?        @db.Uuid
+  addedBy           User?          @relation("DcMemberAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+  joinedAt          DateTime       @default(now()) @db.Timestamptz(3)
+  leftAt            DateTime?      @db.Timestamptz(3)
+
+  @@unique([clientId, userId])
+  @@index([userId, leftAt])
+  @@map("dc_members")
+}
+
+model DcMessage {
+  id               BigInt        @id @default(autoincrement())
+  clientId         String        @db.Uuid
+  client           DirectClient  @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  direction        DcDirection
+  kind             DcMessageKind
+  senderId         String?       @db.Uuid // null for IN and for automation
+  sender           User?         @relation("DcMessageSender", fields: [senderId], references: [id], onDelete: SetNull)
+  body             String?
+  replyToId        BigInt?
+  replyTo          DcMessage?    @relation("DcReply", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies          DcMessage[]   @relation("DcReply")
+  waMessageId      String?       @unique
+  contextWaId      String?
+  sendStatus       DcSendStatus? // null for IN
+  failCode         Int?
+  failReason       String?
+  attempts         Int           @default(0)
+  templateName     String?
+  templateLanguage String?
+  templateVars     Json?
+  clientKey        String? // browser idempotency key, unique per sender
+  clientEditedAt   DateTime?     @db.Timestamptz(3)
+  originalBody     String?
+  clientDeletedAt  DateTime?     @db.Timestamptz(3)
+  statusAt         DateTime?     @db.Timestamptz(3)
+  createdAt        DateTime      @default(now()) @db.Timestamptz(3)
+
+  attachments DcAttachment[]
+
+  @@unique([senderId, clientKey])
+  @@index([clientId, id(sort: Desc)])
+  @@index([sendStatus, createdAt])
+  @@map("dc_messages")
+}
+
+model DcAttachment {
+  id         String            @id @default(uuid()) @db.Uuid
+  messageId  BigInt
+  message    DcMessage         @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  storageKey String?
+  fileName   String
+  mimeType   String
+  size       Int
+  waMediaId  String?
+  state      DcAttachmentState @default(READY)
+  createdAt  DateTime          @default(now()) @db.Timestamptz(3)
+
+  @@index([messageId])
+  @@map("dc_attachments")
+}
+
+/// Access the Super Admin gave or took. No row means the role default (dc.access.ts).
+model DcAccess {
+  userId        String   @id @db.Uuid
+  user          User     @relation("DcAccessUser", fields: [userId], references: [id], onDelete: Cascade)
+  useChats      Boolean
+  manageClients Boolean
+  automation    Boolean
+  updatedById   String?  @db.Uuid
+  updatedBy     User?    @relation("DcAccessUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(3)
+
+  @@map("dc_access")
+}
+
+/// One row, id = 1.
+model DcSettings {
+  id                Int         @id @default(1)
+  reminders         Json        @default("[]") // [{ id, enabled, after, unit, notify }]
+  autoReplyEnabled  Boolean     @default(false)
+  autoReplyText     String      @default("")
+  restartTemplateId String?     @db.Uuid
+  restartTemplate   WaTemplate? @relation(fields: [restartTemplateId], references: [id], onDelete: SetNull)
+  updatedById       String?     @db.Uuid
+  updatedBy         User?       @relation("DcSettingsUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  updatedAt         DateTime    @updatedAt @db.Timestamptz(3)
+
+  @@map("dc_settings")
+}
+
+/// Own audit trail: the existing audit_logs enums cannot change (ADR 0115).
+model DcAuditLog {
+  id        BigInt        @id @default(autoincrement())
+  clientId  String?       @db.Uuid
+  client    DirectClient? @relation(fields: [clientId], references: [id], onDelete: SetNull)
+  action    String // CLIENT_ADDED, CLIENT_EDITED, NUMBER_CHANGED, ...
+  actorId   String?       @db.Uuid
+  actor     User?         @relation("DcAuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  changes   Json          @default("{}")
+  createdAt DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@index([clientId, id])
+  @@index([createdAt])
+  @@map("dc_audit_logs")
+}
+
+/// One row, id = 1. Secrets are AES-256-GCM with WA_SECRETS_KEY and never returned.
+model WaConfig {
+  id               Int       @id @default(1)
+  accessTokenEnc   String?
+  appSecretEnc     String?
+  verifyTokenEnc   String?
+  accessTokenLast4 String?
+  appSecretLast4   String?
+  verifyTokenLast4 String?
+  phoneNumberId    String?
+  wabaId           String?
+  displayNumber    String?
+  lastCheckAt      DateTime? @db.Timestamptz(3)
+  lastCheckOk      Boolean?
+  lastCheckError   String?
+  updatedById      String?   @db.Uuid
+  updatedBy        User?     @relation("WaConfigUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@map("wa_config")
+}
+
+model WaTemplate {
+  id        String   @id @default(uuid()) @db.Uuid
+  metaId    String
+  name      String
+  language  String
+  category  String
+  status    String
+  body      String
+  variables Json     @default("[]") // ordered placeholder names
+  syncedAt  DateTime @db.Timestamptz(3)
+
+  restartFor DcSettings[]
+
+  @@unique([name, language])
+  @@map("wa_templates")
+}
+
+model WaWebhookEvent {
+  id          BigInt    @id @default(autoincrement())
+  payload     Json
+  receivedAt  DateTime  @default(now()) @db.Timestamptz(3)
+  processedAt DateTime? @db.Timestamptz(3)
+  attempts    Int       @default(0)
+  error       String?
+
+  @@index([processedAt, receivedAt])
+  @@map("wa_webhook_events")
 }
