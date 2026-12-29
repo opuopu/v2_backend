@@ -17,6 +17,8 @@ router.get('/options/people', requireActor(), C.optPeople);
 router.get('/chats', requireActor(), C.chats);
 router.get('/templates', requireActor(), C.templates);
 router.get('/limits', requireActor(), C.limits);
+router.get('/access/filters', requireActor(), C.accessFilters);
+router.get('/access/all', requireActor(), C.accessAll);
 router.get('/access', requireActor(), C.access);
 router.put('/access', requireActor(), C.putAccess);
 router.get('/automation', requireActor(), C.automation);

@@ -94,12 +94,26 @@ export type TemplateSendBody = z.infer<typeof templateSendBody>;
 export const readBody = z.object({ messageId: bigintId });
 export const presignBody = z.object({ fileName: z.string().trim().min(1).max(200), mimeType: z.string().trim().min(1).max(150), size: z.number().int().positive() });
 
-export const accessQuery = z.object({
-  tab: z.enum(['sales', 'operations']).default('sales'),
-  page,
-  limit: z.coerce.number().int().min(1).max(100).default(50),
-  search: optStr,
-});
+const blankToUndef = (v: unknown) => (v === '' ? undefined : v);
+const accessTab = z.enum(['sales', 'operations']).default('sales');
+export const ACCESS_ROLES = { sales: ['SALES_LEADER', 'SALES_MEMBER'], operations: ['OPS_MANAGER', 'TEAM_LEADER', 'OPS_MEMBER'] } as const;
+/** Access page filters: team is a team id, or on Operations "managers" (Ops Managers only) or "none" (no team). */
+const accessFilter = z
+  .object({
+    tab: accessTab,
+    search: optStr,
+    team: z.preprocess(blankToUndef, z.union([uuid, z.enum(['managers', 'none'])]).optional()),
+    role: z.preprocess(blankToUndef, z.enum(['SALES_LEADER', 'SALES_MEMBER', 'OPS_MANAGER', 'TEAM_LEADER', 'OPS_MEMBER']).optional()),
+  })
+  .superRefine((q, ctx) => {
+    if (q.role && !(ACCESS_ROLES[q.tab] as readonly string[]).includes(q.role)) ctx.addIssue({ code: 'custom', path: ['role'], message: 'This role is not on this tab' });
+    if ((q.team === 'managers' || q.team === 'none') && q.tab !== 'operations') ctx.addIssue({ code: 'custom', path: ['team'], message: 'This filter is for Operations only' });
+  });
+export const accessQuery = z.intersection(accessFilter, z.object({ page, limit: z.coerce.number().int().min(1).max(100).default(50) }));
+export type AccessQuery = z.infer<typeof accessQuery>;
+export const accessAllQuery = accessFilter;
+export type AccessFilter = z.infer<typeof accessFilter>;
+export const accessFiltersQuery = z.object({ tab: accessTab });
 export const putAccessBody = z.object({
   changes: z.array(z.object({ userId: uuid, useChats: z.boolean(), manageClients: z.boolean(), automation: z.boolean() })).min(1).max(500),
 });
