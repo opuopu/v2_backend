@@ -22,7 +22,6 @@ import { requireThreadOpen } from './work.archive';
 import { canDeleteItem, inQc } from './work.itemRules';
 import { notHeldWhere } from './work.qcgate';
 import type { PostBody, StatusBody } from './work.validation';
-import { requireOrderFiles } from '../Flow/flow.files';
 import { requireCleanText } from '../Flow/flow.words';
 
 // ADR 0033: posting and the status moves. Every change writes one WorkEvent carrying the actor's side, and
@@ -255,8 +254,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     const o = await loadQcOrder(prisma, holdOrderId!);
     if (o.opsStage === 'QC') throw new AppError(409, ALREADY_IN_QC);
     if (!canEnterQc(o.opsStage)) throw new AppError(409, cannotSubmitFrom(o.opsStage));
-    // ADR 0102 §5: a member's Delivery waits until every file the project type asks for is added.
-    await requireOrderFiles(holdOrderId!);
+    // ADR 0132: the project type's files are optional, so a Delivery never waits for them.
   }
 
   const now = new Date();

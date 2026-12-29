@@ -15,7 +15,8 @@ export const sendBodySchema = z
     kind: z.enum(['UPDATE', 'DELIVERY']),
     profileId: z.string().uuid('Pick a profile from the list'),
     clientName: z.string().trim().min(1, 'Write the client name').max(200),
-    orderRef: z.string().trim().min(1, 'Write the Order ID').max(100),
+    // The Order ID is optional; an update without one is saved with an empty Order ID.
+    orderRef: z.string().trim().max(100).optional().default(''),
     amount: z.number().nonnegative('The amount cannot be negative').max(10_000_000).nullable().optional(),
     message: z.string().trim().min(1, 'Write the message').max(5000),
     file: bdtFileSchema.nullable().optional(),

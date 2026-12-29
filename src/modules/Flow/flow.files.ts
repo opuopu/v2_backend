@@ -19,10 +19,9 @@ import { notHeldError } from '../Work/work.holding';
 import { announceWorkChange } from '../Work/work.notify';
 import { loadProject, type ProjectRow } from '../Work/work.service';
 import { isClosedStage } from '../Work/work.stage';
-import { projectTypeFor } from './flow.projectTypes';
 
-// ADR 0102 §5: required files. An order's project type may list files a member must add before submitting a
-// Delivery. Each is a link (http or https) or an upload with purpose ORDER_FILE.
+// ADR 0102 §5, ADR 0132: order files. An order's project type may list files to add; all are optional, nothing
+// waits for them. Each is a link (http or https) or an upload with purpose ORDER_FILE.
 //
 //   Read      anyone who may open the project (also the download). Nothing else hides them.
 //   Add       the order's assignee, or whoever may assign in its team (its Lead, the backup standing in today, a Head
@@ -35,11 +34,10 @@ type Db = Tx | typeof prisma;
 export const ORDER_NOT_FOUND = 'Order not found';
 export const ORDER_CLOSED = 'This order is closed.';
 export const NOT_YOUR_ORDER = "Only the person assigned to this order or the team's Lead can change this.";
-export const NOT_ASKED_FOR = 'This order does not ask for that file.';
+export const TITLE_TAKEN = 'A file with this title is already here. Use another title, or delete that file first.';
 export const BAD_LINK = 'Paste the full link, starting with http:// or https://';
 export const NOT_AN_UPLOAD = 'The file is not a valid upload';
 export const FILE_NOT_FOUND = 'File not found';
-export const filesMissingMessage = (labels: string[]) => `Add these files before you send the Delivery: ${labels.join(', ')}.`;
 
 // ───────────────────────── The order and who may work on it (shared with the checklist) ─────────────────────────
 
@@ -105,42 +103,13 @@ export const nameOf = async (db: Db, id: string): Promise<string> => (await db.u
 export type OrderFileRow = { label: string; file: { id: string; url: string | null; key: string | null; name: string | null; addedBy: string; addedAt: Date } | null };
 export type OrderFiles = { files: OrderFileRow[]; missing: number; canAdd: boolean };
 
-type TypedOrder = { id: string; projectTypeId: string | null; project: { category: string | null } };
-
-/** The labels the order's project type asks for. */
-export const requiredFileLabels = async (db: Db, order: TypedOrder): Promise<string[]> => (await projectTypeFor(order, db))?.requiredFiles ?? [];
-
-/** The required files not added yet. */
-export const missingFileLabels = async (db: Db, order: TypedOrder): Promise<string[]> => {
-  const labels = await requiredFileLabels(db, order);
-  if (labels.length === 0) return [];
-  const have = new Set((await db.orderFile.findMany({ where: { orderId: order.id }, select: { label: true } })).map((f) => f.label));
-  return labels.filter((l) => !have.has(l));
-};
-
-/** ADR 0102 §5: a member's Delivery is refused (422, naming the files) while a required file is missing. */
-export const requireOrderFiles = async (orderId: string, db: Db = prisma): Promise<void> => {
-  const order = await db.order.findUnique({ where: { id: orderId }, select: { id: true, projectTypeId: true, project: { select: { category: true } } } });
-  if (!order) throw new AppError(404, ORDER_NOT_FOUND);
-  const missing = await missingFileLabels(db, order);
-  if (missing.length) throw new AppError(422, filesMissingMessage(missing));
-};
-
+/** ADR 0132: every file the order has, oldest first, each under the title its member gave it. Nothing is asked for. */
 const filesView = async (order: FlowOrder, canAdd: boolean): Promise<OrderFiles> => {
-  const [labels, rows] = await Promise.all([
-    requiredFileLabels(prisma, order),
-    prisma.orderFile.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'asc' }, select: { id: true, label: true, url: true, key: true, name: true, addedById: true, createdAt: true } }),
-  ]);
+  const rows = await prisma.orderFile.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'asc' }, select: { id: true, label: true, url: true, key: true, name: true, addedById: true, createdAt: true } });
   const people = await prisma.user.findMany({ where: { id: { in: [...new Set(rows.map((r) => r.addedById))] } }, select: { id: true, fullName: true } });
   const names = new Map(people.map((u) => [u.id, u.fullName]));
-  const byLabel = new Map(rows.map((r) => [r.label, r]));
-  // A file added under a label the type no longer asks for is still listed, after the required ones.
-  const all = [...labels, ...rows.map((r) => r.label).filter((l) => !labels.includes(l))];
-  const files = all.map((label) => {
-    const r = byLabel.get(label);
-    return { label, file: r ? { id: r.id, url: r.url, key: r.key, name: r.name, addedBy: names.get(r.addedById) ?? 'Someone', addedAt: r.createdAt } : null };
-  });
-  return { files, missing: labels.filter((l) => !byLabel.has(l)).length, canAdd };
+  const files = rows.map((r) => ({ label: r.label, file: { id: r.id, url: r.url, key: r.key, name: r.name, addedBy: names.get(r.addedById) ?? 'Someone', addedAt: r.createdAt } }));
+  return { files, missing: 0, canAdd };
 };
 
 export const getOrderFiles = async (actor: Actor, tree: OrgTree, orderId: string, now: Date = new Date()): Promise<OrderFiles> => {
@@ -180,11 +149,11 @@ export const orderFileLink = (raw: string): string => {
 
 const ALLOWED_TYPES: readonly string[] = FILE_PURPOSES.ORDER_FILE;
 
-/** Adds the file for one required label, or replaces the one already there. */
+/** ADR 0132: adds a file under the title the member typed; a title already on the order is refused, not replaced. */
 export const putOrderFile = async (actor: Actor, tree: OrgTree, orderId: string, body: PutFileBody, now: Date = new Date()): Promise<OrderFiles> => {
   const { order, project } = await flowOrderForChange(actor, tree, orderId, now);
-  const label = (await requiredFileLabels(prisma, order)).find((l) => l.toLowerCase() === body.label.toLowerCase());
-  if (!label) throw new AppError(422, NOT_ASKED_FOR);
+  const label = stripTags(body.label).trim();
+  if (!label) throw new AppError(400, 'Give the file a title.');
   let data: { url: string | null; key: string | null; name: string | null; contentType: string | null; size: number | null };
   if ('url' in body) data = { url: orderFileLink(body.url), key: null, name: null, contentType: null, size: null };
   else {
@@ -196,8 +165,9 @@ export const putOrderFile = async (actor: Actor, tree: OrgTree, orderId: string,
   }
   await prisma.$transaction(async (tx) => {
     // A key already saved on another row is not this upload's to give again.
-    if (data.key && (await tx.orderFile.findFirst({ where: { key: data.key, NOT: { orderId, label } }, select: { id: true } }))) throw new AppError(400, NOT_AN_UPLOAD);
-    await tx.orderFile.upsert({ where: { orderId_label: { orderId, label } }, create: { orderId, label, ...data, addedById: actor.id, createdAt: now }, update: { ...data, addedById: actor.id, createdAt: now } });
+    if (data.key && (await tx.orderFile.findFirst({ where: { key: data.key }, select: { id: true } }))) throw new AppError(400, NOT_AN_UPLOAD);
+    if (await tx.orderFile.findFirst({ where: { orderId, label: { equals: label, mode: 'insensitive' } }, select: { id: true } })) throw new AppError(409, TITLE_TAKEN);
+    await tx.orderFile.create({ data: { orderId, label, ...data, addedById: actor.id, createdAt: now } });
     const byName = await nameOf(tx, actor.id);
     await logFlowEvent(tx, order, 'ORDER_FILE_ADDED', actor.id, { label, byName, line: `${byName} added the file "${label}"` }, now);
   });
