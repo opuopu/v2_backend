@@ -13,6 +13,7 @@ import { MessageActionRoutes } from '../modules/Message/messageAction.route';
 import { ComplaintRoutes } from '../modules/Complaint/complaint.route';
 import { DataToolRoutes } from '../modules/DataTool/dataTool.route';
 import { DesignationRoutes } from '../modules/Designation/designation.route';
+import { DirectClientRoutes } from '../modules/DirectClient/directClient.route';
 import { FileRoutes } from '../modules/File/file.route';
 import { InviteRoutes } from '../modules/Invite/invite.route';
 import { NotificationRoutes } from '../modules/Notification/notification.route';
@@ -38,6 +39,7 @@ import { ToolPermissionRoutes } from '../modules/ToolPermission/toolPermission.r
 import { UpdateSheetRoutes } from '../modules/UpdateSheet/updateSheet.route';
 import { TeamMemberRoutes, UserRoutes } from '../modules/User/user.route';
 import { WorkRoutes } from '../modules/Work/work.route';
+import { WhatsAppRoutes } from '../modules/WhatsApp/wa.settings.route';
 import { prisma } from '../lib/prisma';
 
 type TModuleRoutes = {
@@ -93,6 +95,8 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/tickets', route: TicketRoutes },
   { path: '/ai', route: AiRoutes },
   { path: '/work', route: MeetingRecordingRoutes }, // T-316
+  { path: '/direct-clients', route: DirectClientRoutes }, // ADR 0140
+  { path: '/whatsapp', route: WhatsAppRoutes }, // ADR 0140 (the webhook is mounted in app.ts)
 ];
 
 /** ADR 0114: healthy only when the database answers within 3 seconds. Docker and uptime checks read this. */

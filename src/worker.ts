@@ -15,10 +15,13 @@ import './modules/Ticket/ticket.job';
 import './modules/Issue/issue.reminder';
 import './modules/File/file.retention';
 import './modules/MeetingRecording/meetingRecording.job';
+import './modules/DirectClient/dc.job'; // ADR 0140
 import { startRealtimeFanoutWorker } from './modules/Notification/notification.job';
 import { startChatPublishWorker } from './modules/Message/message.job';
 import { startChatPushWorker } from './modules/Push/push.job';
 import { startAiWorker } from './modules/Ai/ai.job';
+// ADR 0140: WhatsApp jobs (daily ones register on import) and its queues.
+import { startWhatsAppWorker } from './modules/WhatsApp/wa.jobs';
 
 async function main() {
   initSentry('worker');
@@ -43,6 +46,8 @@ async function main() {
   await startRealtimeFanoutWorker(boss);
   // ADR 0063: AI runs happen only here, never inside an API request.
   await startAiWorker(boss);
+  // ADR 0140: Direct Clients over WhatsApp (webhook events, sends, reminders).
+  await startWhatsAppWorker(boss);
   // ADR 0052: no chat queues while chat is hidden.
   if (config.chat_enabled) {
     await startChatPublishWorker(boss);

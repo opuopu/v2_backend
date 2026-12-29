@@ -33,3 +33,10 @@ export const enqueueWithData = async (
 ): Promise<void> => {
   await (await sender()).send(name, data, options);
 };
+
+/**
+ * ADR 0140: queues one job with any pg-boss send options (singletonKey, startAfter, retries). Returns the job id, or
+ * null when the queue policy refused it (one with the same singletonKey is already waiting).
+ */
+export const sendJob = async (name: string, data: object, options: Record<string, unknown> = {}): Promise<string | null> =>
+  (await sender()).send(name, data, options);

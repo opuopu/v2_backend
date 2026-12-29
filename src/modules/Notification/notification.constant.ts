@@ -63,6 +63,12 @@ export const NOTIFICATION_TYPE = {
   // ADR 0123: BDT sent an update (to its recipient), and it was marked Sent (to the BDT sender).
   BDT_UPDATE_NEW: 'BDT_UPDATE_NEW',
   BDT_UPDATE_SENT: 'BDT_UPDATE_SENT',
+  // ADR 0140 §12: Direct Clients (the payload names the client only for people who may see names).
+  DC_CLIENT_ROUTED: 'dc.client_routed',
+  DC_TEAM_SET: 'dc.team_set',
+  DC_ADDED_TO_CHAT: 'dc.added_to_chat',
+  DC_UNASSIGNED_CLIENT: 'dc.unassigned_client',
+  DC_REPLY_REMINDER: 'dc.reply_reminder',
 } as const;
 
 export type NotificationType = (typeof NOTIFICATION_TYPE)[keyof typeof NOTIFICATION_TYPE];
