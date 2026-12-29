@@ -224,11 +224,18 @@ describe('T-292 · assign', () => {
     expect((await assign(otherHead, order, { assigneeId: outsider.id })).status).toBe(200);
   });
 
-  it('a closed order and the same person again are refused', async () => {
+  it('the same person again and a cancelled order are refused; a delivered order still takes a member (ADR 0136)', async () => {
     expect((await assign(imran, order, { assigneeId: nusrat.id })).status).toBe(200);
     expect((await assign(imran, order, { assigneeId: nusrat.id })).status).toBe(409);
     await prisma.order.update({ where: { id: order }, data: { opsStage: 'DONE' } });
-    expect((await assign(imran, order, { assigneeId: sumaiya.id })).status).toBe(409);
+    expect((await assign(imran, order, { assigneeId: sumaiya.id })).status).toBe(200);
+    const kam = (await prisma.order.findUniqueOrThrow({ where: { id: order }, select: { kamStatus: true } })).kamStatus;
+    await prisma.order.update({ where: { id: order }, data: { kamStatus: 'CANCELLED' } });
+    try {
+      expect((await assign(imran, order, { assigneeId: nusrat.id })).status).toBe(409);
+    } finally {
+      await prisma.order.update({ where: { id: order }, data: { kamStatus: kam } });
+    }
   });
 });
 
