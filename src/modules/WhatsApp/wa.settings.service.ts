@@ -1,0 +1,125 @@
+import { randomBytes } from 'crypto';
+import AppError from '../../errors/AppError';
+import { prisma } from '../../lib/prisma';
+import { parseDcPhone, type DcPhoneInput } from '../DirectClient/dc.phone';
+import { getDcSettings } from './wa.automation';
+import { getWaConfigRow, loadWaCredentials, WA_CONFIG_ID } from './wa.config';
+import { encryptSecret, hasSecretsKey, last4 } from './wa.crypto';
+import { graphPhoneNumber, graphSendMessage, WaGraphError } from './wa.graph';
+import { syncTemplates } from './wa.templates';
+
+// ADR 0140 §11: Settings › WhatsApp (Super Admin only). Secrets are never returned (only set and last4) or logged.
+
+export type WaSettingsInput = { accessToken?: string; appSecret?: string; phoneNumberId?: string; wabaId?: string };
+
+const KEY_MISSING = 'Set WA_SECRETS_KEY on the server before saving WhatsApp keys';
+
+const view = async (webhookUrl: string) => {
+  const r = await getWaConfigRow();
+  const secret = (enc: string | null, l4: string | null) => ({ set: !!enc, last4: enc ? l4 : null });
+  return {
+    webhookUrl,
+    accessToken: secret(r.accessTokenEnc, r.accessTokenLast4),
+    appSecret: secret(r.appSecretEnc, r.appSecretLast4),
+    verifyToken: secret(r.verifyTokenEnc, r.verifyTokenLast4),
+    phoneNumberId: r.phoneNumberId,
+    wabaId: r.wabaId,
+    displayNumber: r.displayNumber,
+    live: !!(r.accessTokenEnc && r.appSecretEnc && r.verifyTokenEnc && r.phoneNumberId && r.lastCheckOk && hasSecretsKey()),
+    lastCheck: r.lastCheckAt ? { at: r.lastCheckAt.toISOString(), ok: !!r.lastCheckOk, error: r.lastCheckError } : null,
+    secretsKeyMissing: !hasSecretsKey(),
+  };
+};
+
+const audit = (actorId: string, changes: Record<string, unknown>) =>
+  prisma.dcAuditLog.create({ data: { clientId: null, actorId, action: 'SETTINGS_CHANGED', changes: { area: 'whatsapp', ...changes } as object } });
+
+export const getWaSettings = (webhookUrl: string) => view(webhookUrl);
+
+export const putWaSettings = async (actorId: string, input: WaSettingsInput, webhookUrl: string) => {
+  const clean = (s?: string) => (typeof s === 'string' && s.trim() ? s.trim() : undefined);
+  const accessToken = clean(input.accessToken);
+  const appSecret = clean(input.appSecret);
+  const phoneNumberId = clean(input.phoneNumberId);
+  const wabaId = clean(input.wabaId);
+  if ((accessToken || appSecret) && !hasSecretsKey()) throw new AppError(409, KEY_MISSING);
+  await getWaConfigRow();
+  const data = {
+    ...(accessToken ? { accessTokenEnc: encryptSecret(accessToken), accessTokenLast4: last4(accessToken) } : {}),
+    ...(appSecret ? { appSecretEnc: encryptSecret(appSecret), appSecretLast4: last4(appSecret) } : {}),
+    ...(phoneNumberId ? { phoneNumberId } : {}),
+    ...(wabaId ? { wabaId } : {}),
+  };
+  const fields = [accessToken && 'accessToken', appSecret && 'appSecret', phoneNumberId && 'phoneNumberId', wabaId && 'wabaId'].filter(Boolean);
+  if (fields.length) {
+    // New keys need a new check before the page shows "live".
+    await prisma.waConfig.update({ where: { id: WA_CONFIG_ID }, data: { ...data, updatedById: actorId, ...(accessToken || phoneNumberId ? { lastCheckOk: null } : {}) } });
+    await audit(actorId, { fields });
+  }
+  return view(webhookUrl);
+};
+
+export const newVerifyToken = async (actorId: string): Promise<{ token: string }> => {
+  if (!hasSecretsKey()) throw new AppError(409, KEY_MISSING);
+  const token = randomBytes(24).toString('base64url');
+  await getWaConfigRow();
+  await prisma.waConfig.update({ where: { id: WA_CONFIG_ID }, data: { verifyTokenEnc: encryptSecret(token), verifyTokenLast4: last4(token), updatedById: actorId } });
+  await audit(actorId, { fields: ['verifyToken'] });
+  return { token };
+};
+
+const graphMessage = (err: unknown) => (err instanceof WaGraphError ? err.message : 'WhatsApp could not be reached').slice(0, 300);
+
+/** Reads the phone number from Graph and saves the result as the last check. */
+export const testWaSettings = async (webhookUrl: string) => {
+  await getWaConfigRow();
+  const creds = await loadWaCredentials();
+  let ok = false;
+  let error: string | null = null;
+  let displayNumber: string | undefined;
+  if (!creds) error = hasSecretsKey() ? 'Add the access token and phone number ID first' : KEY_MISSING;
+  else {
+    try {
+      const r = await graphPhoneNumber(creds);
+      displayNumber = r.display_phone_number;
+      ok = true;
+    } catch (err) {
+      error = graphMessage(err);
+    }
+  }
+  await prisma.waConfig.update({ where: { id: WA_CONFIG_ID }, data: { lastCheckAt: new Date(), lastCheckOk: ok, lastCheckError: error, ...(displayNumber ? { displayNumber } : {}) } });
+  return view(webhookUrl);
+};
+
+export const syncTemplatesNow = async () => {
+  try {
+    return await syncTemplates();
+  } catch (err) {
+    throw new AppError(502, err instanceof WaGraphError ? graphMessage(err) : (err as Error).message);
+  }
+};
+
+/**
+ * Sends a test message: the restart template if one is set, otherwise Meta's sample "hello_world" (a template, as a
+ * test number has no open window). The number is checked as on the client form.
+ */
+export const sendTestMessage = async (input: DcPhoneInput): Promise<{ queued: true }> => {
+  const phone = parseDcPhone(input);
+  if (!phone.valid) throw new AppError(422, phone.error);
+  const creds = await loadWaCredentials();
+  if (!creds) throw new AppError(409, 'WhatsApp is not set up yet');
+  const settings = await getDcSettings();
+  const tpl = settings.restartTemplateId ? await prisma.waTemplate.findUnique({ where: { id: settings.restartTemplateId } }) : null;
+  // A template with variables needs values we do not have here, so it falls back to the sample.
+  const usable = tpl && Array.isArray(tpl.variables) && tpl.variables.length === 0 ? tpl : null;
+  try {
+    await graphSendMessage(creds, {
+      to: phone.e164.replace(/^\+/, ''),
+      type: 'template',
+      template: usable ? { name: usable.name, language: { code: usable.language } } : { name: 'hello_world', language: { code: 'en_US' } },
+    });
+  } catch (err) {
+    throw new AppError(502, graphMessage(err));
+  }
+  return { queued: true };
+};
