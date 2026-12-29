@@ -7,9 +7,11 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { stripTags } from '../../lib/sanitize';
 import { presignDownload } from '../../lib/storage';
-import { AI_DRAFT_LABEL } from '../Ai/ai.service';
+import { AI_DRAFT_LABEL, startAiRun } from '../Ai/ai.service';
 import { dhakaDayStart } from '../Ai/ai.settings';
 import { MEETING_RECORDING, readRecordingResult, taskOrderOf } from '../Ai/features/meetingRecording';
+import { MEETING_SUMMARY } from '../Ai/features/meetingSummary';
+import { reasonOf, readStoredSummary, type SummaryReason } from '../Ai/features/meetingSummary.utils';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
 import { REF_PROFILE_SELECT, refOf } from '../Project/project.service';
@@ -133,6 +135,74 @@ export const getRecording = async (actor: Actor, tree: OrgTree, meetingId: strin
     assignee,
     tasks: tasks.map((t) => ({ id: t.id, text: t.text, done: !!t.doneAt, doneAt: t.doneAt, assignee: t.assignee })),
   };
+};
+
+export type SummaryStatus = 'NONE' | 'PENDING' | 'OK' | 'FAILED';
+
+/** The summary state from the meeting's results, newest first. A queued AI-busy retry reads as FAILED + retrying. */
+export const summaryStateOf = (results: { status: string; text: string | null; input: unknown }[]): { status: SummaryStatus; reason: SummaryReason | null; retrying: boolean } => {
+  const latest = results[0];
+  if (!latest) return { status: 'NONE', reason: null, retrying: false };
+  if (latest.status === 'PENDING') {
+    const attempt = (latest.input as { attempt?: unknown } | null)?.attempt;
+    return typeof attempt === 'number' && attempt > 0 ? { status: 'FAILED', reason: 'AI_BUSY', retrying: true } : { status: 'PENDING', reason: null, retrying: false };
+  }
+  if (latest.status === 'OK') return { status: 'OK', reason: null, retrying: false };
+  return { status: 'FAILED', reason: latest.status === 'FAILED' ? reasonOf(latest.text) : 'FAILED', retrying: false };
+};
+
+/**
+ * GET /work/meetings/:id/summary (ADR 0141): the meeting summary state and the latest OK summary (kept while a new
+ * run is queued), for anyone who can see the project. A failure gives only its reason code.
+ */
+export const getMeetingSummary = async (actor: Actor, tree: OrgTree, meetingId: string) => {
+  const m = await visibleMeeting(actor, tree, meetingId);
+  const [row, results] = await Promise.all([
+    prisma.updateMeeting.findUnique({
+      where: { id: m.id },
+      select: { recordingLink: true, recordingLinkBy: { select: { id: true, fullName: true } }, project: { select: { clientUserId: true } } },
+    }),
+    prisma.aiResult.findMany({
+      where: { feature: MEETING_SUMMARY, projectId: m.projectId, input: { path: ['meetingId'], equals: m.id } },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+      select: { id: true, status: true, text: true, input: true, createdAt: true },
+    }),
+  ]);
+  const state = summaryStateOf(results);
+  const ok = results.find((r) => r.status === 'OK');
+  const stored = ok ? readStoredSummary(ok.text) : null;
+  const canSet = canSetRecordingLink(actor, workScope(actor, tree), { salesTeamId: m.project.profile?.salesTeamId ?? null });
+  const recordingLink = row?.recordingLink ?? null;
+  return {
+    meetingId: m.id,
+    status: state.status,
+    reason: state.reason,
+    retrying: state.retrying,
+    canSummarise: canSet && !!recordingLink && !m.cancelledAt && state.status !== 'PENDING' && !state.retrying,
+    recordingLink,
+    recordingLinkBy: recordingLink ? (row?.recordingLinkBy ?? null) : null,
+    meeting: { scheduledAt: m.scheduledAt, durationMin: stored?.durationMin ?? null, client: row?.project?.clientUserId ?? '' },
+    summary: ok && stored ? { resultId: ok.id, createdAt: ok.createdAt, text: stored.summary, redFlags: stored.redFlags, notFlagged: stored.notFlagged } : null,
+  };
+};
+
+/**
+ * POST /work/meetings/:id/summary (ADR 0141): queue a run (start, Retry, Summarise again). Only the ADR 0092
+ * recording-link people; 400 without a link, 409 while one is queued. The AI rate limit and gate apply.
+ */
+export const startMeetingSummary = async (actor: Actor, tree: OrgTree, meetingId: string) => {
+  const m = await visibleMeeting(actor, tree, meetingId);
+  if (!canSetRecordingLink(actor, workScope(actor, tree), { salesTeamId: m.project.profile?.salesTeamId ?? null })) {
+    throw new AppError(403, 'Only the Sales team can start the meeting summary');
+  }
+  if (m.cancelledAt) throw new AppError(400, 'This meeting was cancelled.');
+  const row = await prisma.updateMeeting.findUnique({ where: { id: m.id }, select: { recordingLink: true } });
+  if (!row?.recordingLink) throw new AppError(400, 'Add the Zoom recording link first.');
+  const pending = await prisma.aiResult.count({ where: { feature: MEETING_SUMMARY, projectId: m.projectId, status: 'PENDING', input: { path: ['meetingId'], equals: m.id } } });
+  if (pending > 0) throw new AppError(409, 'The summary is already being written.');
+  await startAiRun(actor, tree, { feature: MEETING_SUMMARY, projectId: m.projectId, input: { meetingId: m.id } });
+  return getMeetingSummary(actor, tree, m.id);
 };
 
 /** GET /work/meeting-tasks: the caller's meeting tasks, open first, on projects the caller can still see. */
