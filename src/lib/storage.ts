@@ -10,7 +10,9 @@ const client = new S3Client({
 });
 
 export const UPLOAD_URL_TTL_SECONDS = 300;
-export const DOWNLOAD_URL_TTL_SECONDS = 120;
+// 10 minutes: 2 minutes was too tight when the server's and the file store's clocks differ a little, and a file
+// opened then showed "Access Denied". Every link is still made only after the access check, per person.
+export const DOWNLOAD_URL_TTL_SECONDS = 600;
 
 /** A presigned PUT. The type and exact size are signed, so S3 refuses a different file. */
 export const presignUpload = (key: string, contentType: string, size: number): Promise<string> =>
