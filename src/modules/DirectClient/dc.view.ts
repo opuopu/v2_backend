@@ -100,6 +100,20 @@ export const dcBadge = (c: Pick<DcClientInput, 'status' | 'optedOut' | 'reachabi
 /** The client name, or "Client" for a viewer who may not see names. */
 export const dcClientLabel = (roles: Pick<DcRoles, 'maySeeNames'>, c: { name: string }): string => (roles.maySeeNames ? c.name : HIDDEN_LABEL);
 
+/**
+ * Our template messages carry the client's name ("Hello Nusrat, …"), so hidden roles get it replaced.
+ * Other message text is what a person typed and is shown as written.
+ */
+export const dcSafeBody = (roles: Pick<DcRoles, 'maySeeNames'>, kind: string, body: string | null, name: string): string | null => {
+  if (roles.maySeeNames || kind !== 'TEMPLATE' || !body) return body;
+  const full = name.trim();
+  const parts = [full, ...full.split(/\s+/).filter((p) => p.length >= 3)].filter(Boolean);
+  return parts.reduce((text, part) => {
+    const safe = part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return text.replace(new RegExp(`(?<![\\p{L}\\p{N}])${safe}(?![\\p{L}\\p{N}])`, 'giu'), HIDDEN_LABEL);
+  }, body);
+};
+
 /** Search: hidden roles match the project name only. */
 export const dcSearchWhere = (roles: Pick<DcRoles, 'maySeeNames'>, search: string | undefined | null): Prisma.DirectClientWhereInput => {
   const q = (search ?? '').trim();

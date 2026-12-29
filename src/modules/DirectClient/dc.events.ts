@@ -24,7 +24,7 @@ import type { OrgTree } from '../../authz/types';
 import { broadcast } from '../../lib/realtime';
 import { presignDownload } from '../../lib/storage';
 import { loadDcViewers, superAdminIds } from './dc.context';
-import { HIDDEN_LABEL, type DcViewer } from './dc.view';
+import { dcSafeBody, HIDDEN_LABEL, type DcViewer } from './dc.view';
 
 type Db = Prisma.TransactionClient;
 
@@ -102,11 +102,11 @@ export const dcMessageView = async (viewer: DcViewer, msg: DcMessageRow): Promis
     id: msg.id.toString(),
     direction: msg.direction,
     kind: msg.kind,
-    body: deleted ? null : msg.body,
+    body: deleted ? null : dcSafeBody(viewer.roles, msg.kind, msg.body, msg.client.name),
     author: authorOf(viewer, msg, msg.client.name),
     mine: msg.senderId !== null && msg.senderId === viewer.roles.userId,
     replyTo: msg.replyTo
-      ? { id: msg.replyTo.id.toString(), author: authorOf(viewer, msg.replyTo, msg.client.name), body: msg.replyTo.clientDeletedAt ? null : msg.replyTo.body }
+      ? { id: msg.replyTo.id.toString(), author: authorOf(viewer, msg.replyTo, msg.client.name), body: msg.replyTo.clientDeletedAt ? null : dcSafeBody(viewer.roles, msg.replyTo.kind, msg.replyTo.body, msg.client.name) }
       : null,
     attachments: deleted ? [] : attachments,
     sendStatus: msg.sendStatus,
@@ -174,7 +174,7 @@ export const dcChatItem = (viewer: DcViewer, c: DcChatClient, last: DcLastMessag
     subtitle: show ? (c.projectName ?? 'Direct client') : `Direct client · ${c.team?.name ?? 'No team'}`,
     lastMessage: last
       ? {
-          body: last.clientDeletedAt ? null : last.body,
+          body: last.clientDeletedAt ? null : dcSafeBody(viewer.roles, last.kind, last.body, c.name),
           mine: last.senderId !== null && last.senderId === viewer.roles.userId,
           author: last.direction === 'IN' ? clientLabelFor(viewer, c.name) : listAuthor(last.sender, tree),
           at: last.createdAt.toISOString(),

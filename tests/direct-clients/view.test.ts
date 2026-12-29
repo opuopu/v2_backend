@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { effectiveDcAccess } from '../../src/modules/DirectClient/dc.access';
 import { dcRoles } from '../../src/modules/DirectClient/dc.roles';
-import { dcBadge, dcClientView, dcSearchWhere, type DcClientInput } from '../../src/modules/DirectClient/dc.view';
+import { dcBadge, dcClientView, dcSearchWhere, type DcClientInput, dcSafeBody } from '../../src/modules/DirectClient/dc.view';
 import { actor, tree } from './fixtures';
 
 const now = new Date('2026-12-29T12:00:00Z');
@@ -97,5 +97,17 @@ describe('badge priority', () => {
     [{}, 'ACTIVE'],
   ] as const)('%j → %s', (patch, badge) => {
     expect(dcBadge({ ...client, ...patch } as DcClientInput, now)).toBe(badge);
+  });
+});
+
+describe('dcSafeBody', () => {
+  const hidden = { maySeeNames: false };
+  it('hides the client name in our template messages from hidden roles', () => {
+    expect(dcSafeBody(hidden, 'TEMPLATE', 'Hello Nusrat Karim, about your project. Thanks Nusrat.', 'Nusrat Karim')).toBe('Hello Client, about your project. Thanks Client.');
+    expect(dcSafeBody(hidden, 'TEMPLATE', 'Annual plan for Ann', 'Ann')).toBe('Annual plan for Client');
+  });
+  it('leaves the body for people who see names, and typed messages', () => {
+    expect(dcSafeBody({ maySeeNames: true }, 'TEMPLATE', 'Hello Nusrat', 'Nusrat')).toBe('Hello Nusrat');
+    expect(dcSafeBody(hidden, 'TEXT', 'Hello Nusrat', 'Nusrat')).toBe('Hello Nusrat');
   });
 });
