@@ -441,6 +441,7 @@ describe('CSV import', () => {
     expect(dry.body.data.add.map((a: { name: string }) => a.name)).toEqual([
       N('csv one'),
       N('csv two'),
+      N('not in sheet'),
     ]);
     expect(dry.body.data.teamChanges).toEqual([
       expect.objectContaining({ name: N('moving'), toTeam: teamName }),
@@ -454,7 +455,6 @@ describe('CSV import', () => {
       [5, 'Empty name'],
       [6, 'Duplicate in file'],
       [7, 'Unknown Sales team "No such team"'],
-      [8, 'Not in the KAM sheet'],
     ]);
     expect(await prisma.profile.count({ where: { name: N('csv one') } })).toBe(
       0,
