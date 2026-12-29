@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { officialEmail } from '../../utils/officialEmail';
 
 export const userIdSchema = z.string().uuid();
 
@@ -19,7 +20,7 @@ export type ListUsersQuery = z.infer<typeof listUsersQuerySchema>;
 export const addTeamMemberBodySchema = z.object({
   fullName: z.string().trim().min(1).max(200),
   // ADR 0099: optional. An empty box counts as none.
-  email: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? null : v), z.string().trim().toLowerCase().email().max(254).nullish()),
+  email: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? null : v), officialEmail.nullish()),
   employeeId: z
     .string()
     .trim()
