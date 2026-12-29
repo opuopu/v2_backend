@@ -1,8 +1,9 @@
 import { z } from 'zod';
+import { officialEmail } from '../../utils/officialEmail';
 
 export const createInviteBodySchema = z.object({
   fullName: z.string().trim().min(1).max(200),
-  email: z.string().trim().toLowerCase().email().max(254),
+  email: officialEmail,
   employeeId: z.string().trim().min(1).max(64),
   unitId: z.string().uuid(),
   designationId: z.string().uuid(),

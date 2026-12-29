@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { officialEmail } from '../../utils/officialEmail';
 
 // Parsed in the controller, not through validateRequest, so a malformed body gets the same
 // response as wrong credentials.
@@ -33,7 +34,7 @@ export const changePasswordBodySchema = z.object({
   newPassword,
 });
 export const emailChangeRequestBodySchema = z.object({
-  newEmail: email,
+  newEmail: officialEmail,
   currentPassword: z.string().min(1).max(256),
 });
 export const emailChangeConfirmBodySchema = z.object({ token });
