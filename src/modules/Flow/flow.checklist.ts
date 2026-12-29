@@ -83,8 +83,8 @@ const day = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a date')
   .refine((s) => !Number.isNaN(Date.parse(`${s}T00:00:00.000Z`)) && new Date(`${s}T00:00:00.000Z`).toISOString().slice(0, 10) === s, 'Pick a date');
-// ADR 0135: the task itself has no practical limit (10,000 characters is only a guard) and keeps its line breaks.
-export const MAX_TASK_TEXT = 10_000;
+// ADR 0135: the task text takes up to 1,000 characters and keeps its line breaks.
+export const MAX_TASK_TEXT = 1_000;
 const taskText = z
   .string()
   .transform((s) =>
