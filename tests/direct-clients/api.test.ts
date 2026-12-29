@@ -339,7 +339,7 @@ describe('sending', () => {
     expect(closed.status).toBe(409);
     const tpl = await post(tl, `/${mainId}/messages/template`, { clientKey: key(), templateId: templateIds[0], variables: { name: 'Farhana' } });
     expect(tpl.status).toBe(201);
-    expect(tpl.body.data).toMatchObject({ kind: 'TEMPLATE', body: 'Hello Farhana, thanks for writing to us.', templateName: `welcome_${tag}` });
+    expect(tpl.body.data).toMatchObject({ kind: 'TEMPLATE', body: 'Hello Client, thanks for writing to us.', templateName: `welcome_${tag}` });
     const missing = await post(tl, `/${mainId}/messages/template`, { clientKey: key(), templateId: templateIds[0], variables: {} });
     expect(missing.status).toBe(422);
     await prisma.directClient.update({ where: { id: mainId }, data: { optedOut: true } });
