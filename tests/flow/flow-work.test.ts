@@ -295,7 +295,7 @@ describe('checklist · tasks', () => {
     expect((await send('post', sumi, `/orders/${order}/checklist/tasks`, { part: 'P', task: 'After removal', dueDate: null })).status).not.toBe(200);
   });
 
-  it('ADR 0135: a task can be long and keeps its line breaks; only past 10,000 characters is it refused', async () => {
+  it('ADR 0135: a task can be long (up to 1,000 characters) and keeps its line breaks', async () => {
     await confirm(rakib);
     const long = `Build the contact page.\n\nDetails: ${'a form with name, email, phone and message, '.repeat(20)}`;
     const ok = await send('post', rakib, `/orders/${order}/checklist/tasks`, { part: 'Pages', task: long, dueDate: null });
@@ -303,7 +303,7 @@ describe('checklist · tasks', () => {
     const saved = ok.body.data.tasks.at(-1).task as string;
     expect(saved.length).toBeGreaterThan(800);
     expect(saved.startsWith('Build the contact page.\n\nDetails:')).toBe(true);
-    expect([400, 422]).toContain((await send('post', rakib, `/orders/${order}/checklist/tasks`, { part: 'Pages', task: 'x'.repeat(10_001), dueDate: null })).status);
+    expect([400, 422]).toContain((await send('post', rakib, `/orders/${order}/checklist/tasks`, { part: 'Pages', task: 'x'.repeat(1_001), dueDate: null })).status);
   });
 
   it('nothing is added before the checklist is confirmed', async () => {
