@@ -85,7 +85,7 @@ const unique = (list: string[]) => [...new Map(list.map((s) => [s.toLowerCase(),
 const fields = {
   name: text(60),
   matchWords: z.array(text(60)).max(MAX_WORDS).transform((l) => unique(l.map((w) => w.toLowerCase()))),
-  tasks: z.array(z.object({ part: text(80), task: text(200) }).strict()).max(MAX_TASKS, `A list can have ${MAX_TASKS} tasks at most`),
+  tasks: z.array(z.object({ part: text(80), task: text(10_000) }).strict()).max(MAX_TASKS, `A list can have ${MAX_TASKS} tasks at most`),
   requiredFiles: z.array(text(60)).max(MAX_FILES).transform(unique),
 };
 export const projectTypeCreateSchema = z.object({ name: fields.name, matchWords: fields.matchWords.default([]), tasks: fields.tasks.default([]), requiredFiles: fields.requiredFiles.default([]) }).strict();

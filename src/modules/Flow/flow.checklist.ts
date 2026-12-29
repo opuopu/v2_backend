@@ -83,7 +83,20 @@ const day = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a date')
   .refine((s) => !Number.isNaN(Date.parse(`${s}T00:00:00.000Z`)) && new Date(`${s}T00:00:00.000Z`).toISOString().slice(0, 10) === s, 'Pick a date');
-export const taskDraftSchema = z.object({ part: words(80), task: words(200), dueDate: day.nullable().optional().transform((d) => d ?? null) }).strict();
+// ADR 0135: the task itself has no practical limit (10,000 characters is only a guard) and keeps its line breaks.
+export const MAX_TASK_TEXT = 10_000;
+const taskText = z
+  .string()
+  .transform((s) =>
+    stripTags(s)
+      .replace(/\r\n?/g, '\n')
+      .replace(/[^\S\n]+/g, ' ')
+      .replace(/ *\n */g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim(),
+  )
+  .pipe(z.string().min(1, 'Write the task').max(MAX_TASK_TEXT, 'The task is too long.'));
+export const taskDraftSchema = z.object({ part: words(80), task: taskText, dueDate: day.nullable().optional().transform((d) => d ?? null) }).strict();
 // The list is capped by hand below, so the answer is a plain 422 line.
 export const confirmSchema = z.object({ tasks: z.array(taskDraftSchema).max(500) }).strict();
 export const doneSchema = z.object({ done: z.boolean() }).strict();
