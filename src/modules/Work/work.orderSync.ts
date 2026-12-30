@@ -15,7 +15,7 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { queueFanout } from '../Notification/notification.fanout';
 import { queueOrderSummaries } from '../Ai/features/orderSummary';
 import { closeOrderTickets } from '../Ticket/ticket.service';
-import { isClosedStage, kamStageChanged } from './work.stage';
+import { isClosedStage, kamStageChanged, stageLeft } from './work.stage';
 import { loadLookups, loadProfiles } from '../Sync/kam.create';
 import type { KeyRow } from '../Sync/kam.plan';
 import { mirrorTabOf, refreshMirrorSafely } from '../Sync/kam.mirror';
@@ -358,6 +358,8 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
     if (stage) afterCommit.push(stage.publish);
     // T-296: Delivered or Done ends what Request delivery and QC waiting waited for; Portal Bot closes them.
     if (stage && isClosedStage(stage.to)) afterCommit.push(...(await closeOrderTickets(tx, u.order.id, ['REQUEST_DELIVERY', 'QC_WAITING'], null, now)));
+    // Any other move out of QC or Delivery requested ends those tickets too, and rejects a message held for QC.
+    if (stage) afterCommit.push(...(await stageLeft(tx, { orderId: u.order.id, from: stage.from, actorId: null, at: now })));
     if (u.status) {
       // data model: an order's KAM status change keeps the KAM_STATUS type, now with orderId. The job's project
       // status step may have written the same change a moment ago (same clock): that line gets the order instead.

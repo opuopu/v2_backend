@@ -27,6 +27,7 @@ import { prisma } from '../../src/lib/prisma';
 import { dropHolds, holdProfile } from '../helpers/hold';
 import { kamSheet } from '../../src/modules/Work/work.kamImport';
 import { syncOrdersFromTab } from '../../src/modules/Work/work.orderSync';
+import { openOrderTicket } from '../../src/modules/Ticket/ticket.service';
 
 const tag = randomUUID().slice(0, 8);
 const auth = (id: string) => ({ Authorization: jwt.sign({ userId: id, sessionVersion: 0 }, 'test_access_secret') });
@@ -239,6 +240,26 @@ describe('status from KAM', () => {
       ]),
     ).toMatchObject({ statusChanged: 0, datesChanged: 0, added: 0 });
     expect(await prisma.workEvent.count({ where: { projectId: p.id, type: 'KAM_STATUS' } })).toBe(1);
+  });
+
+  it('Revision from KAM on an order in QC closes its QC waiting ticket and rejects the held Delivery', async () => {
+    const c = client(10);
+    const p = await imported({ order: num(10), client: c });
+    const o = await orderOf(p.id, num(10));
+    await prisma.order.update({ where: { id: o.id }, data: { opsStage: 'QC' } });
+    const held = await prisma.workItem.create({
+      data: { projectId: p.id, orderId: o.id, kind: 'WORK_UPDATE', updateType: 'DELIVERY', fromSide: 'OPERATION', body: 'Final files attached', qcState: 'PENDING', createdById: admin },
+      select: { id: true },
+    });
+    const opened = await prisma.$transaction((tx) => openOrderTicket(tx, { projectId: p.id, orderId: o.id, type: 'QC_WAITING', actorId: admin, at: new Date() }));
+    await opened.publish();
+    await run([{ order: num(10), client: c, status: 'Revision' }]);
+    expect((await orderOf(p.id, num(10))).opsStage).toBe('REVISION');
+    expect((await prisma.ticket.findUniqueOrThrow({ where: { id: opened.ticketId }, select: { status: true } })).status).not.toBe('OPEN');
+    expect((await prisma.workItem.findUniqueOrThrow({ where: { id: held.id }, select: { qcState: true } })).qcState).toBe('FAILED');
+    await prisma.auditLog.deleteMany({ where: { entityId: opened.ticketId } });
+    await prisma.ticket.deleteMany({ where: { id: opened.ticketId } });
+    await prisma.workItem.deleteMany({ where: { id: held.id } });
   });
 
   it('"Sync from KAM" updates the dates with the same line', async () => {

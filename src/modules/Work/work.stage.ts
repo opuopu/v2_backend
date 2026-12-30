@@ -196,6 +196,22 @@ export const setOpsStage = async (tx: Tx, c: StageChange): Promise<StageChanged 
   return { ...a, orderId: o.id, projectId: o.projectId, from, to: c.to };
 };
 
+/**
+ * A card that left QC or Delivery requested ends what its QC waiting or Request delivery ticket waited for: the ticket
+ * closes (by the Lead who moved it, or Portal Bot for the KAM copy). A message still held for QC is rejected as Send back does, so a later QC pass cannot
+ * release it. Runs in the caller's transaction; returns the after-commit steps.
+ */
+export const stageLeft = async (tx: Tx, c: { orderId: string; from: OpsStage; actorId: string | null; at: Date }): Promise<AfterCommit[]> => {
+  if (c.from !== 'QC' && c.from !== 'DELIVERY_REQUESTED') return [];
+  // Imported here: ticket.service imports this file.
+  const { closeOrderTickets } = await import('../Ticket/ticket.service');
+  if (c.from === 'QC') {
+    await tx.workItem.updateMany({ where: { orderId: c.orderId, qcState: 'PENDING', cancelledAt: null }, data: { qcState: 'FAILED', qcById: c.actorId, qcAt: c.at } });
+    return closeOrderTickets(tx, c.orderId, ['QC_WAITING'], c.actorId, c.at);
+  }
+  return closeOrderTickets(tx, c.orderId, ['REQUEST_DELIVERY'], c.actorId, c.at);
+};
+
 // ───────────────────────── Automatic changes ─────────────────────────
 
 /** T-325: the stages a Daily log moves on to In progress. */
@@ -300,6 +316,7 @@ export const moveStage = async (actor: Actor, tree: OrgTree, orderId: string, to
     const byName = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
     const changed = await setOpsStage(tx, { orderId, to, actorId: actor.id, byName, at: now, onlyFrom: [o.opsStage] });
     if (!changed) throw new AppError(409, CHANGED_MEANWHILE);
+    const closes = await stageLeft(tx, { orderId, from: changed.from, actorId: actor.id, at: now });
     await writeAudit(tx, {
       entity: 'ORDER',
       entityId: o.id,
@@ -308,9 +325,10 @@ export const moveStage = async (actor: Actor, tree: OrgTree, orderId: string, to
       changes: { opsStage: [changed.from, to] },
       meta: { projectId: o.projectId, orderNumber: label(o) },
     });
-    return changed;
+    return { ...changed, closes };
   });
   await out.publish();
+  for (const p of out.closes) await p();
   return { orderId, from: out.from, to: out.to, message: `Moved to ${STAGE_LABEL[to]}.` };
 };
 
