@@ -8,6 +8,7 @@ import { dayParam } from '../../utils/dayRange';
 import catchAsync from '../../utils/catchAsync';
 import { buildRows, DUE_FIRST, rowSelect } from './flow.rows';
 import { callerOf, flowCtx, lineOfTeam, teamOrderWhere, type FlowCtx } from './flow.scope';
+import { checkOrderFilters, teamFilterWhere } from './flow.orderFilters';
 import { NO_TEAM_WHERE, ORDERS_TABS, STATUS_KEYS, statusWhere, tabWhere, type OrdersTab, type StatusKey } from './flow.step';
 import { searchTerm } from '../../utils/searchTerm';
 
@@ -63,7 +64,7 @@ export const filtersWhere = async (ctx: FlowCtx, q: Partial<OrdersQuery>): Promi
     ctx.where,
     q.status ? statusWhere(q.status) : {},
     q.serviceLineId ? await lineWhere(ctx, q.serviceLineId) : {},
-    q.teamId ? teamOrderWhere([q.teamId]) : {},
+    q.teamId ? teamFilterWhere(q.teamId) : {},
     q.assigneeId ? { assigneeId: q.assigneeId } : {},
     q.profileId ? { project: { profileId: q.profileId } } : {},
     q.from || q.to ? { startDate: { ...(q.from ? { gte: new Date(q.from) } : {}), ...(q.to ? { lte: new Date(q.to) } : {}) } } : {},
@@ -74,6 +75,7 @@ export const filtersWhere = async (ctx: FlowCtx, q: Partial<OrdersQuery>): Promi
 export const listOrders = async (actor: Actor, tree: OrgTree, raw: unknown, now: Date = new Date()) => {
   const q = querySchema.parse(raw);
   const ctx = await flowCtx(actor, tree, now);
+  await checkOrderFilters(ctx, q);
   const filters = await filtersWhere(ctx, q);
   const where = (tab: OrdersTab): W => ({ AND: [filters, tabWhere(tab, now)] });
   const [orders, ...counts] = await Promise.all([

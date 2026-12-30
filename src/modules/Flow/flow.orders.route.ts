@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { requireActor } from '../../middlewares/requireActor';
 import { ordersHandler } from './flow.orders';
+import { orderFiltersHandler } from './flow.orderFilters';
 import { overviewHandler } from './flow.overview';
 import { orderPageHandler } from './flow.page';
 import { salesOverviewHandler } from './flow.sales';
@@ -14,6 +15,7 @@ const router = Router();
 router.get('/overview', requireActor(), overviewHandler);
 router.get('/sales-overview', requireActor(), salesOverviewHandler);
 router.get('/orders', requireActor(), ordersHandler);
+router.get('/order-filters', requireActor(), orderFiltersHandler);
 router.get('/projects/:projectId', requireActor(), orderPageHandler);
 // ADR 0109: a wrong thread, while it has no team. Super Admin only.
 router.delete('/projects/:projectId', requireActor(), deleteThreadHandler);

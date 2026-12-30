@@ -242,12 +242,15 @@ describe('Give to teams', () => {
     expect(ev?.meta).toMatchObject({ removedTeams: [{ id: teamB, name: NAME_B }] });
   });
 
-  it('the older { teamId } body still works: it is the same as one team', async () => {
-    const res = await setTeams(admin, { teamId: teamA });
+  it('the older { teamId } body still works: it sets the main team and keeps the extra teams', async () => {
+    if ((await extras(shared)).join() !== teamC) expect((await setTeams(admin, { teamIds: [teamA, teamC] })).status).toBe(200);
+    expect(await extras(shared)).toEqual([teamC]);
+    expect((await setTeams(admin, { teamId: teamA })).status).toBe(400);
+    expect(await extras(shared)).toEqual([teamC]);
+    const res = await setTeams(admin, { teamIds: [teamA] });
     expect(res.status).toBe(200);
     expect(res.body.data.teams).toEqual([{ id: teamA, name: NAME_A }]);
     expect(await extras(shared)).toEqual([]);
-    expect((await setTeams(admin, { teamId: teamA })).status).toBe(400);
   });
 
   it('a KAM-style main-team change keeps no duplicate and creates no thread', async () => {

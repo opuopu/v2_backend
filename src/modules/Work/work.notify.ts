@@ -40,6 +40,12 @@ export const extraTeamIdsOf = async (db: Tx, p: NoticeProject): Promise<string[]
   return ids.filter((t) => t !== p.teamId);
 };
 
+/** The main team alone, as before ADR 0142, unless the project has extra Operation teams. */
+const teamUnitWhere = async (db: Tx, p: NoticeProject, teamId: string): Promise<string | { in: string[] }> => {
+  const extras = await extraTeamIdsOf(db, p);
+  return extras.length ? { in: [teamId, ...extras] } : teamId;
+};
+
 export const sideTeamId = (p: NoticeProject, side: Side): string | null =>
   side === 'OPERATION' ? p.teamId : (p.profile?.salesTeamId ?? null);
 
@@ -280,7 +286,7 @@ export const opsLinks = async (
     (
       await db.membership.findMany({
         // ADR 0142: people of an extra Operation team count as the main team's do.
-        where: { unitId: { in: [p.teamId, ...(await extraTeamIdsOf(db, p))] }, userId: { in: candidates }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
+        where: { unitId: await teamUnitWhere(db, p, p.teamId), userId: { in: candidates }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
         select: { userId: true },
       })
     ).map((m) => m.userId),
