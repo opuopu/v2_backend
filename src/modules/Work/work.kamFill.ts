@@ -9,7 +9,8 @@ import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
 import { canKamFill, workScope } from './work.access';
 import { groupsOf, keysInPortal, readCurrentTab } from './work.kamImport';
 import { loadProject, sidesOf } from './work.service';
-import { isClosedStatus } from './work.orders';
+import { isClosedStatus, normaliseOrderKey } from './work.orders';
+import { holdBack } from './work.tips';
 import { moveToTeam } from './work.thread';
 import { orderGroupsOf, syncProjectOrders, waitingLine, syncProjectSelect, type OrderSyncResult } from './work.orderSync';
 
@@ -104,13 +105,14 @@ const fillOne = async (actor: Actor, tree: OrgTree, projectId: string, sheet?: S
       const own = await tx.order.findMany({ where: { projectId }, select: { id: true, orderKey: true } });
       const inPortal = await keysInPortal(tx, project.projectKey);
       const groups = orderGroupsOf(group.rows);
-      const news = own.length ? groups.filter((g) => !inPortal.has(g.key)) : [];
+      // ADR 0143: tips and numbers another project has never become an order here.
+      const news = own.length ? (await holdBack(tx, { sourceId: tab.source.id, tabRows: tab.rows }, groups.filter((g) => !inPortal.has(g.key)))).keep : [];
       const addKeys = new Set(news.filter((g) => project.teamId && g.latest.team?.teamId === project.teamId).map((g) => g.key));
       const noTeam = news.filter((g) => !g.merged.deliveredBy && !isClosedStatus(g.merged.status ?? 'WIP')).map((g) => g.merged.latest.orderNumber ?? g.key);
-      const orders = await syncProjectOrders(tx, tree, { project: current, rows: group.rows, sourceId: tab.source.id, actorId: actor.id, trigger: 'KAM_FILL', addKeys, now });
+      const orders = await syncProjectOrders(tx, tree, { project: current, rows: group.rows, sourceId: tab.source.id, actorId: actor.id, trigger: 'KAM_FILL', addKeys, tabRows: tab.rows, now });
 
       // The thread's own rows only: another thread of the client never fills this one.
-      const mine = own.length ? groups.filter((g) => own.some((o) => o.orderKey === g.key) || addKeys.has(g.key)) : groups;
+      const mine = own.length ? groups.filter((g) => own.some((o) => normaliseOrderKey(o.orderKey) === g.key) || addKeys.has(g.key)) : groups;
       const sheetRows = new Set(mine.flatMap((g) => g.rows.map((r) => r.sheetRow)));
       const ownRows = tab.rows.map((raw, i) => (i === 0 || sheetRows.has(i + 1) ? raw : []));
       // ADR 0083: this project's status and amount follow the sheet.
@@ -125,7 +127,7 @@ const fillOne = async (actor: Actor, tree: OrgTree, projectId: string, sheet?: S
       let at = projectId;
       if (!project.teamId) {
         const named = own.length
-          ? mine.flatMap((g) => (g.latest.team ? own.filter((o) => o.orderKey === g.key).map((o) => ({ orderId: o.id as string | null, team: g.latest.team!, closed: isClosedStatus(g.merged.status ?? 'WIP') })) : []))
+          ? mine.flatMap((g) => (g.latest.team ? own.filter((o) => normaliseOrderKey(o.orderKey) === g.key).map((o) => ({ orderId: o.id as string | null, team: g.latest.team!, closed: isClosedStatus(g.merged.status ?? 'WIP') })) : []))
           : mine.flatMap((g) => (g.latest.team ? [{ orderId: null, team: g.latest.team, closed: false }] : [])).slice(0, 1);
         const names = new Map((await tx.orgUnit.findMany({ where: { id: { in: named.map((n) => n.team.teamId) } }, select: { id: true, name: true } })).map((t) => [t.id, t.name]));
         for (const n of named.sort((a, b) => Number(a.closed) - Number(b.closed))) {

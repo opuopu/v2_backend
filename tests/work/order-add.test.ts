@@ -60,7 +60,7 @@ let squad = '';
 const squadName = `OA Squad ${tag}`;
 const alpha = `oa_${tag}_alpha`;
 const client = (n: number) => `OA${tag}-${n}`;
-const num = (n: number) => `OA-${tag}-${n}`;
+const num = (n: number) => `OA-${tag.toUpperCase()}-${n}`; // ADR 0143: order keys are upper case
 
 const HEADER = ['Order Number', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID', 'Total Project Value', 'Delivered Amount', 'Deli_Last_Time', 'Instruction Sheet'];
 type R = { order: string; client: string; status?: string; date?: string; total?: string; amount?: string; deadline?: string; sheet?: string; team?: string };

@@ -25,7 +25,8 @@ import { workScope } from './work.access';
 import { isPlainSales, namedProfilesWhere, NOT_HELD_PLAIN, PROFILE_NOT_HELD } from './work.holding';
 import { projectNotice, type WorkNoticeInput } from './work.notify';
 import { createImportOrders, missingOf as missingOfRow, orderGroupsOf, syncProjectOrders, syncProjectSelect, type Group as OrderGroup } from './work.orderSync';
-import { isClosedStatus } from './work.orders';
+import { isClosedStatus, normaliseOrderKey, orderKeyOf } from './work.orders';
+import { holdBack, type Held } from './work.tips';
 import { deletedOrders } from './work.deleteThread';
 import { teamThread } from './work.thread';
 import { addPlaced, addSkipped, emptyImportLog, logImportRun, type ImportLog } from '../Sync/sync.importLog';
@@ -244,7 +245,7 @@ export const search = async (actor: Actor, tree: OrgTree, q: z.infer<typeof kamI
       const r = g.latest.row;
       const threads = existing.filter((p) => p.projectKey === g.key);
       const found = threads[0];
-      const known = new Set(threads.flatMap((p) => p.orders.map((o) => o.orderKey)));
+      const known = new Set(threads.flatMap((p) => p.orders.map((o) => normaliseOrderKey(o.orderKey))));
       const orders = orderGroupsOf(g.rows);
       const numberOf = (o: OrderGroup) => o.merged.latest.orderNumber ?? o.key;
       const fresh = found && known.size > 0 ? orders.filter((o) => !known.has(o.key) && worthAThread(o)) : [];
@@ -287,9 +288,9 @@ export const botLine = (url: string) => `Portal Bot · Instruction Sheet: ${url}
 
 type Made = { project: { id: string; name: string }; publish: (() => Promise<void>) | null; teamId: string | null; url: string };
 
-/** ADR 0106: every order of this client and profile the portal has, in any of its threads. */
+/** ADR 0106: every order of this client and profile the portal has, in any of its threads (ADR 0143: normalised keys). */
 export const keysInPortal = async (db: Pick<Prisma.TransactionClient, 'order'>, projectKey: string): Promise<Set<string>> =>
-  new Set((await db.order.findMany({ where: { project: { projectKey } }, select: { orderKey: true } })).map((o) => o.orderKey));
+  new Set((await db.order.findMany({ where: { project: { projectKey } }, select: { orderKey: true } })).map((o) => normaliseOrderKey(o.orderKey)));
 
 /** A delivered or cancelled order nobody is named for would only wait for a team, so it gets no thread by itself. */
 export const worthAThread = (o: OrderGroup): boolean => !isClosedStatus(o.merged.status ?? 'WIP') || !!o.latest.team;
@@ -339,6 +340,8 @@ export type Placed = {
   projects: { id: string; name: string }[];
   /** `joined`: the team already had a thread with this client. `projectId`: the thread it is in now. */
   orders: { id: string; orderNumber: string; joined: boolean; projectId: string; teamId: string | null }[];
+  /** ADR 0143: orders not made: tip rows, tips with no main order, numbers another project has. */
+  held: Held[];
   /** After the commit. */
   publish: () => Promise<void>;
 };
@@ -358,8 +361,10 @@ export const placeOrders = async (
   actorId: string | null,
   now: Date,
 ): Promise<Placed> => {
+  // ADR 0143: never a second order for a number the portal has, and never an order for a tip of a main order.
+  const { keep, held } = await holdBack(tx, { sourceId: tab.source.id, tabRows: tab.rows }, orders);
   const threads = new Map<string, OrderGroup[]>();
-  for (const o of orders) {
+  for (const o of keep) {
     const id = o.latest.team ? o.latest.team.teamId : `order:${o.key}`;
     threads.set(id, [...(threads.get(id) ?? []), o]);
   }
@@ -386,6 +391,7 @@ export const placeOrders = async (
   return {
     projects: placed,
     orders: list,
+    held,
     publish: async () => {
       for (const send of after) await send();
     },
@@ -489,6 +495,7 @@ export const importProject = async (actor: Actor, tree: OrgTree, body: KamImport
     { timeout: 60_000, maxWait: 60_000 },
   );
   if (!out.created) return { created: false, project: out.project };
+  if (out.placed.projects.length === 0) throw new AppError(409, out.placed.held[0]?.reason ?? NOT_IN_SHEET);
   await out.placed.publish();
   // ADR 0118: a person's import is a row in the sync log too, started by that person.
   const log = emptyImportLog();
@@ -510,6 +517,7 @@ const noTeamReason = (deliveredBy: string | null): string =>
   deliveredBy ? `Delivered By "${deliveredBy}" is not linked to a team` : 'Delivered By is empty';
 
 export const NO_ORDERS_YET = 'This client has a thread with no orders yet; add its orders by hand first';
+export const RENUMBERED = 'The Order Number in this row changed; the sync renames the order';
 
 /**
  * The new-order part of every KAM sync (ADR 0120: the 10-minute run, Update order statuses and the webhook).
@@ -537,13 +545,21 @@ export const autoImportNew = async (now: Date = new Date(), read?: CurrentTab): 
   const groups = groupsOf(tab, { ...lookups, profiles: first.byKey }, () => true);
   const threads = await prisma.project.findMany({
     where: { projectKey: { in: groups.map((g) => g.key) } },
-    select: { projectKey: true, orders: { select: { orderKey: true } } },
+    select: { projectKey: true, orders: { select: { orderKey: true, sourceId: true, sheetRow: true } } },
   });
+  // ADR 0143: every order key of the tab, to know a row whose Order Number changed (the status sync renames that order).
+  const sheetKeys = new Set(groups.flatMap((g) => g.rows.map((r) => orderKeyOf(r.row))));
+  const renamedAt = new Map<string, Set<number>>();
   const inPortal = new Map<string, Set<string>>();
   const emptyThread = new Set<string>();
   for (const t of threads) {
     const keys = inPortal.get(t.projectKey) ?? new Set<string>();
-    for (const o of t.orders) keys.add(o.orderKey);
+    for (const o of t.orders) {
+      keys.add(normaliseOrderKey(o.orderKey));
+      if (o.sourceId === tab.source.id && o.sheetRow != null && !o.orderKey.includes('|') && !sheetKeys.has(normaliseOrderKey(o.orderKey))) {
+        renamedAt.set(t.projectKey, (renamedAt.get(t.projectKey) ?? new Set<number>()).add(o.sheetRow));
+      }
+    }
     inPortal.set(t.projectKey, keys);
     if (t.orders.length === 0) emptyThread.add(t.projectKey);
   }
@@ -562,7 +578,18 @@ export const autoImportNew = async (now: Date = new Date(), read?: CurrentTab): 
   for (const g of groups) {
     const have = inPortal.get(g.key) ?? new Set<string>();
     // ADR 0109: an order of a thread the Super Admin deleted comes back only by hand.
-    const news = orderGroupsOf(g.rows).filter((o) => !have.has(o.key) && !deleted.has(`${g.key} ${o.key}`));
+    const fresh = orderGroupsOf(g.rows).filter((o) => !have.has(o.key) && !deleted.has(`${g.key} ${o.key}`));
+    if (fresh.length === 0) continue;
+    // ADR 0143: the row held another Order Number that is gone from the sheet: the status sync renames that order.
+    const moved = renamedAt.get(g.key);
+    const unmoved = fresh.filter((o) => {
+      if (!moved || !o.rows.some((r) => moved.has(r.sheetRow))) return true;
+      skip(g, o, RENUMBERED);
+      return false;
+    });
+    // ADR 0143: tips are counted by the sync; a tip with no main order and a number another project has raise an issue.
+    const { keep: news, held } = await holdBack(prisma, { sourceId: tab.source.id, tabRows: tab.rows }, unmoved);
+    for (const h of held) if (h.kind !== 'tip') skip(g, h.group, h.reason);
     if (news.length === 0) continue;
     // A thread made before orders existed: its orders are not known, so nothing is matched or added for it.
     if (emptyThread.has(g.key)) {
@@ -604,6 +631,7 @@ export const autoImportNew = async (now: Date = new Date(), read?: CurrentTab): 
         continue;
       }
       const { placed } = out;
+      for (const h of placed.held) if (h.kind !== 'tip') skip(g, h.group, h.reason);
       const before = { created: log.created, joined: log.joined };
       addPlaced(log, out.group, placed);
       created += log.created - before.created;

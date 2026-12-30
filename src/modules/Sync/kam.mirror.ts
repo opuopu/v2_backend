@@ -10,9 +10,24 @@ import { readDate } from './kam.values';
 
 type Db = Prisma.TransactionClient;
 
-/** The order key (ADR 0060 §2.1, §2.3): the Order Number, or `client|profile|Incoming Date` when it is blank. */
+/**
+ * ADR 0143: an Order Number as a key: no leading #, no spaces, upper case, so "#fo1", "FO 1" and "FO1" are one order.
+ * A tip suffix (_ or _<digits>) stays part of the key, so each tip row keeps its own key. The number shown keeps the
+ * sheet's own spelling.
+ */
+export const normaliseOrderNumber = (n: string): string => n.trim().replace(/^#+/, '').replace(/\s+/g, '').toUpperCase();
+
+/** ADR 0143: a stored order key in the same form. A fallback key (client|profile|date) stays as it is. */
+export const normaliseOrderKey = (key: string): string => (key.includes('|') ? key : normaliseOrderNumber(key));
+
+const TIP = /^([^_|]+)_(\d*)$/;
+
+/** ADR 0143: FO123_, FO123_1, FO123_2 are tip rows of FO123. Null for any other key. Takes a normalised key. */
+export const tipMainKeyOf = (key: string): string | null => TIP.exec(key)?.[1] ?? null;
+
+/** The order key (ADR 0060 §2.1, §2.3, ADR 0143): the normalised Order Number, or `client|profile|Incoming Date` when it is blank. */
 export const orderKeyOf = (r: { orderNumber: string | null; clientUserId: string; profileName: string; orderDate: Date | string | null }): string => {
-  const number = r.orderNumber?.trim();
+  const number = normaliseOrderNumber(r.orderNumber ?? '');
   if (number) return number;
   const date = r.orderDate instanceof Date ? r.orderDate.toISOString().slice(0, 10) : (r.orderDate ?? '').trim();
   return `${r.clientUserId.trim()}|${r.profileName.trim()}|${date}`;
