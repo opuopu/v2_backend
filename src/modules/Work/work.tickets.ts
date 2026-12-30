@@ -40,6 +40,9 @@ const teamTicketWhere = (teams: string[]): Prisma.TicketWhereInput => ({
     { order: { deliveredByTeamId: { in: teams } } },
     { order: { deliveredByTeamId: null }, project: { teamId: { in: teams } } },
     { orderId: null, project: { teamId: { in: teams } } },
+    // ADR 0142 follow-up: on a project where the team is an extra team, the tickets about its members' work. New
+    // order not assigned stays with the main team's Lead.
+    { project: { extraTeams: { some: { teamId: { in: teams } } } }, order: { assignee: { memberships: { some: { unitId: { in: teams } } } } }, type: { not: 'NEW_ORDER_UNASSIGNED' } },
   ],
 });
 
