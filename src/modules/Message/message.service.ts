@@ -158,10 +158,11 @@ export const listMessages = async (actor: Actor, conversationId: string, query: 
     const rows = await prisma.message.findMany({
       where: { ...base, OR: [{ editedAt: { gte: since } }, { deletedAt: { gte: since } }] },
       orderBy: { id: 'asc' },
-      take: CHANGES_LIMIT,
+      take: CHANGES_LIMIT + 1,
       select: messageSelect,
     });
-    return { messages: rows.map(toMessageView), hasMoreBefore: false, hasMoreAfter: false };
+    // hasMoreAfter: more than CHANGES_LIMIT changes remain, so the client should reload the conversation.
+    return { messages: rows.slice(0, CHANGES_LIMIT).map(toMessageView), hasMoreBefore: false, hasMoreAfter: rows.length > CHANGES_LIMIT };
   }
 
   if (query.around !== undefined) {

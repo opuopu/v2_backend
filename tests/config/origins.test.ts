@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 // ADR 0053 (T-241): Centrifugo's allowed origins must be real https origins in production.
 
@@ -44,5 +44,18 @@ describe('API startup', () => {
 
   it('does not check outside production', () => {
     expect(() => loadConfig({ ...base, NODE_ENV: 'development' })).not.toThrow();
+  });
+});
+
+describe('JWT secrets', () => {
+  it('warns loudly but still starts when the access and refresh secrets are the same', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const dev = { ...process.env };
+    expect(() => loadConfig({ ...dev, JWT_REFRESH_SECRET: dev.JWT_ACCESS_SECRET })).not.toThrow();
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/JWT_ACCESS_SECRET and JWT_REFRESH_SECRET are the same/));
+    warn.mockClear();
+    loadConfig(dev);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });

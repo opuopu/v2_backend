@@ -34,7 +34,9 @@ export const verifyToken = (token: string): AccessTokenPayload | null => {
   try {
     const decoded = jwt.verify(token, config.jwt_access_secret);
     if (typeof decoded !== 'object' || decoded === null) return null;
-    const { userId, sessionVersion } = decoded as Record<string, unknown>;
+    const { userId, sessionVersion, typ } = decoded as Record<string, unknown>;
+    // A refresh token is never an access token, even when both secrets are the same.
+    if (typ === 'refresh') return null;
     if (typeof userId !== 'string' || typeof sessionVersion !== 'number') return null;
     return { userId, sessionVersion };
   } catch {
