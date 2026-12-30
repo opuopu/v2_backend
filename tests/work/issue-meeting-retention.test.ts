@@ -112,10 +112,11 @@ describe('past meetings', () => {
   });
 });
 
-it('the days come from the env: 30, 30 and 60 when empty, 1 to 180, anything else stops the server', () => {
+it('the days come from the env: 30, 30, 60 and 90 when empty, 1 to 180, anything else stops the server', () => {
   const days = (over: Record<string, string>) => loadConfig({ ...process.env, ...over }).retention_days;
-  const none = { BDT_RETENTION_DAYS: '', ISSUE_MEETING_RETENTION_DAYS: ' ', MESSAGE_FILE_RETENTION_DAYS: '' };
-  expect(days(none)).toEqual({ bdt: 30, issueMeeting: 30, messageFile: 60 });
-  expect(days({ BDT_RETENTION_DAYS: '1', ISSUE_MEETING_RETENTION_DAYS: '180', MESSAGE_FILE_RETENTION_DAYS: '120' })).toEqual({ bdt: 1, issueMeeting: 180, messageFile: 120 });
+  const none = { BDT_RETENTION_DAYS: '', ISSUE_MEETING_RETENTION_DAYS: ' ', MESSAGE_FILE_RETENTION_DAYS: '', DC_FILE_RETENTION_DAYS: '' };
+  expect(days(none)).toEqual({ bdt: 30, issueMeeting: 30, messageFile: 60, dcFile: 90 });
+  expect(days({ BDT_RETENTION_DAYS: '1', ISSUE_MEETING_RETENTION_DAYS: '180', MESSAGE_FILE_RETENTION_DAYS: '120', DC_FILE_RETENTION_DAYS: '45' })).toEqual({ bdt: 1, issueMeeting: 180, messageFile: 120, dcFile: 45 });
   for (const bad of ['0', '-1', '181', '1.5', 'ten']) expect(() => days({ ...none, BDT_RETENTION_DAYS: bad }), bad).toThrow(/BDT_RETENTION_DAYS/);
+  expect(() => days({ ...none, DC_FILE_RETENTION_DAYS: '181' })).toThrow(/DC_FILE_RETENTION_DAYS/);
 });
