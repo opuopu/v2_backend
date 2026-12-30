@@ -35,6 +35,8 @@ import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { prisma } from '../../src/lib/prisma';
 import { bumpUnreadForIn } from '../../src/modules/DirectClient/dc.events';
+import { writeLinks } from '../../src/modules/DirectClient/dc.links';
+import { dcResyncClient, dcResyncUser } from '../../src/modules/DirectClient/dc.resync';
 
 const tag = randomUUID().slice(0, 8);
 const base = '/api/v1/direct-clients';
@@ -618,5 +620,30 @@ describe('edge cases', () => {
     expect(c).toEqual({ opsManagerId: null, teamId: null });
     expect(await activeMembers(clientId)).toEqual(sorted(sl1, s1m2));
     expect(await prisma.dcClientTeam.count({ where: { clientId } })).toBe(0);
+  });
+});
+
+describe('resync with several managers and teams', () => {
+  it('adds and keeps the people of the second manager, Operation team and Sales team', async () => {
+    const id = await newClient('Shahana Parvin');
+    await prisma.$transaction(async (tx) => {
+      await writeLinks(tx, id, { managers: [omA.id, omB.id], opsTeams: [teamA1, teamB1], salesTeams: [salesT1, salesT2] });
+      await tx.directClient.update({ where: { id }, data: { opsManagerId: omA.id, teamId: teamA1, salesTeamId: salesT1, status: 'ACTIVE' } });
+    });
+    expect((await dcResyncClient(id)).sort()).toEqual(sorted(omA, omB, tlA1, tlB1, sl1, sl2));
+    const rows = await prisma.dcMember.findMany({ where: { clientId: id, leftAt: null }, select: { userId: true, reason: true } });
+    const reasonOf = (u: U) => rows.find((r) => r.userId === u.id)?.reason;
+    expect([reasonOf(omB), reasonOf(tlB1), reasonOf(sl2)]).toEqual(['OPS_MANAGER', 'TEAM_LEADER', 'SALES_LEADER']);
+
+    await prisma.dcMember.create({ data: { clientId: id, userId: b1m1.id, side: 'OPERATION', source: 'MANUAL', reason: 'TEAM_MEMBER' } });
+    for (const u of [omB, tlB1, sl2, b1m1]) expect(await dcResyncUser(u.id)).not.toContain(id);
+    expect(await activeMembers(id)).toEqual(sorted(omA, omB, tlA1, tlB1, sl1, sl2, b1m1));
+    expect(await dcResyncClient(id)).toEqual([]);
+
+    // Once the second team is no longer linked, its Head and member leave.
+    await prisma.$transaction((tx) => writeLinks(tx, id, { opsTeams: [teamA1] }));
+    expect(await dcResyncUser(b1m1.id)).toContain(id);
+    expect(await dcResyncUser(tlB1.id)).toContain(id);
+    expect(await activeMembers(id)).toEqual(sorted(omA, omB, tlA1, sl1, sl2));
   });
 });

@@ -22,7 +22,7 @@ import {
   type DcMessageView,
 } from './dc.events';
 import { DC_FILE_LIMITS, DC_TEXT_MAX, dcFileProblem } from './dc.limits';
-import { dcClientCan, dcSearchWhere, HIDDEN_LABEL, windowClosesAt, windowOpen, type DcClientInput } from './dc.view';
+import { DC_NAME_VAR, dcClientCan, dcSearchWhere, HIDDEN_LABEL, windowClosesAt, windowOpen, type DcClientInput } from './dc.view';
 import { loadVisibleClient } from './dc.client.service';
 import type { ChatsQuery, SendBody, TemplateSendBody } from './dc.validation';
 
@@ -235,7 +235,7 @@ const templateVariables = (v: unknown): string[] => (Array.isArray(v) ? v.filter
 
 // ADR 0140 §4/§5: "[client name]" and the project are filled in by the server, so a sender who may not see the client's
 // name never has to know or type it. A placeholder left empty with one of these names takes the stored value.
-const NAME_VAR = /^(name|client_?name|customer_?name|first_?name)$/i;
+const NAME_VAR = DC_NAME_VAR;
 const PROJECT_VAR = /^(project|project_?name)$/i;
 export type TemplateKnown = { name?: string | null; projectName?: string | null };
 export const knownValue = (n: string, known: TemplateKnown): string => (NAME_VAR.test(n) ? (known.name ?? '') : PROJECT_VAR.test(n) ? (known.projectName ?? '') : '').trim();
@@ -311,10 +311,12 @@ export const templateView = (t: { id: string; name: string; language: string; ca
 
 export const retryMessage = async (ctx: DcCtx, messageId: string) => {
   const id = BigInt(messageId);
-  const msg = await prisma.dcMessage.findUnique({ where: { id }, select: { clientId: true, direction: true, sendStatus: true } });
+  const msg = await prisma.dcMessage.findUnique({ where: { id }, select: { clientId: true, direction: true, sendStatus: true, kind: true, client: { select: { optedOut: true } } } });
   if (!msg) throw new AppError(404, 'Message not found');
   await requireSendable(ctx, msg.clientId);
   if (msg.direction !== 'OUT' || msg.sendStatus !== 'FAILED') throw new AppError(409, 'Only a failed message can be sent again');
+  // ADR 0140: templates stop once the client opted out.
+  if (msg.kind === 'TEMPLATE' && msg.client.optedOut) throw new AppError(409, OPTED_OUT_TEMPLATE);
   // The retention job removed a file of it: there is nothing left to send.
   if (await prisma.dcAttachment.count({ where: { messageId: id, state: 'READY', storageKey: null } })) throw new AppError(409, FILE_REMOVED);
   // The old WhatsApp id goes in the same update: the send job skips a row that has one, and a late webhook for the
