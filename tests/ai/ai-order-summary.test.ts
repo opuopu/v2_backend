@@ -88,7 +88,7 @@ const makeOrder = async (name: string, teamId: string, kam: Record<string, strin
       select: { id: true },
     })
   ).id;
-  const orderKey = `OS-${tag}-${name}-1`;
+  const orderKey = `OS-${tag}-${name}-1`.toUpperCase(); // ADR 0143: order keys are upper case
   const orderId = (
     await prisma.order.create({
       data: {
