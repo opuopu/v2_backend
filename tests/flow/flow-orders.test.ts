@@ -344,14 +344,18 @@ describe('assign a team', () => {
     expect((await prisma.order.findUniqueOrThrow({ where: { id: orders.noTeamA } })).deliveredByTeamId).toBeNull();
   });
 
-  it('an order without a team: a Manager picks any Operation team, their own first (ADR 0106); the project type is checked', async () => {
+  it('an order without a team: a Manager sees and saves only their own teams; another Manager\'s team is refused; the project type is checked', async () => {
     const mine = await choices(mgrA, 'noTeamA');
     expect(mine.status).toBe(200);
-    // ADR 0142: each choice also names its Leader and says whether it is ticked.
+    // ADR 0142: each choice also names its Leader and says whether it is ticked. Only the Manager's own teams are listed.
     expect(mine.body.data[0]).toEqual({ id: tA, name: `Flow team A ${tag}`, leader: expect.any(String), selected: false });
-    expect(mine.body.data.find((t: { id: string }) => t.id === tB)).toMatchObject({ id: tB, line: expect.any(String), manager: expect.stringContaining('') });
-    // The other line's Manager is named, so the picker can group by Manager.
-    expect(mine.body.data.find((t: { id: string }) => t.id === tB).manager).toBe((await prisma.user.findUniqueOrThrow({ where: { id: mgrB.id } })).fullName);
+    expect(mine.body.data.map((t: { id: string }) => t.id)).not.toContain(tB);
+    expect(mine.body.data.some((t: { manager?: string; line?: string }) => t.manager || t.line)).toBe(false);
+    // Another Manager's team is refused, as main team and as an extra team; nothing is saved.
+    expect((await post(mgrA, 'noTeamA', { teamIds: [tB] })).body.message).toBe('Pick one of your own teams.');
+    expect((await post(mgrA, 'noTeamA', { teamIds: [tB] })).status).toBe(403);
+    expect((await post(mgrA, 'noTeamA', { teamIds: [tA, tB] })).status).toBe(403);
+    expect(await prisma.projectExtraTeam.count({ where: { projectId: projects.noTeamA } })).toBe(0);
     expect((await choices(admin, 'noTeamA')).body.data.map((t: { id: string }) => t.id)).toEqual(expect.arrayContaining([tA, tB]));
     expect((await post(mgrA, 'noTeamA', { teamId: tA, projectTypeId: randomUUID() })).status).toBe(400);
     expect((await post(mgrA, 'noTeamA', { teamId: 'x' })).status).toBe(400);
