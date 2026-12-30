@@ -4,6 +4,7 @@ import { departmentKindOf } from '../../authz/rules';
 import type { Actor, OrgTree, Position } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { canSeeDcClient, effectiveDcAccess, loadDcAccess, type DcAccessFlags } from './dc.access';
+import { linksOf, type DcLinkRows } from './dc.links';
 import { dcRoles } from './dc.roles';
 import type { DcClientInput, DcViewer } from './dc.view';
 
@@ -35,8 +36,11 @@ export const salesManages = (v: DcViewer, c: Pick<DcClientInput, 'opsManagerId' 
   v.roles.isSalesLeader && v.access.manageClients && canSeeDcClient({ ...v.roles, isOpsManager: false }, c);
 
 /** An Ops Manager of this client: they manage it, or its team is under their line. */
-export const opsManages = (v: DcViewer, c: Pick<DcClientInput, 'opsManagerId' | 'teamId'>): boolean =>
-  v.roles.isOpsManager && (c.opsManagerId === v.roles.userId || (!!c.teamId && v.roles.opsManagedTeams.includes(c.teamId)));
+export const opsManages = (v: DcViewer, c: DcLinkRows): boolean => {
+  if (!v.roles.isOpsManager) return false;
+  const l = linksOf(c);
+  return l.managers.includes(v.roles.userId) || l.opsTeams.some((t) => v.roles.opsManagedTeams.includes(t));
+};
 
 const viewerUserSelect = {
   id: true,

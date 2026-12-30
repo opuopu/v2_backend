@@ -1,4 +1,5 @@
 import type { Prisma } from '../../../generated/prisma/client';
+import { linksOf, type DcLinkRows } from './dc.links';
 import type { DcRoles } from './dc.roles';
 
 // ADR 0140 §3 (dc_access) and §5: what a person may do in Direct Clients, and which clients the Clients page shows.
@@ -52,7 +53,7 @@ export const memberUsesChats = (u: { systemRole: string }, row: DcAccessRow): bo
   return u.systemRole !== 'VIEWER';
 };
 
-export type DcClientScopeRef = { opsManagerId: string | null; teamId: string | null; salesTeamId: string | null; createdById: string | null; status: string };
+export type DcClientScopeRef = DcLinkRows & { createdById: string | null; status: string };
 
 /**
  * ADR 0140 §5, the Clients page: the Super Admin sees all. A Sales Leader sees clients of their Sales teams, the ones
@@ -61,13 +62,15 @@ export type DcClientScopeRef = { opsManagerId: string | null; teamId: string | n
 export const canSeeDcClient = (roles: DcRoles, c: DcClientScopeRef): boolean => {
   if (!roles.live) return false;
   if (roles.superAdmin) return true;
+  // ADR 0144: every chosen manager and team counts, not only the first.
+  const l = linksOf(c);
   if (roles.isSalesLeader) {
-    if (c.salesTeamId && roles.salesLeaderTeams.includes(c.salesTeamId)) return true;
+    if (l.salesTeams.some((t) => roles.salesLeaderTeams.includes(t))) return true;
     if (c.createdById === roles.userId || c.status === 'UNASSIGNED') return true;
   }
   if (roles.isOpsManager) {
-    if (c.opsManagerId === roles.userId) return true;
-    if (c.teamId && roles.opsManagedTeams.includes(c.teamId)) return true;
+    if (l.managers.includes(roles.userId)) return true;
+    if (l.opsTeams.some((t) => roles.opsManagedTeams.includes(t))) return true;
   }
   return false;
 };
@@ -78,10 +81,20 @@ export const dcClientScopeWhere = (roles: DcRoles): Prisma.DirectClientWhereInpu
   if (roles.superAdmin) return {};
   const or: Prisma.DirectClientWhereInput[] = [];
   if (roles.isSalesLeader) {
-    or.push({ salesTeamId: { in: roles.salesLeaderTeams } }, { createdById: roles.userId }, { status: 'UNASSIGNED' });
+    or.push(
+      { salesTeamId: { in: roles.salesLeaderTeams } },
+      { salesTeamLinks: { some: { teamId: { in: roles.salesLeaderTeams } } } },
+      { createdById: roles.userId },
+      { status: 'UNASSIGNED' },
+    );
   }
   if (roles.isOpsManager) {
-    or.push({ opsManagerId: roles.userId }, { teamId: { in: roles.opsManagedTeams } });
+    or.push(
+      { opsManagerId: roles.userId },
+      { opsManagerLinks: { some: { userId: roles.userId } } },
+      { teamId: { in: roles.opsManagedTeams } },
+      { teamLinks: { some: { teamId: { in: roles.opsManagedTeams } } } },
+    );
   }
   return or.length ? { OR: or } : { id: { in: [] } };
 };

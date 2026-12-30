@@ -1,5 +1,6 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import { memberUsesChats } from './dc.access';
+import { writeLinks } from './dc.links';
 
 // ADR 0140 §6: who joins a client's chat automatically when its routing changes.
 
@@ -122,6 +123,13 @@ export const applyRouting = async (
 
   const becomesActive = client.status === 'UNASSIGNED' && !!(after.opsManagerId || after.teamId || after.salesTeamId);
   await tx.directClient.update({ where: { id: args.clientId }, data: { ...after, ...(becomesActive ? { status: 'ACTIVE' } : {}) } });
+  // ADR 0144: a single-value change replaces that kind's link rows, so the two never disagree.
+  const one = (v: string | null) => (v ? [v] : []);
+  await writeLinks(tx, args.clientId, {
+    ...(diff.changed.includes('opsManagerId') ? { managers: one(after.opsManagerId) } : {}),
+    ...(diff.changed.includes('teamId') ? { opsTeams: one(after.teamId) } : {}),
+    ...(diff.changed.includes('salesTeamId') ? { salesTeams: one(after.salesTeamId) } : {}),
+  });
 
   if (diff.end.length) {
     await tx.dcMember.updateMany({ where: { clientId: args.clientId, userId: { in: diff.end }, leftAt: null }, data: { leftAt: now, unreadCount: 0 } });
