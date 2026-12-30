@@ -208,7 +208,8 @@ describe('before there is a team', () => {
     for (const u of [leadA, memberA]) expect(await sees(u, id)).toBe(false);
 
     const [t] = await threads(c);
-    expect((await assign(cmsBoss, t.orders[0].id, teamB)).status).toBe(404);
+    // Needs a team (D.5): a Manager outside the order's service line is refused with 403.
+    expect((await assign(cmsBoss, t.orders[0].id, teamB)).status).toBe(403);
     expect((await assign(opu, t.orders[0].id, teamA)).status).toBe(200);
     expect(await sees(leadA, id)).toBe(true);
     expect(await sees(cmsBoss, id)).toBe(false);
