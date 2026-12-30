@@ -109,7 +109,7 @@ export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: strin
 };
 
 const projectTypeId = z.string().uuid().nullish();
-/** ADR 0142: `{ teamIds, projectTypeId? }`, main team first; the older `{ teamId }` is the same as `{ teamIds: [teamId] }`. */
+/** ADR 0142: `{ teamIds, projectTypeId? }`, main team first. The older `{ teamId }` sets only the main team and keeps the extra teams. */
 export const assignTeamSchema = z
   .union([
     z
@@ -124,7 +124,7 @@ export const assignTeamSchema = z
       .strict(),
     z.object({ teamId: z.string().uuid(), projectTypeId }).strict(),
   ])
-  .transform((b) => ({ teamIds: 'teamIds' in b ? b.teamIds : [b.teamId], projectTypeId: b.projectTypeId }));
+  .transform((b) => ({ teamIds: 'teamIds' in b ? b.teamIds : [b.teamId], projectTypeId: b.projectTypeId, mainOnly: !('teamIds' in b) }));
 
 export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, raw: unknown) => {
   const body = assignTeamSchema.parse(raw);
@@ -146,7 +146,8 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
 
   const sameTeam = o.project.teamId === team.id && teamOf(o) === team.id;
   const typeChanges = !!body.projectTypeId && body.projectTypeId !== o.projectTypeId;
-  const wanted = body.teamIds.slice(1).filter((id) => id !== team.id);
+  // An older client that sends only `{ teamId }` never drops the extra teams it does not know about.
+  const wanted = (body.mainOnly ? [...current] : body.teamIds.slice(1)).filter((id) => id !== team.id);
   // Extras the caller may change: added from their choices; removed only when among their choices.
   const extrasChange = (have: Set<string>) => ({
     add: wanted.filter((id) => !have.has(id) && chosen.has(id)),
