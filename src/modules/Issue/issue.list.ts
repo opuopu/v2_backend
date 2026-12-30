@@ -5,7 +5,7 @@ import { prisma } from '../../lib/prisma';
 import { dhakaDayRange } from '../../utils/dayRange';
 import { buildMeta } from '../../utils/pagination';
 import { visibleWhere } from '../Project/project.service';
-import { projectWhere, workScope } from '../Work/work.access';
+import { extraTeamWhere, leadsOperation, projectWhere, workScope } from '../Work/work.access';
 import { issueSelect, present } from './issue.service';
 import type { IssueFilters, ListIssuesInput } from './issue.validation';
 import { searchTerm } from '../../utils/searchTerm';
@@ -30,10 +30,13 @@ export const visible = (actor: Actor, tree: OrgTree): Prisma.IssueEntryWhereInpu
   const ofProject: Prisma.ProjectWhereInput = memberTeams.length
     ? { AND: [visibleWhere(actor, tree), { OR: [{ teamId: null }, { teamId: { notIn: memberTeams } }, projectWhere(scope)] }] }
     : visibleWhere(actor, tree);
+  // ADR 0142 follow-up: the Leader of an extra Operation team (or the Manager above it) sees the project's issues.
+  const ledOps = [...scope.opsTeams].filter((t) => leadsOperation(scope, t));
 
   return {
     OR: [
       { projectId: { not: null }, project: ofProject },
+      ...(ledOps.length > 0 ? [{ projectId: { not: null }, offPortal: false, project: extraTeamWhere(ledOps) }] : []),
       seesAllUnlinked
         ? { projectId: null }
         : { projectId: null, OR: [{ createdById: actor.id }, { serviceLineId: { in: managedLines } }] },
