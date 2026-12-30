@@ -183,6 +183,15 @@ describe('who sees an order that needs a team', () => {
     expect((await choices(admin, 'noLine')).status).toBe(200);
   });
 
+  it('the order page of a Needs-a-team order opens only for its line\'s Managers and the Super Admin', async () => {
+    const page = (who: U, name: string) => request(app).get(`/api/v1/flow/projects/${projects[name]}`).set(auth(who.id));
+    for (const who of [mgrA, mgrA2, admin]) expect((await page(who, 'lineA')).status).toBe(200);
+    expect((await page(mgrB, 'lineA')).status).toBe(403);
+    expect((await page(mgrA, 'lineB')).status).toBe(403);
+    for (const who of [mgrA, mgrB]) expect((await page(who, 'noLine')).status).toBe(403);
+    expect((await page(admin, 'noLine')).status).toBe(200);
+  });
+
   it('notifications for a new order with no team go to its line\'s Managers; with no service line, no Manager, and the Super Admin gets the list refresh', async () => {
     const tree = await getOrgTree();
     const heard = async (name: string) => {
