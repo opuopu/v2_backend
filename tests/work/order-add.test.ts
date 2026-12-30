@@ -362,7 +362,7 @@ describe('Sync from KAM', () => {
 });
 
 describe('the 5-minute job', () => {
-  it('ADR 0106: updates the orders it has, and never adds one or sets a team', async () => {
+  it('ADR 0106: updates the orders it has and never adds one; Needs-a-team C: Delivered By gives the team', async () => {
     const c = client(9);
     const p = await imported(c, { order: num(90), client: c, team: '' });
     expect(p.teamId).toBeNull();
@@ -375,10 +375,11 @@ describe('the 5-minute job', () => {
       state.source = null;
     }
     const orders = await ordersOf(p.id);
-    // Order 90 now names a team in the sheet; the run leaves both the order and the thread without one.
+    // Order 90 now names a team in the sheet: since Needs-a-team section C the job gives that team to the order and its thread.
     expect(orders).toHaveLength(1);
-    expect(orders[0]).toMatchObject({ orderKey: num(90), kamStatus: 'REVISION', deliveredByTeamId: null });
-    expect(await projectOf(c)).toMatchObject({ teamId: null, status: 'REVISION' });
+    expect(orders[0]).toMatchObject({ orderKey: num(90), kamStatus: 'REVISION' });
+    expect(orders[0].deliveredByTeamId).not.toBeNull();
+    expect(await projectOf(c)).toMatchObject({ teamId: orders[0].deliveredByTeamId, status: 'REVISION' });
     expect(await prisma.project.count({ where: { clientUserId: { in: [c, client(99)] } } })).toBe(1);
     expect(await syncOrdersFromTab(sourceId, tab, columns(), new Date())).toMatchObject({ added: 0 });
   });
