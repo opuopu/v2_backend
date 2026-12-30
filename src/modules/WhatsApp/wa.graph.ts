@@ -11,13 +11,42 @@ export class WaGraphError extends Error {
     message: string,
     readonly status: number | null,
     readonly code: number | null,
+    readonly subcode: number | null = null,
+    /** Meta's short title for the error (error_user_title or the template-error title), when it sends one. */
+    readonly title: string | null = null,
   ) {
     super(message);
     this.name = 'WaGraphError';
   }
 }
 
-type GraphErrorBody = { error?: { message?: string; code?: number; error_data?: { details?: string } } };
+type GraphErrorBody = {
+  error?: { message?: string; code?: number; error_subcode?: number; error_user_title?: string; error_data?: { details?: string } };
+};
+
+/** The Graph path with ids taken out (`/{id}/messages`), so a log line holds no phone number id or WABA id. */
+export const graphEndpoint = (path: string): string => {
+  try {
+    const p = path.startsWith('http') ? new URL(path).pathname : path.split('?')[0];
+    return p.replace(/^\/v\d+(\.\d+)?/, '').replace(/\/[^/]*\d[^/]*(?=\/|$)/g, '/{id}') || '/';
+  } catch {
+    return '{unknown}';
+  }
+};
+
+/**
+ * The text a person sees when Meta refuses a call: Meta's own words plus its code, e.g.
+ * "template name (hello_world) does not exist in en_US (132001)". The "(#132001)" prefix Meta adds is dropped.
+ */
+export const graphErrorText = (err: unknown): string => {
+  if (!(err instanceof WaGraphError)) return 'WhatsApp could not be reached';
+  const text = (err.message || err.title || 'WhatsApp refused the request').replace(/^\(#\d+\)\s*/, '').trim();
+  return (err.code !== null && err.code !== 0 ? `${text} (${err.code})` : text).slice(0, 300);
+};
+
+/** ADR 0140 §9: every failed Graph call at error level, so it shows in `docker logs portal-backend`. No token, number or text. */
+const logGraphFailure = (path: string, err: WaGraphError) =>
+  console.error('WhatsApp Graph call failed', JSON.stringify({ endpoint: graphEndpoint(path), status: err.status, code: err.code, subcode: err.subcode }));
 
 /** The token goes only to Graph itself or, for media, to an https address Graph handed us. */
 const graphOrigin = () => new URL(config.wa.graphBase).origin;
@@ -41,12 +70,18 @@ const call = async <T>(creds: Pick<WaCredentials, 'accessToken'>, path: string, 
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (err) {
-    throw new WaGraphError(`WhatsApp could not be reached (${(err as Error).name})`, null, null);
+    const e = new WaGraphError(`WhatsApp could not be reached (${(err as Error).name})`, null, null);
+    logGraphFailure(path, e);
+    throw e;
   }
   const json = (await res.json().catch(() => ({}))) as T & GraphErrorBody;
   if (!res.ok || json.error) {
     const e = json.error ?? {};
-    throw new WaGraphError(e.error_data?.details || e.message || `WhatsApp answered ${res.status}`, res.status, typeof e.code === 'number' ? e.code : null);
+    const num = (v: unknown) => (typeof v === 'number' ? v : null);
+    const title = e.error_user_title || e.message || null;
+    const err = new WaGraphError(e.error_data?.details || e.message || `WhatsApp answered ${res.status}`, res.status, num(e.code), num(e.error_subcode), title);
+    logGraphFailure(path, err);
+    throw err;
   }
   return json;
 };
@@ -83,9 +118,15 @@ export const graphDownloadMedia = async (creds: WaCredentials, mediaId: string, 
   try {
     res = await fetch(meta.url, { headers: { Authorization: `Bearer ${creds.accessToken}` }, signal: AbortSignal.timeout(60_000) });
   } catch (err) {
-    throw new WaGraphError(`The file could not be downloaded (${(err as Error).name})`, null, null);
+    const e = new WaGraphError(`The file could not be downloaded (${(err as Error).name})`, null, null);
+    logGraphFailure('/media-download', e);
+    throw e;
   }
-  if (!res.ok) throw new WaGraphError(`The file could not be downloaded (${res.status})`, res.status, null);
+  if (!res.ok) {
+    const e = new WaGraphError(`The file could not be downloaded (${res.status})`, res.status, null);
+    logGraphFailure('/media-download', e);
+    throw e;
+  }
   const bytes = Buffer.from(await res.arrayBuffer());
   if (bytes.length > maxBytes) throw new WaGraphError('The file is too large', 413, null);
   return { bytes, mimeType: meta.mime_type || res.headers.get('content-type') || 'application/octet-stream' };

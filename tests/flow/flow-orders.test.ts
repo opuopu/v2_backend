@@ -347,7 +347,8 @@ describe('assign a team', () => {
   it('an order without a team: a Manager picks any Operation team, their own first (ADR 0106); the project type is checked', async () => {
     const mine = await choices(mgrA, 'noTeamA');
     expect(mine.status).toBe(200);
-    expect(mine.body.data[0]).toEqual({ id: tA, name: `Flow team A ${tag}` });
+    // ADR 0142: each choice also names its Leader and says whether it is ticked.
+    expect(mine.body.data[0]).toEqual({ id: tA, name: `Flow team A ${tag}`, leader: expect.any(String), selected: false });
     expect(mine.body.data.find((t: { id: string }) => t.id === tB)).toMatchObject({ id: tB, line: expect.any(String), manager: expect.stringContaining('') });
     // The other line's Manager is named, so the picker can group by Manager.
     expect(mine.body.data.find((t: { id: string }) => t.id === tB).manager).toBe((await prisma.user.findUniqueOrThrow({ where: { id: mgrB.id } })).fullName);
@@ -361,7 +362,7 @@ describe('assign a team', () => {
     const res = await post(mgrA, 'noTeamA', { teamId: tA, projectTypeId: typeId });
     expect(res.status).toBe(200);
     // With a team it stays inside the Manager's own lines.
-    expect((await choices(mgrA, 'noTeamA')).body.data).toEqual([{ id: tA, name: `Flow team A ${tag}` }]);
+    expect((await choices(mgrA, 'noTeamA')).body.data).toEqual([{ id: tA, name: `Flow team A ${tag}`, leader: expect.any(String), selected: true }]);
     expect((await post(mgrA, 'noTeamA', { teamId: tB })).status).toBe(403);
     const o = await prisma.order.findUniqueOrThrow({ where: { id: orders.noTeamA }, select: { deliveredByTeamId: true, projectTypeId: true, project: { select: { teamId: true, serviceLineId: true } } } });
     expect(o).toEqual({ deliveredByTeamId: tA, projectTypeId: typeId, project: { teamId: tA, serviceLineId: lineA } });

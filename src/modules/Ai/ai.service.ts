@@ -44,6 +44,7 @@ const projectRefSelect = {
   salesPersonId: true,
   profile: REF_PROFILE_SELECT,
   assignees: { select: { userId: true } },
+  extraTeams: { select: { teamId: true } }, // ADR 0142
 } satisfies Prisma.ProjectSelect;
 
 type Blocked = 'CAPPED' | 'REFUSED';
@@ -102,6 +103,10 @@ class GateBlocked extends Error {
   }
 }
 
+/** ADR 0141: a provider (Groq, Gemini) refusal or outage at error level: provider, feature and HTTP status only. */
+const logProviderFailure = (feature: string, err: AiProviderError) =>
+  console.error('AI provider call failed', JSON.stringify({ provider: config.ai.provider, feature, status: err.statusCode }));
+
 type RunRow = { id: string; userId: string; projectId: string | null; feature: string; input: Prisma.JsonValue };
 
 /**
@@ -130,6 +135,7 @@ const runOwnCalls = async (row: RunRow, feature: AiFeature): Promise<void> => {
       lastCallId = c.id;
       return reply;
     } catch (err) {
+      if (err instanceof AiProviderError) logProviderFailure(row.feature, err);
       lastCallId = (await prisma.aiCall.create({ data: { ...base, model, status: 'FAILED', ms: Date.now() - started }, select: { id: true } })).id;
       throw err;
     }
@@ -151,7 +157,8 @@ const runOwnCalls = async (row: RunRow, feature: AiFeature): Promise<void> => {
     if (err instanceof GateBlocked) {
       lastCallId = (await recordBlocked(prisma, base, err.block)).id;
     } else {
-      console.warn('AI run failed', row.feature, err instanceof AiFeatureFailure ? err.reason : err instanceof AiProviderError ? (err.statusCode ?? 'no status') : (err as Error).name);
+      // A provider error was logged where the call failed.
+      if (!(err instanceof AiProviderError)) console.warn('AI run failed', row.feature, err instanceof AiFeatureFailure ? err.reason : (err as Error).name);
     }
     const status = err instanceof GateBlocked ? err.block : 'FAILED';
     await prisma.aiResult.updateMany({ where: { id: row.id, status: 'PENDING' }, data: { status, text: failText(err), callId: lastCallId, finishedAt: new Date() } });
@@ -229,7 +236,8 @@ export const runAiJob = async (resultId: string, now: Date = new Date()): Promis
     );
   } catch (err) {
     const ms = Date.now() - started;
-    console.warn('AI call failed', row.feature, err instanceof AiProviderError ? (err.statusCode ?? 'no status') : (err as Error).name);
+    if (err instanceof AiProviderError) logProviderFailure(row.feature, err);
+    else console.warn('AI call failed', row.feature, (err as Error).name);
     await finish('FAILED', { ...base, model: config.ai.model, status: 'FAILED', ms }, failText(err));
   }
 };

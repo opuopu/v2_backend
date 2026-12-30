@@ -29,6 +29,21 @@ export type NoticeProject = {
   category?: string | null;
   team?: { name: string } | null;
   profile?: { salesTeamId: string | null; salesTeam?: { name: string } | null } | null;
+  /** ADR 0142: the project's extra Operation teams; looked up by project id when left out. */
+  extraTeamIds?: string[];
+};
+
+/** ADR 0142: the project's extra Operation teams (never the main team). Empty while it has no main team. */
+export const extraTeamIdsOf = async (db: Tx, p: NoticeProject): Promise<string[]> => {
+  if (!p.teamId) return [];
+  const ids = p.extraTeamIds ?? (await db.projectExtraTeam.findMany({ where: { projectId: p.id }, orderBy: { createdAt: 'asc' }, select: { teamId: true } })).map((r) => r.teamId);
+  return ids.filter((t) => t !== p.teamId);
+};
+
+/** The main team alone, as before ADR 0142, unless the project has extra Operation teams. */
+const teamUnitWhere = async (db: Tx, p: NoticeProject, teamId: string): Promise<string | { in: string[] }> => {
+  const extras = await extraTeamIdsOf(db, p);
+  return extras.length ? { in: [teamId, ...extras] } : teamId;
 };
 
 export const sideTeamId = (p: NoticeProject, side: Side): string | null =>
@@ -270,7 +285,8 @@ export const opsLinks = async (
   const inTeam = new Set(
     (
       await db.membership.findMany({
-        where: { unitId: p.teamId, userId: { in: candidates }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
+        // ADR 0142: people of an extra Operation team count as the main team's do.
+        where: { unitId: await teamUnitWhere(db, p, p.teamId), userId: { in: candidates }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
         select: { userId: true },
       })
     ).map((m) => m.userId),
@@ -299,6 +315,8 @@ export const projectEventPeople = async (db: Tx, tree: OrgTree, p: NoticeProject
     if (!teamId && s === 'OPERATION') for (const id of await noTeamManagers(db, tree, p)) ids.add(id);
     if (!teamId) continue;
     for (const id of await sidePeopleIds(db, tree, teamId, { leadersOnly: true })) ids.add(id);
+    // ADR 0142: the Leaders and Managers of every extra Operation team too.
+    if (s === 'OPERATION') for (const t of await extraTeamIdsOf(db, p)) for (const id of await sidePeopleIds(db, tree, t, { leadersOnly: true })) ids.add(id);
     if (s === 'OPERATION') for (const id of (await opsLinks(db, p)).linked) ids.add(id);
     if (s === 'SALES') {
       const holder = await currentHolderId(db, p);
@@ -400,7 +418,19 @@ export const noticeAudience = async (
       const loud = escalation ? DELIVERY.ESCALATION : DELIVERY.NORMAL;
       const teamId = sideTeamId(p, s);
       if (!teamId) continue;
+      // ADR 0142: each extra Operation team's Leaders and Managers hear as the main team's do.
+      const extras = await extraTeamIdsOf(db, p);
+      const extraRoles = await Promise.all(extras.map((t) => sideRoles(db, tree, t)));
+      for (const er of extraRoles) {
+        for (const id of [...er.leads, ...er.deputies, ...er.managers]) everyone.add(id);
+        if (escalation) for (const id of er.managers) put(m, id, DELIVERY.ESCALATION);
+        else if (managerHears(opts.type, opts.kind)) for (const id of er.managers) put(m, id, DELIVERY.NORMAL);
+      }
       if (opts.leadersOnly) {
+        for (const er of extraRoles) {
+          r.deputies.push(...er.deputies);
+          r.leads.push(...er.leads);
+        }
         for (const id of r.deputies) put(m, id, loud);
         for (const id of r.leads) {
           if (escalation) put(m, id, DELIVERY.ESCALATION);
@@ -418,20 +448,27 @@ export const noticeAudience = async (
       }
       const links = await opsLinks(db, p, { last: opts.type === NOTIFICATION_TYPE.ORDER_ADDED });
       for (const id of links.linked) everyone.add(id);
-      const lead = (await opsLeadsOf(db, [teamId])).get(teamId)?.id ?? null;
-      if (lead) everyone.add(lead);
+      const teams = [teamId, ...extras];
+      const leadOf = await opsLeadsOf(db, teams);
       if (links.assignee) {
         put(m, links.assignee, loud);
         for (const id of links.helpers) put(m, id, loud);
-        if (lead) {
-          if (escalation) put(m, lead, DELIVERY.ESCALATION);
-          else leads.push(lead);
-        }
-      } else {
-        const backup = (await leadBackupsOf(db, [teamId])).get(teamId)?.id ?? null;
-        for (const id of [lead, backup]) if (id) {
-          everyone.add(id);
-          put(m, id, loud);
+      }
+      const backupOf = links.assignee ? null : await leadBackupsOf(db, teams);
+      for (const t of teams) {
+        const lead = leadOf.get(t)?.id ?? null;
+        if (lead) everyone.add(lead);
+        if (links.assignee) {
+          if (lead) {
+            if (escalation) put(m, lead, DELIVERY.ESCALATION);
+            else leads.push(lead);
+          }
+        } else {
+          const backup = backupOf?.get(t)?.id ?? null;
+          for (const id of [lead, backup]) if (id) {
+            everyone.add(id);
+            put(m, id, loud);
+          }
         }
       }
     }
@@ -446,6 +483,7 @@ export const noticeAudience = async (
   }
   if (fromSide && !to.includes(fromSide) && m.size) {
     for (const id of await sidePeopleIds(db, tree, sideTeamId(p, fromSide))) m.delete(id);
+    if (fromSide === 'OPERATION') for (const t of await extraTeamIdsOf(db, p)) for (const id of await sidePeopleIds(db, tree, t)) m.delete(id);
   }
   const kept = new Set(await withoutSuperAdmins(db, [...m.keys()]));
   for (const id of [...m.keys()]) if (!kept.has(id)) m.delete(id);

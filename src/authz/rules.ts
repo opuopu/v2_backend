@@ -623,12 +623,15 @@ export const canAssign = (
   assignee?: Person,
 ): boolean => {
   if (!project.teamId || departmentKindOf(tree, project.teamId) !== 'OPERATION') return false;
-  if (!manages(actor, tree, project.teamId)) return false;
-  if (assignee) {
+  if (manages(actor, tree, project.teamId)) {
+    if (!assignee) return true;
     const teamId = project.teamId;
-    return isLive(assignee) && assignee.memberships.some((m) => m.unitId === teamId);
+    if (isLive(assignee) && assignee.memberships.some((m) => m.unitId === teamId)) return true;
   }
-  return true;
+  // ADR 0142: the Leader of an extra Operation team assigns people of their own team only.
+  return (project.extraTeamIds ?? []).some(
+    (t) => t !== project.teamId && departmentKindOf(tree, t) === 'OPERATION' && manages(actor, tree, t) && (!assignee || (isLive(assignee) && assignee.memberships.some((m) => m.unitId === t))),
+  );
 };
 
 // ───────────────────────── Sales team scope (ADR 0025) ─────────────────────────
@@ -827,7 +830,8 @@ export const canSeeProject = (actor: Actor, tree: OrgTree, project: ProjectRef):
   const teamId = project.teamId;
   if (!teamId) return false;
   // U-21: undecided, denied until decided (Co-leader seeing other teams' projects).
-  return actor.memberships.some((m) => m.unitId === teamId) || manages(actor, tree, teamId);
+  // ADR 0142: an extra Operation team counts as the main team does.
+  return [teamId, ...(project.extraTeamIds ?? [])].some((t) => actor.memberships.some((m) => m.unitId === t) || manages(actor, tree, t));
 };
 
 export const canAskAi = canSeeProject;

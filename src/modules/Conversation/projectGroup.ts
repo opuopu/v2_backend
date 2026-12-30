@@ -21,6 +21,7 @@ const desiredMembers = async (projectId: string) => {
       salesPersonId: true,
       teamId: true,
       assignees: { select: { userId: true }, orderBy: { createdAt: 'asc' } },
+      extraTeams: { select: { teamId: true }, orderBy: { createdAt: 'asc' } },
     },
   });
   if (!project) return null;
@@ -32,9 +33,15 @@ const desiredMembers = async (projectId: string) => {
         orderBy: { position: 'asc' },
       })
     : [];
+  // ADR 0142: the extra Operation teams after the main team, Leaders first.
+  const extraIds = (project.extraTeams ?? []).map((t) => t.teamId).filter((t) => t !== project.teamId);
+  const extra = extraIds.length
+    ? await prisma.membership.findMany({ where: { unitId: { in: extraIds } }, select: { userId: true, position: true }, orderBy: { position: 'asc' } })
+    : [];
   const ordered = [
     ...(project.salesPersonId ? [project.salesPersonId] : []),
     ...team.map((l) => l.userId),
+    ...extra.map((l) => l.userId),
     ...project.assignees.map((a) => a.userId),
   ];
   const live = await prisma.user.findMany({

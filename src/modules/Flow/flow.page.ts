@@ -6,7 +6,7 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { canLeadTeam, isManagerAbove } from '../Work/work.assign';
+import { canLeadTeam, extraTeamLedBy, isManagerAbove } from '../Work/work.assign';
 import { hidesBdtOrderId, isBdtProject } from '../Work/work.access';
 import { loadProject } from '../Work/work.service';
 import { buildRows, KAM_STATUS_LABEL, rowSelect, teamOf } from './flow.rows';
@@ -44,7 +44,10 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
   const open = isOpen(order);
   // The checklist and files flags are the rule of their own endpoints (flow.files.ts).
   const [leads, assignsTeam, may, tasks] = await Promise.all([
-    writer && teamId ? canLeadTeam(actor, tree, teamId, now) : Promise.resolve(false),
+    // ADR 0142: the Leader of an extra team leads the order for their own team too.
+    writer && teamId
+      ? canLeadTeam(actor, tree, teamId, now).then(async (yes) => yes || !!(await extraTeamLedBy(actor, tree, order.project.extraTeams.map((t) => t.teamId).filter((t) => t !== teamId), now)))
+      : Promise.resolve(false),
     open ? mayAssignTeam(ctx, order) : Promise.resolve(false),
     mayWorkOnOrder(actor, tree, order, now),
     // ADR 0134: the project's helpers manage the task list too.

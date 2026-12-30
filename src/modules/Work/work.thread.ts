@@ -10,6 +10,7 @@ import { projectName } from '../Sync/project.name';
 import type { Side } from './work.access';
 import { logEvent } from './work.actions';
 import { projectNotice } from './work.notify';
+import { dropMainFromExtras } from './work.extraTeams';
 import { recomputeCurrentOrder } from './work.orderSync';
 import { isClosedStatus } from './work.orders';
 
@@ -220,6 +221,8 @@ export const moveToTeam = async (tx: Tx, tree: OrgTree, input: MoveInput): Promi
     await writeAudit(tx, { entity: 'ORDER', entityId: order.id, action: 'UPDATE', actorId, changes: { deliveredByTeamId: { from: order.deliveredByTeamId, to: team.id }, assigneeId: { from: order.assigneeId, to: null }, projectId: { from: projectId, to } }, meta });
   }
   await writeAudit(tx, { entity: 'PROJECT', entityId: to, action: 'UPDATE', actorId, changes: { teamId: { from: p.teamId, to: team.id } }, meta });
+  // ADR 0142: the new main team is no longer also an extra team of the thread.
+  await dropMainFromExtras(tx, to, team.id);
   if (to !== projectId) {
     await refreshThread(tx, to);
     if (!alone) await refreshThread(tx, projectId);

@@ -8,7 +8,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { hidesBdtOrderId, projectWhere, workScope } from './work.access';
 import { listBaseWhere, OPEN_PROJECT_WHERE } from '../Project/project.service';
-import { lineText, searchWhere } from './work.service';
+import { lineText, searchWhere, teamNamesOf } from './work.service';
 import { readableMessages, unreadByProject, unreadTotal } from './work.unread';
 
 // ADR 0102 §20: the Messages page (GET /work/messages). One row per project conversation the person can open, the
@@ -23,6 +23,8 @@ export const messagesQuerySchema = z.object({
   tab: z.enum(['unread', 'all', 'archived']).default('unread'),
   /** ADR 0104: only the running BDT orders. */
   bdt: z.enum(['1']).optional(),
+  /** Only chats with unread messages, inside the tab (all or archived) and the search. */
+  unread: z.enum(['1']).optional(),
   profileId: z.string().uuid().optional(),
   q: z.string().trim().max(100).optional(),
   page: z.coerce.number().int().min(1).max(1_000_000).default(1),
@@ -37,6 +39,7 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
   const place: Prisma.ProjectWhereInput = q.tab === 'unread' ? {} : q.tab === 'archived' ? inArchive : { archives: { none: mine } };
   // The unread numbers are of everything the person sees, whatever they search for.
   const unread = await unreadByProject(actor, scope);
+  const onlyUnread = q.tab === 'unread' || q.unread === '1';
   // ADR 0104: a BDT order leaves Messages once it is delivered (Orders keeps it).
   const bdtOrder = { teamId: scope.bdtTeam ?? NO_ID } satisfies Prisma.ProjectWhereInput;
   const bdtRunning: Prisma.ProjectWhereInput = { AND: [bdtOrder, OPEN_PROJECT_WHERE] };
@@ -48,10 +51,10 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
   const mineBdt: Prisma.ProjectWhereInput = { AND: [projectWhere(scope), bdtRunning, { archives: { none: mine } }] };
   const [bdtIds, silent, archived] = await Promise.all([
     scope.bdtTeam ? prisma.project.findMany({ where: mineBdt, select: { id: true } }) : [],
-    q.tab === 'unread' ? 0 : prisma.project.count({ where: quiet }),
+    onlyUnread ? 0 : prisma.project.count({ where: quiet }),
     prisma.threadArchive.findMany({ where: { ...mine, project: projectWhere(scope, { noTeam: true }) }, select: { projectId: true } }),
   ]);
-  const listed = q.tab === 'unread' ? { AND: [where, { projectId: { in: [...unread.keys()] } }] } : where;
+  const listed = onlyUnread ? { AND: [where, { projectId: { in: [...unread.keys()] } }] } : where;
   const written = await prisma.project.count({ where: { workItems: { some: listed } } });
   // Every list is in the order of the time each row shows: its last message.
   const ids = (
@@ -70,7 +73,7 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
 
   const [cards, lasts] = ids.length
     ? await Promise.all([
-        prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, orderNumber: true, clientUserId: true, profileName: true, teamId: true, team: { select: { name: true } }, currentOrder: { select: { orderNumber: true } } } }),
+        prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, orderNumber: true, clientUserId: true, profileName: true, teamId: true, team: { select: { name: true } }, extraTeams: { orderBy: { createdAt: 'asc' }, select: { team: { select: { name: true } } } }, currentOrder: { select: { orderNumber: true } } } }),
         prisma.workItem.findMany({
           where: { AND: [where, { projectId: { in: ids } }] },
           orderBy: [{ projectId: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }],
@@ -94,7 +97,7 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
         orderNumber: hidesBdtOrderId(scope, c) ? null : (c.currentOrder?.orderNumber ?? c.orderNumber),
         profile: c.profileName,
         // ADR 0106: a client may have one thread for each team. A team's own people need no name; BDT is marked as such.
-        team: (!!c.teamId && c.teamId === scope.bdtTeam) || (!scope.all && scope.salesTeams.size === 0 && !scope.opsManager) ? null : (c.team?.name ?? 'Needs a team'),
+        team: (!!c.teamId && c.teamId === scope.bdtTeam) || (!scope.all && scope.salesTeams.size === 0 && !scope.opsManager) ? null : (teamNamesOf(c) ?? 'Needs a team'),
         bdt: !!c.teamId && c.teamId === scope.bdtTeam,
         unread: unread.get(id)?.count ?? 0,
         last: l ? { text: lineText(l.kind, l.body, l.updateType), byName: l.createdBy.fullName, mine: l.createdBy.id === actor.id, side: l.fromSide, at: l.createdAt } : null,

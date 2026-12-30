@@ -62,6 +62,8 @@ export const projectSelect = {
   workOpen: true,
   workActivityAt: true,
   team: { select: { name: true } },
+  // ADR 0142: the Operation teams besides the main one, oldest first.
+  extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true, team: { select: { name: true } } } },
   // ADR 0110: the notices after a post look up the profile's holder by it, so they need not read the project again.
   profileId: true,
   profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } } } },
@@ -79,7 +81,12 @@ export const sidesOf = (p: ProjectRow) => ({
   teamId: opsTeamOf({ order: p.currentOrder, project: p }),
   salesTeamId: p.profile?.salesTeamId ?? null,
   followerIds: p.followers.map((f) => f.userId),
+  extraTeamIds: p.extraTeams.map((t) => t.teamId),
 });
+
+/** ADR 0142: the project's Operation team names, main team first, as "Code Crafters + Team Astra". */
+export const teamNamesOf = (p: { team?: { name: string } | null; extraTeams?: { team: { name: string } }[] }): string | null =>
+  [p.team?.name, ...(p.extraTeams ?? []).map((t) => t.team.name)].filter(Boolean).join(' + ') || null;
 
 export const projectHead = (p: ProjectRow) => ({
   id: p.id,
@@ -95,7 +102,7 @@ export const projectHead = (p: ProjectRow) => ({
   profileName: p.profileName,
   status: p.status,
   dueAt: p.deadlineAt,
-  operationTeam: p.team?.name ?? null,
+  operationTeam: teamNamesOf(p),
   salesTeam: p.profile?.salesTeam?.name ?? null,
 });
 

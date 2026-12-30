@@ -198,6 +198,8 @@ export const applyUpdate = async (
     data.teamId = u.team.teamId;
     data.serviceLineId = u.team.serviceLineId;
     data.deliveredBy = p.deliveredBy ?? u.team.deliveredBy;
+    // ADR 0142: the main team is never also an extra team of the same project.
+    await tx.projectExtraTeam.deleteMany({ where: { projectId: p.id, teamId: u.team.teamId } });
     await tx.workEvent.create({
       data: { projectId: p.id, type: 'TEAM_ASSIGNED', meta: { teamId: u.team.teamId, teamName: unit?.name ?? '' }, createdAt: now },
     });

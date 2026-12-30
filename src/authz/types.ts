@@ -61,6 +61,8 @@ export type ProjectRef = {
    * request. A plain member of the profile's Sales team sees the project only when listed; left out, it fails closed.
    */
   holderIds?: string[];
+  /** ADR 0142: the project's extra Operation teams; each counts as `teamId` does. Left out: none. */
+  extraTeamIds?: string[];
 };
 
 export type IssueRef = {

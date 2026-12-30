@@ -121,9 +121,13 @@ const opsWhere = (scope: WorkScope): Prisma.ProjectWhereInput[] => {
   const member = [...scope.opsMemberTeams];
   // The project's own team or its current order's Delivered By team (the My tickets board rule), so a ticket
   // listed for the team also opens for it.
-  const team = (ids: string[]): Prisma.ProjectWhereInput => ({ OR: [{ teamId: { in: ids } }, { currentOrder: { deliveredByTeamId: { in: ids } } }] });
+  // ADR 0142: an extra Operation team of the project counts as its main team does.
+  const team = (ids: string[]): Prisma.ProjectWhereInput => ({ OR: [{ teamId: { in: ids } }, { currentOrder: { deliveredByTeamId: { in: ids } } }, extraTeamWhere(ids)] });
   return [team(led), ...(member.length ? [{ OR: [{ AND: [team(member), opsLinkWhere(scope.userId)] }, standInWhere(scope.userId, member)] }] : [])];
 };
+
+/** ADR 0142: the project has one of these teams as an extra Operation team. */
+export const extraTeamWhere = (ids: string[]): Prisma.ProjectWhereInput => ({ extraTeams: { some: { teamId: { in: ids } } } });
 
 /**
  * ADR 0102: a member standing in for their team's away Leader reaches every project of that team, as the Leader does,
@@ -134,7 +138,7 @@ const standInWhere = (userId: string | null, teams: string[], now: Date = new Da
   if (!userId) return { id: { in: [] } };
   const day = new Date(`${new Date(now.getTime() + 6 * 60 * 60 * 1000).toISOString().slice(0, 10)}T00:00:00.000Z`);
   const covers = { leadBackups: { some: { backupUserId: userId, awayFrom: { lte: day }, awayTo: { gte: day } } } };
-  return { OR: [{ teamId: { in: teams }, team: covers }, { currentOrder: { deliveredByTeamId: { in: teams }, deliveredByTeam: covers } }] };
+  return { OR: [{ teamId: { in: teams }, team: covers }, { currentOrder: { deliveredByTeamId: { in: teams }, deliveredByTeam: covers } }, { extraTeams: { some: { teamId: { in: teams }, team: covers } } }] };
 };
 
 /**
@@ -182,14 +186,22 @@ export type ProjectSides = {
   salesHeld?: boolean;
   /** ADR 0096: the people who kept this project's thread after it moved to another Operation team. */
   followerIds?: string[];
+  /** ADR 0142: the project's extra Operation teams; each counts as the main team does. Left out: none. */
+  extraTeamIds?: string[];
 };
+
+/** ADR 0142: every Operation team of the project, the main team first. */
+export const projectTeamIds = (p: { teamId: string | null; extraTeamIds?: string[] }): string[] => [
+  ...(p.teamId ? [p.teamId] : []),
+  ...(p.extraTeamIds ?? []).filter((t) => t !== p.teamId),
+];
 
 /** ADR 0096: the person kept this thread after a team change (and has not left it). */
 export const follows = (scope: WorkScope, p: ProjectSides): boolean => !!scope.userId && !!p.followerIds?.includes(scope.userId);
 
 /** T-294: the project's Operation team counts for this person (led team, or member-only team with a link). */
 const reachesOps = (scope: WorkScope, p: ProjectSides): boolean =>
-  !!p.teamId && scope.opsTeams.has(p.teamId) && (!scope.opsMemberTeams.has(p.teamId) || p.opsLinked === true);
+  projectTeamIds(p).some((t) => scope.opsTeams.has(t) && (!scope.opsMemberTeams.has(t) || p.opsLinked === true));
 
 /** T-334 / ADR 0071 §6: the project's Sales team counts for this person (led team, or member-only team with a hold). */
 const reachesSales = (scope: WorkScope, p: ProjectSides): boolean =>
@@ -203,7 +215,8 @@ const reachesSales = (scope: WorkScope, p: ProjectSides): boolean =>
 export const sideOn = (scope: WorkScope, p: ProjectSides): Side | null => {
   // ADR 0096: a follower acts for Operation, as they did before the project changed team.
   // ADR 0106: until there is a team, the Operation Managers who see the project write for Operation.
-  const ops = (!!p.teamId && scope.opsTeams.has(p.teamId)) || (!p.teamId && scope.opsManager) || follows(scope, p);
+  // ADR 0142: an extra Operation team acts for Operation as the main team does.
+  const ops = projectTeamIds(p).some((t) => scope.opsTeams.has(t)) || (!p.teamId && scope.opsManager) || follows(scope, p);
   const sales = !!p.salesTeamId && scope.salesTeams.has(p.salesTeamId);
   if (ops && !sales) return 'OPERATION';
   if (sales && !ops) return 'SALES';
@@ -240,7 +253,7 @@ export const leadsOperation = (scope: WorkScope, teamId: string | null): boolean
 
 /** Leader or manager of either team on the project. */
 export const leadsProject = (scope: WorkScope, p: ProjectSides): boolean =>
-  (!!p.teamId && scope.leads.has(p.teamId)) || (!!p.salesTeamId && scope.leads.has(p.salesTeamId));
+  projectTeamIds(p).some((t) => scope.leads.has(t)) || (!!p.salesTeamId && scope.leads.has(p.salesTeamId));
 
 /**
  * ADR 0035: who may move the project to another Operation team. Viewers never; Super Admin always; a leader or

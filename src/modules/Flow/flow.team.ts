@@ -8,6 +8,7 @@ import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
+import { changeExtraTeams, extraTeamsOf, type TeamRef } from '../Work/work.extraTeams';
 import { changeTeam, teamChoices } from '../Work/work.team';
 import { teamOf } from './flow.rows';
 import { callerOf, flowCtx, type FlowCtx } from './flow.scope';
@@ -22,6 +23,9 @@ import { isOpen } from './flow.step';
 //
 // The change itself is the change-team action (work.team.ts, ADR 0106), for this order only. The project type is saved
 // on the order after it.
+//
+// ADR 0142: several teams may be ticked. The first is the main team (Project.teamId, the path above); the others are
+// extra teams of the same thread (work.extraTeams.ts). Only teams among the caller's choices are added or removed.
 
 export const ORDER_NOT_FOUND = 'Order not found';
 export const TEAM_NOT_ALLOWED = 'Only the Operations Manager of this service line can assign a team.';
@@ -37,7 +41,7 @@ const orderSelect = {
   deliveredByTeamId: true,
   deliveredBy: true,
   projectTypeId: true,
-  project: { select: { teamId: true, serviceLineId: true, category: true, currentOrderId: true } },
+  project: { select: { teamId: true, serviceLineId: true, category: true, currentOrderId: true, extraTeams: { select: { teamId: true } } } },
 } as const;
 
 /** The order, when the caller may open its project; 404 otherwise, as for an id that does not exist. */
@@ -85,10 +89,42 @@ export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: strin
   const ctx = await flowCtx(actor, tree);
   const o = await loadOrder(ctx, orderId);
   if (!(await mayAssignTeam(ctx, o))) throw new AppError(403, TEAM_NOT_ALLOWED);
-  return (await choicesFor(ctx, o)).map((t) => ({ id: t.id, name: t.name, ...(t.line ? { line: t.line } : {}), ...('manager' in t && t.manager ? { manager: t.manager } : {}) }));
+  const choices = await choicesFor(ctx, o);
+  // ADR 0142: each team's Leader(s), and whether the team is ticked now (main or extra).
+  const heads = await prisma.membership.findMany({
+    where: { unitId: { in: choices.map((t) => t.id) }, position: 'HEAD', user: { deletedAt: null, accountStatus: 'ACTIVE' } },
+    orderBy: { user: { fullName: 'asc' } },
+    select: { unitId: true, user: { select: { fullName: true } } },
+  });
+  const leaderOf = (id: string) => heads.filter((h) => h.unitId === id).map((h) => h.user.fullName).join(', ') || null;
+  const ticked = new Set([...(teamOf(o) ? [teamOf(o)!] : []), ...o.project.extraTeams.map((t) => t.teamId)]);
+  return choices.map((t) => ({
+    id: t.id,
+    name: t.name,
+    ...(t.line ? { line: t.line } : {}),
+    ...('manager' in t && t.manager ? { manager: t.manager } : {}),
+    leader: leaderOf(t.id),
+    selected: ticked.has(t.id),
+  }));
 };
 
-export const assignTeamSchema = z.object({ teamId: z.string().uuid(), projectTypeId: z.string().uuid().nullish() }).strict();
+const projectTypeId = z.string().uuid().nullish();
+/** ADR 0142: `{ teamIds, projectTypeId? }`, main team first. The older `{ teamId }` sets only the main team and keeps the extra teams. */
+export const assignTeamSchema = z
+  .union([
+    z
+      .object({
+        teamIds: z
+          .array(z.string().uuid())
+          .min(1)
+          .max(50)
+          .refine((ids) => new Set(ids).size === ids.length, 'Each team only once'),
+        projectTypeId,
+      })
+      .strict(),
+    z.object({ teamId: z.string().uuid(), projectTypeId }).strict(),
+  ])
+  .transform((b) => ({ teamIds: 'teamIds' in b ? b.teamIds : [b.teamId], projectTypeId: b.projectTypeId, mainOnly: !('teamIds' in b) }));
 
 export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, raw: unknown) => {
   const body = assignTeamSchema.parse(raw);
@@ -96,8 +132,13 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
   const o = await loadOrder(ctx, orderId);
   if (!(await mayAssignTeam(ctx, o))) throw new AppError(403, TEAM_NOT_ALLOWED);
   if (!isOpen(o)) throw new AppError(409, ORDER_CLOSED);
-  const team = (await choicesFor(ctx, o)).find((t) => t.id === body.teamId);
+  const choices = await choicesFor(ctx, o);
+  const chosen = new Set(choices.map((t) => t.id));
+  const team = choices.find((t) => t.id === body.teamIds[0]);
   if (!team) throw new AppError(403, TEAM_NOT_YOURS);
+  const current = new Set(o.project.extraTeams.map((t) => t.teamId));
+  // An extra team outside the caller's choices may be sent back as it is, never added.
+  if (body.teamIds.slice(1).some((id) => !chosen.has(id) && !current.has(id))) throw new AppError(403, TEAM_NOT_YOURS);
   if (body.projectTypeId) {
     const type = await prisma.projectType.findFirst({ where: { id: body.projectTypeId, isActive: true }, select: { id: true } });
     if (!type) throw new AppError(400, TYPE_NOT_FOUND);
@@ -105,7 +146,17 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
 
   const sameTeam = o.project.teamId === team.id && teamOf(o) === team.id;
   const typeChanges = !!body.projectTypeId && body.projectTypeId !== o.projectTypeId;
-  if (sameTeam && !typeChanges) throw new AppError(400, 'The order is already with this team');
+  // An older client that sends only `{ teamId }` never drops the extra teams it does not know about.
+  const wanted = (body.mainOnly ? [...current] : body.teamIds.slice(1)).filter((id) => id !== team.id);
+  // Extras the caller may change: added from their choices; removed only when among their choices.
+  const extrasChange = (have: Set<string>) => ({
+    add: wanted.filter((id) => !have.has(id) && chosen.has(id)),
+    remove: [...have].filter((id) => !wanted.includes(id) && chosen.has(id) && id !== team.id),
+  });
+  const planned = extrasChange(current);
+  if (sameTeam && !typeChanges && !planned.add.length && !planned.remove.length) {
+    throw new AppError(400, body.teamIds.length > 1 || current.size ? 'Nothing to change' : 'The order is already with this team');
+  }
   // ADR 0106: only this order moves, into the team's own thread with the client.
   const moved = sameTeam ? null : await changeTeam(actor, tree, o.projectId, team.id, o.id);
   const projectId = moved?.projectId ?? o.projectId;
@@ -122,8 +173,21 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
       });
     });
   }
+  // ADR 0142: the extra teams of the thread the order is in now.
+  const have = await extraTeamsOf(prisma, projectId);
+  const change = extrasChange(new Set(have.map((t) => t.id)));
+  if (change.add.length || change.remove.length) {
+    const nameOf = new Map<string, string>([...choices.map((t) => [t.id, t.name] as const), ...have.map((t) => [t.id, t.name] as const)]);
+    const ref = (id: string): TeamRef => ({ id, name: nameOf.get(id) ?? '' });
+    const done = await prisma.$transaction((tx) => changeExtraTeams(tx, tree, { projectId, add: change.add.map(ref), remove: change.remove.map(ref), actorId: actor.id, side: null, now: new Date() }), {
+      timeout: 60_000,
+      maxWait: 60_000,
+    });
+    await done.publish();
+  }
+  const teams = [{ id: team.id, name: team.name }, ...(await extraTeamsOf(prisma, projectId))];
   // `sees` false: the team is under another Manager, so the caller no longer opens the order.
-  return { orderId: o.id, projectId, sees: !moved || !!moved.project, team: { id: team.id, name: team.name }, projectTypeId: body.projectTypeId ?? o.projectTypeId };
+  return { orderId: o.id, projectId, sees: !moved || !!moved.project, team: { id: team.id, name: team.name }, teams, projectTypeId: body.projectTypeId ?? o.projectTypeId };
 };
 
 const idOf = (raw: unknown): string => {
@@ -138,9 +202,9 @@ export const teamChoicesHandler = catchAsync(async (req: Request, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Teams', data: await teamChoicesFor(actor, tree, idOf(req.query.orderId)) });
 });
 
-/** POST /flow/orders/:orderId/team { teamId, projectTypeId? } */
+/** POST /flow/orders/:orderId/team { teamIds, projectTypeId? } (or the older { teamId }) */
 export const assignTeamHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = callerOf(req);
   const data = await assignTeam(actor, tree, idOf(req.params.orderId), req.body);
-  sendResponse(res, { statusCode: 200, success: true, message: `Assigned to ${data.team.name}.`, data });
+  sendResponse(res, { statusCode: 200, success: true, message: `Assigned to ${data.teams.map((t) => t.name).join(' + ')}.`, data });
 });
