@@ -158,6 +158,18 @@ describe('raise issue', () => {
     // It is not an item: nothing new in the Open queue.
     expect((await get(rakib, '/queue')).body.data).toHaveLength(0);
   });
+
+  it("the Operation Manager raises one too, as Sales does; a team Lead still may not", async () => {
+    expect((await post(imran, `/projects/${harbor}/issues`, { reason: 'CLIENT_MAY_CANCEL', attachments: [shotBy(imran)] })).status).toBe(403);
+    const res = await post(mona, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY', remarks: 'Client upset about the delay', attachments: [shotBy(mona)] });
+    expect(res.status).toBe(200);
+    const issueId = res.body.data.issueId;
+    // The same flow: the Operation team and its Lead, and the Sales holder, are told.
+    const told = (await notes('ISSUE_RAISED', 'issueId', issueId)).map((n) => n.recipientId);
+    for (const u of [imran, rakib, lina]) expect(told).toContain(u.id);
+    expect(told).not.toContain(mona.id);
+    await prisma.issueEntry.update({ where: { id: issueId }, data: { status: 'CANCELLED' } }).catch(() => undefined);
+  });
 });
 
 describe('issue status', () => {

@@ -10,7 +10,7 @@ import { statusChoices } from '../Issue/issue.service';
 import { canSeeOffPortal, noOffPortal, offPortalExtras, offPortalWhere } from '../Issue/issue.offportal';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { isWriter } from '../../authz/rules';
-import { actingSide, isBdtProject, canSetRecordingLink, projectWhere, workFilterWhere, workScope } from './work.access';
+import { actingSide, isBdtProject, canSetRecordingLink, projectTeamIds, projectWhere, workFilterWhere, workScope } from './work.access';
 import { logEvent } from './work.actions';
 import { BDT_MESSAGES_ONLY } from './work.constant';
 import { noticeProjectSelect, workNotice } from './work.notify';
@@ -43,10 +43,18 @@ const requireSales = (actor: Actor, tree: OrgTree, p: ProjectRow) => {
 
 // ───────────────────────── Issues ─────────────────────────
 
+/** Sales raises an issue; so may the Operation Manager of the project's team (the flow after it is the same). */
+const requireIssueRaiser = (actor: Actor, tree: OrgTree, p: ProjectRow) => {
+  const scope = workScope(actor, tree);
+  if (actingSide(actor, scope, sidesOf(p)) === 'SALES') return;
+  if (projectTeamIds(sidesOf(p)).some((t) => scope.opsManagedTeams.has(t))) return;
+  throw new AppError(403, SALES_ONLY);
+};
+
 export const raiseIssue = async (actor: Actor, tree: OrgTree, projectId: string, body: IssueRaiseBody) => {
   const scope = workScope(actor, tree);
   const p = await loadProject(scope, projectId, { noTeam: true });
-  requireSales(actor, tree, p);
+  requireIssueRaiser(actor, tree, p);
   if (isBdtProject(scope, sidesOf(p))) throw new AppError(400, BDT_MESSAGES_ONLY);
   const remarks = body.remarks ? stripTags(body.remarks).trim() : '';
   if (body.reason === 'CUSTOM' && !remarks) throw new AppError(400, 'Write remarks for a custom reason');
