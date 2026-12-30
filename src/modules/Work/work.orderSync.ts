@@ -359,7 +359,8 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
     // T-296: Delivered or Done ends what Request delivery and QC waiting waited for; Portal Bot closes them.
     if (stage && isClosedStage(stage.to)) afterCommit.push(...(await closeOrderTickets(tx, u.order.id, ['REQUEST_DELIVERY', 'QC_WAITING'], null, now)));
     // Any other move out of QC or Delivery requested ends those tickets too, and rejects a message held for QC.
-    if (stage) afterCommit.push(...(await stageLeft(tx, { orderId: u.order.id, from: stage.from, actorId: null, at: now })));
+    // Delivered or Done keeps its own handling above, so a held message is not marked sent back there.
+    if (stage && !isClosedStage(stage.to)) afterCommit.push(...(await stageLeft(tx, { orderId: u.order.id, from: stage.from, actorId: null, at: now })));
     if (u.status) {
       // data model: an order's KAM status change keeps the KAM_STATUS type, now with orderId. The job's project
       // status step may have written the same change a moment ago (same clock): that line gets the order instead.
