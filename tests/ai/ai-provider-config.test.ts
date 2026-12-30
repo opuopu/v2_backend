@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest';
 // with AI_API_KEY (today's behaviour), else off. config.ai.model is the active provider's main model.
 
 import { loadConfig } from '../../src/config';
-import { costUsd } from '../../src/modules/Ai/ai.provider';
+import { costUsd, geminiFilesAllowed } from '../../src/modules/Ai/ai.provider';
+import { refusedInProduction } from '../../src/modules/Ai/ai.settings';
 
 const base: NodeJS.ProcessEnv = { ...process.env, AI_PROVIDER: undefined, AI_API_KEY: undefined, AI_MODEL: undefined, GROQ_API_KEY: undefined, GROQ_MODEL: undefined, GROQ_FAST_MODEL: undefined };
 const ai = (env: NodeJS.ProcessEnv) => loadConfig({ ...base, ...env }).ai;
@@ -45,5 +46,16 @@ describe('AI provider choice', () => {
   it('prices the Groq models (not the high fallback)', () => {
     expect(costUsd('llama-3.3-70b-versatile', 1_000_000, 1_000_000)).toBeCloseTo(1.38, 6);
     expect(costUsd('llama-3.1-8b-instant', 1_000_000, 1_000_000)).toBeCloseTo(0.13, 6);
+  });
+
+  it('allows the free tier in production only for Groq; a free Gemini key stays blocked, also for files', () => {
+    expect(refusedInProduction('production', 'groq', 'free')).toBe(false);
+    expect(refusedInProduction('production', 'gemini', 'free')).toBe(true);
+    expect(refusedInProduction('production', 'gemini', 'paid')).toBe(false);
+    expect(refusedInProduction('development', 'gemini', 'free')).toBe(false);
+    expect(geminiFilesAllowed('production', 'AIza_x', 'free')).toBe(false);
+    expect(geminiFilesAllowed('production', 'AIza_x', 'paid')).toBe(true);
+    expect(geminiFilesAllowed('development', 'AIza_x', 'free')).toBe(true);
+    expect(geminiFilesAllowed('production', null, 'paid')).toBe(false);
   });
 });
