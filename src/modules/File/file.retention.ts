@@ -3,7 +3,8 @@ import config from '../../config';
 import AppError from '../../errors/AppError';
 import { registerJob } from '../../jobs/registry';
 import { prisma } from '../../lib/prisma';
-import { deleteObject } from '../../lib/storage';
+import { deleteObject, listObjects } from '../../lib/storage';
+import { FILE_REMOVED } from './file.kept';
 import { issuesDue, meetingsDue, removeOldIssues, removeOldMeetings } from './issueMeeting.retention';
 import { deliveredBdtDue, removeDeliveredBdt } from '../Work/work.bdtCleanup';
 import { bdtUpdatesDue, removeOldBdtUpdates } from '../BdtUpdate/bdtUpdate.service';
@@ -24,11 +25,13 @@ import { bdtUpdatesDue, removeOldBdtUpdates } from '../BdtUpdate/bdtUpdate.servi
 //
 // Direct Clients (ADR 0140): every WhatsApp file (pictures, documents, audio, video) goes DC_FILE_RETENTION_DAYS, 90,
 // after it arrived or was sent. The message and the file's name and size stay; the cleared storageKey marks it removed.
+// A file that fails to delete is passed over, so it never holds back the newer ones; 50 failures in a row end the run
+// (the store is likely down). Uploads that were never sent (direct-clients/{client}/up/...) go after a day.
 //
 // Deleting cannot be undone. It is on in production and off elsewhere, where the job only says how much it would delete;
 // FILE_RETENTION=true or false decides it by hand.
 
-export const FILE_REMOVED = 'This file is no longer kept. Old screenshots and PDFs are removed after a while.';
+export { FILE_REMOVED };
 /** Files deleted in one run; the rest go the next night. */
 const PER_RUN = 2000;
 const DAY = 86_400_000;
@@ -97,40 +100,104 @@ export const filesDue = async (now: Date, only?: string[]): Promise<Due[]> => {
   ].slice(0, PER_RUN);
 };
 
-/** Direct Clients files past their days, the oldest first. `clientIds` limits it to some clients (tests). */
-export const dcFilesDue = async (now: Date, clientIds?: string[]): Promise<{ id: string; key: string }[]> => {
+type DcDue = { id: string; key: string; createdAt: Date };
+
+/** Direct Clients files past their days, the oldest first, after `after`. `clientIds` limits it to some clients (tests). */
+export const dcFilesDue = async (now: Date, clientIds?: string[], after?: DcDue, take = PER_RUN): Promise<DcDue[]> => {
   const rows = await prisma.dcAttachment.findMany({
     where: {
       state: 'READY',
       storageKey: { not: null },
       createdAt: { lt: daysBefore(now, config.retention_days.dcFile) },
       ...(clientIds ? { message: { clientId: { in: clientIds } } } : {}),
+      ...(after ? { OR: [{ createdAt: { gt: after.createdAt } }, { createdAt: after.createdAt, id: { gt: after.id } }] } : {}),
     },
-    orderBy: { createdAt: 'asc' },
-    take: PER_RUN,
-    select: { id: true, storageKey: true },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    take,
+    select: { id: true, storageKey: true, createdAt: true },
   });
-  return rows.map((r) => ({ id: r.id, key: r.storageKey! }));
+  return rows.map((r) => ({ id: r.id, key: r.storageKey!, createdAt: r.createdAt }));
 };
+
+/** Failures in a row that end a run. */
+const STOP_AFTER = 50;
 
 /** Deletes the stored file and clears its key; the message and the attachment row stay. */
 export const removeOldDcFiles = async (
   now: Date = new Date(),
-  opts: { clientIds?: string[]; remove?: (key: string) => Promise<void> } = {},
+  opts: { clientIds?: string[]; remove?: (key: string) => Promise<void>; page?: number } = {},
 ): Promise<{ removed: number; failed: number }> => {
-  const due = await dcFilesDue(now, opts.clientIds);
   const remove = opts.remove ?? deleteObject;
   let removed = 0;
   let failed = 0;
-  for (const f of due) {
-    try {
-      await remove(f.key);
-      await prisma.dcAttachment.update({ where: { id: f.id }, data: { storageKey: null } });
-      removed++;
-    } catch (err) {
-      failed++;
-      console.error('Removing an old Direct Clients file failed', f.id, (err as Error).message);
+  let inARow = 0;
+  let after: DcDue | undefined;
+  for (let tried = 0; removed < PER_RUN && tried < 3 * PER_RUN; ) {
+    const due = await dcFilesDue(now, opts.clientIds, after, opts.page ?? 500);
+    if (!due.length) break;
+    for (const f of due) {
+      if (removed >= PER_RUN) break;
+      tried++;
+      after = f;
+      try {
+        await remove(f.key);
+        await prisma.dcAttachment.update({ where: { id: f.id }, data: { storageKey: null } });
+        removed++;
+        inARow = 0;
+      } catch (err) {
+        failed++;
+        console.error('Removing an old Direct Clients file failed', f.id, (err as Error).message);
+        if (++inARow >= STOP_AFTER) {
+          console.warn(`Direct Clients files: ${STOP_AFTER} failures in a row, the rest wait for the next night`);
+          return { removed, failed };
+        }
+      }
     }
+  }
+  return { removed, failed };
+};
+
+type Lister = (prefix: string, next?: string) => Promise<{ items: { key: string; lastModified: Date }[]; next?: string }>;
+const UNSENT = /^direct-clients\/[^/]+\/up\//;
+
+/**
+ * Uploads to a Direct Clients chat that no message holds, a day after the upload. `dry` only counts them.
+ * `prefix` narrows the list (tests).
+ */
+export const removeDcUnsentUploads = async (
+  now: Date = new Date(),
+  opts: { list?: Lister; remove?: (key: string) => Promise<void>; dry?: boolean; prefix?: string } = {},
+): Promise<{ removed: number; failed: number }> => {
+  const list = opts.list ?? listObjects;
+  const remove = opts.remove ?? deleteObject;
+  const before = now.getTime() - DAY;
+  let removed = 0;
+  let failed = 0;
+  let next: string | undefined;
+  for (let pages = 0; pages < 200 && removed + failed < PER_RUN; pages++) {
+    const page = await list(opts.prefix ?? 'direct-clients/', next);
+    const old = page.items.filter((o) => UNSENT.test(o.key) && o.lastModified.getTime() < before);
+    if (old.length) {
+      const held = new Set(
+        (await prisma.dcAttachment.findMany({ where: { storageKey: { in: old.map((o) => o.key) } }, select: { storageKey: true } })).map((r) => r.storageKey),
+      );
+      for (const o of old) {
+        if (held.has(o.key) || removed + failed >= PER_RUN) continue;
+        if (opts.dry) {
+          removed++;
+          continue;
+        }
+        try {
+          await remove(o.key);
+          removed++;
+        } catch (err) {
+          failed++;
+          console.error('Removing an unsent Direct Clients upload failed', o.key, (err as Error).message);
+        }
+      }
+    }
+    next = page.next;
+    if (!next) break;
   }
   return { removed, failed };
 };
@@ -175,6 +242,8 @@ export const fileRetention = async (): Promise<void> => {
       bdtUpdatesDue(now, config.retention_days.bdt),
       dcFilesDue(now),
     ]);
+    const unsent = await removeDcUnsentUploads(now, { dry: true }).catch(() => ({ removed: 0, failed: 0 }));
+    if (unsent.removed) console.warn(`Direct Clients: ${unsent.removed} unsent uploads are over a day old. FILE_RETENTION is off, so they stay.`);
     if (files.length || orders.length || issues.length || meetings.length || updates.length || dc.length)
       console.warn(
         `Old files: ${files.length} files, ${dc.length} Direct Clients files, ${orders.length} delivered BDT orders, ${updates.length} sent BDT updates, ${issues.length} resolved issues and ${meetings.length} past meetings are past their days. FILE_RETENTION is off, so they stay.`,
@@ -193,5 +262,10 @@ export const fileRetention = async (): Promise<void> => {
   if (removed || failed) console.warn(`Old files: ${removed} removed, ${failed} failed`);
   const dc = await removeOldDcFiles(now);
   if (dc.removed || dc.failed) console.warn(`Direct Clients files: ${dc.removed} removed, ${dc.failed} failed`);
+  const unsent = await removeDcUnsentUploads(now).catch((err: Error) => {
+    console.error('Listing unsent Direct Clients uploads failed', err.message);
+    return { removed: 0, failed: 0 };
+  });
+  if (unsent.removed || unsent.failed) console.warn(`Unsent Direct Clients uploads: ${unsent.removed} removed, ${unsent.failed} failed`);
 };
 registerJob({ name: 'fileRetention', cron: FILE_RETENTION_CRON, singleton: true, handler: fileRetention });

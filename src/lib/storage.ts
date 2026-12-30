@@ -1,4 +1,4 @@
-import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import config from '../config';
 
@@ -49,6 +49,15 @@ export const copyObject = async (sourceKey: string, destKey: string): Promise<vo
 /** Stores bytes the server itself produced (link preview images, T-146). */
 export const putObject = async (key: string, bytes: Buffer, contentType: string): Promise<void> => {
   await client.send(new PutObjectCommand({ Bucket: config.s3_bucket, Key: key, Body: bytes, ContentType: contentType, ContentLength: bytes.length }));
+};
+
+/** One page (up to 1000) of the objects under a prefix; `next` continues the list. */
+export const listObjects = async (prefix: string, next?: string): Promise<{ items: { key: string; lastModified: Date }[]; next?: string }> => {
+  const res = await client.send(new ListObjectsV2Command({ Bucket: config.s3_bucket, Prefix: prefix, ContinuationToken: next }));
+  return {
+    items: (res.Contents ?? []).filter((o) => o.Key && o.LastModified).map((o) => ({ key: o.Key!, lastModified: o.LastModified! })),
+    next: res.IsTruncated ? res.NextContinuationToken : undefined,
+  };
 };
 
 export const deleteObject =async (key: string): Promise<void> => {

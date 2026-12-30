@@ -449,6 +449,20 @@ describe('sending (dc-send)', () => {
     expect((await prisma.dcAttachment.findFirst({ where: { messageId: m.id } }))!.waMediaId).toMatch(/^media-up-/);
   });
 
+  it('a failed message whose file the nightly job removed cannot be retried, and a send says the file is no longer kept', async () => {
+    const c = await mkClient();
+    const m = await queuedOut(c.id, { kind: 'FILE', sendStatus: 'FAILED', failReason: 'Timed out', attachments: { create: { storageKey: null, fileName: 'old-quote.pdf', mimeType: 'application/pdf', size: 13 } } });
+    const r = await request(app).post(`/api/v1/direct-clients/messages/${m.id}/retry`).set(auth(admin));
+    expect(r.status).toBe(409);
+    expect(r.body.message).toMatch(/no longer kept/);
+    expect((await prisma.dcMessage.findUniqueOrThrow({ where: { id: m.id } })).sendStatus).toBe('FAILED');
+
+    // A send that was already queued when the file went.
+    await prisma.dcMessage.update({ where: { id: m.id }, data: { sendStatus: 'QUEUED', failReason: null } });
+    await runDcSend(m.id, { final: false }).catch(() => undefined);
+    expect((await prisma.dcMessage.findUniqueOrThrow({ where: { id: m.id } })).failReason).toMatch(/no longer kept/);
+  });
+
   it('sends each of several files as its own media message, the first with the caption', async () => {
     const c = await mkClient();
     const files = [1, 2, 3].map((i) => ({ storageKey: `direct-clients/${c.id}/f${i}.pdf`, fileName: `part-${i}.pdf`, mimeType: 'application/pdf', size: 13 }));
