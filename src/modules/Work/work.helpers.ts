@@ -33,6 +33,8 @@ const projectSelect = {
   clientUserId: true,
   teamId: true,
   currentOrder: { select: { id: true, deliveredByTeamId: true } },
+  // ADR 0142: the Leader of an extra Operation team adds and removes helpers of their own team.
+  extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } },
 } as const;
 type ProjectRow = Prisma.ProjectGetPayload<{ select: typeof projectSelect }>;
 
@@ -53,8 +55,17 @@ const requireHelperLead = (actor: Actor, tree: OrgTree, p: ProjectRow): string =
     if (actor.systemRole === 'SUPER_ADMIN') throw new AppError(409, HELPER_NO_TEAM);
     throw new AppError(403, HELPER_NOT_ALLOWED);
   }
-  if (!canAssignInTeam(actor, tree, teamId)) throw new AppError(403, HELPER_NOT_ALLOWED);
-  return teamId!;
+  if (canAssignInTeam(actor, tree, teamId)) return teamId!;
+  const extra = p.extraTeams.map((t) => t.teamId).find((t) => t !== teamId && opsTeam(tree, t) && canAssignInTeam(actor, tree, t));
+  if (extra) return extra;
+  throw new AppError(403, HELPER_NOT_ALLOWED);
+};
+
+/** ADR 0142: a Leader reached through an extra team removes only the helpers of that team. */
+const requireOwnHelper = async (db: Tx, tree: OrgTree, p: ProjectRow, teamId: string, userId: string): Promise<void> => {
+  if (teamId === projectOpsTeamOf(p)) return;
+  const inTeam = await db.membership.findFirst({ where: { unitId: teamId, userId }, select: { id: true } });
+  if (!inTeam) throw new AppError(403, HELPER_NOT_ALLOWED);
 };
 
 const nameOf = async (db: Tx, id: string) => (await db.user.findUnique({ where: { id }, select: { fullName: true } }))?.fullName ?? 'Someone';
@@ -139,6 +150,7 @@ export const removeHelper = async (actor: Actor, tree: OrgTree, projectId: strin
   const out = await prisma.$transaction(async (tx) => {
     const p = await loadProject(tx, projectId);
     const teamId = requireHelperLead(actor, tree, p);
+    await requireOwnHelper(tx, tree, p, teamId, userId);
     const { count } = await tx.projectHelper.deleteMany({ where: { projectId, userId } });
     if (count !== 1) throw new AppError(404, NOT_A_HELPER);
     const [name, byName] = await Promise.all([nameOf(tx, userId), nameOf(tx, actor.id)]);

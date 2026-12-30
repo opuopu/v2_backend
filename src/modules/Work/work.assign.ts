@@ -101,7 +101,7 @@ const orderSelect = {
   priority: true,
   internalDeadlineAt: true,
   assignee: { select: { fullName: true } },
-  project: { select: { teamId: true, name: true, clientUserId: true } },
+  project: { select: { teamId: true, name: true, clientUserId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
 } as const;
 type OrderRow = Prisma.OrderGetPayload<{ select: typeof orderSelect }>;
 
@@ -119,8 +119,17 @@ const requireAssigner = async (actor: Actor, tree: OrgTree, o: OrderRow, now: Da
     if (actor.systemRole === 'SUPER_ADMIN') throw new AppError(409, NO_TEAM);
     throw new AppError(403, NOT_ALLOWED);
   }
-  if (!(await canLeadTeam(actor, tree, teamId, now))) throw new AppError(403, NOT_ALLOWED);
-  return teamId!;
+  if (await canLeadTeam(actor, tree, teamId, now)) return teamId!;
+  // ADR 0142: the Leader of an extra Operation team of the project assigns from their own team.
+  const extra = await extraTeamLedBy(actor, tree, o.project.extraTeams.map((t) => t.teamId).filter((t) => t !== teamId), now);
+  if (extra) return extra;
+  throw new AppError(403, NOT_ALLOWED);
+};
+
+/** ADR 0142: the first of these extra Operation teams the caller leads (Leader, Manager above, or the Leader's backup today), or null. */
+export const extraTeamLedBy = async (actor: Actor, tree: OrgTree, teamIds: string[], now: Date = new Date()): Promise<string | null> => {
+  for (const t of teamIds) if (opsTeam(tree, t) && (await canLeadTeam(actor, tree, t, now))) return t;
+  return null;
 };
 
 type Member = { id: string; fullName: string };

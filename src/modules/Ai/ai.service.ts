@@ -44,6 +44,7 @@ const projectRefSelect = {
   salesPersonId: true,
   profile: REF_PROFILE_SELECT,
   assignees: { select: { userId: true } },
+  extraTeams: { select: { teamId: true } }, // ADR 0142
 } satisfies Prisma.ProjectSelect;
 
 type Blocked = 'CAPPED' | 'REFUSED';

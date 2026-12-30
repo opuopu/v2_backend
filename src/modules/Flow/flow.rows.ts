@@ -24,6 +24,8 @@ export type OrderRow = {
   phase: string | null;
   serviceLine: Unit | null;
   team: Unit | null;
+  /** ADR 0142: every Operation team of the order, main team first; empty while it has none. */
+  teams: Unit[];
   assignee: Person | null;
   dueAt: string | null;
   /** The day the order came in, YYYY-MM-DD. */
@@ -80,6 +82,8 @@ export const rowSelect = {
       lastSyncedAt: true,
       salesPerson: { select: { fullName: true } },
       profile: { select: { name: true, salesTeamId: true } },
+      // ADR 0142: the project's extra Operation teams, oldest first.
+      extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true, team: { select: { name: true } } } },
       issues: { where: { status: { in: [...ISSUE_OPEN] } }, orderBy: { createdAt: 'asc' }, select: { id: true, summary: true, status: true } },
     },
   },
@@ -176,6 +180,7 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
       phase: siblings.length > 1 && at >= 0 ? `Order ${at + 1} of ${siblings.length}` : null,
       serviceLine: unit(lineId),
       team: unit(teamId),
+      teams: teamId ? [unit(teamId), ...o.project.extraTeams.filter((t) => t.teamId !== teamId).map((t) => ({ id: t.teamId, name: t.team.name }))].filter((u): u is Unit => !!u) : [],
       assignee: people.assignee,
       dueAt: o.deadlineAt ? o.deadlineAt.toISOString() : null,
       orderDate: o.startDate ? o.startDate.toISOString().slice(0, 10) : null,

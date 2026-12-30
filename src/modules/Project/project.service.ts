@@ -76,6 +76,7 @@ type RefSource = {
   salesPersonId: string | null;
   profile: { salesTeamId: string | null; holds?: { userId: string }[] } | null;
   assignees: { userId: string }[];
+  extraTeams?: { teamId: string }[];
 };
 
 
@@ -86,6 +87,7 @@ export const refOf = (r: RefSource): ProjectRef => ({
   assigneeIds: r.assignees.map((a) => a.userId),
   noSalesTeam: !r.profile?.salesTeamId,
   holderIds: r.profile?.holds?.map((h) => h.userId) ?? [],
+  ...(r.extraTeams?.length ? { extraTeamIds: r.extraTeams.map((t) => t.teamId) } : {}),
 });
 
 /**
@@ -224,6 +226,7 @@ const loadRef = async (id: string) =>
       salesPersonId: true,
       profile: REF_PROFILE_SELECT,
       assignees: { select: { userId: true } },
+      extraTeams: { select: { teamId: true } }, // ADR 0142
     },
   });
 

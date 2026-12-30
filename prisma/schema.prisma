@@ -488,6 +488,7 @@ model OrgUnit {
   leadBackups         LeadBackup[]       @relation("BackupTeam")
   dcClientsTeam       DirectClient[]     @relation("DcTeam") // ADR 0140, no SQL
   dcClientsSalesTeam  DirectClient[]     @relation("DcSalesTeam")
+  extraTeamProjects   ProjectExtraTeam[] @relation("ProjectExtraTeam") // ADR 0142
 
   @@unique([parentId, name])
   @@index([type])
@@ -757,6 +758,7 @@ model Project {
   threadTurn ThreadTurn? // ADR 0070
   helpers    ProjectHelper[]
   followers  ProjectFollower[]
+  extraTeams ProjectExtraTeam[] // ADR 0142: Operation teams besides teamId, sharing this one thread
 
   // ADR 0063
   aiCalls   AiCall[]
@@ -2427,4 +2429,19 @@ model WaWebhookEvent {
 
   @@index([processedAt, receivedAt])
   @@map("wa_webhook_events")
+}
+
+/// ADR 0142: an Operation team that works on a project besides its main team (Project.teamId). Every team shares the
+/// project's one thread; KAM sync reads and writes only the main team.
+model ProjectExtraTeam {
+  projectId String   @db.Uuid
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  teamId    String   @db.Uuid
+  team      OrgUnit  @relation("ProjectExtraTeam", fields: [teamId], references: [id], onDelete: Restrict)
+  addedById String?  @db.Uuid
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([projectId, teamId])
+  @@index([teamId])
+  @@map("project_extra_teams")
 }

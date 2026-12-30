@@ -49,6 +49,7 @@ const projectSelect = {
   profile: REF_PROFILE_SELECT,
   serviceLine: { select: { name: true } },
   assignees: { select: { userId: true } },
+  extraTeams: { select: { teamId: true } }, // ADR 0142
 } satisfies Prisma.ProjectSelect;
 
 type ProjectRow = Prisma.ProjectGetPayload<{ select: typeof projectSelect }>;
