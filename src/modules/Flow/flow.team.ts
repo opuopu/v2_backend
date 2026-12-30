@@ -12,14 +12,15 @@ import { changeExtraTeams, extraTeamsOf, type TeamRef } from '../Work/work.extra
 import { changeTeam, teamChoices } from '../Work/work.team';
 import { teamOf } from './flow.rows';
 import { callerOf, flowCtx, type FlowCtx } from './flow.scope';
-import { isOpen } from './flow.step';
+import { alreadyGiven } from './flow.needsTeam';
+import { isOpen, NO_TEAM_WHERE } from './flow.step';
 
 // ADR 0102: "Assign a team" (GET /flow/team-choices?orderId=, POST /flow/orders/:orderId/team).
 //
 // Who: the Super Admin, or the Operations Manager above the order's team. While the order has no team: an Operations
-// Manager whose service line is the order's, or any Operations Manager when the line cannot be known (flow.scope.ts).
-// A Manager gives an order without a team to any Operation team, since its Category may be wrong in the sheet (ADR 0106
-// §7); once it has a team, only among the teams under their own service lines. Team Leaders, members, Sales and Viewers never.
+// Manager whose service line is the order's one line (flow.scope.ts); a service that maps to no line or to several is
+// the Super Admin's alone (2026-12-30). A Manager picks only among the teams under their own service lines.
+// Team Leaders, members, Sales and Viewers never.
 //
 // The change itself is the change-team action (work.team.ts, ADR 0106), for this order only. The project type is saved
 // on the order after it.
@@ -44,11 +45,15 @@ const orderSelect = {
   project: { select: { teamId: true, serviceLineId: true, category: true, currentOrderId: true, extraTeams: { select: { teamId: true } } } },
 } as const;
 
-/** The order, when the caller may open its project; 404 otherwise, as for an id that does not exist. */
-const loadOrder = async (ctx: FlowCtx, orderId: string) => {
+/**
+ * The order, when the caller may open its project; 404 otherwise, as for an id that does not exist. 2026-12-30: an
+ * Operations Manager asking for an order that needs a team outside their service line gets 403.
+ */
+export const loadOrder = async (ctx: FlowCtx, orderId: string) => {
   const o = await prisma.order.findFirst({ where: { AND: [{ id: orderId }, ctx.scopeWhere] }, select: orderSelect });
-  if (!o) throw new AppError(404, ORDER_NOT_FOUND);
-  return o;
+  if (o) return o;
+  if (ctx.scope.opsManager && (await prisma.order.count({ where: { AND: [{ id: orderId }, NO_TEAM_WHERE] } }))) throw new AppError(403, TEAM_NOT_ALLOWED);
+  throw new AppError(404, ORDER_NOT_FOUND);
 };
 
 /** Whether the caller may give this order a team. Checked on the server for the choices, the action and the page flag. */
@@ -59,16 +64,17 @@ export const mayAssignTeam = async (ctx: FlowCtx, o: { deliveredByTeamId: string
   if (ctx.actor.systemRole === 'SUPER_ADMIN') return true;
   if (teamId) return ctx.scope.opsManagedTeams.has(teamId);
   if (!ctx.scope.opsManager) return false;
-  // ADR 0106: several Managers may share a service; any of them gives the team.
-  const lines = (await ctx.matcher()).linesOf(o.project);
-  return lines.length === 0 || lines.some((l) => ctx.lines.includes(l));
+  // ADR 0106: several Managers may share a line; any of them gives the team. 2026-12-30: a service that maps to no
+  // line, or to more than one, is the Super Admin's alone.
+  const line = (await ctx.matcher()).lineOf(o.project);
+  return !!line && ctx.lines.includes(line);
 };
 
 /**
  * The teams the caller may pick for this order. Super Admin: every team. An Operations Manager: only the teams under
  * their own service line(s) (2026-12-30); another line's team is refused by assignTeam as not in this list.
  */
-const choicesFor = async (ctx: FlowCtx, _o: Parameters<typeof mayAssignTeam>[1]) => {
+export const choicesFor = async (ctx: FlowCtx, _o: Parameters<typeof mayAssignTeam>[1]) => {
   const all = await teamChoices(ctx.tree);
   if (ctx.actor.systemRole === 'SUPER_ADMIN') return all.map((t) => ({ ...t, line: null as string | null }));
   return all.filter((t) => ctx.scope.opsManagedTeams.has(t.id)).map((t) => ({ ...t, line: null as string | null }));
@@ -98,7 +104,9 @@ export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: strin
 };
 
 const projectTypeId = z.string().uuid().nullish();
-/** ADR 0142: `{ teamIds, projectTypeId? }`, main team first. The older `{ teamId }` sets only the main team and keeps the extra teams. */
+/** 2026-12-30: "Choose team" on an order that needs a team: refused with 409 when it got a team meanwhile. */
+const expectNoTeam = z.literal(true).optional();
+/** ADR 0142: `{ teamIds, projectTypeId?, expectNoTeam? }`, main team first. The older `{ teamId }` sets only the main team and keeps the extra teams. */
 export const assignTeamSchema = z
   .union([
     z
@@ -109,15 +117,21 @@ export const assignTeamSchema = z
           .max(50)
           .refine((ids) => new Set(ids).size === ids.length, 'Each team only once'),
         projectTypeId,
+        expectNoTeam,
       })
       .strict(),
-    z.object({ teamId: z.string().uuid(), projectTypeId }).strict(),
+    z.object({ teamId: z.string().uuid(), projectTypeId, expectNoTeam }).strict(),
   ])
-  .transform((b) => ({ teamIds: 'teamIds' in b ? b.teamIds : [b.teamId], projectTypeId: b.projectTypeId, mainOnly: !('teamIds' in b) }));
+  .transform((b) => ({ teamIds: 'teamIds' in b ? b.teamIds : [b.teamId], projectTypeId: b.projectTypeId, mainOnly: !('teamIds' in b), expectNoTeam: !!b.expectNoTeam }));
 
 export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, raw: unknown) => {
   const body = assignTeamSchema.parse(raw);
   const ctx = await flowCtx(actor, tree);
+  // Checked before the scope: the team given meanwhile may be one the caller no longer sees.
+  if (body.expectNoTeam && isWriter(ctx.actor) && (ctx.actor.systemRole === 'SUPER_ADMIN' || ctx.scope.opsManager)) {
+    const given = await alreadyGiven(orderId);
+    if (given) throw new AppError(409, given);
+  }
   const o = await loadOrder(ctx, orderId);
   if (!(await mayAssignTeam(ctx, o))) throw new AppError(403, TEAM_NOT_ALLOWED);
   if (!isOpen(o)) throw new AppError(409, ORDER_CLOSED);
@@ -147,7 +161,13 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
     throw new AppError(400, body.teamIds.length > 1 || current.size ? 'Nothing to change' : 'The order is already with this team');
   }
   // ADR 0106: only this order moves, into the team's own thread with the client.
-  const moved = sameTeam ? null : await changeTeam(actor, tree, o.projectId, team.id, o.id);
+  const moved = sameTeam
+    ? null
+    : await changeTeam(actor, tree, o.projectId, team.id, o.id).catch(async (err: unknown) => {
+        // Two Managers saving at once: the second one hears who won.
+        const given = body.expectNoTeam && err instanceof AppError && err.statusCode === 409 ? await alreadyGiven(o.id) : null;
+        throw given ? new AppError(409, given) : err;
+      });
   const projectId = moved?.projectId ?? o.projectId;
   if (typeChanges) {
     await prisma.$transaction(async (tx) => {

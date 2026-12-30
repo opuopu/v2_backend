@@ -15,7 +15,7 @@ import { ISSUE_OPEN, NO_TEAM_WHERE } from './flow.step';
 // its project already passes `projectWhere` (the rule that opens a project), and then narrowed:
 //   - an Operation member (no Lead or Manager role over the team) gets only orders assigned to them, and the current
 //     order of projects they help on;
-//   - an Operations Manager gets an order with no team only when its service line is theirs, or cannot be known.
+//   - an Operations Manager gets an order with no team only when its one service line is theirs (2026-12-30).
 // A Sales member's rows come from `projectWhere` itself: only the profiles they hold now.
 //
 // Every list and count is inside `baseOrderWhere`: the current KAM tab as every projects list decides it
@@ -48,11 +48,14 @@ export const managedLines = (actor: Actor, tree: OrgTree): string[] => {
 // ───────────────────────── The service line of an order with no team ─────────────────────────
 
 export type LineMatcher = {
-  /** The service line of a project that has no team, or null when it cannot be known. */
+  /** The one service line of a project that has no team, or null when its service maps to no line or to more than one. */
   lineOf: (p: { serviceLineId: string | null; category: string | null }) => string | null;
   /** ADR 0106: every line the project may wait for. */
   linesOf: (p: { serviceLineId: string | null; category: string | null }) => string[];
-  /** Projects of these lines, for orders with no team (the caller adds `NO_TEAM_WHERE`); with `unknown`, also those whose line cannot be known. */
+  /**
+   * Projects of these lines, for orders with no team (the caller adds `NO_TEAM_WHERE`); with `unknown`, also those whose
+   * line cannot be known. A category that names more than one line is no line's (2026-12-30: Super Admin chooses).
+   */
   where: (lines: string[], unknown: boolean) => PW;
 };
 
@@ -64,10 +67,19 @@ export const buildLineMatcher = async (tree: OrgTree): Promise<LineMatcher> => {
   const linesOf: LineMatcher['linesOf'] = (p) => (p.serviceLineId ? [p.serviceLineId] : linesOfCategory(tree, p.category));
   return {
     linesOf,
-    lineOf: (p) => linesOf(p)[0] ?? null,
+    lineOf: (p) => {
+      const lines = linesOf(p);
+      return lines.length === 1 ? lines[0] : null;
+    },
     where: (mine, unknown) => {
       const names = (ids: string[]) => [...new Set(ids.map((id) => tree.get(id)?.name?.trim()).filter((n): n is string => !!n))];
-      const own = names(mine);
+      // Only a name one line alone carries finds that line.
+      const carriers = new Map<string, number>();
+      for (const id of opsLines(tree)) {
+        const n = tree.get(id)?.name?.trim().toLowerCase();
+        if (n) carriers.set(n, (carriers.get(n) ?? 0) + 1);
+      }
+      const own = names(mine).filter((n) => carriers.get(n.toLowerCase()) === 1);
       const known = names(opsLines(tree));
       return {
         OR: [
@@ -121,13 +133,16 @@ export const flowCtx = async (actor: Actor, tree: OrgTree, now: Date = new Date(
     const me = scope.userId;
     // The person's scope without the teams they reach only as a member: on those, only their own orders count.
     const led: WorkScope = { ...scope, opsTeams: new Set([...scope.opsTeams].filter((t) => !scope.opsMemberTeams.has(t))), opsMemberTeams: new Set() };
-    const noTeam: OW[] = scope.opsManager ? [{ AND: [NO_TEAM_WHERE, { project: (await matcher()).where(lines, true) }] }] : [];
+    // 2026-12-30: an order that needs a team is only for the Managers of its one service line; one whose service maps to
+    // no line (or several) is the Super Admin's alone.
+    const noTeam: OW[] = scope.opsManager ? [{ AND: [NO_TEAM_WHERE, { project: (await matcher()).where(lines, false) }] }] : [];
     const own: OW[] = me && scope.opsMemberTeams.size > 0 ? [{ assigneeId: me }, { currentFor: { some: {} }, project: { helpers: { some: { userId: me } } } }] : [];
     const usual: OW = {
       AND: [
         // Nothing the project page would refuse.
         { project: projectWhere(scope, { noTeam: true }) },
-        { OR: [{ project: projectWhere(led) }, ...own, ...noTeam] },
+        // A Manager reaches an order that needs a team only through its line (noTeam), never through the project's team.
+        { OR: [scope.opsManager ? { AND: [{ project: projectWhere(led) }, { NOT: NO_TEAM_WHERE }] } : { project: projectWhere(led) }, ...own, ...noTeam] },
       ],
     };
     scopeWhere = standIn.length ? { OR: [usual, teamOrderWhere(standIn)] } : usual;

@@ -1,6 +1,6 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import { linesOfCategory } from './work.lines';
-import { ancestorsOf, departmentKindOf } from '../../authz/rules';
+import { ancestorsOf } from '../../authz/rules';
 import type { OrgTree } from '../../authz/types';
 import { prisma } from '../../lib/prisma';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
@@ -237,14 +237,21 @@ export const sideRoles = async (db: Tx, tree: OrgTree, teamId: string | null): P
 };
 
 /**
- * ADR 0106: the Operation Managers a project without a team waits for: the Heads and Deputies of its service lines
- * (every line when the category is in no group) and the Managers of the department above.
+ * ADR 0106: the Operation Managers a project without a team waits for: the Heads and Deputies of its service line
+ * (the project's own line, else the line named as its category) and the Managers of the department above.
+ * 2026-12-30: a service that maps to no line, or to more than one, is the Super Admin's alone.
  */
-export const noTeamManagers = async (db: Tx, tree: OrgTree, p: NoticeProject): Promise<string[]> => {
+export const noTeamManagers = async (db: Tx, tree: OrgTree, p: NoticeProject & { serviceLineId?: string | null }): Promise<string[]> => {
   if (p.teamId) return [];
-  const category = p.category !== undefined ? p.category : ((await db.project.findUnique({ where: { id: p.id }, select: { category: true } }))?.category ?? null);
-  const own = linesOfCategory(tree, category);
-  const lines = own.length ? own : [...tree.values()].filter((u) => u.type === 'SERVICE_LINE' && u.isActive && departmentKindOf(tree, u.id) === 'OPERATION').map((u) => u.id);
+  const known = p.category !== undefined && p.serviceLineId !== undefined;
+  const row = known ? null : await db.project.findUnique({ where: { id: p.id }, select: { category: true, serviceLineId: true } });
+  const category = p.category !== undefined ? p.category : (row?.category ?? null);
+  const serviceLineId = p.serviceLineId !== undefined ? p.serviceLineId : (row?.serviceLineId ?? null);
+  const lines = serviceLineId ? [serviceLineId] : linesOfCategory(tree, category);
+  if (lines.length !== 1) {
+    const admins = await db.user.findMany({ where: { systemRole: 'SUPER_ADMIN', accountStatus: 'ACTIVE', deletedAt: null }, select: { id: true } });
+    return admins.map((u) => u.id);
+  }
   const above = [...tree.values()].filter((u) => u.type === 'DEPARTMENT' && u.departmentKind === 'OPERATION').map((u) => u.id);
   const rows = await db.membership.findMany({ where: { unitId: { in: [...lines, ...above] }, position: { not: 'MEMBER' }, user: { accountStatus: 'ACTIVE', deletedAt: null } }, select: { userId: true } });
   return [...new Set(rows.map((r) => r.userId))];

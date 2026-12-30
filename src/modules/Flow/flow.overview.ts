@@ -10,7 +10,8 @@ import { projectWhere } from '../Work/work.access';
 import { matchProjectType } from './flow.projectTypes';
 import { buildRows, DUE_FIRST, hasOpenIssue, KAM_STATUS_LABEL, rowSelect, teamOf, type BuiltRow, type OrderRow, type Unit } from './flow.rows';
 import { callerOf, flowCtx, headsOf, lineOfTeam, openIssueCount, opsLines, teamOrderWhere, type FlowRole } from './flow.scope';
-import { isDueSoon, isOverdue, ISSUE_OPEN, OPEN_WHERE, statusOf, statusWhere, zeroCounts, type FlowCounts, type Person, type StatusKey } from './flow.step';
+import { raiseNoLineIssues, whyOf } from './flow.needsTeam';
+import { isDueSoon, isOpen, isOverdue, ISSUE_OPEN, OPEN_WHERE, statusOf, statusWhere, zeroCounts, type FlowCounts, type Person, type StatusKey } from './flow.step';
 
 // ADR 0102: the dashboards of the Super Admin, the Viewer and the three Operation roles (GET /flow/overview).
 // Every figure is counted from one light read of the caller's orders with the step function of flow.step.ts; the
@@ -93,6 +94,14 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
   const light = await prisma.order.findMany({ where: ctx.where, select: lightSelect });
   const needsLine = role === 'SUPER_ADMIN' || role === 'VIEWER';
   const matcher = needsLine && light.some((o) => !teamOf(o)) ? await ctx.matcher() : null;
+  // 2026-12-30: an open order that needs a team and whose service maps to no service line (or several) raises a sync issue.
+  if (matcher) {
+    const noLine = light.filter((o) => !teamOf(o) && isOpen(o) && !matcher.lineOf(o.project)).map((o) => o.id);
+    if (noLine.length) {
+      const rows = await prisma.order.findMany({ where: { id: { in: noLine } }, select: { sourceId: true, sheetRow: true, orderNumber: true, orderKey: true, project: { select: { category: true } } } });
+      await raiseNoLineIssues(rows.map((r) => ({ ...r, category: r.project.category })));
+    }
+  }
 
   const counts: FlowCounts = zeroCounts();
   const total = zeroTally();
@@ -142,7 +151,7 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     serviceLines: [] as GroupRow[],
     teams: [] as GroupRow[],
     members: [] as MemberRow[],
-    assignTeam: [] as (OrderRow & { salesPerson: string | null; sheetStatus: string; remarks: string | null; projectTypeId: string | null; deliveredBy: string | null; earlierTeam: Unit | null })[],
+    assignTeam: [] as (OrderRow & { salesPerson: string | null; sheetStatus: string; remarks: string | null; projectTypeId: string | null; deliveredBy: string | null; earlierTeam: Unit | null; why: string; sheetRow: number | null })[],
     assignMember: [] as (OrderRow & { salesPerson: string | null; sheetStatus: string; remarks: string | null; members: (Person & { inProgress: number })[] })[],
     issuesToResolve: [] as { issueId: string; projectId: string; title: string; client: string; orderNumber: string; at: string }[],
     nextSteps: [] as { orderId: string; projectId: string; client: string; orderNumber: string | null; text: string; urgent: boolean }[],
@@ -164,27 +173,36 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
 
   if (role === 'OPS_MANAGER') {
     const teamIds = [...ctx.scope.opsManagedTeams].filter((t) => tree.get(t)?.isActive);
-    const [lines, units, leads, waiting, types] = await Promise.all([
-      names(ctx.lines),
-      names(teamIds),
-      opsLeadsOf(prisma, teamIds, now),
-      prisma.order.findMany({ where: { AND: [ctx.where, statusWhere('needsTeam')] }, orderBy: DUE_FIRST, take: CARD_LIMIT, select: rowSelect }),
-      prisma.projectType.findMany({ where: { isActive: true }, select: { id: true, matchWords: true, isCommon: true } }),
-    ]);
+    const [lines, units, leads] = await Promise.all([names(ctx.lines), names(teamIds), opsLeadsOf(prisma, teamIds, now)]);
     out.scope = lines.map((l) => l.name);
     out.teams = units.map((u) => {
       const lead = leads.get(u.id);
       return group(u, lead ? { id: lead.id, name: lead.fullName } : null, byTeam.get(u.id));
     });
+  }
+
+  // "Needs a team": the Operations Manager sees the open orders of their own service line (flow.scope.ts); the Super
+  // Admin sees all, including those whose service has no service line (2026-12-30).
+  if (role === 'OPS_MANAGER' || role === 'SUPER_ADMIN') {
+    const [waiting, types] = await Promise.all([
+      prisma.order.findMany({ where: { AND: [ctx.where, statusWhere('needsTeam')] }, orderBy: DUE_FIRST, take: CARD_LIMIT, select: rowSelect }),
+      prisma.projectType.findMany({ where: { isActive: true }, select: { id: true, matchWords: true, isCommon: true } }),
+    ]);
     const built = await buildRows(ctx, waiting);
-    const [facts, earlier] = await Promise.all([kamFacts(built), earlierTeams(tree, built)]);
-    out.assignTeam = built.map((b) => ({
-      ...b.row,
-      ...facts(b),
-      projectTypeId: b.order.projectTypeId ?? matchProjectType(types, b.order.project.category)?.id ?? null,
-      deliveredBy: b.order.deliveredBy?.trim() || null,
-      earlierTeam: earlier(b),
-    }));
+    const [facts, earlier, lineMatcher] = await Promise.all([kamFacts(built), earlierTeams(tree, built), ctx.matcher()]);
+    out.assignTeam = built.map((b) => {
+      const earlierTeam = earlier(b);
+      const deliveredBy = b.order.deliveredBy?.trim() || null;
+      return {
+        ...b.row,
+        ...facts(b),
+        projectTypeId: b.order.projectTypeId ?? matchProjectType(types, b.order.project.category)?.id ?? null,
+        deliveredBy,
+        earlierTeam,
+        why: whyOf({ hasLine: !!lineMatcher.lineOf(b.order.project), category: b.order.project.category, deliveredBy, earlierTeam }),
+        sheetRow: b.order.sheetRow,
+      };
+    });
   }
 
   // ADR 0102 §16: the Leader resolves the issues of the team; a member only sees the ones on their own orders.
