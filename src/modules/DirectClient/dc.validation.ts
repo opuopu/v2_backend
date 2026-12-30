@@ -59,6 +59,36 @@ export const putPeopleBody = z.object({
 });
 export type PutPeopleBody = z.infer<typeof putPeopleBody>;
 
+// ADR 0144: the "People in this chat" panel.
+const idList = z.array(uuid).max(200);
+export const putPanelBody = z.object({
+  version: z.string().trim().min(1).max(64),
+  managerIds: idList,
+  opsTeamIds: idList,
+  opsMemberIds: idList,
+  salesTeamIds: idList,
+  salesMemberIds: idList,
+  otherIds: idList,
+});
+export type PutPanelBody = z.infer<typeof putPanelBody>;
+
+const csvIds = z
+  .string()
+  .trim()
+  .max(4000)
+  .refine((v) => v === '' || v.split(',').every((p) => uuid.safeParse(p.trim()).success), 'Use a comma-separated list of ids')
+  .optional();
+export const panelOptionsQuery = z
+  .object({
+    kind: z.enum(['managers', 'opsTeams', 'opsMembers', 'salesTeams', 'salesMembers', 'others']),
+    managerIds: csvIds,
+    teamIds: csvIds,
+    salesTeamIds: csvIds,
+    q: z.string().trim().max(100).optional(),
+  })
+  .transform(({ q, ...rest }) => ({ ...rest, search: q || undefined }));
+export type PanelOptionsQuery = z.infer<typeof panelOptionsQuery>;
+
 export const chatsQuery = z.object({
   cursor: uuid.optional(),
   limit: z.coerce.number().int().min(1).max(50).default(30),

@@ -6,6 +6,7 @@ import { NOT_FOUND, type DcCtx } from './dc.context';
 import * as Admin from './dc.admin.service';
 import * as Chat from './dc.chat.service';
 import * as Clients from './dc.client.service';
+import * as Panel from './dc.panel.service';
 import * as People from './dc.people.service';
 import * as V from './dc.validation';
 
@@ -58,6 +59,11 @@ export const DirectClientController = {
 
   getPeople: handle('People', (req, c) => People.getPeople(c, clientId(req))),
   putPeople: handle('People saved', (req, c) => People.putPeople(c, clientId(req), V.putPeopleBody.parse(req.body ?? {}))),
+  getPanel: handle('People', (req, c) => Panel.getPanel(c, clientId(req))),
+  panelOptions: handle('Options', (req, c) => Panel.panelOptions(c, clientId(req), V.panelOptionsQuery.parse(req.query))),
+  putPanel: handle('Saved. Added people see the chat now; removed people no longer do.', (req, c) =>
+    Panel.putPanel(c, clientId(req), V.putPanelBody.parse(req.body ?? {})),
+  ),
 
   chats: handle('Chats', (req, c) => Chat.listChats(c, V.chatsQuery.parse(req.query))),
   header: handle('Chat', (req, c) => Chat.chatHeader(c, clientId(req))),

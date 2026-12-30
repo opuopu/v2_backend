@@ -4,6 +4,7 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { FORBIDDEN, linesHeadedBy, loadDcViewers, opsManages, salesManages, teamsUnderLines, unitsOfKind, type DcCtx } from './dc.context';
 import { publishDcClient, publishDcRemoved } from './dc.events';
+import { grantChatAccess } from './dc.grant';
 import { applyRouting, type ApplyRoutingResult, type DcRouting } from './dc.membership';
 import { DC_NOTICE, notifyDc, type DcNoticeClient } from './dc.notify';
 import type { DcClientInput, Ref } from './dc.view';
@@ -127,10 +128,10 @@ const unitPeople = async (unitId: string | null, positions: ('HEAD' | 'DEPUTY' |
   return withChats(rows.map((r) => r.user));
 };
 
-/** Only people whose effective access has useChats (a Sales member needs a row that turns it on). */
+/** People who may be picked: never a Super Admin. ADR 0144 §6: someone without chat access gets it when added. */
 const withChats = async <T extends { id: string }>(users: T[]): Promise<T[]> => {
   const viewers = await loadDcViewers(prisma, users.map((u) => u.id));
-  return users.filter((u) => viewers.get(u.id)?.access.useChats && !viewers.get(u.id)?.roles.superAdmin);
+  return users.filter((u) => viewers.has(u.id) && !viewers.get(u.id)?.roles.superAdmin);
 };
 
 const teamNameOf = async (ctx: DcCtx, userIds: string[]): Promise<Map<string, string>> => {
@@ -292,6 +293,7 @@ export const putPeople = async (ctx: DcCtx, clientId: string, body: PutPeopleBod
     }
     if (Object.keys(changes).length) await tx.dcAuditLog.create({ data: { clientId, actorId: ctx.roles.userId, action: 'PEOPLE_CHANGED', changes } });
     const client = await tx.directClient.findUniqueOrThrow({ where: { id: clientId }, select: { id: true, name: true, projectName: true } });
+    await grantChatAccess(tx, added, ctx.roles.userId, client);
     return routingNotices(tx, client, routing, ctx.roles.userId, added, ended);
   });
   await result.publish(prisma, clientId);
