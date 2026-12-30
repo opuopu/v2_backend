@@ -313,7 +313,8 @@ describe('Choose team: a save after someone else gave the team', () => {
 
     await order('quiet', { category: LINE_A, teamId: tA2 });
     expect((await assign(mgrA, 'quiet', { teamIds: [tA1], expectNoTeam: true })).body.message).toBe(`Already given to Harbor ${tag} by someone`);
-    // Without expectNoTeam the usual change of team still works.
-    expect((await assign(mgrA, 'quiet', { teamIds: [tA1] })).status).toBe(200);
+    // Without expectNoTeam the usual change of team still works, once confirmed.
+    expect((await assign(mgrA, 'quiet', { teamIds: [tA1] })).status).toBe(409);
+    expect((await assign(mgrA, 'quiet', { teamIds: [tA1], confirmMainChange: true })).status).toBe(200);
   });
 });
