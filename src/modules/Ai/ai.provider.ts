@@ -193,7 +193,7 @@ export const withFileFallback = (main: AiProvider, files: { provider: AiProvider
   name: main.name,
   async generate(req) {
     if (!req.files?.length) return main.generate(req);
-    if (!files) throw new AiProviderError(null, 'Files need a Gemini key (AI_API_KEY); Groq does not take files');
+    if (!files) throw new AiProviderError(null, 'Files need a paid Gemini key in production (AI_API_KEY); Groq does not take files');
     const reply = await files.provider.generate({ ...req, model: files.model });
     return { ...reply, model: files.model };
   },
@@ -214,12 +214,18 @@ export const setAiProviderForTests = (p: AiProvider | null): void => {
   override = p;
 };
 
+/** A free Gemini key stays blocked in production (ADR 0063 §2), so with Groq active, file requests then fail instead of going to it. */
+export const geminiFilesAllowed = (nodeEnv: string, geminiKey: string | null, keyTier: 'free' | 'paid'): boolean =>
+  !!geminiKey && !(nodeEnv === 'production' && keyTier !== 'paid');
+
 /** The configured provider, or null when AI is not set up (no provider, or the chosen one without a key). */
 export const getAiProvider = (): AiProvider | null => {
   if (override) return override;
   if (config.ai.provider === 'fake') return fakeProvider;
   if (config.ai.provider === 'groq' && config.ai.groqApiKey) {
-    const files = config.ai.apiKey ? { provider: createGeminiProvider(config.ai.apiKey), model: config.ai.geminiModel } : null;
+    const files = geminiFilesAllowed(config.NODE_ENV, config.ai.apiKey, config.ai.keyTier)
+      ? { provider: createGeminiProvider(config.ai.apiKey!), model: config.ai.geminiModel }
+      : null;
     return withFileFallback(createGroqProvider(config.ai.groqApiKey), files);
   }
   if (config.ai.provider === 'gemini' && config.ai.apiKey) return createGeminiProvider(config.ai.apiKey);

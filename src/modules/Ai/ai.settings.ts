@@ -55,14 +55,21 @@ export const AI_MESSAGES: Record<AiBlock, string> = {
 };
 const HTTP: Record<AiBlock, number> = { NOT_SET_UP: 503, REFUSED: 403, OFF: 403, CAPPED: 429 };
 
-export type GateInput = { setUp: boolean; nodeEnv: string; keyTier: 'free' | 'paid'; enabled: boolean; capUsd: number; spentUsd: number };
+export type GateInput = { setUp: boolean; nodeEnv: string; keyTier: 'free' | 'paid'; enabled: boolean; capUsd: number; spentUsd: number; provider?: string | null };
+
+/**
+ * ADR 0141: Groq does not train on API data (Zero Data Retention is on in its console), so its free tier is allowed in
+ * production. Every other provider (Gemini) still needs a paid key there (ADR 0063 §2). AI_KEY_TIER is the Gemini key's tier.
+ */
+export const refusedInProduction = (nodeEnv: string, provider: string | null | undefined, keyTier: 'free' | 'paid'): boolean =>
+  nodeEnv === 'production' && provider !== 'groq' && keyTier !== 'paid';
 
 /** Pure: may an AI call go out now? Order: set up, key tier, switch, cap. */
 export const aiGate = (i: GateInput): GateResult => {
   const block = (b: AiBlock): GateResult => ({ ok: false, block: b, message: AI_MESSAGES[b] });
   if (!i.setUp) return block('NOT_SET_UP');
   // ADR 0063 §2: on the free tier Google may use prompts to improve its products; client data must not go there.
-  if (i.nodeEnv === 'production' && i.keyTier !== 'paid') return block('REFUSED');
+  if (refusedInProduction(i.nodeEnv, i.provider, i.keyTier)) return block('REFUSED');
   if (!i.enabled) return block('OFF');
   if (i.spentUsd >= i.capUsd) return block('CAPPED');
   return { ok: true };
@@ -71,7 +78,7 @@ export const aiGate = (i: GateInput): GateResult => {
 /** The gate with today's settings and spend. */
 export const checkAiGate = async (db: Db = prisma, now: Date = new Date()): Promise<GateResult & { settings: AiSettings; spentUsd: number }> => {
   const [settings, spentUsd] = await Promise.all([readAiSettings(db), spentTodayUsd(db, now)]);
-  const gate = aiGate({ setUp: getAiProvider() !== null, nodeEnv: config.NODE_ENV, keyTier: config.ai.keyTier, enabled: settings.enabled, capUsd: settings.dailyCapUsd, spentUsd });
+  const gate = aiGate({ setUp: getAiProvider() !== null, nodeEnv: config.NODE_ENV, keyTier: config.ai.keyTier, provider: config.ai.provider, enabled: settings.enabled, capUsd: settings.dailyCapUsd, spentUsd });
   return { ...gate, settings, spentUsd };
 };
 
@@ -99,7 +106,7 @@ const view = (settings: AiSettings, spentUsd: number) => ({
   setUp: getAiProvider() !== null,
   model: config.ai.model,
   keyTier: config.ai.keyTier,
-  refusedHere: config.NODE_ENV === 'production' && config.ai.keyTier !== 'paid',
+  refusedHere: refusedInProduction(config.NODE_ENV, config.ai.provider, config.ai.keyTier),
 });
 
 export const getAiSettings = async (actor: Actor) => {

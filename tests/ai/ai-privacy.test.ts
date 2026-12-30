@@ -95,6 +95,10 @@ describe('aiGate', () => {
     const g = aiGate({ ...base, nodeEnv: 'production' });
     expect(g).toMatchObject({ ok: false, block: 'REFUSED' });
     expect(aiGate({ ...base, nodeEnv: 'production', keyTier: 'paid' })).toEqual({ ok: true });
+    // ADR 0141: the free tier is allowed in production only for Groq; Gemini free keys stay blocked.
+    expect(aiGate({ ...base, nodeEnv: 'production', provider: 'groq' })).toEqual({ ok: true });
+    expect(aiGate({ ...base, nodeEnv: 'production', provider: 'gemini' })).toMatchObject({ block: 'REFUSED' });
+    expect(aiGate({ ...base, nodeEnv: 'production', provider: null })).toMatchObject({ block: 'REFUSED' });
   });
   it('says not set up, off and capped', () => {
     expect(aiGate({ ...base, setUp: false })).toMatchObject({ block: 'NOT_SET_UP' });
