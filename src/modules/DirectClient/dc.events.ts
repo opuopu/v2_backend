@@ -63,7 +63,7 @@ export type DcMessageView = {
   author: string;
   mine: boolean;
   replyTo: { id: string; author: string; body: string | null } | null;
-  attachments: { id: string; fileName: string; mimeType: string; size: number; state: 'READY' | 'PENDING' | 'FAILED'; url: string | null }[];
+  attachments: { id: string; fileName: string; mimeType: string; size: number; state: 'READY' | 'PENDING' | 'FAILED'; url: string | null; removed: boolean }[];
   sendStatus: 'QUEUED' | 'SENT' | 'DELIVERED' | 'READ' | 'FAILED' | null;
   failReason: string | null;
   templateName: string | null;
@@ -96,6 +96,8 @@ export const dcMessageView = async (viewer: DcViewer, msg: DcMessageRow): Promis
       size: a.size,
       state: a.state,
       url: a.state === 'READY' && a.storageKey && !deleted ? await presignDownload(a.storageKey).catch(() => null) : null,
+      // The retention job deleted the stored file (File/file.retention.ts).
+      removed: a.state === 'READY' && !a.storageKey,
     })),
   );
   return {

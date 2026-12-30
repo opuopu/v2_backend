@@ -22,6 +22,9 @@ import { bdtUpdatesDue, removeOldBdtUpdates } from '../BdtUpdate/bdtUpdate.servi
 // ADR 0124: a BDT update (Send update) goes completely BDT_RETENTION_DAYS after it was marked Sent or Delivered: the row,
 // its file, its proof and its notifications. A WIP update is never removed by the job.
 //
+// Direct Clients (ADR 0140): every WhatsApp file (pictures, documents, audio, video) goes DC_FILE_RETENTION_DAYS, 90,
+// after it arrived or was sent. The message and the file's name and size stay; the cleared storageKey marks it removed.
+//
 // Deleting cannot be undone. It is on in production and off elsewhere, where the job only says how much it would delete;
 // FILE_RETENTION=true or false decides it by hand.
 
@@ -94,6 +97,44 @@ export const filesDue = async (now: Date, only?: string[]): Promise<Due[]> => {
   ].slice(0, PER_RUN);
 };
 
+/** Direct Clients files past their days, the oldest first. `clientIds` limits it to some clients (tests). */
+export const dcFilesDue = async (now: Date, clientIds?: string[]): Promise<{ id: string; key: string }[]> => {
+  const rows = await prisma.dcAttachment.findMany({
+    where: {
+      state: 'READY',
+      storageKey: { not: null },
+      createdAt: { lt: daysBefore(now, config.retention_days.dcFile) },
+      ...(clientIds ? { message: { clientId: { in: clientIds } } } : {}),
+    },
+    orderBy: { createdAt: 'asc' },
+    take: PER_RUN,
+    select: { id: true, storageKey: true },
+  });
+  return rows.map((r) => ({ id: r.id, key: r.storageKey! }));
+};
+
+/** Deletes the stored file and clears its key; the message and the attachment row stay. */
+export const removeOldDcFiles = async (
+  now: Date = new Date(),
+  opts: { clientIds?: string[]; remove?: (key: string) => Promise<void> } = {},
+): Promise<{ removed: number; failed: number }> => {
+  const due = await dcFilesDue(now, opts.clientIds);
+  const remove = opts.remove ?? deleteObject;
+  let removed = 0;
+  let failed = 0;
+  for (const f of due) {
+    try {
+      await remove(f.key);
+      await prisma.dcAttachment.update({ where: { id: f.id }, data: { storageKey: null } });
+      removed++;
+    } catch (err) {
+      failed++;
+      console.error('Removing an old Direct Clients file failed', f.id, (err as Error).message);
+    }
+  }
+  return { removed, failed };
+};
+
 /** Marks the row after its file is gone, so a run that stops halfway goes on from there the next time. */
 const markRemoved = async (f: Due, now: Date): Promise<void> => {
   if (f.kind === 'issue') await prisma.issueAttachment.update({ where: { id: f.id }, data: { removedAt: now } });
@@ -126,10 +167,17 @@ export const fileRetention = async (): Promise<void> => {
   const now = new Date();
   const closed = daysBefore(now, config.retention_days.issueMeeting);
   if (!config.file_retention) {
-    const [files, orders, issues, meetings, updates] = await Promise.all([filesDue(now), deliveredBdtDue(now), issuesDue(closed), meetingsDue(closed), bdtUpdatesDue(now, config.retention_days.bdt)]);
-    if (files.length || orders.length || issues.length || meetings.length || updates.length)
+    const [files, orders, issues, meetings, updates, dc] = await Promise.all([
+      filesDue(now),
+      deliveredBdtDue(now),
+      issuesDue(closed),
+      meetingsDue(closed),
+      bdtUpdatesDue(now, config.retention_days.bdt),
+      dcFilesDue(now),
+    ]);
+    if (files.length || orders.length || issues.length || meetings.length || updates.length || dc.length)
       console.warn(
-        `Old files: ${files.length} files, ${orders.length} delivered BDT orders, ${updates.length} sent BDT updates, ${issues.length} resolved issues and ${meetings.length} past meetings are past their days. FILE_RETENTION is off, so they stay.`,
+        `Old files: ${files.length} files, ${dc.length} Direct Clients files, ${orders.length} delivered BDT orders, ${updates.length} sent BDT updates, ${issues.length} resolved issues and ${meetings.length} past meetings are past their days. FILE_RETENTION is off, so they stay.`,
       );
     return;
   }
@@ -143,5 +191,7 @@ export const fileRetention = async (): Promise<void> => {
   if (meetings.removed || meetings.failed) console.warn(`Past meetings: ${meetings.removed} removed, ${meetings.failed} failed`);
   const { removed, failed } = await removeOldFiles();
   if (removed || failed) console.warn(`Old files: ${removed} removed, ${failed} failed`);
+  const dc = await removeOldDcFiles(now);
+  if (dc.removed || dc.failed) console.warn(`Direct Clients files: ${dc.removed} removed, ${dc.failed} failed`);
 };
 registerJob({ name: 'fileRetention', cron: FILE_RETENTION_CRON, singleton: true, handler: fileRetention });
