@@ -37,7 +37,7 @@ const lightSelect = {
   assigneeId: true,
   deadlineAt: true,
   checklistConfirmedAt: true,
-  project: { select: { teamId: true, serviceLineId: true, category: true, currentOrderId: true, issues: { where: { status: { in: [...ISSUE_OPEN] } }, take: 1, select: { id: true } } } },
+  project: { select: { teamId: true, serviceLineId: true, category: true, currentOrderId: true, extraTeams: { select: { teamId: true } }, issues: { where: { status: { in: [...ISSUE_OPEN] } }, take: 1, select: { id: true } } } },
 } as const satisfies Prisma.OrderSelect;
 
 /** The cells of the KAM row that read as remarks or notes, joined. */
@@ -125,6 +125,8 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     add(total);
     bump(byLine, lineId, add);
     bump(byTeam, teamId, add);
+    // ADR 0142: the order also counts for each extra Operation team of its project; the totals above count it once.
+    for (const id of new Set(o.project.extraTeams.map((t) => t.teamId))) if (id !== teamId) bump(byTeam, id, add);
     bump(byPerson, o.assigneeId, add);
   }
 
