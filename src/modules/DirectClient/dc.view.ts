@@ -1,6 +1,7 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import type { DcAccessFlags } from './dc.access';
 import { canSeeDcClient } from './dc.access';
+import { dcClientLinksInclude, linksOf } from './dc.links';
 import { maskNumber } from './dc.phone';
 import type { DcRoles } from './dc.roles';
 
@@ -64,6 +65,10 @@ export type DcClientInput = {
   salesTeam?: { id: string; name: string } | null;
   createdBy?: { id: string; fullName: string; team?: string | null } | null;
   viewerIsMember?: boolean;
+  /** ADR 0144: every chosen manager and team (from `dcClientLinksInclude`). */
+  opsManagerLinks?: { userId: string }[];
+  teamLinks?: { teamId: string }[];
+  salesTeamLinks?: { teamId: string }[];
 };
 
 /** Prisma `include` that gives everything `dcClientView` needs (add the viewer's membership with `viewerMemberSelect`). */
@@ -72,6 +77,7 @@ export const dcClientInclude = {
   team: { select: { id: true, name: true } },
   salesTeam: { select: { id: true, name: true } },
   createdBy: { select: { id: true, fullName: true } },
+  ...dcClientLinksInclude,
 } satisfies Prisma.DirectClientInclude;
 
 export const WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -137,8 +143,9 @@ export const dcClientCan = (viewer: DcViewer, c: DcClientInput): DcClientDetail[
   const writer = roles.writer;
   const sa = roles.superAdmin;
   const salesManages = roles.isSalesLeader && access.manageClients && canSeeDcClient({ ...roles, isOpsManager: false }, c);
-  const opsManages = roles.isOpsManager && (c.opsManagerId === roles.userId || (!!c.teamId && roles.opsManagedTeams.includes(c.teamId)));
-  const leadsTeam = !!c.teamId && roles.ledTeams.includes(c.teamId);
+  const l = linksOf(c);
+  const opsManages = roles.isOpsManager && (l.managers.includes(roles.userId) || l.opsTeams.some((t) => roles.opsManagedTeams.includes(t)));
+  const leadsTeam = l.opsTeams.some((t) => roles.ledTeams.includes(t));
   return {
     editFields: writer && (sa || salesManages),
     archive: writer && sa,
