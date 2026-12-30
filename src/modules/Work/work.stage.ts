@@ -10,7 +10,7 @@ import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { queueFanout, REALTIME_EVENT } from '../Notification/notification.fanout';
-import { opsLeadsOf } from '../Ticket/ticket.owner';
+import { assigneeTeamOf, opsLeadsOf } from '../Ticket/ticket.owner';
 import { isWriter } from '../../authz/rules';
 import { isAwayBackupToday } from '../OpsTeam/opsTeam.service';
 import { canAssignInTeam, canLeadTeam } from './work.assign';
@@ -92,11 +92,14 @@ const stageSelect = {
   lastLogAt: true,
   deliveredByTeamId: true,
   deliveredBy: true,
-  project: { select: { teamId: true } },
+  project: { select: { teamId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
 } as const;
 type StageRow = Prisma.OrderGetPayload<{ select: typeof stageSelect }>;
 
 const teamOf = orderTeamId;
+/** ADR 0142 follow-up: the assignee's team among the project's teams (main or extra); the order's team otherwise. */
+const assigneeTeam = (db: Tx | typeof prisma, o: StageRow) =>
+  assigneeTeamOf(db, { base: teamOf(o), mainTeamId: o.project.teamId, extraTeamIds: o.project.extraTeams.map((e) => e.teamId), assigneeId: o.assigneeId });
 
 const label = (o: { orderNumber: string | null; orderKey: string }) => o.orderNumber ?? o.orderKey;
 
@@ -118,9 +121,10 @@ const logAndAnnounce = async (tx: Tx, o: StageRow, from: OpsStage, to: OpsStage,
     },
     select: { id: true },
   });
-  const teamId = teamOf(o);
-  const lead = teamId ? ((await opsLeadsOf(tx, [teamId])).get(teamId)?.id ?? null) : null;
-  const userIds = [o.assigneeId, lead, actorId].filter((x): x is string => !!x);
+  // ADR 0142 follow-up: the Lead of the order's team and, when it is an extra team, of the assignee's team.
+  const teamIds = [...new Set([teamOf(o), await assigneeTeam(tx, o)].filter((x): x is string => !!x))];
+  const leads = teamIds.length ? [...(await opsLeadsOf(tx, teamIds)).values()].map((l) => l.id) : [];
+  const userIds = [...new Set([o.assigneeId, ...leads, actorId].filter((x): x is string => !!x))];
   const publish = async () => {
     try {
       await queueFanout({ userIds, event: { type: REALTIME_EVENT.STAGE_CHANGED, orderId: o.id, projectId: o.projectId } });
@@ -274,8 +278,11 @@ export const moveBodySchema = z
 export const canMoveInTeam = (actor: Actor, tree: OrgTree, teamId: string | null, now: Date = new Date()): Promise<boolean> => canLeadTeam(actor, tree, teamId, now);
 
 export const moveStage = async (actor: Actor, tree: OrgTree, orderId: string, to: OpsStage, now: Date = new Date()) => {
+  // ADR 0142 follow-up: the Lead of the assignee's team may move the card too when that is an extra team (as for QC).
   const check = async (o: StageRow) => {
-    if (!(await canMoveInTeam(actor, tree, teamOf(o), now))) throw new AppError(403, MOVE_NOT_ALLOWED);
+    if (await canMoveInTeam(actor, tree, teamOf(o), now)) return;
+    const own = await assigneeTeam(prisma, o);
+    if (own === teamOf(o) || !(await canMoveInTeam(actor, tree, own, now))) throw new AppError(403, MOVE_NOT_ALLOWED);
   };
   const before = await prisma.order.findUnique({ where: { id: orderId }, select: stageSelect });
   if (!before) throw new AppError(404, ORDER_NOT_FOUND);
@@ -353,7 +360,8 @@ export const board = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, no
     where: {
       opsStage: { in: [...BOARD_STAGES] },
       AND: [sales],
-      OR: [{ deliveredByTeamId: { in: teams } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } }],
+      // ADR 0142 follow-up: also the orders of projects where one of the caller's teams is an extra team.
+      OR: [{ deliveredByTeamId: { in: teams } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } }, { project: { extraTeams: { some: { teamId: { in: teams } } } } }],
     },
     orderBy: [{ deadlineAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }],
     select: {
@@ -368,17 +376,22 @@ export const board = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, no
       deadlineAt: true,
       internalDeadlineAt: true,
       deliveredByTeamId: true,
+      deliveredBy: true,
       assignee: { select: { id: true, fullName: true } },
       project: { select: { teamId: true, clientUserId: true, name: true } },
     },
   });
-  const cards = rows.map((r) => ({
+  const cards = rows.map((r) => {
+    const own = orderTeamId(r);
+    return {
     orderId: r.id,
     projectId: r.projectId,
     orderNumber: label(r),
     client: r.project.clientUserId,
     projectName: r.project.name,
-    teamId: r.deliveredByTeamId ?? r.project.teamId,
+    teamId: own,
+    /** ADR 0142 follow-up: on the caller's board only because one of their teams is an extra team of the project. */
+    extraTeam: !(own && teams.includes(own)),
     stage: r.opsStage,
     assignee: r.assignee ? { id: r.assignee.id, name: r.assignee.fullName } : null,
     progress: r.progress,
@@ -387,7 +400,8 @@ export const board = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, no
     priority: r.priority,
     deadlineAt: r.deadlineAt,
     internalDeadlineAt: r.internalDeadlineAt,
-  }));
+    };
+  });
   return {
     teams,
     columns: BOARD_STAGES.map((stage) => ({ stage, label: STAGE_LABEL[stage], cards: cards.filter((c) => c.stage === stage) })),

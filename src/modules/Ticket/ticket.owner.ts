@@ -10,7 +10,7 @@ import type { Prisma } from '../../../generated/prisma/client';
 // The order's team is its Delivered By team, else the project's Operation team. T-292 (assignment) and T-297 (the
 // Lead's backup while the Lead is away) extend `opsLeadsOf`; nothing else needs to change.
 
-type Db = Pick<Prisma.TransactionClient, 'profileHold' | 'membership' | 'leadBackup' | 'orgUnit'>;
+type Db = Pick<Prisma.TransactionClient, 'profileHold' | 'membership' | 'leadBackup' | 'orgUnit' | 'ticket'>;
 
 export type OwnerVia = 'HOLDER' | 'SALES_LEAD' | 'ASSIGNEE' | 'OPS_LEAD' | 'OPS_MANAGER';
 export type TicketOwner = {
@@ -33,13 +33,17 @@ export const ownerSelect = {
   profileId: true,
   profile: { select: { name: true, salesTeamId: true } },
   order: { select: { assigneeId: true, deliveredByTeamId: true, assignee: { select: { fullName: true } } } },
-  project: { select: { teamId: true } },
+  project: { select: { teamId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
 } as const;
-export type OwnerInput = Prisma.TicketGetPayload<{ select: typeof ownerSelect }>;
+/** ADR 0142 follow-up: `extraTeams` may be left out by a caller with its own project select; it is then read here. */
+export type OwnerInput = Omit<Prisma.TicketGetPayload<{ select: typeof ownerSelect }>, 'project'> & {
+  project: { teamId: string | null; extraTeams?: { teamId: string }[] };
+};
 
 /**
- * v4 data model (tickets): New order not assigned and QC waiting are the Lead's work, so their owner is always the Ops
- * Lead of the order's team, or the backup standing in while the Lead is away, whoever the assignee is.
+ * v4 data model (tickets): New order not assigned and QC waiting are the Lead's work, so their owner is always an Ops
+ * Lead, or the backup standing in while the Lead is away, whoever the assignee is. ADR 0142 follow-up: New order not
+ * assigned waits on the Lead of the order's (main) team; QC waiting on the Lead of the assignee's team.
  */
 export const LEAD_OWNED_TYPES: ReadonlySet<string> = new Set(['NEW_ORDER_UNASSIGNED', 'QC_WAITING']);
 const leadOwned = (t: { type?: string | null }) => !!t.type && LEAD_OWNED_TYPES.has(t.type);
@@ -60,6 +64,35 @@ export const opsTeamOf = (t: { order?: { deliveredByTeamId: string | null; deliv
     : (t.order?.deliveredByTeamId ?? t.project.teamId ?? null);
 
 type Person = { id: string; fullName: string };
+
+/** One order to place: its own team (`opsTeamOf`), the project's main and extra teams, and its assignee. */
+export type AssigneeTeamInput = { base: string | null; mainTeamId: string | null; extraTeamIds: string[]; assigneeId: string | null };
+
+/**
+ * ADR 0142 follow-up: the Operation team of the order's assignee among the project's teams. The order's own team
+ * (`opsTeamOf`) wins when the assignee is in it, or when nobody is assigned, the order names an unknown team (null) or
+ * the project has no extra team; otherwise the first extra team (oldest first) the assignee belongs to; otherwise the
+ * order's own team, so the main team's Lead is the fallback. One membership query for the whole list.
+ */
+export const assigneeTeamsOf = async (db: Pick<Db, 'membership'>, rows: AssigneeTeamInput[]): Promise<(string | null)[]> => {
+  const candidatesOf = (r: AssigneeTeamInput): string[] =>
+    !r.base || !r.assigneeId || !r.mainTeamId ? [] : [...new Set([r.base, ...r.extraTeamIds.filter((t) => t !== r.mainTeamId)])];
+  const open = rows.filter((r) => candidatesOf(r).length > 1);
+  if (open.length === 0) return rows.map((r) => r.base);
+  const members = await db.membership.findMany({
+    where: { userId: { in: [...new Set(open.map((r) => r.assigneeId!))] }, unitId: { in: [...new Set(open.flatMap(candidatesOf))] } },
+    select: { userId: true, unitId: true },
+  });
+  const inTeam = new Set(members.map((m) => `${m.unitId}:${m.userId}`));
+  return rows.map((r) => {
+    const c = candidatesOf(r);
+    if (c.length < 2) return r.base;
+    return c.find((t) => inTeam.has(`${t}:${r.assigneeId}`)) ?? r.base;
+  });
+};
+
+/** The same for one order. */
+export const assigneeTeamOf = async (db: Pick<Db, 'membership'>, r: AssigneeTeamInput): Promise<string | null> => (await assigneeTeamsOf(db, [r]))[0];
 
 /** Every active Head of each team, by team id, the oldest membership first. Only a Sales team has more than one (ADR 0099). */
 const allHeadsOf = async (db: Pick<Db, 'membership'>, teamIds: string[]): Promise<Map<string, Person[]>> => {
@@ -176,6 +209,33 @@ export const leadBackupsOf = async (db: Db, teamIds: string[], now: Date = new D
   return out;
 };
 
+/**
+ * ADR 0142 follow-up: the Operation team behind each Operation ticket, by ticket id. An escalation and New order not
+ * assigned stay with the order's own team (`opsTeamOf`, the main team), so "not assigned" reaches the main team's Lead
+ * only. A ticket about one person's work (QC waiting, or any ticket on an assigned order) sits with that person's team
+ * among the project's teams (`assigneeTeamsOf`).
+ */
+export const opsTicketTeamsOf = async (db: Pick<Db, 'membership' | 'ticket'>, tickets: OwnerInput[]): Promise<Map<string, string | null>> => {
+  const personal = (t: OwnerInput) => t.ownerSide === 'OPERATION' && t.type !== 'ESCALATION' && t.type !== 'NEW_ORDER_UNASSIGNED' && !!t.order?.assigneeId && !!t.project.teamId;
+  const missing = tickets.filter((t) => personal(t) && !t.project.extraTeams).map((t) => t.id);
+  const read = missing.length
+    ? new Map(
+        (await db.ticket.findMany({ where: { id: { in: missing } }, select: { id: true, project: { select: { extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } } } })).map((r) => [
+          r.id,
+          r.project.extraTeams.map((e) => e.teamId),
+        ]),
+      )
+    : new Map<string, string[]>();
+  const list = tickets.filter(personal);
+  const teams = await assigneeTeamsOf(
+    db,
+    list.map((t) => ({ base: opsTeamOf(t), mainTeamId: t.project.teamId, extraTeamIds: t.project.extraTeams?.map((e) => e.teamId) ?? read.get(t.id) ?? [], assigneeId: t.order?.assigneeId ?? null })),
+  );
+  const out = new Map<string, string | null>(tickets.map((t) => [t.id, opsTeamOf(t)]));
+  list.forEach((t, i) => out.set(t.id, teams[i]));
+  return out;
+};
+
 /** The owner of each ticket, by ticket id. Reads holds and Leads in one query each. */
 export const ownersOf = async (db: Db, tickets: OwnerInput[]): Promise<Map<string, TicketOwner>> => {
   const sales = tickets.filter((t) => t.ownerSide === 'SALES');
@@ -187,7 +247,8 @@ export const ownersOf = async (db: Db, tickets: OwnerInput[]): Promise<Map<strin
   const holderOf = new Map(holds.map((h) => [h.profileId, h.user]));
   const salesTeams = sales.filter((t) => !(t.profileId && holderOf.has(t.profileId))).map((t) => t.profile?.salesTeamId).filter((x): x is string => !!x);
   const escalations = ops.filter((t) => t.type === 'ESCALATION');
-  const opsTeams = ops.filter((t) => t.type !== 'ESCALATION' && (leadOwned(t) || !t.order?.assigneeId)).map(opsTeamOf).filter((x): x is string => !!x);
+  const teamOf = await opsTicketTeamsOf(db, ops);
+  const opsTeams = ops.filter((t) => t.type !== 'ESCALATION' && (leadOwned(t) || !t.order?.assigneeId)).map((t) => teamOf.get(t.id)).filter((x): x is string => !!x);
   const [salesLeads, opsLeads, managers] = await Promise.all([
     salesLeadsOf(db, salesTeams),
     opsLeadsOf(db, opsTeams),
@@ -207,7 +268,7 @@ export const ownersOf = async (db: Db, tickets: OwnerInput[]): Promise<Map<strin
     out.set(t.id, { userId: leads[0]?.id ?? null, userIds: leads.map((l) => l.id), name: leads.map((l) => l.fullName).join(', ') || null, via: 'SALES_LEAD', teamId, line: `Owner: Sales Lead · nobody holds ${profile}` });
   }
   for (const t of ops) {
-    const teamId = opsTeamOf(t);
+    const teamId = teamOf.get(t.id) ?? null;
     // T-325: an escalation waits on the Operation Manager of the order's team, whoever the assignee is.
     if (t.type === 'ESCALATION') {
       const m = teamId ? managers.get(teamId) : undefined;

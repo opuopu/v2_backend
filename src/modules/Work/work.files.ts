@@ -11,7 +11,7 @@ import { isHeld, seesHeld } from './work.qcgate';
 registerDownloadCheck('WORK_ATTACHMENT', async (actor, file) => {
   const row = await prisma.workItemAttachment.findUnique({
     where: { key: file.key },
-    select: { removedAt: true, item: { select: { cancelledAt: true, projectId: true, qcState: true, project: { select: { teamId: true, profile: { select: { salesTeamId: true } } } } } } },
+    select: { removedAt: true, item: { select: { cancelledAt: true, projectId: true, qcState: true, project: { select: { teamId: true, extraTeams: { select: { teamId: true } }, profile: { select: { salesTeamId: true } } } } } } },
   });
   if (!row) return actor.id === file.uploaderId;
   if (row.item.cancelledAt) return actor.id === file.uploaderId;
@@ -21,8 +21,9 @@ registerDownloadCheck('WORK_ATTACHMENT', async (actor, file) => {
   const scope = workScope(actor, await getOrgTree());
   const visible = await prisma.project.count({ where: { AND: [{ id: row.item.projectId }, projectWhere(scope, { noTeam: true })] } });
   if (visible === 0) throw (await notHeldError(scope, row.item.projectId)) ?? new AppError(404, 'Project not found');
-  // T-338 / ADR 0072: a file of a message held for QC is not found for anyone who may not see the message.
-  if (isHeld(row.item.qcState) && !seesHeld(actor, scope, { teamId: row.item.project.teamId, salesTeamId: row.item.project.profile?.salesTeamId ?? null })) {
+  // T-338 / ADR 0072: a file of a message held for QC is not found for anyone who may not see the message (ADR 0142:
+  // a member of an extra Operation team sees it as a main-team member does).
+  if (isHeld(row.item.qcState) && !seesHeld(actor, scope, { teamId: row.item.project.teamId, extraTeamIds: row.item.project.extraTeams.map((e) => e.teamId), salesTeamId: row.item.project.profile?.salesTeamId ?? null })) {
     throw new AppError(404, 'File not found');
   }
   requireKept(row.removedAt);
