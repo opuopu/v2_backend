@@ -11,8 +11,8 @@ import { hidesBdtOrderId, isBdtProject } from '../Work/work.access';
 import { loadProject } from '../Work/work.service';
 import { buildRows, KAM_STATUS_LABEL, rowSelect, teamOf } from './flow.rows';
 import { callerOf, flowCtx } from './flow.scope';
-import { isOpen, STEP_LABEL, STEPS, type Step } from './flow.step';
-import { mayAssignTeam } from './flow.team';
+import { isOpen, statusWhere, STEP_LABEL, STEPS, type Step } from './flow.step';
+import { mayAssignTeam, TEAM_NOT_ALLOWED } from './flow.team';
 import { mayManageTasks } from './flow.checklist';
 import { mayWorkOnOrder } from './flow.files';
 import { isClosedStage } from '../Work/work.stage';
@@ -26,7 +26,11 @@ const uuid = z.string().uuid();
 
 export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, orderId?: string, now: Date = new Date()) => {
   const ctx = await flowCtx(actor, tree, now);
-  const project = await loadProject(ctx.scope, projectId, { noTeam: true });
+  const project = await loadProject(ctx.scope, projectId, { noTeam: true }).catch(async (err: unknown) => {
+    // A Needs-a-team order of another line is refused as not allowed, not as missing (2026-12-30).
+    const needsTeam = ctx.scope.opsManager && err instanceof AppError && err.statusCode === 404 && (await prisma.order.count({ where: { AND: [{ projectId }, statusWhere('needsTeam')] } }));
+    throw needsTeam ? new AppError(403, TEAM_NOT_ALLOWED) : err;
+  });
   // The asked order of this project, else its current order; a project that has none set shows its newest.
   const currentId = orderId ?? (await prisma.project.findUnique({ where: { id: project.id }, select: { currentOrderId: true } }))?.currentOrderId ?? null;
   const order = await prisma.order.findFirst({
@@ -35,6 +39,11 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
     select: rowSelect,
   });
   if (!order) throw new AppError(404, ORDER_NOT_FOUND);
+  // 2026-12-30: an open order that needs a team opens for an Operations Manager only when its one service line is theirs.
+  if (ctx.scope.opsManager && actor.systemRole !== 'SUPER_ADMIN' && !teamOf(order) && isOpen(order)) {
+    const line = (await ctx.matcher()).lineOf(order.project);
+    if (!line || !ctx.lines.includes(line)) throw new AppError(403, TEAM_NOT_ALLOWED);
+  }
 
   const [built] = await buildRows(ctx, [order]);
   const { row, flow, people, siblings } = built;

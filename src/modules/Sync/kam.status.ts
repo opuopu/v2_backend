@@ -199,7 +199,8 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
   const mirror = await refreshMirrorSafely(source.id, rows, headers.columns, now);
   const mirrorNote = mirror ? `; mirror ${mirror.inserted} new, ${mirror.updated} changed, ${mirror.deleted} removed` : '; mirror not refreshed';
   // ADR 0120: every KAM sync (the 10-minute run, Update order statuses, the webhook) moves exactly the order status,
-  // deadline, amount and Instruction Sheet of orders the portal has. Never a team, a client, a profile or another field.
+  // deadline, amount and Instruction Sheet of orders the portal has, and a team for an order that has none
+  // (Needs-a-team §C). Never a client, a profile or another field.
   const orders = await syncOrdersFromTabSafely(source.id, rows, headers.columns, now, true);
   const orderNote = orders
     ? `; orders ${orders.statusChanged + orders.datesChanged + orders.filled} changed${orders.failed ? `, ${orders.failed} failed` : ''}`

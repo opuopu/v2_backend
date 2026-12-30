@@ -252,7 +252,9 @@ describe('GET /flow/orders', () => {
     expect(lead.members.map((m: { id: string }) => m.id).sort()).toEqual([leadA.id, memA.id, memA2.id].sort());
     const mgr = (await request(app).get('/api/v1/flow/overview').set(auth(mgrA.id))).body.data;
     expect(mgr.role).toBe('OPS_MANAGER');
-    expect(mgr.assignTeam.map((c: Row) => c.projectId)).toEqual(expect.arrayContaining([projects.noTeamA, projects.noTeamUnknown]));
+    // 2026-12-30: an order whose service has no service line is the Super Admin's alone.
+    expect(mgr.assignTeam.map((c: Row) => c.projectId)).toContain(projects.noTeamA);
+    expect(mgr.assignTeam.map((c: Row) => c.projectId)).not.toContain(projects.noTeamUnknown);
     expect(mgr.teams.map((t: { id: string }) => t.id)).toEqual([tA]);
     const mem = (await request(app).get('/api/v1/flow/overview').set(auth(memA.id))).body.data;
     expect(mem.role).toBe('OPS_MEMBER');
@@ -266,9 +268,9 @@ describe('GET /flow/orders', () => {
 describe('scope per role', () => {
   it('each role lists only its own orders', async () => {
     expect(await seen(viewer)).toEqual(await seen(admin));
-    expect(await seen(mgrA)).toEqual(['checklist', 'delivered', 'maintenance', 'needMember', 'noTeamA', 'noTeamUnknown', 'qc', 'send', 'work']);
-    // The other Manager: their own team, and the order whose service line cannot be known.
-    expect(await seen(mgrB)).toEqual(['noTeamUnknown', 'teamB']);
+    expect(await seen(mgrA)).toEqual(['checklist', 'delivered', 'maintenance', 'needMember', 'noTeamA', 'qc', 'send', 'work']);
+    // The other Manager: their own team. The order whose service line cannot be known is the Super Admin's alone (2026-12-30).
+    expect(await seen(mgrB)).toEqual(['teamB']);
     expect(await seen(leadA)).toEqual(['checklist', 'delivered', 'maintenance', 'needMember', 'qc', 'send', 'work']);
     expect(await seen(memA)).toEqual(['checklist', 'delivered', 'maintenance', 'qc', 'send']);
     expect(await seen(memA2)).toEqual(['work']);
@@ -376,8 +378,9 @@ describe('assign a team', () => {
     const row = (await list(leadA, { tab: 'all', status: 'needsMember' })).data.find((r) => r.projectId === projects.noTeamA);
     expect(row).toMatchObject({ step: 'MEMBER', withPerson: { id: leadA.id } });
 
-    // An order whose line cannot be known: any Operations Manager, into their own team. The Super Admin: any team.
-    expect((await post(mgrB, 'noTeamUnknown', { teamId: tB })).status).toBe(200);
+    // An order whose line cannot be known: the Super Admin alone (2026-12-30); a Manager is refused.
+    expect((await post(mgrB, 'noTeamUnknown', { teamId: tB })).status).toBe(403);
+    expect((await post(admin, 'noTeamUnknown', { teamId: tB })).status).toBe(200);
     expect((await post(admin, 'needMember', { teamId: tB })).status).toBe(200);
     expect(await seen(mgrB)).toEqual(['needMember', 'noTeamUnknown', 'teamB']);
     // A delivered order is closed.

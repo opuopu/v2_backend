@@ -9,7 +9,7 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { projectName } from '../Sync/project.name';
 import type { Side } from './work.access';
 import { logEvent } from './work.actions';
-import { projectNotice } from './work.notify';
+import { noTeamManagers, projectNotice } from './work.notify';
 import { dropMainFromExtras } from './work.extraTeams';
 import { recomputeCurrentOrder } from './work.orderSync';
 import { isClosedStatus } from './work.orders';
@@ -188,9 +188,13 @@ export type Moved = { projectId: string; publish: () => Promise<void> };
 /** Gives the order (or the project without orders) to the team, in the one thread that team has with the client. */
 export const moveToTeam = async (tx: Tx, tree: OrgTree, input: MoveInput): Promise<Moved> => {
   const { projectId, team, actorId, now } = input;
-  const p = await tx.project.findUniqueOrThrow({ where: { id: projectId }, select: { projectKey: true, teamId: true, team: { select: { name: true } }, orders: { select: { id: true, orderKey: true, orderNumber: true, assigneeId: true, deliveredByTeamId: true, kamStatus: true } } } });
+  const p = await tx.project.findUniqueOrThrow({ where: { id: projectId }, select: { projectKey: true, teamId: true, category: true, serviceLineId: true, team: { select: { name: true } }, orders: { select: { id: true, orderKey: true, orderNumber: true, assigneeId: true, deliveredByTeamId: true, deliveredBy: true, kamStatus: true } } } });
   const order = input.orderId ? p.orders.find((o) => o.id === input.orderId) : undefined;
   if (input.orderId && !order) throw new AppError(409, 'Someone else just changed this. Refresh the project.');
+  // 2026-12-30: the order needed a team, so the Managers of its service line (or the Super Admin) list it under "Needs a
+  // team"; they get the same projects_changed event as the team's people, so the row leaves their table at once.
+  const neededTeam = !!order && !order.deliveredByTeamId && (!!order.deliveredBy || !p.teamId);
+  const watchers = neededTeam ? await noTeamManagers(tx, tree, { id: projectId, name: '', orderNumber: null, clientUserId: '', teamId: null, category: p.category, serviceLineId: p.serviceLineId }) : [];
   const alone = !order || !p.orders.some((o) => o.id !== order.id && (p.teamId || !isClosedStatus(o.kamStatus)));
   const stays = p.teamId === team.id;
   const meta = { projectId, reason: input.how === 'SHEET' ? 'team read from the KAM sheet' : 'team changed in the portal' };
@@ -250,6 +254,7 @@ export const moveToTeam = async (tx: Tx, tree: OrgTree, input: MoveInput): Promi
       const teams = [team.id, ...(p.teamId && p.teamId !== team.id ? [p.teamId] : [])];
       const members = await prisma.membership.findMany({ where: { unitId: { in: teams } }, select: { userId: true, unitId: true } });
       for (const t of teams) await queueFanout({ userIds: members.filter((m) => m.unitId === t).map((m) => m.userId), event: { type: 'projects_changed', teamId: t } });
+      if (watchers.length) await queueFanout({ userIds: watchers, event: { type: 'projects_changed', teamId: team.id } });
     },
   };
 };

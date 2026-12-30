@@ -28,6 +28,7 @@ import { noticeProjectSelect, projectEventPeople, workNotice, type NoticeProject
 import { isClosedStatus, mergePhases, normaliseOrderKey, normaliseOrderNumber, orderKeyOf, pickCurrentOrder, tipMainKeyOf, type MergedOrder, type PhaseRow } from './work.orders';
 import { ordersWithKeys, raiseDuplicateOrder, type OrderElsewhere } from './work.duplicateOrder';
 import { syncTips, type TipCounts } from './work.tips';
+import { syncDeliveredBy, type DeliveredByCounts } from './work.deliveredBy';
 
 // T-270 / T-271, ADR 0060 §2.4-2.5, §3.3-3.4: one function adds new orders to an existing project and keeps its
 // orders in step with KAM. Three paths call it: "Add order to project" on the import card, "Sync from KAM" on the
@@ -251,7 +252,7 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       u.filled.push('instructionUrl');
       u.changes.push({ field: 'Instruction Sheet', from: o.instructionUrl, to: m.instructionUrl });
     }
-    // ADR 0106: Delivered By is not read here. The team of an order is set only by a person (Sync from KAM or Assign).
+    // ADR 0106: Delivered By is not read here; the job reads it after this plan (work.deliveredBy.ts, Needs-a-team §C).
     if (Object.keys(data).length > 0) plan.updates.push(u);
   }
   return plan;
@@ -560,6 +561,8 @@ export type JobOrderCounts = {
   updated: SyncedOrder[];
   /** ADR 0143: tip rows counted, changed and taken back. */
   tips?: TipCounts;
+  /** Needs-a-team §C: teams the sheet's Delivered By gave, "differs" issues raised and cleared, Why texts changed. */
+  teams?: DeliveredByCounts;
 };
 
 /**
@@ -607,7 +610,27 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
   const todo = found.filter((f) => {
     return planOrders(ordersOf.get(f.id) ?? [], byKey.get(f.projectKey) ?? [], brief, { sourceId, sheetKeys }).updates.length > 0;
   });
-  if (todo.length === 0) return counts;
+  if (todo.length > 0) await syncTodo(todo, byKey, sourceId, rows, sheetKeys, brief, now, counts);
+
+  // Needs-a-team §C: the main orders' Delivered By, after their numbers and values are in step. Never stops the sync.
+  try {
+    counts.teams = await syncDeliveredBy(sourceId, byKey, now, rows);
+  } catch (err) {
+    console.error('Reading Delivered By from KAM failed', (err as Error).message);
+  }
+  return counts;
+};
+
+const syncTodo = async (
+  todo: { id: string; projectKey: string }[],
+  byKey: ReadonlyMap<string, KeyRow[]>,
+  sourceId: string,
+  rows: string[][],
+  sheetKeys: ReadonlySet<string>,
+  brief: boolean,
+  now: Date,
+  counts: JobOrderCounts,
+): Promise<void> => {
 
   const tree = await getOrgTree();
   for (const f of todo) {
@@ -638,7 +661,6 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
       console.error('Syncing the orders of a project failed', f.id, (err as Error).message);
     }
   }
-  return counts;
 };
 
 /** Never throws; a failure is logged and the job goes on. */

@@ -119,7 +119,7 @@ afterAll(async () => {
   await dropHolds(prisma, userIds, holdShifts);
   await prisma.syncRun.deleteMany({ where: { userId: { in: userIds } } });
   const ids = (await prisma.project.findMany({ where: { clientUserId: { startsWith: `KI${tag}-` } }, select: { id: true } })).map((p) => p.id);
-  await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
+  await prisma.notification.deleteMany({ where: { OR: [{ recipientId: { in: userIds } }, { projectId: { in: ids } }] } });
   const convs = (await prisma.conversation.findMany({ where: { projectId: { in: ids } }, select: { id: true } })).map((c) => c.id);
   await prisma.conversation.updateMany({ where: { id: { in: convs } }, data: { lastMessageId: null } });
   await prisma.message.deleteMany({ where: { conversationId: { in: convs } } });
@@ -304,7 +304,7 @@ describe('create', () => {
     expect(await prisma.syncRun.count({ where: { userId: salesA.id } })).toBe(before);
   });
 
-  it('creates without a team when Delivered By is empty or not linked, and tells the Managers (ADR 0106)', async () => {
+  it('creates without a team when Delivered By is empty or not linked; with no Category (no service line) no Manager is told (2026-12-30)', async () => {
     const boss = await mk('OpsBoss');
     const { parentId } = await prisma.orgUnit.findUniqueOrThrow({ where: { id: squad }, select: { parentId: true } });
     await prisma.membership.create({ data: { userId: boss.id, unitId: parentId!, position: 'HEAD' } });
@@ -315,7 +315,8 @@ describe('create', () => {
       expect(res.status).toBe(201);
       const [p] = await byClient(client(n));
       expect(p.teamId).toBeNull();
-      expect(await prisma.notification.count({ where: { type: 'ORDER_ADDED', recipientId: boss.id, payload: { path: ['projectId'], equals: p.id } } })).toBe(1);
+      // The order is the Super Admin's alone, who gets no work notification rows (ADR 0056), only the list refresh.
+      expect(await prisma.notification.count({ where: { type: 'ORDER_ADDED', recipientId: boss.id, payload: { path: ['projectId'], equals: p.id } } })).toBe(0);
     }
     expect((await byClient(client(5)))[0].deliveredBy).toBe('Pixel Crew');
     await prisma.membership.deleteMany({ where: { userId: boss.id } });
