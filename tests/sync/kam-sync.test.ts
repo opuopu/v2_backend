@@ -36,6 +36,8 @@ const { db, fake, notifyNow, notify, broadcast, counters, linkIssues, groupSync,
   const fake: Row = {
     $transaction: async (fn: (tx: Row) => unknown) => fn(fake),
     $executeRaw: async () => 0,
+    // ADR 0142: no project here has an extra Operation team.
+    projectExtraTeam: { findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
     orgUnit: {
       findMany: async () => db.tree,
       findUnique: async ({ where }: Row) => db.tree.find((n) => n.id === where.id) ?? null,
