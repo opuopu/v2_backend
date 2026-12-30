@@ -34,6 +34,7 @@ const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 const made: string[] = [];
 let admin: U, manager: U, leadA: U, leadB: U;
+let sharedId = '';
 let line = '', teamA = '', teamB = '', profileId = '', sourceId = '', madeSource = false;
 
 const dept = async (kind: 'SALES' | 'OPERATION') => {
@@ -93,6 +94,7 @@ beforeAll(async () => {
   const now = Date.now();
   // The shared project: main team A, extra team B. One late order, one due soon, one delivered this week.
   const shared = await project(teamA, BigInt(50000));
+  sharedId = shared;
   await prisma.projectExtraTeam.create({ data: { projectId: shared, teamId: teamB } });
   await order(shared, teamA, { opsStage: 'IN_PROGRESS', deadlineAt: new Date(now - DAY) });
   const soon = await order(shared, teamA, { opsStage: 'IN_PROGRESS', deadlineAt: new Date(now + DAY) });
@@ -188,6 +190,16 @@ describe('Operation dashboard (GET /flow/overview)', () => {
       expect(d.overdue).toBe(1);
       expect(d.dueSoon).toBe(1);
       expect(d.counts.delivered).toBe(1);
+    }
+  });
+});
+
+describe('projects list (GET /projects)', () => {
+  it("the extra team's Lead sees the shared project, like the main team's Lead", async () => {
+    for (const who of [leadA, leadB]) {
+      const res = await request(app).get('/api/v1/projects').set(auth(who.id));
+      expect(res.status).toBe(200);
+      expect(res.body.data.map((r: { id: string }) => r.id)).toContain(sharedId);
     }
   });
 });

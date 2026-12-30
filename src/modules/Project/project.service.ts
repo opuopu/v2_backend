@@ -111,6 +111,8 @@ export const visibleWhere = (actor: Actor, tree: OrgTree): Prisma.ProjectWhereIn
   return {
     OR: [
       { teamId: { in: teamIds } },
+      // ADR 0142: an extra Operation team of the project sees it like the main team does (same people, same rule).
+      ...(teamIds.length > 0 ? [{ extraTeams: { some: { teamId: { in: teamIds } } } }] : []),
       ...(noTeam ? [{ teamId: null }] : []),
       ...(led.length > 0 ? [{ profile: { salesTeamId: { in: led } } }] : []),
       ...(member.length > 0 ? [{ profile: { salesTeamId: { in: member }, holds: { some: { userId: actor.id, endedAt: null } } } }] : []),
