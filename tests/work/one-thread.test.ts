@@ -236,15 +236,19 @@ describe('before there is a team', () => {
 });
 
 describe('Managers of service lines', () => {
-  it('a wrong Category: the Manager gives the order to a team of another line and no longer sees it', async () => {
+  it('a wrong Category: the Manager cannot give the order to a team of another line; the Super Admin can, and the Manager no longer sees it', async () => {
     const c = client(31);
     sheet({ order: num(310), client: c, category: CMS });
     expect((await create(c)).status).toBe(201);
     const [t] = await threads(c);
     expect(await sees(cmsBoss, t.id)).toBe(true);
-    const res = await assign(cmsBoss, t.orders[0].id, teamA);
+    // 2026-12-30: an Operations Manager may choose only teams under their own service line(s).
+    const refused = await assign(cmsBoss, t.orders[0].id, teamA);
+    expect(refused.status).toBe(403);
+    expect(refused.body.message).toBe('Pick one of your own teams.');
+    const res = await assign(admin, t.orders[0].id, teamA);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.data).toMatchObject({ sees: false, team: { id: teamA } });
+    expect(res.body.data).toMatchObject({ team: { id: teamA } });
     expect(await shape(c)).toEqual([[[num(310)], teamA]]);
     expect(await sees(cmsBoss, res.body.data.projectId)).toBe(false);
     expect(await sees(opu, res.body.data.projectId)).toBe(true);
@@ -598,7 +602,7 @@ describe('deleting a wrong thread (ADR 0109)', () => {
     expect(await threads(c)).toHaveLength(2);
 
     // A team came in after the page was opened.
-    expect((await assign(opu, open.orders[0].id, teamB)).status).toBe(200);
+    expect((await assign(admin, open.orders[0].id, teamB)).status).toBe(200);
     expect((await del(admin, open.id)).status).toBe(409);
     expect(await threads(c)).toHaveLength(2);
   });
