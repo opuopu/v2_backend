@@ -46,7 +46,8 @@ vi.mock('../../src/lib/storage', () => ({
   putObject: async (key: string, bytes: Buffer, type: string) => void store.put.push({ key, size: bytes.length, type }),
   getObjectBytes: async () => ({ bytes: Buffer.from('%PDF-1.4 file'), contentType: 'application/pdf' }),
 }));
-vi.mock('../../src/modules/DirectClient/dc.events', () => ({
+vi.mock('../../src/modules/DirectClient/dc.events', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   publishDcMessage: async (_db: unknown, clientId: string, id: bigint) => void events.calls.push(`message:${clientId}:${id}`),
   bumpUnreadForIn: async (tx: any, clientId: string, id: bigint) => {
     events.calls.push(`unread:${clientId}:${id}`);
@@ -341,6 +342,36 @@ describe('statuses', () => {
     await queuedOut(c2.id, { sendStatus: 'SENT', waMessageId: `wamid.out.${tag}.f2` });
     await run(statusEv(`wamid.out.${tag}.f2`, 'failed', [{ code: 131050 }]));
     expect((await prisma.directClient.findUnique({ where: { id: c2.id } }))!.optedOut).toBe(true);
+  });
+
+  it('SENT then FAILED by webhook is published; Retry clears the old id and sends again; a late webhook for the old id changes nothing', async () => {
+    const c = await mkClient();
+    const oldId = `wamid.out.${tag}.billing`;
+    const m = await queuedOut(c.id, { sendStatus: 'SENT', waMessageId: oldId });
+    events.calls.length = 0;
+    await run(statusEv(oldId, 'failed', [{ code: 131042, title: 'Business eligibility payment issue' }]));
+    expect(await prisma.dcMessage.findUnique({ where: { id: m.id } })).toMatchObject({
+      sendStatus: 'FAILED',
+      failCode: 131042,
+      failReason: "WhatsApp couldn't charge the payment method. Check billing in Meta Business.",
+    });
+    expect(events.calls).toContain(`status:${c.id}:${m.id}`);
+
+    const r = await request(app).post(`/api/v1/direct-clients/messages/${m.id}/retry`).set(auth(admin));
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(await prisma.dcMessage.findUnique({ where: { id: m.id } })).toMatchObject({ sendStatus: 'QUEUED', waMessageId: null, failCode: null, failReason: null });
+
+    // A late webhook for the old id: no message has it any more, so nothing changes.
+    await run(statusEv(oldId, 'delivered'), new Date(Date.now() + 10 * 60 * 1000));
+    expect(await prisma.dcMessage.findUnique({ where: { id: m.id } })).toMatchObject({ sendStatus: 'QUEUED', waMessageId: null });
+
+    const sent = meta.sent.length;
+    await runDcSend(m.id, { final: false });
+    expect(meta.sent.length).toBe(sent + 1);
+    const after = await prisma.dcMessage.findUniqueOrThrow({ where: { id: m.id } });
+    expect(after.sendStatus).toBe('SENT');
+    expect(after.waMessageId).toBeTruthy();
+    expect(after.waMessageId).not.toBe(oldId);
   });
 
   it('a status for a message not saved yet is retried while fresh, then dropped', async () => {

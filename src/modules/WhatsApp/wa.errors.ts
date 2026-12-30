@@ -39,6 +39,7 @@ const FINAL: ReadonlySet<number> = new Set([131026, 131047, 131048, 131049, 1310
 
 const REASONS: Record<number, string> = {
   131026: 'This number cannot receive WhatsApp messages',
+  131042: "WhatsApp couldn't charge the payment method. Check billing in Meta Business.",
   1013: 'This number cannot receive WhatsApp messages',
   131047: 'The reply window is closed — send an approved template',
   131048: 'WhatsApp limited sending from our number (spam rate)',

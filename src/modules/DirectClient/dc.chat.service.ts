@@ -314,7 +314,9 @@ export const retryMessage = async (ctx: DcCtx, messageId: string) => {
   if (!msg) throw new AppError(404, 'Message not found');
   await requireSendable(ctx, msg.clientId);
   if (msg.direction !== 'OUT' || msg.sendStatus !== 'FAILED') throw new AppError(409, 'Only a failed message can be sent again');
-  const moved = await prisma.dcMessage.updateMany({ where: { id, sendStatus: 'FAILED' }, data: { sendStatus: 'QUEUED', failCode: null, failReason: null, statusAt: new Date() } });
+  // The old WhatsApp id goes in the same update: the send job skips a row that has one, and a late webhook for the
+  // old id then finds no message and changes nothing.
+  const moved = await prisma.dcMessage.updateMany({ where: { id, sendStatus: 'FAILED' }, data: { sendStatus: 'QUEUED', waMessageId: null, failCode: null, failReason: null, statusAt: new Date() } });
   if (moved.count) {
     await queueSend(id);
     await publishDcStatus(prisma, msg.clientId, id);
