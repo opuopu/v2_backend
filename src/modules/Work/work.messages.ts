@@ -23,6 +23,8 @@ export const messagesQuerySchema = z.object({
   tab: z.enum(['unread', 'all', 'archived']).default('unread'),
   /** ADR 0104: only the running BDT orders. */
   bdt: z.enum(['1']).optional(),
+  /** Only chats with unread messages, inside the tab (all or archived) and the search. */
+  unread: z.enum(['1']).optional(),
   profileId: z.string().uuid().optional(),
   q: z.string().trim().max(100).optional(),
   page: z.coerce.number().int().min(1).max(1_000_000).default(1),
@@ -37,6 +39,7 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
   const place: Prisma.ProjectWhereInput = q.tab === 'unread' ? {} : q.tab === 'archived' ? inArchive : { archives: { none: mine } };
   // The unread numbers are of everything the person sees, whatever they search for.
   const unread = await unreadByProject(actor, scope);
+  const onlyUnread = q.tab === 'unread' || q.unread === '1';
   // ADR 0104: a BDT order leaves Messages once it is delivered (Orders keeps it).
   const bdtOrder = { teamId: scope.bdtTeam ?? NO_ID } satisfies Prisma.ProjectWhereInput;
   const bdtRunning: Prisma.ProjectWhereInput = { AND: [bdtOrder, OPEN_PROJECT_WHERE] };
@@ -48,10 +51,10 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
   const mineBdt: Prisma.ProjectWhereInput = { AND: [projectWhere(scope), bdtRunning, { archives: { none: mine } }] };
   const [bdtIds, silent, archived] = await Promise.all([
     scope.bdtTeam ? prisma.project.findMany({ where: mineBdt, select: { id: true } }) : [],
-    q.tab === 'unread' ? 0 : prisma.project.count({ where: quiet }),
+    onlyUnread ? 0 : prisma.project.count({ where: quiet }),
     prisma.threadArchive.findMany({ where: { ...mine, project: projectWhere(scope, { noTeam: true }) }, select: { projectId: true } }),
   ]);
-  const listed = q.tab === 'unread' ? { AND: [where, { projectId: { in: [...unread.keys()] } }] } : where;
+  const listed = onlyUnread ? { AND: [where, { projectId: { in: [...unread.keys()] } }] } : where;
   const written = await prisma.project.count({ where: { workItems: { some: listed } } });
   // Every list is in the order of the time each row shows: its last message.
   const ids = (

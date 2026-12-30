@@ -298,6 +298,11 @@ describe('visibility', () => {
     expect(waiting.body.data.items.map((i: any) => i.clientId)).toContain(mainId);
     const unread = await get(tl, '/chats?filter=unread');
     expect(unread.body.data.items.map((i: any) => i.clientId)).toEqual([mainId]);
+    expect(unread.body.data.total).toBe(1);
+    // With Archived the unread filter looks only at archived chats; the search still applies.
+    expect((await get(tl, '/chats?filter=unread&archived=true')).body.data.items).toEqual([]);
+    expect((await get(tl, `/chats?filter=unread&search=nothing-${tag}`)).body.data).toMatchObject({ items: [], total: 0 });
+    expect((await get(tl, '/chats?filter=all')).body.data.total).toBeUndefined();
     const msgs = await get(tl, `/${mainId}/messages`);
     const last = msgs.body.data.items[msgs.body.data.items.length - 1];
     const read = await post(tl, `/${mainId}/read`, { messageId: last.id });

@@ -86,12 +86,15 @@ export const listChats = async (ctx: DcCtx, q: ChatsQuery) => {
     take: q.limit + 1,
   });
   const page = rows.slice(0, q.limit);
+  // The unread filter's line says how many chats it shows (first page only; later pages do not need it).
+  const total = q.filter === 'unread' && !q.cursor ? await prisma.directClient.count({ where }) : undefined;
   const lastIds = page.map((r) => r.lastMessageId).filter((v): v is bigint => v !== null);
   const lasts = lastIds.length ? await prisma.dcMessage.findMany({ where: { id: { in: lastIds } }, select: dcLastMessageSelect }) : [];
   const byId = new Map(lasts.map((m) => [m.id.toString(), m]));
   return {
     items: page.map((r) => dcChatItem(ctx, r, r.lastMessageId ? (byId.get(r.lastMessageId.toString()) ?? null) : null, r.members[0]?.unreadCount ?? 0, ctx.tree)),
     nextCursor: rows.length > q.limit ? page[page.length - 1].id : null,
+    ...(total !== undefined ? { total } : {}),
   };
 };
 

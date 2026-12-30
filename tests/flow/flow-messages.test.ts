@@ -166,6 +166,28 @@ describe('GET /work/messages', () => {
     expect((await get(lead, '/messages?tab=other')).status).toBe(400);
   });
 
+  it('unread=1 keeps only chats with unread messages, with search, Archived and paging, for each role', async () => {
+    // Leader: two unread chats and one silent running project; the silent one leaves the list.
+    const on = await messages(lead, 'tab=all&unread=1');
+    expect(ids(on)).toEqual([theirs, mine]);
+    expect(on.meta.total).toBe(2);
+    expect(ids(await messages(lead, 'tab=all&unread=1&limit=1&page=2'))).toEqual([mine]);
+    expect((await messages(lead, 'tab=all&unread=1&limit=1')).meta).toMatchObject({ total: 2, totalPage: 2 });
+    // The search still applies: a word that matches nothing leaves nothing.
+    const none = await get(lead, `/messages?q=${tag}-nothing&tab=all&unread=1`);
+    expect(none.body.data).toEqual([]);
+    // A member and a Sales member see only their own unread chats; another team sees none.
+    expect(ids(await messages(rakib, 'tab=all&unread=1'))).toEqual([mine]);
+    expect(ids(await messages(other, 'tab=all&unread=1'))).toEqual([]);
+    // With Archived: only the archived chats that have something unread.
+    const archive = (method: 'put' | 'delete') => request(app)[method](`/api/v1/work/projects/${mine}/archive`).set(auth(rakib.id));
+    await archive('put');
+    expect(ids(await messages(rakib, 'tab=archived&unread=1'))).toEqual([mine]);
+    expect(ids(await messages(rakib, 'tab=all&unread=1'))).toEqual([]);
+    await archive('delete');
+    expect((await get(lead, '/messages?unread=2')).status).toBe(400);
+  });
+
   it('an archived project is only under Archived, for that person, and its new messages still count', async () => {
     const archive = (u: U, method: 'put' | 'delete') => request(app)[method](`/api/v1/work/projects/${mine}/archive`).set(auth(u.id));
     expect((await archive(rakib, 'put')).status).toBe(200);
