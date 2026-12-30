@@ -8,7 +8,7 @@ import {
 } from './work.duplicateOrder';
 import type { Group } from './work.orderSync';
 
-// ADR 0143: tip rows. An Order Number ending in _ or _<digits> (FO123_, FO123_1) is a client tip for FO123. When the
+// ADR 0143: tip rows. An Order Number with anything after its first _ (FO123_, FO123_1, FO123_Tip) is a client tip for FO123. When the
 // main order is in the portal and the row's Delivered By is blank or names the main order's team, the row's Delivered
 // Amount is added to the main order's value (one OrderTip per tip key) and nothing else is made. A different team
 // means a new order for that team, as for any row. With no main order nothing is made and a sync issue is raised.
