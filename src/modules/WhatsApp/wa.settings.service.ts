@@ -3,9 +3,9 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { parseDcPhone, type DcPhoneInput } from '../DirectClient/dc.phone';
 import { getDcSettings } from './wa.automation';
-import { getWaConfigRow, loadWaCredentials, WA_CONFIG_ID } from './wa.config';
+import { getWaConfigRow, loadWaCredentials, WA_CONFIG_ID, type WaCredentials } from './wa.config';
 import { encryptSecret, hasSecretsKey, last4 } from './wa.crypto';
-import { graphErrorText, graphPhoneNumber, graphSendMessage } from './wa.graph';
+import { graphErrorText, graphPhoneNumber, graphSendMessage, graphTemplateExamples } from './wa.graph';
 import { syncTemplates } from './wa.templates';
 
 // ADR 0140 §11: Settings › WhatsApp (Super Admin only). Secrets are never returned (only set and last4) or logged.
@@ -38,14 +38,29 @@ const noVariables = (t: { variables: unknown }) => Array.isArray(t.variables) &&
 
 /**
  * The template a test message uses: the restart template when it is approved and has no variables, otherwise the
- * first approved template without variables (by name). Null when there is none; Meta's sample is never used.
+ * first approved template without variables (by name). With none of those, the restart template when approved, else
+ * the first approved one: its variables are filled with Meta's examples (see testParameters). Null only when no
+ * template is approved; Meta's sample is never used.
  */
 const testTemplate = async () => {
   const settings = await getDcSettings();
   const restart = settings.restartTemplateId ? await prisma.waTemplate.findUnique({ where: { id: settings.restartTemplateId } }) : null;
-  if (restart && restart.status === 'APPROVED' && noVariables(restart)) return restart;
+  const restartOk = restart && restart.status === 'APPROVED' ? restart : null;
+  if (restartOk && noVariables(restartOk)) return restartOk;
   const approved = await prisma.waTemplate.findMany({ where: { status: 'APPROVED' }, orderBy: [{ name: 'asc' }, { language: 'asc' }] });
-  return approved.find(noVariables) ?? null;
+  return approved.find(noVariables) ?? restartOk ?? approved[0] ?? null;
+};
+
+/** Body parameters for a test send: Meta's example for each variable, or "Test" when Meta gives none. */
+const testParameters = async (creds: WaCredentials, tpl: { metaId: string; variables: unknown }) => {
+  const names = Array.isArray(tpl.variables) ? (tpl.variables as unknown[]).map(String) : [];
+  if (!names.length) return [];
+  const examples = await graphTemplateExamples(creds, tpl.metaId).catch(() => ({}) as Record<string, string>);
+  // Same shape as wa.outbound's templateParameters: digit names are positional, others named.
+  return names.map((name) => {
+    const text = examples[name]?.trim() || 'Test';
+    return /^\d+$/.test(name) ? { type: 'text', text } : { type: 'text', parameter_name: name, text };
+  });
 };
 
 const audit = (actorId: string, changes: Record<string, unknown>) =>
@@ -124,7 +139,12 @@ export const sendTestMessage = async (input: DcPhoneInput): Promise<{ queued: tr
   const tpl = await testTemplate();
   if (!tpl) throw new AppError(422, NO_APPROVED_TEMPLATE);
   try {
-    await graphSendMessage(creds, { to: phone.e164.replace(/^\+/, ''), type: 'template', template: { name: tpl.name, language: { code: tpl.language } } });
+    const parameters = await testParameters(creds, tpl);
+    await graphSendMessage(creds, {
+      to: phone.e164.replace(/^\+/, ''),
+      type: 'template',
+      template: { name: tpl.name, language: { code: tpl.language }, ...(parameters.length ? { components: [{ type: 'body', parameters }] } : {}) },
+    });
   } catch (err) {
     throw new AppError(422, graphErrorText(err));
   }

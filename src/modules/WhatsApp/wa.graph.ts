@@ -144,6 +144,20 @@ export type GraphTemplate = {
   components?: { type: string; text?: string; format?: string }[];
 };
 
+/**
+ * Meta's example value for each body placeholder of one template, by placeholder name ("1", "2" or a named one).
+ * Empty when the template has no examples.
+ */
+export const graphTemplateExamples = async (creds: Pick<WaCredentials, 'accessToken'>, templateId: string): Promise<Record<string, string>> => {
+  type Example = { body_text?: string[][]; body_text_named_params?: { param_name?: string; example?: string }[] };
+  const r = await call<{ components?: { type?: string; example?: Example }[] }>(creds, `/${encodeURIComponent(templateId)}?fields=components`);
+  const ex = r.components?.find((c) => c.type?.toUpperCase() === 'BODY')?.example;
+  const out: Record<string, string> = {};
+  (ex?.body_text?.[0] ?? []).forEach((v, i) => (out[String(i + 1)] = String(v)));
+  for (const p of ex?.body_text_named_params ?? []) if (p.param_name && p.example != null) out[p.param_name] = String(p.example);
+  return out;
+};
+
 /** Every template of the WhatsApp Business Account, following the pages. */
 export const graphTemplates = async (creds: WaCredentials & { wabaId: string }): Promise<GraphTemplate[]> => {
   const out: GraphTemplate[] = [];
