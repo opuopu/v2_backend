@@ -275,8 +275,8 @@ export const canChangeTeam = (actor: Actor, scope: WorkScope, p: ProjectSides): 
 
 /**
  * ADR 0058 §3.4: who may press "Sync from KAM". Viewers never; Super Admin; the project's Sales team (members,
- * Lead, Managers above it); the Lead and Operation Managers of the assigned Operation team. With no Operation
- * team yet, every Operation Manager. Operation team members never.
+ * Lead, Managers above it); anyone on an Operation team of the project, main or extra (ADR 0142). With no
+ * Operation team yet, every Operation Manager.
  */
 export const canKamFill = (actor: Actor, scope: WorkScope, p: ProjectSides): boolean => {
   // ADR 0104: a BDT order has no row in the KAM sheet.
@@ -284,7 +284,8 @@ export const canKamFill = (actor: Actor, scope: WorkScope, p: ProjectSides): boo
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (p.salesTeamId && scope.salesTeams.has(p.salesTeamId)) return true;
   // 2026-12-14: anyone on the project's Operation team (member, Lead, Manager above) may sync it too.
-  if (p.teamId && (scope.leads.has(p.teamId) || scope.opsTeams.has(p.teamId))) return true;
+  // ADR 0142 follow-up: the same for every extra Operation team on the project.
+  if (projectTeamIds(p).some((t) => scope.leads.has(t) || scope.opsTeams.has(t))) return true;
   if (p.teamId) return false;
   return scope.opsManager;
 };

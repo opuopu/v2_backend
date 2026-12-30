@@ -256,8 +256,10 @@ describe('the order key (no database)', () => {
     expect(key('#fo12ab_1')).toBe('FO12AB_1');
     expect(tipMainKeyOf('FO12AB_')).toBe('FO12AB');
     expect(tipMainKeyOf('FO12AB_2')).toBe('FO12AB');
-    expect(tipMainKeyOf('FO12AB_TIPS')).toBeNull();
+    for (const k of ['FO12AB_TIP', 'FO12AB_TIPS', 'FO12AB_TIP2', 'FO12AB_BONUS', 'FO12AB_META'])
+      expect(tipMainKeyOf(key(k.toLowerCase()))).toBe('FO12AB');
     expect(tipMainKeyOf('FO12AB')).toBeNull();
+    expect(tipMainKeyOf('c|p|2026-12-01')).toBeNull();
   });
 
   it('a changed number in the same row of the same tab renames the order, only when the old number is gone', () => {
@@ -364,6 +366,9 @@ describe('the repair planner (no database)', () => {
       o('m2', 'pN', 'FO10', '2026-12-01', '2026-11-01', 't1'),
       o('t2', 'pX', 'FO10_1', '2026-12-02', '2026-11-03', 't2'),
       o('n1', 'pY', 'fo11_tips', '2026-12-02', '2026-11-03', 't2'),
+      o('t3', 'pM', 'FO9_Tip', '2026-12-03', '2026-11-01', null),
+      o('m4', 'pZ', 'FO12', '2026-12-01', '2026-11-01', 't1'),
+      o('t4', 'pW', 'FO12_META', '2026-12-02', '2026-11-03', 't2'),
     ]);
     expect(
       plan.tips.map((t) => [
@@ -376,7 +381,9 @@ describe('the repair planner (no database)', () => {
       ]),
     ).toEqual([
       ['FO10_1', 'FO10', false, false, 't2', 't1'],
+      ['FO12_META', 'FO12', false, false, 't2', 't1'],
       ['FO9_', 'FO9', true, true, 't1', 't1'],
+      ['FO9_TIP', 'FO9', true, true, null, 't1'],
     ]);
     expect(plan.tips.find((t) => t.tipKey === 'FO9_')?.amountCents).toBe(
       BigInt(500),
@@ -502,6 +509,29 @@ describe('tip rows (ADR 0143)', () => {
     expect(
       await prisma.notification.count({ where: { projectId: main.projectId } }),
     ).toBe(noticesBefore);
+  });
+
+  it('_Tip, _tips, _TIP2 and _1 with the same team join the main order; _META with another team stays its own order', async () => {
+    const c = client(10);
+    sheet({ order: num(55), client: c, team: NAME_A, amount: '$100' });
+    await autoImportNew();
+    sheet(
+      { order: num(55), client: c, team: NAME_A, amount: '$100' },
+      { order: `${num(55)}_Tip`, client: c, team: NAME_A, amount: '$1' },
+      { order: `${num(55)}_tips`, client: c, team: NAME_A, amount: '$2' },
+      { order: `${num(55)}_TIP2`, client: c, team: NAME_A, amount: '$3' },
+      { order: `${num(55)}_1`, client: c, team: NAME_A, amount: '$4' },
+      { order: `${num(55)}_META`, client: c, team: NAME_B, amount: '$50' },
+    );
+    expect(await autoImportNew()).toMatchObject({ created: 1 });
+    await sync();
+    const orders = await ordersOf(c);
+    expect(
+      orders.map((x) => [x.orderKey, x.deliveredByTeamId, x.valueCents]),
+    ).toEqual([
+      [num(55), teamA, BigInt(11000)],
+      [`${num(55)}_META`, teamB, BigInt(5000)],
+    ]);
   });
 
   it('a different team: a new order for that team', async () => {

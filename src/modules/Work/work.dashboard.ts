@@ -10,7 +10,7 @@ import sendResponse from '../../utils/sendResponse';
 import { ACTIVE as RUNNING_ISSUE, visible as visibleIssues } from '../Issue/issue.list';
 import { listBaseWhere, OPEN_PROJECT_WHERE, visibleWhere } from '../Project/project.service';
 import { opsTeamOf } from '../Ticket/ticket.owner';
-import { managedTeamIds, workScope, type Side } from './work.access';
+import { extraTeamWhere, managedTeamIds, workScope, type Side } from './work.access';
 import { dhakaToday } from './work.assign';
 import { qcTooLong, unassignedTooLong } from './work.attention';
 import { opsDeskNewOrderWhere, opsDeskTicketWhere, orderLabel } from './work.desk';
@@ -146,7 +146,10 @@ const oversightOf = async (
   escalationRows: EscalationRow[],
   now: Date,
 ) => {
-  const byTeam: Prisma.OrderWhereInput = { OR: [{ deliveredByTeamId: { in: ops } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: ops } } }] };
+  // ADR 0142: an order also shows for each extra Operation team of its project (active, late, due soon, delivered).
+  const byTeam: Prisma.OrderWhereInput = {
+    OR: [{ deliveredByTeamId: { in: ops } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: ops } } }, { project: extraTeamWhere(ops) }],
+  };
   const day = dhakaToday(now);
   const [orders, members, backups, events, waiting] = await Promise.all([
     prisma.order.findMany({
@@ -159,7 +162,7 @@ const oversightOf = async (
         createdAt: true,
         updatedAt: true,
         deliveredByTeamId: true,
-        project: { select: { teamId: true } },
+        project: { select: { teamId: true, extraTeams: { select: { teamId: true } } } },
         tickets: { where: { status: 'OPEN', type: 'QC_WAITING' }, select: { type: true, ownerSide: true, openedAt: true } },
       },
     }),
@@ -182,7 +185,7 @@ const oversightOf = async (
         order: byTeam,
       },
       orderBy: { createdAt: 'asc' },
-      select: { createdAt: true, meta: true, orderId: true, order: { select: { deadlineAt: true, deliveredByTeamId: true, project: { select: { teamId: true } } } } },
+      select: { createdAt: true, meta: true, orderId: true, order: { select: { deadlineAt: true, deliveredByTeamId: true, project: { select: { teamId: true, extraTeams: { select: { teamId: true } } } } } } },
     }),
     opsWaitingByTeam(ops),
   ]);
@@ -192,15 +195,27 @@ const oversightOf = async (
 
   const blank = () => ({ activeOrders: 0, late: 0, atRisk: 0, qcWaiting: 0, qcOver8h: 0, unassignedOver3h: 0 });
   const figures = new Map(ops.map((id) => [id, blank()]));
+  // The totals count each order once, however many of these teams it shows under.
+  const once = blank();
   for (const o of orders) {
-    const f = figures.get(opsTeamOf({ order: o, project: o.project }) ?? '');
+    const main = opsTeamOf({ order: o, project: o.project });
+    const f = figures.get(main ?? '');
+    const extras = extraOf(o.project, main).flatMap((id) => figures.get(id) ?? []);
+    if (!f && !extras.length) continue;
+    const late = isLateOrder(o, now);
+    const soon = !late && isDueSoon(o, now);
+    for (const t of f ? [f, once, ...extras] : [once, ...extras]) {
+      t.activeOrders += 1;
+      if (late) t.late += 1;
+      else if (soon) t.atRisk += 1;
+    }
+    // QC and assigning are the main team's work.
     if (!f) continue;
-    f.activeOrders += 1;
-    if (isLateOrder(o, now)) f.late += 1;
-    else if (isDueSoon(o, now)) f.atRisk += 1;
-    if (o.opsStage === 'QC') f.qcWaiting += 1;
-    if (qcTooLong(o, now)) f.qcOver8h += 1;
-    if (unassignedTooLong(o, now)) f.unassignedOver3h += 1;
+    for (const t of [f, once]) {
+      if (o.opsStage === 'QC') t.qcWaiting += 1;
+      if (qcTooLong(o, now)) t.qcOver8h += 1;
+      if (unassignedTooLong(o, now)) t.unassignedOver3h += 1;
+    }
   }
 
   // An order counts once a week for its delivery (the first one), and once per move to Revision.
@@ -209,11 +224,17 @@ const oversightOf = async (
   const weekStart = now.getTime() - WEEK_MS;
   for (const e of events) {
     if (!e.order || !e.orderId) continue;
-    const w = weeks.get(opsTeamOf({ order: e.order, project: e.order.project }) ?? '');
-    if (!w) continue;
-    const bucket = e.createdAt.getTime() >= weekStart ? w.week : w.lastWeek;
-    if ((e.meta as { to?: string } | null)?.to === 'REVISION') bucket.revisions += 1;
-    else if (!bucket.delivered.has(e.orderId)) bucket.delivered.set(e.orderId, { at: e.createdAt, deadlineAt: e.order.deadlineAt });
+    const main = opsTeamOf({ order: e.order, project: e.order.project });
+    const revision = (e.meta as { to?: string } | null)?.to === 'REVISION';
+    const recent = e.createdAt.getTime() >= weekStart;
+    // The main team gets the delivery and the revisions; an extra team of the project sees the delivery too.
+    for (const id of [main, ...(revision ? [] : extraOf(e.order.project, main))]) {
+      const w = weeks.get(id ?? '');
+      if (!w) continue;
+      const bucket = recent ? w.week : w.lastWeek;
+      if (revision) bucket.revisions += 1;
+      else if (!bucket.delivered.has(e.orderId)) bucket.delivered.set(e.orderId, { at: e.createdAt, deadlineAt: e.order.deadlineAt });
+    }
   }
 
   const escalations = new Map<string, number>();
@@ -247,10 +268,10 @@ const oversightOf = async (
       lastWeek: weekOf([...w.lastWeek.delivered.values()], w.lastWeek.revisions),
     };
   });
-  const sum = (k: 'activeOrders' | 'late' | 'atRisk' | 'qcWaiting' | 'qcOver8h' | 'unassignedOver3h' | 'escalations' | 'waitingOnOps' | 'waitingOnSales') => teams.reduce((n, t) => n + t[k], 0);
+  const sum = (k: 'waitingOnOps' | 'waitingOnSales') => teams.reduce((n, t) => n + t[k], 0);
   const managed = workScope(actor, tree).opsManagedTeams;
   return {
-    totals: { activeOrders: sum('activeOrders'), late: sum('late'), atRisk: sum('atRisk'), qcWaiting: sum('qcWaiting'), qcOver8h: sum('qcOver8h'), unassignedOver3h: sum('unassignedOver3h'), escalations: escalationRows.length, waitingOnOps: sum('waitingOnOps'), waitingOnSales: sum('waitingOnSales') },
+    totals: { ...once, escalations: escalationRows.length, waitingOnOps: sum('waitingOnOps'), waitingOnSales: sum('waitingOnSales') },
     teams,
     escalations: escalationRows.map((t) => {
       const teamId = opsTeamOf(t);
@@ -284,6 +305,9 @@ const opsTicketSelect = {
 } as const satisfies Prisma.TicketSelect;
 type EscalationRow = Prisma.TicketGetPayload<{ select: typeof opsTicketSelect }>;
 
+/** ADR 0142: the extra Operation teams of a project, without the team the order already counts for. */
+const extraOf = (p: { extraTeams?: { teamId: string }[] }, main: string | null): string[] => [...new Set((p.extraTeams ?? []).map((t) => t.teamId))].filter((t) => t !== main);
+
 const bump = (into: Map<string, number>, key: string | null | undefined, by: number) => {
   if (key) into.set(key, (into.get(key) ?? 0) + by);
 };
@@ -303,7 +327,7 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
     AND: [visibleWhere(actor, tree), listBaseWhere(), OPEN_PROJECT_WHERE, ...more],
   });
 
-  const [units, opsOpen, salesOpen, salesNoTeam, issueRows, memberRows, orderGroups, openTotal, escalationTickets] = await Promise.all([
+  const [units, opsOpen, salesOpen, salesNoTeam, issueRows, memberRows, orderGroups, openTotal, escalationTickets, extraOpen] = await Promise.all([
     prisma.orgUnit.findMany({ where: { id: { in: ids }, isActive: true }, select: { id: true, name: true, parent: { select: { name: true } } } }),
     prisma.project.groupBy({ by: ['teamId'], where: openIn(inOps), _count: { _all: true }, _sum: { valueCents: true } }),
     // A project reaches its Sales team through its profile, so Sales counts are grouped by profile first.
@@ -331,6 +355,15 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
     prisma.project.aggregate({ where: openIn(onTeams), _count: { _all: true }, _sum: { valueCents: true } }),
     // The open Escalations of the Operation teams (the Manager's box).
     prisma.ticket.findMany({ where: { AND: [opsDeskTicketWhere(ops), { type: 'ESCALATION' }] }, orderBy: { openedAt: 'asc' }, select: opsTicketSelect }),
+    // ADR 0142: open projects where one of these Operation teams is an extra team. Counted for that team, without value.
+    // The projects list's visibility rule knows only the main team; an extra team of the project may see it (ADR 0142),
+    // and `ops` holds only teams the caller leads or manages, so the list filter is used without it.
+    ops.length
+      ? prisma.project.findMany({
+          where: { AND: [listBaseWhere(), OPEN_PROJECT_WHERE, extraTeamWhere(ops)] },
+          select: { teamId: true, profile: { select: { salesTeamId: true } }, extraTeams: { select: { teamId: true } } },
+        })
+      : Promise.resolve([]),
   ]);
 
   // Lookups for the grouped rows: profile → Sales team, project → Operation team.
@@ -360,6 +393,14 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
     const teamId = inScope(g.profileId ? salesTeamOf.get(g.profileId) : null);
     bump(openProjects, teamId, g._count._all);
     bump(valueCents, teamId, cents(g._sum.valueCents));
+  }
+  // The value stays with the main team, so no team total counts a project twice. The company total counts it once:
+  // a project the main teams above did not bring in adds 1 to the count and nothing to the value.
+  let extraOnly = 0;
+  for (const p of extraOpen) {
+    for (const id of extraOf(p, p.teamId)) if (teams.get(id) === 'OPERATION') bump(openProjects, id, 1);
+    const salesTeamId = p.profile?.salesTeamId ?? null;
+    if (!(p.teamId && ops.includes(p.teamId)) && !(salesTeamId && sales.includes(salesTeamId))) extraOnly += 1;
   }
   for (const g of salesNoTeam) bump(unassigned, inScope(g.profileId ? salesTeamOf.get(g.profileId) : null), g._count._all);
   // An issue can sit under its Operation team and under the Sales team of its project: once in the totals.
@@ -403,7 +444,7 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
   // Totals count each thing once: a project or an issue can show under its Operation team and its Sales
   // team, and a person can be in two of the teams.
   const totals: Counts = {
-    openProjects: openTotal._count._all,
+    openProjects: openTotal._count._all + extraOnly,
     runningIssues: issueIds.size,
     manpower: people.size,
     unassigned: rows.reduce((n, r) => n + r.unassigned, 0),

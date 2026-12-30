@@ -39,10 +39,12 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
   });
 
 const holdShifts: string[] = [];
-let salesA: U, salesB: U, opsMember: U, opsLead: U, opsMgr: U, otherLead: U, admin: U, viewer: U;
+let salesA: U, salesB: U, opsMember: U, opsLead: U, opsMgr: U, otherLead: U, admin: U, viewer: U, xMember: U, xLead: U, otherMember: U;
 const units: string[] = [];
 let sourceId = '';
 let squad = '';
+let xtra = '';
+let otherOps = '';
 let profileId = '';
 const squadName = `Fill Squad ${tag}`;
 const alpha = `kf_${tag}_alpha`;
@@ -104,12 +106,23 @@ const fill = async (as: U, id: string) => {
 };
 
 beforeAll(async () => {
-  [salesA, salesB, opsMember, opsLead, opsMgr, otherLead] = await Promise.all(['SalesA', 'SalesB', 'OpsMember', 'OpsLead', 'OpsMgr', 'OtherLead'].map((n) => mk(n)));
+  [salesA, salesB, opsMember, opsLead, opsMgr, otherLead, xMember, xLead, otherMember] = await Promise.all(
+    ['SalesA', 'SalesB', 'OpsMember', 'OpsLead', 'OpsMgr', 'OtherLead', 'XMember', 'XLead', 'OtherMember'].map((n) => mk(n)),
+  );
   admin = await mk('Admin', { systemRole: 'SUPER_ADMIN' });
   viewer = await mk('Viewer', { systemRole: 'VIEWER' });
   const opsLine = await unit(`KF ops line ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
   squad = await unit(squadName, 'TEAM', opsLine);
-  const otherOps = await unit(`KF other ops ${tag}`, 'TEAM', opsLine);
+  otherOps = await unit(`KF other ops ${tag}`, 'TEAM', opsLine);
+  // ADR 0142: an extra Operation team that shares a project with the squad.
+  xtra = await unit(`KF extra ops ${tag}`, 'TEAM', opsLine);
+  await prisma.membership.createMany({
+    data: [
+      { userId: xMember.id, unitId: xtra },
+      { userId: xLead.id, unitId: xtra, position: 'HEAD' },
+      { userId: otherMember.id, unitId: otherOps },
+    ],
+  });
   const salesLine = await unit(`KF sales line ${tag}`, 'SERVICE_LINE', await dept('SALES'));
   const teamA = await unit(`KF sales A ${tag}`, 'TEAM', salesLine);
   const teamB = await unit(`KF sales B ${tag}`, 'TEAM', salesLine);
@@ -146,6 +159,11 @@ afterAll(async () => {
   await prisma.notification.deleteMany({ where: { recipientId: { in: userIds } } });
   await prisma.workProjectRead.deleteMany({ where: { userId: { in: userIds } } });
   await prisma.workEvent.deleteMany({ where: { projectId: { in: ids } } });
+  const orderIds = (await prisma.order.findMany({ where: { projectId: { in: ids } }, select: { id: true } })).map((o) => o.id);
+  await prisma.auditLog.deleteMany({ where: { entity: 'ORDER', entityId: { in: orderIds } } });
+  await prisma.project.updateMany({ where: { id: { in: ids } }, data: { currentOrderId: null } });
+  await prisma.order.deleteMany({ where: { id: { in: orderIds } } });
+  await prisma.projectExtraTeam.deleteMany({ where: { projectId: { in: ids } } });
   await prisma.project.deleteMany({ where: { id: { in: ids } } });
   await dropHolds(prisma, userIds, holdShifts);
   await prisma.profile.deleteMany({ where: { name: { startsWith: `kf_${tag}_` } } });
@@ -264,6 +282,58 @@ describe('who may fill', () => {
     expect((await prisma.project.findUniqueOrThrow({ where: { id: p.id } })).teamId).toBe(squad);
     const notes = await prisma.notification.findMany({ where: { type: 'PROJECT_TEAM_CHANGED', payload: { path: ['projectId'], equals: p.id } }, select: { recipientId: true } });
     expect(notes.map((n) => n.recipientId)).toContain(opsLead.id);
+  });
+
+  it('ADR 0142: a member and the Lead of an extra team may fill; an unrelated Operation team still may not', async () => {
+    const p = await project(9, squad);
+    await prisma.projectExtraTeam.create({ data: { projectId: p.id, teamId: xtra } });
+    // T-294: a plain member reaches a project as a helper, on the extra team as on the main one.
+    await linkOpsMembers(prisma, { id: p.id }, [xMember.id]);
+    tab = [HEADER, row(client(9))];
+    for (const u of [xMember, xLead]) expect((await fill(u, p.id)).status).toBe(200);
+    for (const u of [otherLead, otherMember]) expect([403, 404]).toContain((await fill(u, p.id)).status);
+
+    const flag = async (u: U) => (await request(app).get(`/api/v1/work/projects/${p.id}?peek=1`).set(auth(u.id))).body.data?.canKamFill;
+    expect(await flag(xMember)).toBe(true);
+    expect(await flag(xLead)).toBe(true);
+    expect(await flag(otherLead)).not.toBe(true);
+    expect(await flag(otherMember)).not.toBe(true);
+  });
+
+  it('ADR 0142: without extra teams, an Operation team that is not on the project still may not fill', async () => {
+    const p = await project(10, squad);
+    tab = [HEADER, row(client(10))];
+    for (const u of [xMember, xLead]) expect([403, 404]).toContain((await fill(u, p.id)).status);
+    expect((await fill(opsLead, p.id)).status).toBe(200);
+  });
+
+  it('ADR 0142: an extra-team fill is logged under that person, and the 5-minute lock warns the next presser', async () => {
+    const p = await project(11, squad);
+    await prisma.projectExtraTeam.create({ data: { projectId: p.id, teamId: xtra } });
+    await linkOpsMembers(prisma, { id: p.id }, [xMember.id]);
+    const num = (n: number) => `KF-${tag.toUpperCase()}-${n}`;
+    await prisma.order.create({
+      data: { projectId: p.id, orderKey: num(1), orderNumber: num(1), kamStatus: 'WIP', deliveredBy: squadName, deliveredByTeamId: squad, sourceId, sheetRow: 2 },
+    });
+    const FULL = ['Order Number', 'Delivered By', 'Order status', 'Incoming Date', 'Profile Name', 'Client User ID', 'Total Project Value', 'Delivered Amount', 'Deli_Last_Time', 'Instruction Sheet'];
+    const line = (order: string, date: string) => [order, `${squadName} | Rifat`, 'WIP', date, alpha, client(11), '$250', '$100', '30/12/2026 18:00', `https://docs.example/${order}`];
+    tab = [FULL, line(num(1), '20/11/2026'), line(num(2), '21/12/2026')];
+
+    await kamFillLimiter.reset(p.id);
+    const res = await press(xMember, p.id);
+    expect(res.status).toBe(200);
+    expect(res.body.data.orders.added).toEqual([expect.objectContaining({ orderNumber: num(2) })]);
+    const added = await prisma.order.findFirstOrThrow({ where: { projectId: p.id, orderKey: num(2) }, select: { id: true } });
+    // Who changed what: the thread line and the audit row name the extra-team member.
+    expect(await prisma.workEvent.findMany({ where: { projectId: p.id, type: 'ORDER_ADDED' }, select: { actorId: true } })).toEqual([{ actorId: xMember.id }]);
+    expect(await prisma.auditLog.findMany({ where: { entity: 'ORDER', entityId: added.id }, select: { action: true, actorId: true, meta: true } })).toEqual([
+      expect.objectContaining({ action: 'ORDER_ADD', actorId: xMember.id, meta: expect.objectContaining({ trigger: 'KAM_FILL' }) }),
+    ]);
+    // A second person pressing within 5 minutes is warned, not run over the first.
+    const again = await press(xLead, p.id);
+    expect(again.status).toBe(429);
+    expect(again.body.message).toMatch(/synced from KAM in the last 5 minutes/);
+    await kamFillLimiter.reset(p.id);
   });
 
   it('with no team: the Sales team, every Operation Manager and Super Admin', async () => {

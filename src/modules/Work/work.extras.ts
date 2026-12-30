@@ -131,6 +131,7 @@ const issueListSelect = {
       profile: { select: { salesTeamId: true, salesTeam: { select: { name: true } }, holds: { where: { endedAt: null }, select: { userId: true } } } },
       assignees: { select: { userId: true } },
       currentOrder: { select: { assigneeId: true } },
+      extraTeams: { select: { teamId: true } }, // ADR 0142 follow-up: an extra team's Leader changes the status
     },
   },
 } as const;

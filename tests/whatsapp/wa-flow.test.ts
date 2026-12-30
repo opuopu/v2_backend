@@ -46,7 +46,8 @@ vi.mock('../../src/lib/storage', () => ({
   putObject: async (key: string, bytes: Buffer, type: string) => void store.put.push({ key, size: bytes.length, type }),
   getObjectBytes: async () => ({ bytes: Buffer.from('%PDF-1.4 file'), contentType: 'application/pdf' }),
 }));
-vi.mock('../../src/modules/DirectClient/dc.events', () => ({
+vi.mock('../../src/modules/DirectClient/dc.events', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   publishDcMessage: async (_db: unknown, clientId: string, id: bigint) => void events.calls.push(`message:${clientId}:${id}`),
   bumpUnreadForIn: async (tx: any, clientId: string, id: bigint) => {
     events.calls.push(`unread:${clientId}:${id}`);
@@ -100,6 +101,8 @@ const server = http.createServer((req, res) => {
     if (req.method === 'GET' && p.endsWith('/message_templates')) return reply(200, { data: meta.templates });
     if (req.method === 'GET' && p.startsWith('/files/')) return reply(200, 'JPEGBYTES');
     if (req.method === 'GET' && p === '/v27.0/111222') return reply(200, { display_phone_number: '+880 1700-000000', verified_name: 'STA' });
+    const tpl = req.method === 'GET' ? meta.templates.find((t: any) => p === `/v27.0/${t.id}`) : undefined;
+    if (tpl) return reply(200, { id: tpl.id, components: tpl.components });
     if (req.method === 'GET' && p.startsWith('/v27.0/media-in-')) return reply(200, { url: `http://127.0.0.1:${env.port}/files/${p.split('/').pop()}`, mime_type: 'image/jpeg', file_size: 9 });
     reply(404, { error: { message: 'not found', code: 100 } });
   });
@@ -341,6 +344,36 @@ describe('statuses', () => {
     expect((await prisma.directClient.findUnique({ where: { id: c2.id } }))!.optedOut).toBe(true);
   });
 
+  it('SENT then FAILED by webhook is published; Retry clears the old id and sends again; a late webhook for the old id changes nothing', async () => {
+    const c = await mkClient();
+    const oldId = `wamid.out.${tag}.billing`;
+    const m = await queuedOut(c.id, { sendStatus: 'SENT', waMessageId: oldId });
+    events.calls.length = 0;
+    await run(statusEv(oldId, 'failed', [{ code: 131042, title: 'Business eligibility payment issue' }]));
+    expect(await prisma.dcMessage.findUnique({ where: { id: m.id } })).toMatchObject({
+      sendStatus: 'FAILED',
+      failCode: 131042,
+      failReason: "WhatsApp couldn't charge the payment method. Check billing in Meta Business.",
+    });
+    expect(events.calls).toContain(`status:${c.id}:${m.id}`);
+
+    const r = await request(app).post(`/api/v1/direct-clients/messages/${m.id}/retry`).set(auth(admin));
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(await prisma.dcMessage.findUnique({ where: { id: m.id } })).toMatchObject({ sendStatus: 'QUEUED', waMessageId: null, failCode: null, failReason: null });
+
+    // A late webhook for the old id: no message has it any more, so nothing changes.
+    await run(statusEv(oldId, 'delivered'), new Date(Date.now() + 10 * 60 * 1000));
+    expect(await prisma.dcMessage.findUnique({ where: { id: m.id } })).toMatchObject({ sendStatus: 'QUEUED', waMessageId: null });
+
+    const sent = meta.sent.length;
+    await runDcSend(m.id, { final: false });
+    expect(meta.sent.length).toBe(sent + 1);
+    const after = await prisma.dcMessage.findUniqueOrThrow({ where: { id: m.id } });
+    expect(after.sendStatus).toBe('SENT');
+    expect(after.waMessageId).toBeTruthy();
+    expect(after.waMessageId).not.toBe(oldId);
+  });
+
   it('a status for a message not saved yet is retried while fresh, then dropped', async () => {
     const id = await postEvent(statusEv(`wamid.out.${tag}.unknown`, 'delivered'));
     await expect(processWaEvent(id)).rejects.toBeInstanceOf(WaRetryLater);
@@ -507,21 +540,33 @@ describe('settings (Super Admin)', () => {
 
   it('syncs templates (approved count, variables) and sends a test message to a checked number', async () => {
     meta.templates = [
-      { id: '1', name: `t418_${tag}_restart`, language: 'en', category: 'UTILITY', status: 'APPROVED', components: [{ type: 'BODY', text: 'Hi {{1}}, we are here for {{2}}.' }] },
+      { id: '1', name: `t418_${tag}_restart`, language: 'en', category: 'UTILITY', status: 'PENDING', components: [{ type: 'BODY', text: 'Hi {{1}}, we are here for {{2}}.', example: { body_text: [['Rahim']] } }] },
       { id: '2', name: `t418_${tag}_promo`, language: 'en', category: 'MARKETING', status: 'PENDING', components: [{ type: 'BODY', text: 'Hello' }] },
     ];
-    const res = await request(app).post('/api/v1/whatsapp/templates/sync').set(auth(admin));
-    expect(res.status).toBe(200);
-    expect(res.body.data).toEqual({ synced: 2, approved: 1 });
-    expect(await prisma.waTemplate.findUnique({ where: { name_language: { name: `t418_${tag}_restart`, language: 'en' } } })).toMatchObject({ variables: ['1', '2'], status: 'APPROVED' });
-    const bad = await request(app).post('/api/v1/whatsapp/test-message').set(auth(admin)).send({ country: 'BD', number: '123' });
-    expect(bad.status).toBe(422);
-    // Only a template with variables is approved: no test template, and Meta's sample is never sent.
+    let res = await request(app).post('/api/v1/whatsapp/templates/sync').set(auth(admin));
+    expect(res.body.data).toEqual({ synced: 2, approved: 0 });
+    // None approved: no test template, and Meta's sample is never sent.
     expect((await request(app).get('/api/v1/whatsapp/settings').set(auth(admin))).body.data.testTemplate).toBeNull();
     const none = await request(app).post('/api/v1/whatsapp/test-message').set(auth(admin)).send({ country: 'BD', number: '01712345678' });
     expect(none.status).toBe(422);
     expect(none.body.message).toBe('No approved template yet — approve one in WhatsApp Manager, then Sync templates.');
     expect(meta.sent).toHaveLength(0);
+
+    meta.templates[0].status = 'APPROVED';
+    res = await request(app).post('/api/v1/whatsapp/templates/sync').set(auth(admin));
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ synced: 2, approved: 1 });
+    expect(await prisma.waTemplate.findUnique({ where: { name_language: { name: `t418_${tag}_restart`, language: 'en' } } })).toMatchObject({ variables: ['1', '2'], status: 'APPROVED' });
+    const bad = await request(app).post('/api/v1/whatsapp/test-message').set(auth(admin)).send({ country: 'BD', number: '123' });
+    expect(bad.status).toBe(422);
+    // Only a template with variables is approved: it is used, each variable filled with Meta's example or "Test".
+    expect((await request(app).get('/api/v1/whatsapp/settings').set(auth(admin))).body.data.testTemplate).toEqual({ name: `t418_${tag}_restart`, language: 'en' });
+    const withVars = await request(app).post('/api/v1/whatsapp/test-message').set(auth(admin)).send({ country: 'BD', number: '01712345678' });
+    expect(withVars.status).toBe(200);
+    expect(meta.sent.at(-1)).toMatchObject({
+      type: 'template',
+      template: { name: `t418_${tag}_restart`, language: { code: 'en' }, components: [{ type: 'body', parameters: [{ type: 'text', text: 'Rahim' }, { type: 'text', text: 'Test' }] }] },
+    });
 
     meta.templates.push({ id: '3', name: `t418_${tag}_hello`, language: 'en_US', category: 'UTILITY', status: 'APPROVED', components: [{ type: 'BODY', text: 'Hello from STA' }] });
     await request(app).post('/api/v1/whatsapp/templates/sync').set(auth(admin));
@@ -530,6 +575,7 @@ describe('settings (Super Admin)', () => {
     expect(ok.status).toBe(200);
     expect(ok.body.data).toEqual({ queued: true });
     expect(meta.sent.at(-1)).toMatchObject({ to: '8801712345678', type: 'template', template: { name: `t418_${tag}_hello`, language: { code: 'en_US' } } });
+    expect(meta.sent.at(-1).template.components).toBeUndefined();
   });
 
   it('a Meta refusal is 422 with its words and code (never 502), and is logged without the token or number', async () => {

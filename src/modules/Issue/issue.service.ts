@@ -83,13 +83,41 @@ export const issueSelect = {
   createdBy: { select: safeUserSelect },
   statusChangedBy: { select: safeUserSelect },
   project: {
-    select: { teamId: true, serviceLineId: true, salesPersonId: true, profile: REF_PROFILE_SELECT, assignees: { select: { userId: true } }, currentOrder: { select: { assigneeId: true } } },
+    select: {
+      teamId: true,
+      serviceLineId: true,
+      salesPersonId: true,
+      profile: REF_PROFILE_SELECT,
+      assignees: { select: { userId: true } },
+      currentOrder: { select: { assigneeId: true } },
+      extraTeams: { select: { teamId: true } }, // ADR 0142: read only by leadsExtraTeam
+    },
   },
 } satisfies Prisma.IssueEntrySelect;
 
 type IssueRow = Prisma.IssueEntryGetPayload<{ select: typeof issueSelect }>;
 
 const projectRef = refOf;
+
+/**
+ * An issue's project as the rules see it. Its extra teams are left out on purpose: on an issue an extra team counts
+ * only through its Leader (`leadsExtraTeam`); its plain members keep the rights they had before (ADR 0142 follow-up).
+ */
+const issueProjectRef = (p: NonNullable<IssueRow['project']>) => {
+  const { extraTeams: _extra, ...rest } = p;
+  return projectRef(rest);
+};
+
+/**
+ * ADR 0142 follow-up: the actor is the Leader of an extra Operation team of the issue's project, or the Operation
+ * Manager above it, so they see, edit and resolve the issue as the main team's Leader does (`leadsOperation`).
+ */
+export const leadsExtraTeam = (actor: Actor, tree: OrgTree, project: { teamId: string | null; extraTeams?: { teamId: string }[] } | null | undefined): boolean => {
+  const extra = (project?.extraTeams ?? []).map((t) => t.teamId).filter((t) => t !== project?.teamId);
+  if (extra.length === 0) return false;
+  const scope = workScope(actor, tree);
+  return extra.some((t) => leadsOperation(scope, t));
+};
 
 /**
  * ADR 0130: an issue with a project goes to the project's current team and service line, even when the stored row
@@ -102,7 +130,7 @@ const routeOf = (row: Pick<IssueRow, 'teamId' | 'serviceLineId' | 'project'>) =>
 
 export const issueRef = (row: IssueRow): IssueRef => ({
   ...routeOf(row),
-  project: row.project ? projectRef(row.project) : null,
+  project: row.project ? issueProjectRef(row.project) : null,
 });
 
 /** The row for the screen. `statusChangedBy` is the person who made the last status change (ADR 0024). */
@@ -199,12 +227,13 @@ const whoCanSee = async (tree: OrgTree, issue: IssueRef, createdById: string, id
 
 /** ADR 0128: an issue raised without a project is also seen by its assigned team's Lead and members. */
 const seesRow = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
-  row.offPortal ? canSeeOffPortal(actor, tree, row) : canSeeIssue(actor, tree, issueRef(row), row.createdById);
+  row.offPortal ? canSeeOffPortal(actor, tree, row) : canSeeIssue(actor, tree, issueRef(row), row.createdById) || leadsExtraTeam(actor, tree, row.project);
 
 const loadIssue = async (actor: Actor, tree: OrgTree, id: string): Promise<IssueRow> => {
   const row = await prisma.issueEntry.findUnique({ where: { id }, select: issueSelect });
   if (!row || !seesRow(actor, tree, row)) throw new AppError(404, NOT_FOUND);
-  if (await hiddenFromMember(actor, tree, row.projectId && row.project ? { id: row.projectId, teamId: row.project.teamId } : null)) throw new AppError(404, NOT_FOUND);
+  const extraLead = !row.offPortal && leadsExtraTeam(actor, tree, row.project);
+  if (!extraLead && await hiddenFromMember(actor, tree, row.projectId && row.project ? { id: row.projectId, teamId: row.project.teamId } : null)) throw new AppError(404, NOT_FOUND);
   return row;
 };
 
@@ -287,7 +316,7 @@ export const createIssue = async (actor: Actor, tree: OrgTree, input: CreateIssu
 const canEdit = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
   isWriter(actor) &&
   ((row.createdById === actor.id && hasTool(actor, 'ISSUE_CREATE')) ||
-    (canResolveIssue(actor, tree, issueRef(row), row.createdById) && hasTool(actor, 'ISSUE_UPDATE')));
+    ((canResolveIssue(actor, tree, issueRef(row), row.createdById) || (!row.offPortal && leadsExtraTeam(actor, tree, row.project))) && hasTool(actor, 'ISSUE_UPDATE')));
 
 /**
  * The row as the caller sees it, with two flags so the screen can hide what the server would refuse:
@@ -308,13 +337,15 @@ export const mayChangeStatus = (
   if (!note || !note.trim()) return false;
   // ADR 0128: the line's managers and the assigned team's Lead route it; assigned members start work.
   if (row.offPortal) return offPortalMayChange(actor, tree, { ...row, offPortal: true }, to);
-  const ref: IssueRef = { ...routeOf(row), project: row.project ? projectRef(row.project) : null };
-  if (!canResolveIssue(actor, tree, ref, row.createdById)) return false;
+  const ref: IssueRef = { ...routeOf(row), project: row.project ? issueProjectRef(row.project) : null };
+  // ADR 0142 follow-up: the Leader of an extra Operation team acts as the main team's Leader does.
+  const extraLead = isWriter(actor) && leadsExtraTeam(actor, tree, row.project);
+  if (!extraLead && !canResolveIssue(actor, tree, ref, row.createdById)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (row.createdById === actor.id && row.status === 'OPEN' && (to === undefined || to === 'CANCELLED')) return true;
   if (!row.project) return canChangeIssueStatus(actor, tree, ref, note, row.createdById);
   if (row.status === 'OPEN' && to === 'WIP' && isWriter(actor) && row.project.currentOrder?.assigneeId === actor.id) return true;
-  return isWriter(actor) && leadsOperation(workScope(actor, tree), row.project.teamId);
+  return extraLead || (isWriter(actor) && leadsOperation(workScope(actor, tree), row.project.teamId));
 };
 
 type OffFields = Pick<IssueRow, 'createdById' | 'status' | 'teamId' | 'serviceLineId' | 'project'> & { offPortal?: boolean; members?: { userId: string }[] | null };

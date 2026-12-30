@@ -4,7 +4,7 @@ import { recomputeCurrentOrder } from '../Work/work.orderSync';
 import { normaliseOrderKey, tipMainKeyOf } from './kam.mirror';
 
 // ADR 0143: the repair of orders and projects the KAM sync made twice before the order key was normalised, and of
-// tip rows (FO123_, FO123_1) that were made into orders of their own. A plan first (dry run), then one transaction per
+// tip rows (FO123_, FO123_1, FO123_Tip) that were made into orders of their own. A plan first (dry run), then one transaction per
 // merge. The older order or project is kept: it has the team, the assignee, the tasks, the files and the messages.
 
 type Tx = Prisma.TransactionClient;
