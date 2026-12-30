@@ -46,6 +46,31 @@ const VIEW_ONLY = 'You have view-only access.';
 const READ_ONLY = 'You can only view this project';
 
 /**
+ * ADR 0070 §8: the orders an Operation Request info put in Waiting on Sales during this waiting period on Sales. The row
+ * keeps only the last one (`holdOrderId`), so the others are found by their Request info posts since the period began.
+ */
+const heldOrderIds = async (tx: Tx, projectId: string, holdOrderId: string, since: Date | null): Promise<string[]> => {
+  const others = since
+    ? await tx.order.findMany({
+        where: { projectId, opsStage: 'WAITING_ON_SALES', workItems: { some: { kind: 'ASK_FEEDBACK', fromSide: 'OPERATION', createdAt: { gte: since } } } },
+        orderBy: { id: 'asc' },
+        select: { id: true },
+      })
+    : [];
+  return [...new Set([holdOrderId, ...others.map((o) => o.id)])];
+};
+
+/** The turn left Sales: every order held in Waiting on Sales goes back to its stage (requestInfoClosed for each). */
+const releaseHeldOrders = async (tx: Tx, projectId: string, holdOrderId: string, since: Date | null, at: Date): Promise<Announce[]> => {
+  const out: Announce[] = [];
+  for (const id of await heldOrderIds(tx, projectId, holdOrderId, since)) {
+    const back = await requestInfoClosed(tx, id, at);
+    if (back) out.push(back);
+  }
+  return out;
+};
+
+/**
  * Moves the turn after a post by `side`. `itemId` is the post (null for an action with no bubble, such as Submit for
  * QC). Returns the stage changes to publish after commit.
  */
@@ -57,10 +82,10 @@ export const moveTurn = async (
   const at = post.at;
   // Create the row if needed, lock it and read it in one statement (ADR 0110): ON CONFLICT DO UPDATE takes the row
   // lock, so two posts at once cannot both start a waiting period, and RETURNING gives the locked row's values.
-  const [cur] = await tx.$queryRaw<{ side: Side | null; latestItemId: string | null; holdOrderId: string | null }[]>`
+  const [cur] = await tx.$queryRaw<{ side: Side | null; since: Date | null; latestItemId: string | null; holdOrderId: string | null }[]>`
     INSERT INTO "thread_turns" ("projectId", "activityAt", "updatedAt") VALUES (${post.projectId}::uuid, ${at}, ${at})
     ON CONFLICT ("projectId") DO UPDATE SET "projectId" = EXCLUDED."projectId"
-    RETURNING "side"::text AS "side", "latestItemId"::text AS "latestItemId", "holdOrderId"::text AS "holdOrderId"`;
+    RETURNING "side"::text AS "side", "since", "latestItemId"::text AS "latestItemId", "holdOrderId"::text AS "holdOrderId"`;
   const out: Announce[] = [];
   const asksSales = post.side === 'OPERATION' && post.kind === 'ASK_FEEDBACK' && !!post.orderId;
   if (cur.side === waitOn) {
@@ -98,11 +123,8 @@ export const moveTurn = async (
         },
       });
     }
-    // The turn left Sales: an order held in Waiting on Sales goes back to its stage.
-    if (cur.side === 'SALES' && cur.holdOrderId) {
-      const back = await requestInfoClosed(tx, cur.holdOrderId, at);
-      if (back) out.push(back);
-    }
+    // The turn left Sales: every order held in Waiting on Sales goes back to its stage.
+    if (cur.side === 'SALES' && cur.holdOrderId) out.push(...(await releaseHeldOrders(tx, post.projectId, cur.holdOrderId, cur.since, at)));
   }
   if (asksSales) {
     const moved = await requestInfoOpened(tx, post.orderId!, at);
@@ -218,10 +240,7 @@ export const turnAction = async (actor: Actor, tree: OrgTree, projectId: string,
       where: { projectId },
       data: { side: null, since: null, onItById: null, onItUntil: null, remindedAt: null, escalatedAt: null, holdOrderId: null, clearedAt: now, clearedById: actor.id, clearedHow: how },
     });
-    if (cur!.side === 'SALES' && cur!.holdOrderId) {
-      const back = await requestInfoClosed(tx, cur!.holdOrderId, now);
-      if (back) later.push(back);
-    }
+    if (cur!.side === 'SALES' && cur!.holdOrderId) later.push(...(await releaseHeldOrders(tx, projectId, cur!.holdOrderId, cur!.since, now)));
     // ADR 0097 §6: Close also closes the thread's person tickets (Request info, Request delivery, Client wants update),
     // so their reminders and escalations stop. A Client issue stays open until Resolve with proof.
     const { closeTicketsByCause } = await import('../Ticket/ticket.service');
