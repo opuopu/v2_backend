@@ -11,7 +11,7 @@ import sendResponse from '../../utils/sendResponse';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { queueFanout, REALTIME_EVENT } from '../Notification/notification.fanout';
 import { notify } from '../Notification/notification.service';
-import { canAssignInTeam, opsTeam, teamMembers } from './work.assign';
+import { canAssignInTeam, groupedMembers, NOT_YOUR_TEAM, opsTeam, projectOpsTeams, usableTeams, type TeamRef } from './work.assign';
 
 // T-293 / ADR 0060 §6.4: a helper is another member of the project's Ops team who may see and post in one project.
 // The Ops Lead of that team (the same people who assign its orders: the team's Head, a Head or Manager above it, or
@@ -47,24 +47,29 @@ const loadProject = async (db: Tx | typeof prisma, projectId: string): Promise<P
 /** The project's Ops team: its current order's team (Delivered By), else the project's team (as opsTeamOf in ticket.owner.ts). */
 export const projectOpsTeamOf = (p: Pick<ProjectRow, 'teamId' | 'currentOrder'>): string | null => p.currentOrder?.deliveredByTeamId ?? p.teamId ?? null;
 
-/** Checked on the server for every helper action. Returns the team id. */
-const requireHelperLead = (actor: Actor, tree: OrgTree, p: ProjectRow): string => {
+/** Every Operation team of the project, main first (ADR 0142). */
+const helperTeams = (tree: OrgTree, p: ProjectRow): TeamRef[] => projectOpsTeams(tree, projectOpsTeamOf(p), p.extraTeams.map((t) => t.teamId));
+
+/**
+ * Checked on the server for every helper action. Returns the project teams the caller may use, main first: Super
+ * Admin all, an Operation Manager the teams under their line(s), a Team Leader (main or extra) their own team.
+ */
+const requireHelperLead = async (actor: Actor, tree: OrgTree, p: ProjectRow): Promise<TeamRef[]> => {
   const teamId = projectOpsTeamOf(p);
   if (!isWriter(actor)) throw new AppError(403, HELPER_NOT_ALLOWED);
   if (!opsTeam(tree, teamId)) {
     if (actor.systemRole === 'SUPER_ADMIN') throw new AppError(409, HELPER_NO_TEAM);
     throw new AppError(403, HELPER_NOT_ALLOWED);
   }
-  if (canAssignInTeam(actor, tree, teamId)) return teamId!;
-  const extra = p.extraTeams.map((t) => t.teamId).find((t) => t !== teamId && opsTeam(tree, t) && canAssignInTeam(actor, tree, t));
-  if (extra) return extra;
-  throw new AppError(403, HELPER_NOT_ALLOWED);
+  const mine = await usableTeams(helperTeams(tree, p), (t) => canAssignInTeam(actor, tree, t));
+  if (mine.length === 0) throw new AppError(403, HELPER_NOT_ALLOWED);
+  return mine;
 };
 
-/** ADR 0142: a Leader reached through an extra team removes only the helpers of that team. */
-const requireOwnHelper = async (db: Tx, tree: OrgTree, p: ProjectRow, teamId: string, userId: string): Promise<void> => {
-  if (teamId === projectOpsTeamOf(p)) return;
-  const inTeam = await db.membership.findFirst({ where: { unitId: teamId, userId }, select: { id: true } });
+/** ADR 0142: a Leader who may not use the main team removes only the helpers of their own team(s). */
+const requireOwnHelper = async (db: Tx, teams: TeamRef[], userId: string): Promise<void> => {
+  if (teams.some((t) => t.main)) return;
+  const inTeam = await db.membership.findFirst({ where: { unitId: { in: teams.map((t) => t.teamId) }, userId }, select: { id: true } });
   if (!inTeam) throw new AppError(403, HELPER_NOT_ALLOWED);
 };
 
@@ -72,20 +77,27 @@ const nameOf = async (db: Tx, id: string) => (await db.user.findUnique({ where: 
 
 // ───────────────────────── List ─────────────────────────
 
-/** The helpers of a project and the team members who could be added. */
+/** The helpers of a project and the team members who could be added, grouped by team (main first). */
 export const listHelpers = async (actor: Actor, tree: OrgTree, projectId: string) => {
   const p = await loadProject(prisma, projectId);
-  const teamId = requireHelperLead(actor, tree, p);
-  const [rows, members] = await Promise.all([
+  const teams = await requireHelperLead(actor, tree, p);
+  const [rows, groups, names] = await Promise.all([
     prisma.projectHelper.findMany({ where: { projectId }, orderBy: { createdAt: 'asc' }, select: { userId: true, createdAt: true, user: { select: { fullName: true } }, addedBy: { select: { fullName: true } } } }),
-    teamMembers(prisma, teamId),
+    groupedMembers(prisma, teams),
+    prisma.orgUnit.findMany({ where: { id: { in: teams.map((t) => t.teamId) } }, select: { id: true, name: true } }),
   ]);
   const helperIds = new Set(rows.map((r) => r.userId));
+  const nameOf = new Map(names.map((n) => [n.id, n.name]));
+  const teamGroups = groups.map((g) => {
+    const teamName = nameOf.get(g.teamId) ?? null;
+    return { teamId: g.teamId, teamName, main: g.main, heading: g.main ? `${teamName ?? 'Main team'} (main)` : (teamName ?? 'Team'), members: g.members.filter((m) => !helperIds.has(m.id)).map((m) => ({ id: m.id, name: m.fullName })) };
+  });
   return {
     projectId,
-    teamId,
+    teamId: teams[0].teamId,
     helpers: rows.map((r) => ({ userId: r.userId, name: r.user.fullName, addedBy: r.addedBy.fullName, addedAt: r.createdAt })),
-    members: members.filter((m) => !helperIds.has(m.id)).map((m) => ({ id: m.id, name: m.fullName })),
+    groups: teamGroups,
+    members: teamGroups.flatMap((g) => g.members),
   };
 };
 
@@ -109,14 +121,21 @@ const publishAfterCommit = async (projectId: string, sends: { publish: () => Pro
 };
 
 export const addHelper = async (actor: Actor, tree: OrgTree, projectId: string, userId: string, now: Date = new Date()) => {
-  requireHelperLead(actor, tree, await loadProject(prisma, projectId));
+  await requireHelperLead(actor, tree, await loadProject(prisma, projectId));
 
   const out = await prisma.$transaction(async (tx) => {
     // Checked again inside the transaction, on the project as it is now.
     const p = await loadProject(tx, projectId);
-    const teamId = requireHelperLead(actor, tree, p);
-    const who = (await teamMembers(tx, teamId)).find((m) => m.id === userId);
-    if (!who) throw new AppError(422, HELPER_NOT_IN_TEAM);
+    const teams = await requireHelperLead(actor, tree, p);
+    const hit = (await groupedMembers(tx, teams)).find((g) => g.members.some((m) => m.id === userId));
+    const who = hit?.members.find((m) => m.id === userId);
+    if (!hit || !who) {
+      // ADR 0142: a person of another team of the project, one the caller does not lead: 403. Anyone else: 422.
+      const others = helperTeams(tree, p).filter((t) => !teams.some((u) => u.teamId === t.teamId));
+      const inOther = others.length ? await tx.membership.findFirst({ where: { userId, unitId: { in: others.map((t) => t.teamId) }, user: { accountStatus: 'ACTIVE', deletedAt: null } }, select: { id: true } }) : null;
+      throw inOther ? new AppError(403, NOT_YOUR_TEAM) : new AppError(422, HELPER_NOT_IN_TEAM);
+    }
+    const teamId = hit.teamId;
     const created = await tx.projectHelper.createMany({ data: [{ projectId, userId, addedById: actor.id, createdAt: now }], skipDuplicates: true });
     if (created.count !== 1) throw new AppError(409, ALREADY_HELPER);
 
@@ -145,12 +164,13 @@ export const addHelper = async (actor: Actor, tree: OrgTree, projectId: string, 
 };
 
 export const removeHelper = async (actor: Actor, tree: OrgTree, projectId: string, userId: string, now: Date = new Date()) => {
-  requireHelperLead(actor, tree, await loadProject(prisma, projectId));
+  await requireHelperLead(actor, tree, await loadProject(prisma, projectId));
 
   const out = await prisma.$transaction(async (tx) => {
     const p = await loadProject(tx, projectId);
-    const teamId = requireHelperLead(actor, tree, p);
-    await requireOwnHelper(tx, tree, p, teamId, userId);
+    const teams = await requireHelperLead(actor, tree, p);
+    await requireOwnHelper(tx, teams, userId);
+    const teamId = teams[0].teamId;
     const { count } = await tx.projectHelper.deleteMany({ where: { projectId, userId } });
     if (count !== 1) throw new AppError(404, NOT_A_HELPER);
     const [name, byName] = await Promise.all([nameOf(tx, userId), nameOf(tx, actor.id)]);
