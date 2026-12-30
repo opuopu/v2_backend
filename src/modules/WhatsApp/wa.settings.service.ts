@@ -5,7 +5,7 @@ import { parseDcPhone, type DcPhoneInput } from '../DirectClient/dc.phone';
 import { getDcSettings } from './wa.automation';
 import { getWaConfigRow, loadWaCredentials, WA_CONFIG_ID } from './wa.config';
 import { encryptSecret, hasSecretsKey, last4 } from './wa.crypto';
-import { graphPhoneNumber, graphSendMessage, WaGraphError } from './wa.graph';
+import { graphErrorText, graphPhoneNumber, graphSendMessage } from './wa.graph';
 import { syncTemplates } from './wa.templates';
 
 // ADR 0140 §11: Settings › WhatsApp (Super Admin only). Secrets are never returned (only set and last4) or logged.
@@ -28,7 +28,24 @@ const view = async (webhookUrl: string) => {
     live: !!(r.accessTokenEnc && r.appSecretEnc && r.verifyTokenEnc && r.phoneNumberId && r.lastCheckOk && hasSecretsKey()),
     lastCheck: r.lastCheckAt ? { at: r.lastCheckAt.toISOString(), ok: !!r.lastCheckOk, error: r.lastCheckError } : null,
     secretsKeyMissing: !hasSecretsKey(),
+    testTemplate: await testTemplate().then((t) => (t ? { name: t.name, language: t.language } : null)),
   };
+};
+
+export const NO_APPROVED_TEMPLATE = 'No approved template yet — approve one in WhatsApp Manager, then Sync templates.';
+
+const noVariables = (t: { variables: unknown }) => Array.isArray(t.variables) && t.variables.length === 0;
+
+/**
+ * The template a test message uses: the restart template when it is approved and has no variables, otherwise the
+ * first approved template without variables (by name). Null when there is none; Meta's sample is never used.
+ */
+const testTemplate = async () => {
+  const settings = await getDcSettings();
+  const restart = settings.restartTemplateId ? await prisma.waTemplate.findUnique({ where: { id: settings.restartTemplateId } }) : null;
+  if (restart && restart.status === 'APPROVED' && noVariables(restart)) return restart;
+  const approved = await prisma.waTemplate.findMany({ where: { status: 'APPROVED' }, orderBy: [{ name: 'asc' }, { language: 'asc' }] });
+  return approved.find(noVariables) ?? null;
 };
 
 const audit = (actorId: string, changes: Record<string, unknown>) =>
@@ -68,8 +85,6 @@ export const newVerifyToken = async (actorId: string): Promise<{ token: string }
   return { token };
 };
 
-const graphMessage = (err: unknown) => (err instanceof WaGraphError ? err.message : 'WhatsApp could not be reached').slice(0, 300);
-
 /** Reads the phone number from Graph and saves the result as the last check. */
 export const testWaSettings = async (webhookUrl: string) => {
   await getWaConfigRow();
@@ -84,7 +99,7 @@ export const testWaSettings = async (webhookUrl: string) => {
       displayNumber = r.display_phone_number;
       ok = true;
     } catch (err) {
-      error = graphMessage(err);
+      error = graphErrorText(err);
     }
   }
   await prisma.waConfig.update({ where: { id: WA_CONFIG_ID }, data: { lastCheckAt: new Date(), lastCheckOk: ok, lastCheckError: error, ...(displayNumber ? { displayNumber } : {}) } });
@@ -95,31 +110,23 @@ export const syncTemplatesNow = async () => {
   try {
     return await syncTemplates();
   } catch (err) {
-    throw new AppError(502, err instanceof WaGraphError ? graphMessage(err) : (err as Error).message);
+    // Meta refusing is not our server failing: 422, never 502/503/504 (Cloudflare hides those behind a page without CORS).
+    throw new AppError(422, graphErrorText(err));
   }
 };
 
-/**
- * Sends a test message: the restart template if one is set, otherwise Meta's sample "hello_world" (a template, as a
- * test number has no open window). The number is checked as on the client form.
- */
+/** Sends a test message with an approved template (see testTemplate). The number is checked as on the client form. */
 export const sendTestMessage = async (input: DcPhoneInput): Promise<{ queued: true }> => {
   const phone = parseDcPhone(input);
   if (!phone.valid) throw new AppError(422, phone.error);
   const creds = await loadWaCredentials();
   if (!creds) throw new AppError(409, 'WhatsApp is not set up yet');
-  const settings = await getDcSettings();
-  const tpl = settings.restartTemplateId ? await prisma.waTemplate.findUnique({ where: { id: settings.restartTemplateId } }) : null;
-  // A template with variables needs values we do not have here, so it falls back to the sample.
-  const usable = tpl && Array.isArray(tpl.variables) && tpl.variables.length === 0 ? tpl : null;
+  const tpl = await testTemplate();
+  if (!tpl) throw new AppError(422, NO_APPROVED_TEMPLATE);
   try {
-    await graphSendMessage(creds, {
-      to: phone.e164.replace(/^\+/, ''),
-      type: 'template',
-      template: usable ? { name: usable.name, language: { code: usable.language } } : { name: 'hello_world', language: { code: 'en_US' } },
-    });
+    await graphSendMessage(creds, { to: phone.e164.replace(/^\+/, ''), type: 'template', template: { name: tpl.name, language: { code: tpl.language } } });
   } catch (err) {
-    throw new AppError(502, graphMessage(err));
+    throw new AppError(422, graphErrorText(err));
   }
   return { queued: true };
 };

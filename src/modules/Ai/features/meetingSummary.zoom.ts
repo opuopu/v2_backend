@@ -38,12 +38,34 @@ export const setZoomFetchForTests = (f: typeof fetch | null): void => {
 
 export const zoomConfigured = (): boolean => !!config.zoom;
 
-const call = async (url: string, init: RequestInit): Promise<Response> => {
+/** The Zoom endpoint without ids, query or account values, for a log line. */
+const zoomEndpoint = (url: string): string => {
   try {
-    return await fetchImpl(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const u = new URL(url);
+    if (u.pathname.startsWith('/oauth/')) return '/oauth/token';
+    return u.hostname === new URL(ZOOM_API).hostname ? u.pathname.replace(/^\/v2/, '') : '/recording-download';
   } catch {
+    return '{unknown}';
+  }
+};
+
+/** ADR 0141: every failed Zoom call at error level (endpoint, status, Zoom's numeric code only; no token or body text). */
+const logZoomFailure = async (url: string, res: Response | null) => {
+  let code: number | null = null;
+  if (res) code = await res.clone().json().then((j: { code?: unknown }) => (typeof j?.code === 'number' ? j.code : null), () => null);
+  console.error('Zoom call failed', JSON.stringify({ endpoint: zoomEndpoint(url), status: res?.status ?? null, code }));
+};
+
+const call = async (url: string, init: RequestInit): Promise<Response> => {
+  let res: Response;
+  try {
+    res = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+  } catch {
+    await logZoomFailure(url, null);
     throw new ZoomError('FAILED');
   }
+  if (!res.ok) await logZoomFailure(url, res);
+  return res;
 };
 
 const accessToken = async (now = Date.now()): Promise<string> => {

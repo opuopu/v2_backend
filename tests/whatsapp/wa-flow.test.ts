@@ -516,10 +516,48 @@ describe('settings (Super Admin)', () => {
     expect(await prisma.waTemplate.findUnique({ where: { name_language: { name: `t418_${tag}_restart`, language: 'en' } } })).toMatchObject({ variables: ['1', '2'], status: 'APPROVED' });
     const bad = await request(app).post('/api/v1/whatsapp/test-message').set(auth(admin)).send({ country: 'BD', number: '123' });
     expect(bad.status).toBe(422);
+    // Only a template with variables is approved: no test template, and Meta's sample is never sent.
+    expect((await request(app).get('/api/v1/whatsapp/settings').set(auth(admin))).body.data.testTemplate).toBeNull();
+    const none = await request(app).post('/api/v1/whatsapp/test-message').set(auth(admin)).send({ country: 'BD', number: '01712345678' });
+    expect(none.status).toBe(422);
+    expect(none.body.message).toBe('No approved template yet — approve one in WhatsApp Manager, then Sync templates.');
+    expect(meta.sent).toHaveLength(0);
+
+    meta.templates.push({ id: '3', name: `t418_${tag}_hello`, language: 'en_US', category: 'UTILITY', status: 'APPROVED', components: [{ type: 'BODY', text: 'Hello from STA' }] });
+    await request(app).post('/api/v1/whatsapp/templates/sync').set(auth(admin));
+    expect((await request(app).get('/api/v1/whatsapp/settings').set(auth(admin))).body.data.testTemplate).toEqual({ name: `t418_${tag}_hello`, language: 'en_US' });
     const ok = await request(app).post('/api/v1/whatsapp/test-message').set(auth(admin)).send({ country: 'BD', number: '01712345678' });
     expect(ok.status).toBe(200);
     expect(ok.body.data).toEqual({ queued: true });
-    expect(meta.sent.at(-1)).toMatchObject({ to: '8801712345678', type: 'template', template: { name: 'hello_world' } });
+    expect(meta.sent.at(-1)).toMatchObject({ to: '8801712345678', type: 'template', template: { name: `t418_${tag}_hello`, language: { code: 'en_US' } } });
+  });
+
+  it('a Meta refusal is 422 with its words and code (never 502), and is logged without the token or number', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    meta.script.push({
+      status: 400,
+      body: { error: { message: '(#132001) Template name does not exist in the translation', code: 132001, error_subcode: 2494073, error_data: { details: 'template name (hello) does not exist in en_US' } } },
+    });
+    const res = await request(app).post('/api/v1/whatsapp/test-message').set(auth(admin)).send({ country: 'BD', number: '01712345678' });
+    expect(res.status).toBe(422);
+    expect(res.body.message).toBe('template name (hello) does not exist in en_US (132001)');
+    const line = logged.mock.calls.map((c) => c.join(' ')).find((l) => l.startsWith('WhatsApp Graph call failed'))!;
+    expect(JSON.parse(line.slice('WhatsApp Graph call failed '.length))).toEqual({ endpoint: '/{id}/messages', status: 400, code: 132001, subcode: 2494073 });
+    expect(line).not.toContain('111222');
+    expect(line).not.toContain('8801712345678');
+    expect(line).not.toContain('test-access-token');
+    logged.mockRestore();
+  });
+
+  it('a failed templates sync is 422 with Meta\'s reason', async () => {
+    const saved = await prisma.waConfig.findUniqueOrThrow({ where: { id: 1 } });
+    await prisma.waConfig.update({ where: { id: 1 }, data: { accessTokenEnc: encryptSecret('expired-token') } });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const res = await request(app).post('/api/v1/whatsapp/templates/sync').set(auth(admin));
+    logged.mockRestore();
+    await prisma.waConfig.update({ where: { id: 1 }, data: { accessTokenEnc: saved.accessTokenEnc } });
+    expect(res.status).toBe(422);
+    expect(res.body.message).toBe('Invalid OAuth access token (190)');
   });
 });
 
