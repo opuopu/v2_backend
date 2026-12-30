@@ -192,7 +192,7 @@ describe('who sees an order that needs a team', () => {
     expect((await page(admin, 'noLine')).status).toBe(200);
   });
 
-  it('notifications for a new order with no team go to its line\'s Managers; with no service line, no Manager, and the Super Admin gets the list refresh', async () => {
+  it('notifications for a new order with no team go to its line\'s Managers; with no service line, only the Super Admin, in the bell', async () => {
     const tree = await getOrgTree();
     const heard = async (name: string) => {
       const n = await projectNotice(prisma as never, tree, projects[name], { type: NOTIFICATION_TYPE.ORDER_ADDED, to: ['OPERATION'], fromSide: null, actorId: null, popup: true, extra: { orderNumber: num(name) } });
@@ -207,10 +207,13 @@ describe('who sees an order that needs a team', () => {
     for (const u of [mgrA, mgrA2, admin]) expect(b).not.toContain(u.id);
     fanouts.length = 0;
     const x = await heard('noLine');
-    for (const u of [mgrA, mgrA2, mgrB, admin]) expect(x).not.toContain(u.id);
-    // ADR 0056: the Super Admin gets no work notification rows; the Needs-a-team list refreshes for them live.
-    expect(fanouts.some((f) => f.event.type === 'work_changed' && f.userIds.includes(admin.id))).toBe(true);
+    for (const u of [mgrA, mgrA2, mgrB]) expect(x).not.toContain(u.id);
+    // 2026-12-30: the one exception to ADR 0056: a new order with no service line is in the Super Admin's bell.
+    expect(x).toContain(admin.id);
     for (const u of [mgrA, mgrA2, mgrB]) expect(fanouts.some((f) => f.userIds.includes(u.id))).toBe(false);
+    // Any other work notice on that project still skips the Super Admin.
+    const other = await projectNotice(prisma as never, tree, projects.noLine, { type: NOTIFICATION_TYPE.WORK_ITEM_NEW, to: ['OPERATION'], fromSide: 'SALES', actorId: null, popup: true });
+    expect(other.recipients).not.toContain(admin.id);
   });
 });
 

@@ -383,6 +383,7 @@ export const noticeAudience = async (
   const m = new Map<string, Delivery>();
   const everyone = new Set<string>();
   const leads: string[] = [];
+  const noLineAdmins = new Set<string>();
   for (const s of to) {
     // ADR 0104: a message on a BDT order is for everyone in BDT.
     if (s === 'OPERATION' && p.teamId && p.teamId === bdtTeamOf(tree)) {
@@ -394,7 +395,10 @@ export const noticeAudience = async (
     }
     // ADR 0106: until there is a team, its Managers are the Operation side and hear everything.
     if (s === 'OPERATION' && !p.teamId) {
-      for (const id of await noTeamManagers(db, tree, p)) {
+      const waiting = await noTeamManagers(db, tree, p);
+      // 2026-12-30: a new order whose service has no service line goes to the Super Admin's bell (the one exception to ADR 0056).
+      if (opts.type === NOTIFICATION_TYPE.ORDER_ADDED) for (const id of waiting) noLineAdmins.add(id);
+      for (const id of waiting) {
         everyone.add(id);
         put(m, id, escalation ? DELIVERY.ESCALATION : DELIVERY.NORMAL);
       }
@@ -493,7 +497,7 @@ export const noticeAudience = async (
     if (fromSide === 'OPERATION') for (const t of await extraTeamIdsOf(db, p)) for (const id of await sidePeopleIds(db, tree, t)) m.delete(id);
   }
   const kept = new Set(await withoutSuperAdmins(db, [...m.keys()]));
-  for (const id of [...m.keys()]) if (!kept.has(id)) m.delete(id);
+  for (const id of [...m.keys()]) if (!kept.has(id) && !noLineAdmins.has(id)) m.delete(id);
   return { delivery: m, quiet: [...everyone].filter((id) => !m.has(id)) };
 };
 
