@@ -26,9 +26,9 @@ export const visible = (actor: Actor, tree: OrgTree): Prisma.IssueEntryWhereInpu
     .map((n) => n.id);
   const scope = workScope(actor, tree);
   const memberTeams = [...scope.opsMemberTeams];
-  // ADR 0102 §16: on a team where the person is a plain member, only the projects assigned to them.
+  // ADR 0102 §16: on a team where the person is a plain member (main or extra team), only the projects assigned to them.
   const ofProject: Prisma.ProjectWhereInput = memberTeams.length
-    ? { AND: [visibleWhere(actor, tree), { OR: [{ teamId: null }, { teamId: { notIn: memberTeams } }, projectWhere(scope)] }] }
+    ? { AND: [visibleWhere(actor, tree), { OR: [{ teamId: null }, { teamId: { notIn: memberTeams }, extraTeams: { none: { teamId: { in: memberTeams } } } }, projectWhere(scope)] }] }
     : visibleWhere(actor, tree);
   // ADR 0142 follow-up: the Leader of an extra Operation team (or the Manager above it) sees the project's issues.
   const ledOps = [...scope.opsTeams].filter((t) => leadsOperation(scope, t));
