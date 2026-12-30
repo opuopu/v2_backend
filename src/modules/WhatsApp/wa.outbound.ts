@@ -1,4 +1,5 @@
 import type { Prisma } from '../../../generated/prisma/client';
+import { FILE_REMOVED } from '../File/file.kept';
 import { prisma } from '../../lib/prisma';
 import { getObjectBytes } from '../../lib/storage';
 import { publishDcClient, publishDcStatus } from '../DirectClient/dc.events';
@@ -53,7 +54,8 @@ const templatePayload = async (m: Msg): Promise<Record<string, unknown>> => {
 const uploadAttachment = async (creds: WaCredentials, a: Msg['attachments'][number]): Promise<string> => {
   if (a.waMediaId) return a.waMediaId;
   const limit = dcFileLimit(a.mimeType);
-  if (!limit || !a.storageKey) throw new WaSendFailure('WhatsApp does not accept this file type', null, false);
+  if (!a.storageKey) throw new WaSendFailure(FILE_REMOVED, null, false);
+  if (!limit) throw new WaSendFailure('WhatsApp does not accept this file type', null, false);
   const obj = await getObjectBytes(a.storageKey, limit.maxBytes);
   if (!obj) throw new WaSendFailure('The file is missing', null, false);
   const id = await graphUploadMedia(creds, obj.bytes, a.mimeType, a.fileName);
