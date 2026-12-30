@@ -54,7 +54,7 @@ export const flowOrderSelect = {
   projectTypeId: true,
   checklistConfirmedAt: true,
   checklistConfirmedById: true,
-  project: { select: { teamId: true, category: true } },
+  project: { select: { teamId: true, category: true, extraTeams: { select: { teamId: true } } } },
 } as const;
 export type FlowOrder = Prisma.OrderGetPayload<{ select: typeof flowOrderSelect }>;
 
@@ -66,11 +66,18 @@ export const loadFlowOrder = async (actor: Actor, tree: OrgTree, orderId: string
   return { order, project };
 };
 
-/** The order's assignee, or whoever may assign in its team. A Viewer never. Closed orders are the caller's check. */
+/**
+ * The order's assignee, or whoever may assign in its team. A Viewer never. Closed orders are the caller's check.
+ * ADR 0142: the Lead of an extra team of the project may work on it as the main team's Lead does.
+ */
 export const mayWorkOnOrder = async (actor: Actor, tree: OrgTree, order: Pick<FlowOrder, 'assigneeId' | 'deliveredByTeamId' | 'deliveredBy' | 'project'>, now: Date = new Date()): Promise<boolean> => {
   if (!isWriter(actor)) return false;
   if (order.assigneeId === actor.id) return true;
-  return canLeadTeam(actor, tree, opsTeamOf({ order, project: order.project }), now);
+  const main = opsTeamOf({ order, project: order.project });
+  if (await canLeadTeam(actor, tree, main, now)) return true;
+  if (!order.project.teamId) return false;
+  for (const t of new Set(order.project.extraTeams.map((e) => e.teamId))) if (t !== main && (await canLeadTeam(actor, tree, t, now))) return true;
+  return false;
 };
 
 /** Loads the order for a change: 403 for someone who may not work on it, 409 once it is closed. */

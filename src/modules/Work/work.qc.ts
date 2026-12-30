@@ -12,7 +12,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
-import { opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
+import { assigneeTeamOf, assigneeTeamsOf, opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
 import { closeOrderTickets, closeTicketsOnReply, openOrderTicket } from '../Ticket/ticket.service';
 import { canLeadTeam } from './work.assign';
 import { afterCommit, canMoveStage, deskFilterOf, deskTeamsOf, type DeskFilter, setOpsStage, STAGE_LABEL } from './work.stage';
@@ -70,12 +70,15 @@ const orderSelect = {
   deliveredByTeamId: true,
   deliveredBy: true,
   assignee: { select: { fullName: true } },
-  project: { select: { teamId: true, name: true, clientUserId: true } },
+  project: { select: { teamId: true, name: true, clientUserId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
 } as const;
 type OrderRow = Prisma.OrderGetPayload<{ select: typeof orderSelect }>;
 
 const label = (o: { orderNumber: string | null; orderKey: string }) => o.orderNumber ?? o.orderKey;
 const teamOf = (o: OrderRow) => opsTeamOf({ order: o, project: o.project });
+const assigneeInput = (o: OrderRow) => ({ base: teamOf(o), mainTeamId: o.project.teamId, extraTeamIds: o.project.extraTeams.map((e) => e.teamId), assigneeId: o.assigneeId });
+/** ADR 0142 follow-up: the assignee's team among the project's teams (main or extra); the order's team otherwise. */
+const qcTeamOf = (db: Tx | typeof prisma, o: OrderRow) => assigneeTeamOf(db, assigneeInput(o));
 const urlOf = (projectId: string) => `/my-work?project=${projectId}`;
 
 const loadOrder = async (db: Tx | typeof prisma, id: string): Promise<OrderRow> => {
@@ -123,8 +126,9 @@ export const enterQc = async (tx: Tx, o: OrderRow, actorId: string, now: Date, l
   const byName = await nameOf(tx, actorId);
   const changed = later.add(await setOpsStage(tx, { orderId, to: 'QC', actorId, byName, at: now, onlyFrom: [o.opsStage], line: `Submitted for QC by ${byName}` }));
   if (!changed) throw new AppError(409, CHANGED);
-  const teamId = teamOf(o);
-  // QC waiting is always the Ops Lead's, or the backup's while the Lead is away (opsLeadsOf, T-297).
+  // QC waiting is always the Ops Lead's, or the backup's while the Lead is away (opsLeadsOf, T-297). ADR 0142 follow-up:
+  // the Lead of the assignee's team, which may be an extra team of the project.
+  const teamId = await qcTeamOf(tx, o);
   const lead = teamId ? ((await opsLeadsOf(tx, [teamId], now)).get(teamId) ?? null) : null;
   const ticket = later.add(await openOrderTicket(tx, { projectId: o.projectId, orderId, type: 'QC_WAITING', actorId, at: now, ownerName: lead?.fullName ?? 'Ops Lead', extra: [lead?.id ?? null] }));
   await writeAudit(tx, {
@@ -217,10 +221,15 @@ export const submitForQc = async (actor: Actor, orderId: string, now: Date = new
 
 // ───────────────────────── QC pass and Send back ─────────────────────────
 
-/** The Lead of the order's team, a Head or Manager above it, Super Admin, or the backup standing in today. Never the assignee. */
+/**
+ * The Lead of the order's team, a Head or Manager above it, Super Admin, or the backup standing in today. ADR 0142
+ * follow-up: also the Lead (or the same people) of the assignee's team when that is an extra team. Never the assignee.
+ */
 const requireChecker = async (actor: Actor, tree: OrgTree, o: OrderRow, now: Date) => {
   if (!isWriter(actor)) throw new AppError(403, VIEW_ONLY);
-  if (!(await canLeadTeam(actor, tree, teamOf(o), now))) throw new AppError(403, QC_NOT_ALLOWED);
+  const main = teamOf(o);
+  const own = await qcTeamOf(prisma, o);
+  if (!(await canLeadTeam(actor, tree, main, now)) && !(own !== main && (await canLeadTeam(actor, tree, own, now)))) throw new AppError(403, QC_NOT_ALLOWED);
   if (o.assigneeId === actor.id) throw new AppError(403, OWN_ORDER);
 };
 
@@ -361,7 +370,15 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
   if (teams.length === 0) throw new AppError(403, QC_LIST_NOT_ALLOWED);
   // The caller's QC scope: orders of the Operation teams they lead, manage or stand in for. Only such a caller gets
   // this far, so the held messages below never reach a Sales reader.
-  const inScope: Prisma.OrderWhereInput = { AND: [sales], OR: [{ deliveredByTeamId: { in: teams } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } }] };
+  // ADR 0142 follow-up: also the orders of a project where one of those teams is an extra team, worked by its member.
+  const inScope: Prisma.OrderWhereInput = {
+    AND: [sales],
+    OR: [
+      { deliveredByTeamId: { in: teams } },
+      { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } },
+      { project: { extraTeams: { some: { teamId: { in: teams } } } }, assignee: { memberships: { some: { unitId: { in: teams } } } } },
+    ],
+  };
   const [rows, results] = await Promise.all([
     prisma.order.findMany({
       where: { opsStage: 'QC', ...inScope },
@@ -398,14 +415,15 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
       },
     }),
   ]);
+  const qcTeams = await assigneeTeamsOf(prisma, rows.map(assigneeInput));
   const orders = rows
-    .map((r) => ({
+    .map((r, i) => ({
       orderId: r.id,
       projectId: r.projectId,
       orderNumber: label(r),
       client: r.project.clientUserId,
       projectName: r.project.name,
-      teamId: teamOf(r),
+      teamId: qcTeams[i],
       assignee: r.assigneeId ? { id: r.assigneeId, name: r.assignee?.fullName ?? null } : null,
       priority: r.priority,
       deadlineAt: r.deadlineAt,

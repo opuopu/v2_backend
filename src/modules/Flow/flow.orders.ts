@@ -11,6 +11,7 @@ import { callerOf, flowCtx, lineOfTeam, teamOrderWhere, type FlowCtx } from './f
 import { checkOrderFilters, teamFilterWhere } from './flow.orderFilters';
 import { NO_TEAM_WHERE, ORDERS_TABS, STATUS_KEYS, statusWhere, tabWhere, type OrdersTab, type StatusKey } from './flow.step';
 import { searchTerm } from '../../utils/searchTerm';
+import { extraTeamWhere } from '../Work/work.access';
 
 // ADR 0102: the Orders page (GET /flow/orders). Every role reads the same list, cut to their own scope (flow.scope.ts).
 // `meta.tabs` counts each tab with the same filters and search as the rows, so a tab's number is its list.
@@ -53,10 +54,13 @@ const searchWhere = (raw: string | undefined): W => {
     : {};
 };
 
-/** The orders of a service line: those of its teams, and the orders with no team that belong to it. */
+/**
+ * The orders of a service line: those of its teams (main or, ADR 0142, extra team of the project, the same rule as the
+ * Team filter), and the orders with no team that belong to it.
+ */
 const lineWhere = async (ctx: FlowCtx, lineId: string): Promise<W> => {
   const teams = [...ctx.tree.values()].filter((n) => n.type === 'TEAM' && lineOfTeam(ctx.tree, n.id) === lineId).map((n) => n.id);
-  return { OR: [teamOrderWhere(teams), { AND: [NO_TEAM_WHERE, { project: (await ctx.matcher()).where([lineId], false) }] }] };
+  return { OR: [teamOrderWhere(teams), { project: extraTeamWhere(teams) }, { AND: [NO_TEAM_WHERE, { project: (await ctx.matcher()).where([lineId], false) }] }] };
 };
 
 export const filtersWhere = async (ctx: FlowCtx, q: Partial<OrdersQuery>): Promise<W> => ({

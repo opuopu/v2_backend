@@ -9,7 +9,7 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
 import { durationText, TICKET_NAME } from './ticket.constant';
 import { OPENED_AT_REMINDER, readHours, ROLE_LABEL, TICKET_STEPS, type StepDef, type StepTarget } from './ticket.hours';
-import { leadBackupsOf, opsLeadsOf, opsTeamOf, ownerOf, ownersOf, ownerSelect, salesLeadsOf } from './ticket.owner';
+import { leadBackupsOf, opsLeadsOf, opsTeamOf, opsTicketTeamsOf, ownerOf, ownersOf, ownerSelect, salesLeadsOf } from './ticket.owner';
 
 // T-291 / ADR 0060 §6.2: the minute job. For each open ticket it works out, from the `sla.*` hours read on this run,
 // which reminder and escalation steps are due. Each due step claims its `ticket_steps` row (unique per ticket + step)
@@ -99,7 +99,9 @@ const fireStep = async (tree: OrgTree, ticketId: string, p: Pending, nextAt: Dat
         if (target === 'SALES_LEAD') {
           for (const lead of salesTeam ? ((await salesLeadsOf(tx, [salesTeam])).get(salesTeam) ?? []) : []) to.add(lead.id);
         } else if (target === 'OPS_MANAGER') {
-          for (const id of await opsManagersOf(tx, tree, opsTeam)) to.add(id);
+          // 2026-12-30: on an assigned order, the Manager of the assignee's team's service line (ADR 0142 follow-up).
+          const personTeam = (await opsTicketTeamsOf(tx, [t])).get(t.id) ?? opsTeam;
+          for (const id of await opsManagersOf(tx, tree, personTeam)) to.add(id);
         } else {
           const lead = opsTeam ? (await (target === 'OPS_LEAD_BACKUP' ? leadBackupsOf : opsLeadsOf)(tx, [opsTeam], now)).get(opsTeam) : undefined;
           if (lead) to.add(lead.id);

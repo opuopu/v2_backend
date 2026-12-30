@@ -66,7 +66,7 @@ const setup = async (name: string, orderCount: number) => {
   return { projectId: id, orderId: orderIds[0], issueId: issue.id };
 };
 
-const giveTo = (orderId: string, teamId: string) => request(app).post(`/api/v1/flow/orders/${orderId}/team`).set(auth(admin.id)).send({ teamId });
+const giveTo = (orderId: string, teamId: string) => request(app).post(`/api/v1/flow/orders/${orderId}/team`).set(auth(admin.id)).send({ teamId, confirmMainChange: true });
 
 const statusChange = async (issueId: string) => {
   const row = await prisma.issueEntry.findUniqueOrThrow({ where: { id: issueId }, select: { version: true } });

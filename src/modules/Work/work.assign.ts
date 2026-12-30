@@ -28,6 +28,8 @@ export const ORDER_NOT_FOUND = 'Order not found';
 export const NOT_ALLOWED = "Only the Ops Lead of this order's team can assign it.";
 export const NO_TEAM = 'This order has no Ops team yet.';
 export const NOT_IN_TEAM = "Pick someone from this order's team.";
+/** ADR 0142: the person is in another team of the project, one the caller does not lead. */
+export const NOT_YOUR_TEAM = 'Pick someone from a team you lead on this project.';
 export const ORDER_CLOSED = 'This order is closed.';
 export const CHANGED_MEANWHILE = 'This order was assigned meanwhile. Reload and try again.';
 export const alreadyAssigned = (name: string) => `Already assigned to ${name}.`;
@@ -111,20 +113,46 @@ const loadOrder = async (db: Tx | typeof prisma, orderId: string): Promise<Order
   return o;
 };
 
-/** The order's team, checked against the caller. Every action runs this on the server. */
-const requireAssigner = async (actor: Actor, tree: OrgTree, o: OrderRow, now: Date): Promise<string> => {
+export type TeamRef = { teamId: string; main: boolean };
+
+/**
+ * ADR 0142: the project's Operation teams, the main team first, then each extra team in the order it was added. A
+ * team that is not an active Operation team is left out, and none is named twice.
+ */
+export const projectOpsTeams = (tree: OrgTree, mainTeamId: string | null, extraTeamIds: string[]): TeamRef[] => {
+  const out: TeamRef[] = [];
+  if (opsTeam(tree, mainTeamId)) out.push({ teamId: mainTeamId!, main: true });
+  for (const t of extraTeamIds) if (t !== mainTeamId && opsTeam(tree, t) && !out.some((r) => r.teamId === t)) out.push({ teamId: t, main: false });
+  return out;
+};
+
+/**
+ * ADR 0142: the teams of the project this caller may give work to. Super Admin: every team. An Operation Manager: the
+ * teams under their own service line(s). A Team Leader (main or extra) or the Leader's backup today: their own team.
+ * `may` is the per-team check (canLeadTeam for orders, canAssignInTeam for helpers).
+ */
+export const usableTeams = async (teams: TeamRef[], may: (teamId: string) => boolean | Promise<boolean>): Promise<TeamRef[]> => {
+  const out: TeamRef[] = [];
+  for (const t of teams) if (await may(t.teamId)) out.push(t);
+  return out;
+};
+
+/** The order's teams the caller may use, main first, checked against the caller. Every action runs this on the server. */
+const requireAssigner = async (actor: Actor, tree: OrgTree, o: OrderRow, now: Date): Promise<TeamRef[]> => {
   const teamId = opsTeamOf({ order: o, project: o.project });
   if (!isWriter(actor)) throw new AppError(403, NOT_ALLOWED);
   if (!opsTeam(tree, teamId)) {
     if (actor.systemRole === 'SUPER_ADMIN') throw new AppError(409, NO_TEAM);
     throw new AppError(403, NOT_ALLOWED);
   }
-  if (await canLeadTeam(actor, tree, teamId, now)) return teamId!;
-  // ADR 0142: the Leader of an extra Operation team of the project assigns from their own team.
-  const extra = await extraTeamLedBy(actor, tree, o.project.extraTeams.map((t) => t.teamId).filter((t) => t !== teamId), now);
-  if (extra) return extra;
-  throw new AppError(403, NOT_ALLOWED);
+  const all = projectOpsTeams(tree, teamId, o.project.extraTeams.map((t) => t.teamId));
+  const mine = await usableTeams(all, (t) => canLeadTeam(actor, tree, t, now));
+  if (mine.length === 0) throw new AppError(403, NOT_ALLOWED);
+  return mine;
 };
+
+/** Every team of the order's project (main first), whoever the caller is. */
+const orderTeams = (tree: OrgTree, o: OrderRow): TeamRef[] => projectOpsTeams(tree, opsTeamOf({ order: o, project: o.project }), o.project.extraTeams.map((t) => t.teamId));
 
 /** ADR 0142: the first of these extra Operation teams the caller leads (Leader, Manager above, or the Leader's backup today), or null. */
 export const extraTeamLedBy = async (actor: Actor, tree: OrgTree, teamIds: string[], now: Date = new Date()): Promise<string | null> => {
@@ -148,65 +176,85 @@ const orderLabel = (o: { orderNumber: string | null; orderKey: string }) => o.or
 
 export const MANAGER_SELF_LABEL = 'Me (Manager)';
 
-/** ADR 0074: the caller, when they are a Manager above the team and still active; else null. */
-const managerSelf = async (db: Tx | typeof prisma, actor: Actor, tree: OrgTree, teamId: string): Promise<Member | null> => {
-  if (!isManagerAbove(actor, tree, teamId)) return null;
+/** ADR 0074: the caller, when they are a Manager above one of these teams and still active; else null. */
+const managerSelf = async (db: Tx | typeof prisma, actor: Actor, tree: OrgTree, teamIds: string[]): Promise<Member | null> => {
+  if (!teamIds.some((t) => isManagerAbove(actor, tree, t))) return null;
   return db.user.findFirst({ where: { id: actor.id, accountStatus: 'ACTIVE', deletedAt: null }, select: { id: true, fullName: true } });
 };
 
 /**
  * "Assign to <last assignee>": the person who had the project's last assigned order, offered when that order's team
- * is this order's team and the person is still in it.
+ * is one of this project's teams and the person is in a team the caller may pick from (ADR 0142).
  */
-export const suggestionFor = async (db: Tx | typeof prisma, o: OrderRow, teamId: string, members: Member[]): Promise<{ userId: string; name: string; label: string } | null> => {
+export const suggestionFor = async (db: Tx | typeof prisma, o: OrderRow, teamIds: Set<string>, members: Member[]): Promise<{ userId: string; name: string; label: string } | null> => {
   const prev = await db.order.findFirst({
     where: { projectId: o.projectId, id: { not: o.id }, assigneeId: { not: null } },
     orderBy: [{ assignedAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
     select: { assigneeId: true, deliveredByTeamId: true },
   });
   if (!prev?.assigneeId) return null;
-  if ((prev.deliveredByTeamId ?? o.project.teamId) !== teamId) return null;
+  const prevTeam = prev.deliveredByTeamId ?? o.project.teamId;
+  if (!prevTeam || !teamIds.has(prevTeam)) return null;
   const who = members.find((m) => m.id === prev.assigneeId);
   return who ? { userId: who.id, name: who.fullName, label: `Assign to ${who.fullName}` } : null;
 };
 
 // ───────────────────────── Assign list ─────────────────────────
 
+/** Members of each team, main first; a person in two of the teams is listed under the first only. */
+export const groupedMembers = async (db: Tx | typeof prisma, teams: TeamRef[]): Promise<(TeamRef & { members: Member[] })[]> => {
+  const lists = await Promise.all(teams.map((t) => teamMembers(db, t.teamId)));
+  const seen = new Set<string>();
+  return teams.map((t, i) => ({ ...t, members: lists[i].filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true))) }));
+};
+
 export const assignList = async (actor: Actor, tree: OrgTree, orderId: string, now: Date = new Date()) => {
   const o = await loadOrder(prisma, orderId);
-  const teamId = await requireAssigner(actor, tree, o, now);
-  const [members, self] = await Promise.all([teamMembers(prisma, teamId), managerSelf(prisma, actor, tree, teamId)]);
+  const teams = await requireAssigner(actor, tree, o, now);
+  const teamIds = teams.map((t) => t.teamId);
+  const [groups, self, names] = await Promise.all([
+    groupedMembers(prisma, teams),
+    managerSelf(prisma, actor, tree, teamIds),
+    prisma.orgUnit.findMany({ where: { id: { in: teamIds } }, select: { id: true, name: true } }),
+  ]);
+  const members = groups.flatMap((g) => g.members);
   const ids = [...new Set([...(self ? [self.id] : []), ...members.map((m) => m.id)])];
-  const [active, off, team, suggestion] = await Promise.all([
+  const projectTeamIds = new Set(orderTeams(tree, o).map((t) => t.teamId));
+  const [active, off, suggestion] = await Promise.all([
     ids.length ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: ids }, opsStage: { not: 'DONE' } }, _count: { _all: true } }) : Promise.resolve([]),
     ids.length ? prisma.opsOffDay.findMany({ where: { userId: { in: ids }, day: dhakaToday(now) }, select: { userId: true } }) : Promise.resolve([]),
-    prisma.orgUnit.findUnique({ where: { id: teamId }, select: { name: true } }),
-    suggestionFor(prisma, o, teamId, members),
+    suggestionFor(prisma, o, projectTeamIds, members),
   ]);
   const countOf = new Map(active.map((a) => [a.assigneeId, a._count._all]));
   const offSet = new Set(off.map((r) => r.userId));
+  const nameOf = new Map(names.map((n) => [n.id, n.name]));
+  const row = (m: Member) => {
+    const activeOrders = countOf.get(m.id) ?? 0;
+    return { id: m.id, name: m.fullName, activeOrders, offToday: offSet.has(m.id), self: false, line: `${m.fullName} · ${activeOrders} active orders` };
+  };
+  const selfRow = self
+    ? { id: self.id, name: MANAGER_SELF_LABEL, activeOrders: countOf.get(self.id) ?? 0, offToday: offSet.has(self.id), self: true, line: `${MANAGER_SELF_LABEL} · ${countOf.get(self.id) ?? 0} active orders` }
+    : null;
+  // ADR 0142: one group per team the caller may use, main first; the heading reads "<Team> (main)" for the main team.
+  const teamGroups = groups.map((g) => {
+    const teamName = nameOf.get(g.teamId) ?? null;
+    return { teamId: g.teamId, teamName, main: g.main, heading: g.main ? `${teamName ?? 'Main team'} (main)` : (teamName ?? 'Team'), members: g.members.filter((m) => m.id !== self?.id).map(row) };
+  });
   return {
     orderId: o.id,
     orderNumber: orderLabel(o),
-    teamId,
-    teamName: team?.name ?? null,
+    teamId: teams[0].teamId,
+    teamName: nameOf.get(teams[0].teamId) ?? null,
     assignee: o.assigneeId ? { id: o.assigneeId, name: o.assignee?.fullName ?? null } : null,
     priority: o.priority,
     internalDeadlineAt: o.internalDeadlineAt,
     defaultInternalDeadlineAt: defaultInternalDeadline(o.deadlineAt),
     suggestion: suggestion && suggestion.userId !== o.assigneeId ? suggestion : null,
-    // ADR 0074: a Manager above the team sees themself first as "Me (Manager)". Nobody else is added.
-    members: [
-      ...(self
-        ? [{ id: self.id, name: MANAGER_SELF_LABEL, activeOrders: countOf.get(self.id) ?? 0, offToday: offSet.has(self.id), self: true, line: `${MANAGER_SELF_LABEL} · ${countOf.get(self.id) ?? 0} active orders` }]
-        : []),
-      ...members
-        .filter((m) => m.id !== self?.id)
-        .map((m) => {
-          const activeOrders = countOf.get(m.id) ?? 0;
-          return { id: m.id, name: m.fullName, activeOrders, offToday: offSet.has(m.id), self: false, line: `${m.fullName} · ${activeOrders} active orders` };
-        }),
-    ],
+    // ADR 0074: a Manager above a team sees themself first as "Me (Manager)". Nobody else is added.
+    self: selfRow,
+    groups: teamGroups,
+    // Every row in one list (self first, then each group), as older screens read it.
+    members: [...(selfRow ? [selfRow] : []), ...teamGroups.flatMap((g) => g.members)],
   };
 };
 
@@ -228,13 +276,22 @@ export const assignOrder = async (actor: Actor, tree: OrgTree, orderId: string, 
   const out = await prisma.$transaction(async (tx) => {
     // Checked again inside the transaction, on the row as it is now.
     const o = await loadOrder(tx, orderId);
-    const teamId = await requireAssigner(actor, tree, o, now);
+    const teams = await requireAssigner(actor, tree, o, now);
     // ADR 0136: a delivered order can still get or change its member, so members see what they delivered. Only a cancelled order is closed.
     if (o.kamStatus === 'CANCELLED') throw new AppError(409, ORDER_CLOSED);
-    // ADR 0074 §2: an active person of the team, or the caller when the caller is a Manager above it. Anyone else 422.
-    const members = await teamMembers(tx, teamId);
-    const to = members.find((m) => m.id === body.assigneeId) ?? (body.assigneeId === actor.id ? await managerSelf(tx, actor, tree, teamId) : null);
-    if (!to) throw new AppError(422, NOT_IN_TEAM);
+    // ADR 0074 §2 / ADR 0142: an active person of a team the caller may use, or the caller when they are a Manager
+    // above one. A person of another team of the project: 403. Anyone else: 422.
+    const groups = await groupedMembers(tx, teams);
+    const hit = groups.find((g) => g.members.some((m) => m.id === body.assigneeId));
+    const self = !hit && body.assigneeId === actor.id ? await managerSelf(tx, actor, tree, teams.map((t) => t.teamId)) : null;
+    const to = hit?.members.find((m) => m.id === body.assigneeId) ?? self;
+    if (!to) {
+      const others = orderTeams(tree, o).filter((t) => !teams.some((u) => u.teamId === t.teamId));
+      const inOther = others.length ? await tx.membership.findFirst({ where: { userId: body.assigneeId, unitId: { in: others.map((t) => t.teamId) }, user: { accountStatus: 'ACTIVE', deletedAt: null } }, select: { id: true } }) : null;
+      throw inOther ? new AppError(403, NOT_YOUR_TEAM) : new AppError(422, NOT_IN_TEAM);
+    }
+    // The team the work goes to: the assignee's team, or for a Manager taking it, the first team they are above.
+    const teamId = hit?.teamId ?? teams.find((t) => isManagerAbove(actor, tree, t.teamId))?.teamId ?? teams[0].teamId;
     if (o.assigneeId === to.id) throw new AppError(409, alreadyAssigned(to.fullName));
 
     const fromId = o.assigneeId;

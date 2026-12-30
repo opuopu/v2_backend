@@ -11,7 +11,7 @@ import sendResponse from '../../utils/sendResponse';
 import { orderSummariesFor } from '../Ai/features/orderSummary';
 import { durationText, TICKET_NAME } from '../Ticket/ticket.constant';
 import { dhakaDay, opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
-import { projectWhere, workScope } from './work.access';
+import { extraTeamWhere, projectWhere, workScope } from './work.access';
 import { canLeadTeam, dhakaToday } from './work.assign';
 import { needsAttention, REASON_LABEL } from './work.attention';
 import { BOARD_STAGES, boardTeamsOf, CLOSED_STAGES, deskFilterOf, deskTeamsOf, STAGE_LABEL, type DeskFilter } from './work.stage';
@@ -58,6 +58,23 @@ export const opsDeskNewOrderWhere = (teams: string[]): Prisma.OrderWhereInput =>
   assigneeId: null,
   opsStage: { in: [...BOARD_STAGES] },
   ...teamOrderWhere(teams),
+});
+
+/**
+ * ADR 0142 follow-up: the New orders of projects where one of these teams is an extra Operation team and none of them
+ * is the order's own team. Shown on the desk marked as extra team, never counted in New orders or the dashboard's
+ * Unassigned box (`opsDeskNewOrderWhere`), so an unassigned order is counted once, by its main team. An order whose
+ * Delivered By names a team the portal does not have waits under "Needs a team" and is left out here too.
+ */
+export const extraTeamNewOrderWhere = (teams: string[]): Prisma.OrderWhereInput => ({
+  assigneeId: null,
+  opsStage: { in: [...BOARD_STAGES] },
+  project: extraTeamWhere(teams),
+  // Not the order's own team (spelled out rather than NOT teamOrderWhere: NOT over a null column never matches in SQL).
+  OR: [
+    { deliveredByTeamId: { not: null, notIn: teams } },
+    { ...USES_PROJECT_TEAM, project: { OR: [{ teamId: null }, { teamId: { notIn: teams } }] } },
+  ],
 });
 
 /**
@@ -132,7 +149,8 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
   const { teams, sales } = await deskTeamsOf(actor, tree, filter, now);
   if (teams.length === 0) throw new AppError(403, DESK_NOT_ALLOWED);
   const byTeam = teamOrderWhere(teams);
-  const newOrderWhere: Prisma.OrderWhereInput = { AND: [opsDeskNewOrderWhere(teams), sales] };
+  // ADR 0142 follow-up: plus the projects where the caller's team is an extra team (marked `extraTeam`, not counted).
+  const newOrderWhere: Prisma.OrderWhereInput = { AND: [{ OR: [opsDeskNewOrderWhere(teams), extraTeamNewOrderWhere(teams)] }, sales] };
   const day = dhakaDay(now);
   const [newRows, qcCount, attention, threads, memberRows, standIn] = await Promise.all([
     prisma.order.findMany({
@@ -151,7 +169,8 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
         valueCents: true,
         instructionUrl: true,
         deliveredByTeamId: true,
-        project: { select: { teamId: true, name: true, clientUserId: true, profileName: true, instructionUrl: true } },
+        deliveredBy: true,
+        project: { select: { teamId: true, name: true, clientUserId: true, profileName: true, instructionUrl: true, extraTeams: { select: { teamId: true } } } },
       },
     }),
     prisma.order.count({ where: { opsStage: 'QC', AND: [sales], ...byTeam } }),
@@ -201,6 +220,8 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
   const summaries = await orderSummariesFor(actor, tree, newRows.map((o) => ({ orderId: o.id, projectId: o.projectId, teamId: opsTeamOf({ order: o, project: o.project }) })), standIn.map((b) => b.teamId));
   const newOrders = newRows.map((o) => {
     const team = opsTeamOf({ order: o, project: o.project });
+    // The order reached the desk only through an extra team of its project: the caller's first such team.
+    const extraTeamId = team && teams.includes(team) ? null : (o.project.extraTeams.map((x) => x.teamId).find((t) => teams.includes(t)) ?? null);
     const last = prevOf.get(o.projectId);
     const lastTeam = last ? (last.deliveredByTeamId ?? o.project.teamId) : null;
     const name = last?.assigneeId && team && lastTeam === team ? membersOf.get(team)?.get(last.assigneeId) : undefined;
@@ -222,8 +243,10 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
       risk: riskOf(o, now),
       suggestion: name && last?.assigneeId ? { userId: last.assigneeId, name, label: `Assign to ${name}` } : null,
       ...(summaries.has(o.id) ? { aiSummary: summaries.get(o.id) ?? null } : {}),
+      ...(extraTeamId ? { extraTeam: true as const, extraTeamId } : {}),
     };
   });
+  const mainNewOrders = newOrders.filter((o) => !o.extraTeam).length;
 
   const members = teams.map((team) => ({
     teamId: team,
@@ -246,7 +269,9 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
     // T-327: `late` is the Late rows of the Needs attention list. T-337: `waitingOnUs` = the threads waiting on
     // Operation for these teams (work.threads.ts), the same count as the Lead's badge. ADR 0091: no Open tickets list.
     counts: {
-      newOrders: newOrders.length,
+      // ADR 0142 follow-up: New orders (= Unassigned) counts the main team's rows only; extra-team rows are listed apart.
+      newOrders: mainNewOrders,
+      extraTeamNewOrders: newOrders.length - mainNewOrders,
       qcWaiting: qcCount,
       atRisk: attention.orders.length,
       late: attention.orders.filter((o) => o.reasons.some((r) => r.code === 'LATE')).length,

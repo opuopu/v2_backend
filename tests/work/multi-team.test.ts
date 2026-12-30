@@ -207,8 +207,9 @@ describe('Give to teams', () => {
 
   it('each Leader assigns from their own team only', async () => {
     const helper = (who: U, userId: string) => request(app).post(`/api/v1/work/projects/${shared}/helpers`).set(auth(who.id)).send({ userId });
-    expect((await helper(leadB, memA.id)).status).toBe(422);
-    expect((await request(app).post(`/api/v1/work/orders/${sharedOrder}/assign`).set(auth(leadB.id)).send({ assigneeId: memA.id })).status).toBe(422);
+    // ADR 0142 follow-up: a person of another team of the project is refused with 403.
+    expect((await helper(leadB, memA.id)).status).toBe(403);
+    expect((await request(app).post(`/api/v1/work/orders/${sharedOrder}/assign`).set(auth(leadB.id)).send({ assigneeId: memA.id })).status).toBe(403);
     expect((await helper(leadB, memB.id)).status).toBe(201);
     expect(await listed(memB)).toContain(shared);
     expect((await open(memB, shared)).status).toBe(200);

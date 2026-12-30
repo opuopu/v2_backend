@@ -414,7 +414,13 @@ describe('people panel', () => {
     expect(b.status).toBe(200);
     expect(b.body.data.opsPeople.items.find((i: any) => i.id === helper.id)).toMatchObject({ badge: 'Helper', checked: true });
     const c = await put(sl, `/${mainId}/people`, people({ opsMemberIds: [m1.id], otherTeamIds: [helper.id], salesMemberIds: [sm.id] }));
-    expect(c.status).toBe(422); // a Sales member has no chat access by default
+    // ADR 0144 §6: a Sales member has no chat access by default; being added gives it.
+    expect(c.status).toBe(200);
+    expect(await activeMembers(mainId)).toEqual([om.id, tl.id, sl.id, sd.id, m1.id, helper.id, sm.id].sort());
+    expect((await prisma.dcAccess.findUnique({ where: { userId: sm.id } }))?.useChats).toBe(true);
+    // Back to the state the next tests expect (removing keeps access, so the row is cleared by hand here).
+    expect((await put(sl, `/${mainId}/people`, people({ opsMemberIds: [m1.id], otherTeamIds: [helper.id], salesMemberIds: [] }))).status).toBe(200);
+    await prisma.dcAccess.delete({ where: { userId: sm.id } });
     expect(await activeMembers(mainId)).toEqual([om.id, tl.id, sl.id, sd.id, m1.id, helper.id].sort());
     const notes = await prisma.notification.count({ where: { recipientId: helper.id, type: 'dc.added_to_chat' } });
     expect(notes).toBe(1);

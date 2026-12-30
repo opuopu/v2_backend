@@ -450,6 +450,7 @@ model User {
   dcSettingsUpdated DcSettings[]   @relation("DcSettingsUpdatedBy")
   dcAuditLogs       DcAuditLog[]   @relation("DcAuditActor")
   waConfigUpdated   WaConfig[]     @relation("WaConfigUpdatedBy")
+  dcClientOpsLinks  DcClientOpsManager[] @relation("DcClientOpsManagerUser") // ADR 0144
 
   @@index([accountStatus])
   @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_name_trgm")
@@ -489,6 +490,8 @@ model OrgUnit {
   dcClientsTeam       DirectClient[]     @relation("DcTeam") // ADR 0140, no SQL
   dcClientsSalesTeam  DirectClient[]     @relation("DcSalesTeam")
   extraTeamProjects   ProjectExtraTeam[] @relation("ProjectExtraTeam") // ADR 0142
+  dcClientTeamLinks   DcClientTeam[]      @relation("DcClientTeamUnit") // ADR 0144
+  dcClientSalesLinks  DcClientSalesTeam[] @relation("DcClientSalesTeamUnit")
 
   @@unique([parentId, name])
   @@index([type])
@@ -2254,12 +2257,59 @@ model DirectClient {
   messages  DcMessage[]
   auditLogs DcAuditLog[]
 
+  // ADR 0144: every chosen Ops Manager, Operation team and Sales team. The single columns above keep the first one.
+  opsManagerLinks DcClientOpsManager[]
+  teamLinks       DcClientTeam[]
+  salesTeamLinks  DcClientSalesTeam[]
+
   @@index([status])
   @@index([opsManagerId])
   @@index([teamId])
   @@index([salesTeamId])
   @@index([lastMessageAt(sort: Desc)])
   @@map("dc_clients")
+}
+
+/// ADR 0144: the Ops Managers of a client, in the order chosen (dc_clients.opsManagerId = the first).
+model DcClientOpsManager {
+  clientId  String       @db.Uuid
+  client    DirectClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  userId    String       @db.Uuid
+  user      User         @relation("DcClientOpsManagerUser", fields: [userId], references: [id], onDelete: Cascade)
+  position  Int          @default(0)
+  createdAt DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@id([clientId, userId])
+  @@index([userId])
+  @@map("dc_client_ops_managers")
+}
+
+/// ADR 0144: the Operation teams of a client (dc_clients.teamId = the first).
+model DcClientTeam {
+  clientId  String       @db.Uuid
+  client    DirectClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  teamId    String       @db.Uuid
+  team      OrgUnit      @relation("DcClientTeamUnit", fields: [teamId], references: [id], onDelete: Cascade)
+  position  Int          @default(0)
+  createdAt DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@id([clientId, teamId])
+  @@index([teamId])
+  @@map("dc_client_teams")
+}
+
+/// ADR 0144: the Sales teams of a client (dc_clients.salesTeamId = the first).
+model DcClientSalesTeam {
+  clientId  String       @db.Uuid
+  client    DirectClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  teamId    String       @db.Uuid
+  team      OrgUnit      @relation("DcClientSalesTeamUnit", fields: [teamId], references: [id], onDelete: Cascade)
+  position  Int          @default(0)
+  createdAt DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@id([clientId, teamId])
+  @@index([teamId])
+  @@map("dc_client_sales_teams")
 }
 
 /// Who is in a client's chat. A removed person keeps the row with leftAt set.

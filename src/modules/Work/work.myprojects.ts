@@ -7,7 +7,7 @@ import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { dhakaDay, opsTeamOf } from '../Ticket/ticket.owner';
-import { opsLinkWhere, projectWhere, workScope } from './work.access';
+import { extraTeamWhere, opsLinkWhere, projectWhere, workScope } from './work.access';
 import { isOpsMember, teamOrderWhere } from './work.desk';
 import { dueDateOf, isDueSoon, orderLate } from './work.late';
 import { boardTeamsOf, CLOSED_STAGES, isClosedStage, STAGE_LABEL } from './work.stage';
@@ -61,7 +61,7 @@ const orderSelect = {
   deliveredByTeamId: true,
   assignee: { select: { id: true, fullName: true } },
   project: {
-    select: { teamId: true, name: true, clientUserId: true, profileName: true, status: true, helpers: { orderBy: { createdAt: 'asc' }, select: { user: { select: { id: true, fullName: true } } } } },
+    select: { teamId: true, extraTeams: { select: { teamId: true } }, name: true, clientUserId: true, profileName: true, status: true, helpers: { orderBy: { createdAt: 'asc' }, select: { user: { select: { id: true, fullName: true } } } } },
   },
 } as const satisfies Prisma.OrderSelect;
 type OrderRow = Prisma.OrderGetPayload<{ select: typeof orderSelect }>;
@@ -72,16 +72,21 @@ const maintenanceSelect = {
   clientUserId: true,
   profileName: true,
   teamId: true,
+  extraTeams: { select: { teamId: true } },
   helpers: { orderBy: { createdAt: 'asc' }, select: { user: { select: { id: true, fullName: true } } } },
   orders: { select: { id: true, lastLogAt: true, assignee: { select: { id: true, fullName: true } } } },
   currentOrder: { select: { id: true, opsStage: true, progress: true, deliveredByTeamId: true } },
 } as const satisfies Prisma.ProjectSelect;
 
-/** A project's Operation team is in `teams`: its current order's Delivered By team, else the project's own team. */
+/**
+ * A project's Operation team is in `teams`: its current order's Delivered By team, else the project's own team, or
+ * (ADR 0142) one of its extra Operation teams.
+ */
 const projectTeamWhere = (teams: string[]): Prisma.ProjectWhereInput => ({
   OR: [
     { currentOrder: { deliveredByTeamId: { in: teams } } },
     { teamId: { in: teams }, OR: [{ currentOrderId: null }, { currentOrder: { deliveredByTeamId: null } }] },
+    extraTeamWhere(teams),
   ],
 });
 
@@ -101,7 +106,8 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
   const visible = projectWhere(scope);
 
   // The orders and Maintenance projects of the caller's scope. A member's are matched on the person, never on a team.
-  const ownOrders: Prisma.OrderWhereInput = role === 'MEMBER' ? { assigneeId: me, project: visible } : teamOrderWhere(teams);
+  // ADR 0142: a Lead's also include the orders of projects where their team is an extra team.
+  const ownOrders: Prisma.OrderWhereInput = role === 'MEMBER' ? { assigneeId: me, project: visible } : { OR: [teamOrderWhere(teams), { project: extraTeamWhere(teams) }] };
   const maintenanceWhere: Prisma.ProjectWhereInput =
     role === 'MEMBER' ? { AND: [visible, { status: 'MAINTENANCE' }, opsLinkWhere(me)] } : { AND: [{ status: 'MAINTENANCE' }, projectTeamWhere(teams)] };
 
@@ -149,6 +155,12 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
   const waiting = new Set(waitingRows.map((p) => p.id));
 
   const today = dhakaDay(now).getTime();
+  // ADR 0142: the row's own team, the project's other (extra) teams, and whether the row is here only through an extra team.
+  const teamsOf = (teamId: string | null, extras: { teamId: string }[]) => {
+    const extraTeamIds = extras.map((x) => x.teamId).filter((t) => t !== teamId);
+    const extraTeam = role !== 'MEMBER' && !(teamId && teams.includes(teamId)) && extraTeamIds.some((t) => teams.includes(t));
+    return { teamId, extraTeamIds, extraTeam };
+  };
   const person = (u: { id: string; fullName: string } | null): Person | null => (u ? { id: u.id, name: u.fullName } : null);
   const base = (o: OrderRow) => ({
     orderId: o.id,
@@ -156,7 +168,7 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
     client: o.project.clientUserId,
     profileName: o.project.profileName,
     projectName: o.project.name,
-    teamId: opsTeamOf({ order: o, project: o.project }),
+    ...teamsOf(opsTeamOf({ order: o, project: o.project }), o.project.extraTeams),
     assignee: person(o.assignee),
     mine: o.assignee?.id === actor.id,
   });
@@ -203,7 +215,7 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
         client: p.clientUserId,
         profileName: p.profileName,
         projectName: p.name,
-        teamId: p.currentOrder?.deliveredByTeamId ?? p.teamId,
+        ...teamsOf(p.currentOrder?.deliveredByTeamId ?? p.teamId, p.extraTeams),
         assignees: [...people.values()],
         unassigned: people.size === 0,
         lastWorkAt: times.length ? new Date(Math.max(...times)) : null,
@@ -226,7 +238,8 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
   });
 
   const count = (teamId?: string) => {
-    const of = <T extends { teamId: string | null }>(rows: T[]) => (teamId ? rows.filter((r) => r.teamId === teamId) : rows);
+    // ADR 0142: a team counts the rows of its extra-team projects too; the totals count each row once.
+    const of = <T extends { teamId: string | null; extraTeamIds: string[] }>(rows: T[]) => (teamId ? rows.filter((r) => r.teamId === teamId || r.extraTeamIds.includes(teamId)) : rows);
     const run = of(running);
     const maint = of(maintenance);
     return {

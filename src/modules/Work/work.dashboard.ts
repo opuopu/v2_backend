@@ -9,7 +9,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { ACTIVE as RUNNING_ISSUE, visible as visibleIssues } from '../Issue/issue.list';
 import { listBaseWhere, OPEN_PROJECT_WHERE, visibleWhere } from '../Project/project.service';
-import { opsTeamOf } from '../Ticket/ticket.owner';
+import { opsTeamOf, opsTicketTeamsOf } from '../Ticket/ticket.owner';
 import { extraTeamWhere, managedTeamIds, workScope, type Side } from './work.access';
 import { dhakaToday } from './work.assign';
 import { qcTooLong, unassignedTooLong } from './work.attention';
@@ -238,7 +238,7 @@ const oversightOf = async (
   }
 
   const escalations = new Map<string, number>();
-  for (const t of escalationRows) bump(escalations, opsTeamOf(t), 1);
+  for (const t of escalationRows) bump(escalations, t.teamId, 1);
 
   const teams: OversightTeam[] = ops.map((id) => {
     const mine = members.filter((m) => m.unitId === id);
@@ -274,7 +274,7 @@ const oversightOf = async (
     totals: { ...once, escalations: escalationRows.length, waitingOnOps: sum('waitingOnOps'), waitingOnSales: sum('waitingOnSales') },
     teams,
     escalations: escalationRows.map((t) => {
-      const teamId = opsTeamOf(t);
+      const teamId = t.teamId;
       return {
         id: t.id,
         projectId: t.projectId,
@@ -296,14 +296,16 @@ const oversightOf = async (
 const opsTicketSelect = {
   id: true,
   type: true,
+  ownerSide: true,
   projectId: true,
   orderId: true,
   openedAt: true,
   openedBy: { select: { fullName: true } },
-  order: { select: { deliveredByTeamId: true, orderNumber: true, orderKey: true } },
-  project: { select: { teamId: true, name: true, clientUserId: true } },
+  order: { select: { assigneeId: true, deliveredByTeamId: true, orderNumber: true, orderKey: true } },
+  project: { select: { teamId: true, name: true, clientUserId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
 } as const satisfies Prisma.TicketSelect;
-type EscalationRow = Prisma.TicketGetPayload<{ select: typeof opsTicketSelect }>;
+/** An open Escalation and the team whose service line it waits on (`opsTicketTeamsOf`). */
+type EscalationRow = Prisma.TicketGetPayload<{ select: typeof opsTicketSelect }> & { teamId: string | null };
 
 /** ADR 0142: the extra Operation teams of a project, without the team the order already counts for. */
 const extraOf = (p: { extraTeams?: { teamId: string }[] }, main: string | null): string[] => [...new Set((p.extraTeams ?? []).map((t) => t.teamId))].filter((t) => t !== main);
@@ -353,8 +355,19 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
     prisma.order.groupBy({ by: ['deliveredByTeamId', 'projectId'], where: opsDeskNewOrderWhere(ops), _count: { _all: true } }),
     // Each open project once, whichever of its two teams brought it in.
     prisma.project.aggregate({ where: openIn(onTeams), _count: { _all: true }, _sum: { valueCents: true } }),
-    // The open Escalations of the Operation teams (the Manager's box).
-    prisma.ticket.findMany({ where: { AND: [opsDeskTicketWhere(ops), { type: 'ESCALATION' }] }, orderBy: { openedAt: 'asc' }, select: opsTicketSelect }),
+    // The open Escalations of the Operation teams (the Manager's box). 2026-12-30: also those on an order whose assignee
+    // is in an extra team of the project that is one of these teams; `opsTicketTeamsOf` places each below.
+    prisma.ticket.findMany({
+      where: {
+        type: 'ESCALATION',
+        OR: [
+          opsDeskTicketWhere(ops),
+          { status: 'OPEN', ownerSide: 'OPERATION', project: { extraTeams: { some: { teamId: { in: ops } } } }, order: { assignee: { memberships: { some: { unitId: { in: ops } } } } } },
+        ],
+      },
+      orderBy: { openedAt: 'asc' },
+      select: opsTicketSelect,
+    }),
     // ADR 0142: open projects where one of these Operation teams is an extra team. Counted for that team, without value.
     // The projects list's visibility rule knows only the main team; an extra team of the project may see it (ADR 0142),
     // and `ops` holds only teams the caller leads or manages, so the list filter is used without it.
@@ -452,12 +465,13 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
   };
   const opsRows = rows.filter((r) => r.side === 'OPERATION');
   if (opsRows.length === 0) return { scope, teams: rows, totals };
+  const escalationTeam = await opsTicketTeamsOf(prisma, escalationTickets);
   const oversight = await oversightOf(
     actor,
     tree,
     opsRows.map((r) => r.teamId),
     new Map(opsRows.map((r) => [r.teamId, { name: r.teamName, parentName: r.parentName }])),
-    escalationTickets.filter((t) => teams.get(opsTeamOf(t) ?? '') === 'OPERATION'),
+    escalationTickets.map((t) => ({ ...t, teamId: escalationTeam.get(t.id) ?? null })).filter((t) => teams.get(t.teamId ?? '') === 'OPERATION'),
     now,
   );
   return { scope, teams: rows, totals, oversight };

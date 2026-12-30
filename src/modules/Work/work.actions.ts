@@ -6,12 +6,12 @@ import { stripTags } from '../../lib/sanitize';
 import { parseKey } from '../File/file.service';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { closeTicketsByCause, closeTicketsOnReply, openTicketForItem } from '../Ticket/ticket.service';
-import { actingSide, adminActs, isBdtProject, canTakeOver, follows, otherSide, SIDE_LABEL, workScope, type Side } from './work.access';
+import { actingSide, adminActs, isBdtProject, canTakeOver, follows, otherSide, projectTeamIds, SIDE_LABEL, workScope, type Side } from './work.access';
 import { BDT_MESSAGES_ONLY, KIND_SIDE, MEETING_LINK_MAX, MIN_TEXT, NO_TEXT_KINDS, PROGRESS_STEP, QUICK_PHRASE_ACTIONS, REAL_KINDS, REQUEST_KINDS, sendsKind, TICKET_KINDS, UNDO_WINDOW_MS, type PostKind, type UpdateType } from './work.constant';
 import { eventSelect, eventView, getProject, itemFor, itemSelect, loadProject, NOT_FOUND, sidesOf, withJoinNames, type ProjectRow } from './work.service';
 import { keepNotHeld } from './work.holding';
 import { announceWorkChange, projectEventPeople, sideTeamId, workNotice } from './work.notify';
-import { opsTeamOf } from '../Ticket/ticket.owner';
+import { assigneeTeamOf, opsTeamOf } from '../Ticket/ticket.owner';
 import { canLeadTeam } from './work.assign';
 import { ALREADY_IN_QC, canEnterQc, cannotSubmitFrom, enterQc, loadQcOrder, submitForQc } from './work.qc';
 import { postToGroup } from './work.group';
@@ -54,6 +54,23 @@ export const logEvent = async (tx: Tx, e: EventInput, at: Date = new Date()) => 
   await tx.project.update({ where: { id: e.projectId }, data: { workActivityAt: at } });
 };
 
+const leadOrderSelect = {
+  assigneeId: true,
+  deliveredByTeamId: true,
+  project: { select: { teamId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
+} as const satisfies Prisma.OrderSelect;
+
+/**
+ * The Lead of the order's team (or a Head or Manager above it, Super Admin, the backup standing in today). ADR 0142
+ * follow-up: the same people of the assignee's team count too when that is an extra team of the project.
+ */
+const leadsOrder = async (actor: Actor, tree: OrgTree, o: Prisma.OrderGetPayload<{ select: typeof leadOrderSelect }>): Promise<boolean> => {
+  const main = opsTeamOf({ order: o, project: o.project });
+  if (await canLeadTeam(actor, tree, main)) return true;
+  const own = await assigneeTeamOf(prisma, { base: main, mainTeamId: o.project.teamId, extraTeamIds: o.project.extraTeams.map((e) => e.teamId), assigneeId: o.assigneeId });
+  return own !== main && canLeadTeam(actor, tree, own);
+};
+
 export const ORDER_NOT_ON_PROJECT = 'Pick one of the project orders';
 export const NOT_YOUR_ORDER = 'You can only post on your own orders.';
 export const ORDER_IS_CLOSED = 'This order is closed.';
@@ -67,14 +84,14 @@ export const HELD_FOR_QC = 'Sent to your Lead for QC. Sales sees it once QC pass
 export const orderForPost = async (actor: Actor, tree: OrgTree, projectId: string, side: Side, orderId: string): Promise<string> => {
   const o = await prisma.order.findUnique({
     where: { id: orderId },
-    select: { id: true, projectId: true, opsStage: true, assigneeId: true, deliveredByTeamId: true, project: { select: { teamId: true } } },
+    select: { id: true, projectId: true, opsStage: true, ...leadOrderSelect },
   });
   // Another project's order is reported as not found, so its id tells nothing.
   if (!o || o.projectId !== projectId) throw new AppError(404, ORDER_NOT_ON_PROJECT);
   if (o.opsStage === 'DONE') throw new AppError(409, ORDER_IS_CLOSED);
   if (side === 'OPERATION' && o.assigneeId && o.assigneeId !== actor.id) {
     const helper = await prisma.projectHelper.findFirst({ where: { projectId, userId: actor.id }, select: { projectId: true } });
-    if (!helper && !(await canLeadTeam(actor, tree, opsTeamOf({ order: o, project: o.project })))) throw new AppError(403, NOT_YOUR_ORDER);
+    if (!helper && !(await leadsOrder(actor, tree, o))) throw new AppError(403, NOT_YOUR_ORDER);
   }
   return o.id;
 };
@@ -104,8 +121,8 @@ export const checkFiles = (actor: Actor, files: PostBody['attachments']) => {
 const holdsForQc = async (actor: Actor, tree: OrgTree, side: Side, updateType: UpdateType, orderId: string | null): Promise<boolean> => {
   if (side !== 'OPERATION' || updateType !== 'DELIVERY') return false;
   if (!orderId) throw new AppError(409, NO_ORDER_YET);
-  const o = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, select: { deliveredByTeamId: true, project: { select: { teamId: true } } } });
-  return !(await canLeadTeam(actor, tree, opsTeamOf({ order: o, project: o.project })));
+  const o = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, select: leadOrderSelect });
+  return !(await leadsOrder(actor, tree, o));
 };
 
 /**
@@ -243,8 +260,9 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   if (body.kind === 'DAILY_LOG') requireFeature('dailyLog');
   // ADR 0097 §11: someone who only kept the thread after a team change (ADR 0096) sends plain messages; the order's
   // Draft, Delivery, Daily log and Request info belong to the new team.
-  const ownTeam = sidesOf(p).teamId;
-  const followerOnly = side === 'OPERATION' && !(ownTeam && scope.opsTeams.has(ownTeam)) && follows(scope, sidesOf(p));
+  // ADR 0142 follow-up: a member of any of the project's teams (main or extra) is not a follower only.
+  const onTeam = projectTeamIds(sidesOf(p)).some((t) => scope.opsTeams.has(t));
+  const followerOnly = side === 'OPERATION' && !onTeam && follows(scope, sidesOf(p));
   if (followerOnly && !(body.kind === 'WORK_UPDATE' && updateType === 'UPDATE')) throw new AppError(403, FOLLOWER_MESSAGES_ONLY);
   // T-325: the order the post is about, checked against the caller; none named means the project's current order.
   const chosenOrder = body.orderId ? await orderForPost(actor, tree, projectId, side, body.orderId) : null;
@@ -568,7 +586,9 @@ export const takeOver = async (actor: Actor, tree: OrgTree, id: string) => {
   const { item, p, scope } = await loadItem(actor, tree, id);
   const side = requireSide(actor, tree, p);
   if (item.status === null || item.cancelledAt) throw new AppError(409, 'This item has no status');
-  if (side === item.fromSide || !canTakeOver(scope, receivingTeamId(p, item.fromSide as Side))) {
+  // ADR 0142 follow-up: an item Sales sent is received by every Operation team of the project (main or extra).
+  const receiving = item.fromSide === 'SALES' ? projectTeamIds({ teamId: receivingTeamId(p, 'SALES'), extraTeamIds: sidesOf(p).extraTeamIds }) : [receivingTeamId(p, item.fromSide as Side)];
+  if (side === item.fromSide || !receiving.some((t) => canTakeOver(scope, t))) {
     throw new AppError(403, 'Only a team leader or manager can take over');
   }
   if (!item.ownerId || item.ownerId === actor.id) throw new AppError(409, 'Nobody else owns this item');

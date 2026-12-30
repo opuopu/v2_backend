@@ -381,7 +381,8 @@ describe('assign a team', () => {
     // An order whose line cannot be known: the Super Admin alone (2026-12-30); a Manager is refused.
     expect((await post(mgrB, 'noTeamUnknown', { teamId: tB })).status).toBe(403);
     expect((await post(admin, 'noTeamUnknown', { teamId: tB })).status).toBe(200);
-    expect((await post(admin, 'needMember', { teamId: tB })).status).toBe(200);
+    expect((await post(admin, 'needMember', { teamId: tB })).status).toBe(409);
+    expect((await post(admin, 'needMember', { teamId: tB, confirmMainChange: true })).status).toBe(200);
     expect(await seen(mgrB)).toEqual(['needMember', 'noTeamUnknown', 'teamB']);
     // A delivered order is closed.
     expect((await post(admin, 'delivered', { teamId: tB })).status).toBe(409);

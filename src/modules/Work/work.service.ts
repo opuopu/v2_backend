@@ -19,6 +19,7 @@ import {
   otherSide,
   listScope,
   projectListWhere,
+  projectTeamIds,
   projectWhere,
   sideOn,
   isManager,
@@ -511,7 +512,7 @@ export const getProject = async (actor: Actor, tree: OrgTree, id: string, opts: 
   const canLeave = follows(scope, sidesOf(p));
   // ADR 0097 §12: the team's Lead sees who kept the thread and may remove them.
   const { canRemoveFollowers, followersOf } = await import('./work.follow');
-  const canRemove = p.followers.length > 0 && canRemoveFollowers(actor, tree, sidesOf(p).teamId);
+  const canRemove = p.followers.length > 0 && canRemoveFollowers(actor, tree, projectTeamIds(sidesOf(p)));
   const followers = canRemove ? await followersOf(p.id) : [];
   // ADR 0085: the caller archived this thread for themselves (`archived` in the header is the read-only lock).
   return { ...header, archivedForMe: !!archive, holding, lastEventId, syncedAt: now, canLeave, canRemoveFollowers: canRemove, followers, ...(await windowView(actor, scope, p, side, win)) };

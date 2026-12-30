@@ -33,6 +33,7 @@ export const TEAM_NOT_ALLOWED = 'Only the Operations Manager of this service lin
 export const TEAM_NOT_YOURS = 'Pick one of your own teams.';
 export const ORDER_CLOSED = 'This order is closed.';
 export const TYPE_NOT_FOUND = 'Project type not found';
+export const CONFIRM_MAIN_CHANGE = 'Confirm the main team change';
 
 const orderSelect = {
   id: true,
@@ -106,7 +107,9 @@ export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: strin
 const projectTypeId = z.string().uuid().nullish();
 /** 2026-12-30: "Choose team" on an order that needs a team: refused with 409 when it got a team meanwhile. */
 const expectNoTeam = z.literal(true).optional();
-/** ADR 0142: `{ teamIds, projectTypeId?, expectNoTeam? }`, main team first. The older `{ teamId }` sets only the main team and keeps the extra teams. */
+/** 2026-12-30: moving an order that has a main team to another main team needs the user's confirm ("Make main"). */
+const confirmMainChange = z.boolean().optional();
+/** ADR 0142: `{ teamIds, projectTypeId?, expectNoTeam?, confirmMainChange? }`, main team first. The older `{ teamId }` sets only the main team and keeps the extra teams. */
 export const assignTeamSchema = z
   .union([
     z
@@ -118,11 +121,18 @@ export const assignTeamSchema = z
           .refine((ids) => new Set(ids).size === ids.length, 'Each team only once'),
         projectTypeId,
         expectNoTeam,
+        confirmMainChange,
       })
       .strict(),
-    z.object({ teamId: z.string().uuid(), projectTypeId, expectNoTeam }).strict(),
+    z.object({ teamId: z.string().uuid(), projectTypeId, expectNoTeam, confirmMainChange }).strict(),
   ])
-  .transform((b) => ({ teamIds: 'teamIds' in b ? b.teamIds : [b.teamId], projectTypeId: b.projectTypeId, mainOnly: !('teamIds' in b), expectNoTeam: !!b.expectNoTeam }));
+  .transform((b) => ({
+    teamIds: 'teamIds' in b ? b.teamIds : [b.teamId],
+    projectTypeId: b.projectTypeId,
+    mainOnly: !('teamIds' in b),
+    expectNoTeam: !!b.expectNoTeam,
+    confirmMainChange: !!b.confirmMainChange,
+  }));
 
 export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, raw: unknown) => {
   const body = assignTeamSchema.parse(raw);
@@ -146,6 +156,11 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
     const type = await prisma.projectType.findFirst({ where: { id: body.projectTypeId, isActive: true }, select: { id: true } });
     if (!type) throw new AppError(400, TYPE_NOT_FOUND);
   }
+
+  // The order of teamIds picks the main team, so a change of an existing main team must be confirmed. The first team of
+  // an order that has none (Needs a team) needs no confirm.
+  const mainNow = teamOf(o);
+  if (mainNow && mainNow !== team.id && !body.confirmMainChange) throw new AppError(409, CONFIRM_MAIN_CHANGE);
 
   const sameTeam = o.project.teamId === team.id && teamOf(o) === team.id;
   const typeChanges = !!body.projectTypeId && body.projectTypeId !== o.projectTypeId;
