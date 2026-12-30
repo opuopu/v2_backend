@@ -25,6 +25,7 @@ import { disconnect } from '../../lib/realtime';
 import { generateTempPassword, TEMP_PASSWORD_TTL_MS } from '../Auth/auth.utils';
 import { safeUserSelect, toSafeUser, type SafeUser } from '../../lib/safeUser';
 import { buildMeta, getPagination } from '../../utils/pagination';
+import { unassignOpenOrders } from '../Membership/membership.hooks';
 import { makeRoomForLeader } from '../Membership/membership.service';
 import { disconnectUser } from './user.hooks';
 import type { AddTeamMemberInput, ListUsersQuery } from './user.validation';
@@ -145,6 +146,8 @@ const apply = async (
     if (res.count !== 1) throw new AppError(409, 'The account changed, try again');
     // ADR 0097 §10: a blocked or deleted account keeps no thread from an old team (ADR 0096).
     if (kind !== 'UNBLOCK') await tx.projectFollower.deleteMany({ where: { userId: id } });
+    // ADR 0077: their open orders go back to the team's New / Unassigned list, as on removal from a team.
+    if (kind !== 'UNBLOCK') await unassignOpenOrders(tx, id, {}, actor.id, kind === 'BLOCK' ? 'assignee blocked' : 'assignee deleted');
     await writeAudit(tx, {
       entity: 'USER',
       entityId: id,

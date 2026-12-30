@@ -105,6 +105,11 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     throw new Error(`Invalid environment configuration: ${details}`);
   }
   const e = parsed.data;
+  // Equal secrets let a stolen refresh token pass for an access token if a check is ever missed. Warn, do not stop.
+  if (e.JWT_ACCESS_SECRET === e.JWT_REFRESH_SECRET) {
+    // eslint-disable-next-line no-console
+    console.warn('WARNING: JWT_ACCESS_SECRET and JWT_REFRESH_SECRET are the same. Set two different secrets.');
+  }
   const vapidPublic = e.VAPID_PUBLIC_KEY?.trim() || null;
   const vapidPrivate = e.VAPID_PRIVATE_KEY?.trim() || null;
   const vapidSubject = e.VAPID_SUBJECT?.trim() || null;

@@ -206,3 +206,18 @@ describe('Helpers across project teams', () => {
     expect(await prisma.projectHelper.count({ where: { projectId } })).toBe(0);
   });
 });
+
+describe('Active orders count on the assign list', () => {
+  it('counts the same stages as the dashboard: Delivered and Done are not active', async () => {
+    const countOf = async () => {
+      const groups = (await assignList(admin)).body.data.groups as Group[];
+      return (groups.find((g) => g.teamId === teamD)?.members.find((m) => m.id === memD.id) as { activeOrders: number } | undefined)?.activeOrders;
+    };
+    const before = await countOf();
+    const at = new Date();
+    await prisma.order.createMany({
+      data: (['IN_PROGRESS', 'DELIVERED', 'DONE'] as const).map((opsStage) => ({ projectId, orderKey: `MTA-${tag}-${opsStage}`, orderNumber: `MTA-${tag}-${opsStage}`, kamStatus: 'WIP', deliveredByTeamId: teamD, assigneeId: memD.id, assignedAt: at, opsStage })),
+    });
+    expect(await countOf()).toBe((before ?? 0) + 1);
+  });
+});
