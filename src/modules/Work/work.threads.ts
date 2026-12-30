@@ -4,7 +4,7 @@ import { features } from '../../config/features';
 import { TURN_TIMERS } from '../../config/turn';
 import { prisma } from '../../lib/prisma';
 import { LEAD_OWNED_TYPES, opsTeamOf, ownerOf, ownerSelect } from '../Ticket/ticket.owner';
-import { actingSide, listScope, projectWhere, workScope, type Side } from './work.access';
+import { actingSide, extraTeamWhere, listScope, projectWhere, workScope, type Side } from './work.access';
 import { canLeadTeam } from './work.assign';
 import { orderLate } from './work.late';
 import { boardTeamsOf } from './work.stage';
@@ -57,6 +57,15 @@ export const opsTeamProjectWhere = (teams: string[]): Prisma.ProjectWhereInput =
   ],
 });
 
+/** ADR 0142 follow-up: the board team rule, or one of these teams is an extra Operation team of the project. */
+export const anyOpsTeamProjectWhere = (teams: string[]): Prisma.ProjectWhereInput => ({ OR: [opsTeamProjectWhere(teams), extraTeamWhere(teams)] });
+
+/** ADR 0142 follow-up: every Operation team a thread counts for: its board team, then the project's extra teams. */
+export const threadTeams = (t: Pick<ThreadProject, 'currentOrder' | 'teamId' | 'extraTeams'>): string[] => {
+  const main = threadOpsTeam(t);
+  return [...(main ? [main] : []), ...t.extraTeams.map((x) => x.teamId).filter((id) => id !== main)];
+};
+
 /**
  * The caller's Operation thread scope, or null for someone outside Operation. `teamId` narrows a Lead or Manager to
  * one of their teams (the caller checks it is theirs); `mine` narrows a Lead to their own orders and unassigned ones.
@@ -83,9 +92,12 @@ export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: 
       where: {
         AND: [
           ...openOnly(opts.all),
-          opts.teamId ? { AND: [opsTeamProjectWhere(narrow), ...mine] } : { OR: [{ AND: [opsTeamProjectWhere(narrow), ...mine] }, { followers: { some: { userId: actor.id } } }] },
+          // ADR 0142 follow-up: a Lead of an extra team sees the project's thread as the main team's Lead does.
+          opts.teamId ? { AND: [anyOpsTeamProjectWhere(narrow), ...mine] } : { OR: [{ AND: [anyOpsTeamProjectWhere(narrow), ...mine] }, { followers: { some: { userId: actor.id } } }] },
         ],
       },
+      // Reminders stay with the ticket's owner team (New order not assigned: the main team; ticket routing is
+      // ticket.owner.ts), so they are not widened to extra teams here.
       reminderWhere: {
         status: 'OPEN',
         type: { in: [...OPS_REMINDERS] },
@@ -167,6 +179,7 @@ export const threadSelect = {
   profileName: true,
   profileId: true,
   teamId: true,
+  extraTeams: { select: { teamId: true } },
   workActivityAt: true,
   currentOrder: {
     select: {
@@ -246,12 +259,15 @@ export const countThreads = (threads: Thread[]) => {
 export const opsWaitingByTeam = async (teams: string[]): Promise<Map<string, { waitingOnOps: number; waitingOnSales: number }>> => {
   const out = new Map(teams.map((t) => [t, { waitingOnOps: 0, waitingOnSales: 0 }]));
   if (teams.length === 0) return out;
-  const s: ThreadScope = { side: 'OPERATION', role: 'MANAGER', teams, where: { AND: [...openOnly(), opsTeamProjectWhere(teams)] }, reminderWhere: { id: { in: [] } } };
+  const s: ThreadScope = { side: 'OPERATION', role: 'MANAGER', teams, where: { AND: [...openOnly(), anyOpsTeamProjectWhere(teams)] }, reminderWhere: { id: { in: [] } } };
+  // ADR 0142 follow-up (the dashboard rule): each team of the project counts the thread, main and extra.
   for (const t of await loadThreads(s, { waitingOnly: true })) {
-    const f = out.get(t.currentOrder?.deliveredByTeamId ?? t.teamId ?? '');
-    if (!f) continue;
-    if (t.group === 'WAITING_ON_ME') f.waitingOnOps += 1;
-    else if (t.group === 'WAITING_ON_THEM') f.waitingOnSales += 1;
+    for (const team of threadTeams(t)) {
+      const f = out.get(team);
+      if (!f) continue;
+      if (t.group === 'WAITING_ON_ME') f.waitingOnOps += 1;
+      else if (t.group === 'WAITING_ON_THEM') f.waitingOnSales += 1;
+    }
   }
   return out;
 };
@@ -290,7 +306,8 @@ export const salesWaitingThreadsByTeam = async (actor: Actor, tree: OrgTree, tea
  */
 export const opsWaitingThreads = async (teams: string[]): Promise<Thread[]> => {
   if (teams.length === 0) return [];
-  const s: ThreadScope = { side: 'OPERATION', role: 'LEAD', teams, where: { AND: [{ workOpen: true }, opsTeamProjectWhere(teams)] }, reminderWhere: { id: { in: [] } } };
+  // ADR 0142 follow-up: extra teams too, so the desk card still equals the Lead's badge (`opsThreadScope`).
+  const s: ThreadScope = { side: 'OPERATION', role: 'LEAD', teams, where: { AND: [{ workOpen: true }, anyOpsTeamProjectWhere(teams)] }, reminderWhere: { id: { in: [] } } };
   return (await loadThreads(s, { waitingOnly: true })).filter((t) => t.group === 'WAITING_ON_ME');
 };
 
@@ -364,7 +381,7 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
   ]);
   const marked = [...new Set(marks.map((m) => (m.meta as { how?: string } | null)?.how).filter((h): h is string => !!h && h !== 'CLEARED'))];
   const nameOf = new Map(names.map((n) => [n.id, n.fullName]));
-  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: opsTeamOf({ order: p.currentOrder, project: p }), salesTeamId: p.profile?.salesTeamId ?? null, followerIds: p.followers.map((f) => f.userId) });
+  const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: opsTeamOf({ order: p.currentOrder, project: p }), extraTeamIds: p.extraTeams.map((t) => t.teamId), salesTeamId: p.profile?.salesTeamId ?? null, followerIds: p.followers.map((f) => f.userId) });
   const waitingOn = turn?.side ?? null;
   const preview = firstLine(latest?.body);
   const since = waitingOn ? (turn?.since ?? null) : null;
