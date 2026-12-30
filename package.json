@@ -18,6 +18,7 @@
     "flatten:sales-bdt": "tsx scripts/flatten-sales-bdt.ts",
     "relink:profiles": "tsx scripts/relink-profiles.ts",
     "kam:dedup": "tsx scripts/kam-dedup.ts",
+    "kam:delivered-by": "tsx scripts/kam-delivered-by.ts",
     "seed:test": "tsx scripts/test-data/seed.ts",
     "seed:test:remove": "tsx scripts/test-data/remove.ts",
     "lint": "eslint src --ignore-path .eslintignore --ext .ts",
