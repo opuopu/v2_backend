@@ -209,14 +209,24 @@ export const leadBackupsOf = async (db: Db, teamIds: string[], now: Date = new D
   return out;
 };
 
+/** What `opsTicketTeamsOf` reads from a ticket. */
+export type OpsTeamInput = {
+  id: string;
+  ownerSide: string;
+  type: string;
+  order: { assigneeId: string | null; deliveredByTeamId: string | null; deliveredBy?: string | null; opsStage?: string | null } | null;
+  project: { teamId: string | null; extraTeams?: { teamId: string }[] };
+};
+
 /**
- * ADR 0142 follow-up: the Operation team behind each Operation ticket, by ticket id. An escalation and New order not
- * assigned stay with the order's own team (`opsTeamOf`, the main team), so "not assigned" reaches the main team's Lead
- * only. A ticket about one person's work (QC waiting, or any ticket on an assigned order) sits with that person's team
- * among the project's teams (`assigneeTeamsOf`).
+ * ADR 0142 follow-up: the Operation team behind each Operation ticket, by ticket id. New order not assigned stays with
+ * the order's own team (`opsTeamOf`, the main team), so "not assigned" reaches the main team's Lead only. A ticket
+ * about one person's work (QC waiting, or any ticket on an assigned order) sits with that person's team among the
+ * project's teams (`assigneeTeamsOf`). 2026-12-30: so does an escalation on an assigned order, so it reaches the
+ * Operation Manager of that person's team's service line; with no assignee it stays with the main team's line.
  */
-export const opsTicketTeamsOf = async (db: Pick<Db, 'membership' | 'ticket'>, tickets: OwnerInput[]): Promise<Map<string, string | null>> => {
-  const personal = (t: OwnerInput) => t.ownerSide === 'OPERATION' && t.type !== 'ESCALATION' && t.type !== 'NEW_ORDER_UNASSIGNED' && !!t.order?.assigneeId && !!t.project.teamId;
+export const opsTicketTeamsOf = async (db: Pick<Db, 'membership' | 'ticket'>, tickets: OpsTeamInput[]): Promise<Map<string, string | null>> => {
+  const personal = (t: OpsTeamInput) => t.ownerSide === 'OPERATION' && t.type !== 'NEW_ORDER_UNASSIGNED' && !!t.order?.assigneeId && !!t.project.teamId;
   const missing = tickets.filter((t) => personal(t) && !t.project.extraTeams).map((t) => t.id);
   const read = missing.length
     ? new Map(
@@ -252,7 +262,7 @@ export const ownersOf = async (db: Db, tickets: OwnerInput[]): Promise<Map<strin
   const [salesLeads, opsLeads, managers] = await Promise.all([
     salesLeadsOf(db, salesTeams),
     opsLeadsOf(db, opsTeams),
-    escalations.length ? lineHeadsOf(db, escalations.map(opsTeamOf).filter((x): x is string => !!x)) : Promise.resolve(new Map<string, Person>()),
+    escalations.length ? lineHeadsOf(db, escalations.map((t) => teamOf.get(t.id)).filter((x): x is string => !!x)) : Promise.resolve(new Map<string, Person>()),
   ]);
 
   const out = new Map<string, TicketOwner>();
@@ -269,7 +279,8 @@ export const ownersOf = async (db: Db, tickets: OwnerInput[]): Promise<Map<strin
   }
   for (const t of ops) {
     const teamId = teamOf.get(t.id) ?? null;
-    // T-325: an escalation waits on the Operation Manager of the order's team, whoever the assignee is.
+    // T-325: an escalation waits on the Operation Manager of the team's service line: the assignee's team among the
+    // project's teams, else (no assignee) the order's own team.
     if (t.type === 'ESCALATION') {
       const m = teamId ? managers.get(teamId) : undefined;
       out.set(t.id, { userId: m?.id ?? null, userIds: m ? [m.id] : [], name: m?.fullName ?? null, via: 'OPS_MANAGER', teamId, line: `Owner: ${m?.fullName ?? 'Operation Manager'}` });
