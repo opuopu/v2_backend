@@ -61,6 +61,7 @@ const envSchema = z.object({
   BDT_RETENTION_DAYS: days(30),
   ISSUE_MEETING_RETENTION_DAYS: days(30),
   MESSAGE_FILE_RETENTION_DAYS: days(60),
+  DC_FILE_RETENTION_DAYS: days(90),
   // ADR 0051 (T-236): connections each pg-boss instance (the API's sender, the worker) keeps open.
   PGBOSS_POOL_MAX: z.coerce.number().int().min(1).max(50).default(5),
   // ADR 0053 (T-241): the origins Centrifugo accepts; required (real https origins) in production.
@@ -175,7 +176,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv) => {
     chat_enabled: e.CHAT_ENABLED?.trim() === 'true',
     kam_auto_sync: e.KAM_AUTO_SYNC?.trim() === 'true' || e.KAM_AUTO_IMPORT?.trim() === 'true',
     file_retention: e.FILE_RETENTION?.trim() ? e.FILE_RETENTION.trim() === 'true' : e.NODE_ENV === 'production',
-    retention_days: { bdt: e.BDT_RETENTION_DAYS, issueMeeting: e.ISSUE_MEETING_RETENTION_DAYS, messageFile: e.MESSAGE_FILE_RETENTION_DAYS },
+    retention_days: { bdt: e.BDT_RETENTION_DAYS, issueMeeting: e.ISSUE_MEETING_RETENTION_DAYS, messageFile: e.MESSAGE_FILE_RETENTION_DAYS, dcFile: e.DC_FILE_RETENTION_DAYS },
     pgboss_pool_max: e.PGBOSS_POOL_MAX,
     ai: {
       provider: aiProvider,
