@@ -83,7 +83,19 @@ registerAiFeature({
         instructionUrl: true,
         deliveredBy: true,
         kamStatus: true,
-        project: { select: { projectKey: true, profileName: true, clientUserId: true, category: true, instructionUrl: true, totalValueCents: true } },
+        project: {
+          select: {
+            projectKey: true,
+            profileName: true,
+            clientUserId: true,
+            category: true,
+            instructionUrl: true,
+            totalValueCents: true,
+            // ADR 0142: the summary may name every Operation team of the project, the main team first.
+            team: { select: { name: true } },
+            extraTeams: { orderBy: { createdAt: 'asc' }, select: { team: { select: { name: true } } } },
+          },
+        },
       },
     });
     if (!o) throw new Error('order not found');
@@ -95,11 +107,13 @@ registerAiFeature({
       select: { values: true },
     });
     const hasSheet = Boolean(o.instructionUrl ?? p.instructionUrl);
+    const teams = p.team ? [`${p.team.name} (main)`, ...p.extraTeams.map((t) => t.team.name).filter((n) => n !== p.team?.name)].join(', ') : null;
     const fields: [string, string | null][] = [
       ['Order number', o.orderNumber],
       ['Client', p.clientUserId],
       ['Profile', p.profileName],
       ['Category', p.category],
+      ['Operation teams', teams],
       ['Start date', day(o.startDate)],
       ['KAM deadline', o.deadlineAt ? o.deadlineAt.toISOString() : null],
       ['Order value', money(o.valueCents)],

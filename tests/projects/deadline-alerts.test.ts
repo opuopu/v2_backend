@@ -49,6 +49,7 @@ const project = (id: string, hoursLeft: number, extra = {}) => ({
   notInSheetAt: null,
   deadlineAt: at(hoursLeft),
   assignees: [{ userId: 'dev-1' }],
+  extraTeams: [],
   ...extra,
 });
 const typesFor = (userId: string) => db.sent.filter((s) => s.recipientId === userId).map((s) => s.type);
@@ -119,5 +120,21 @@ describe('deadline alerts (KAM-25)', () => {
     await sendDeadlineAlerts(NOW);
     expect(typesFor('other-team-lead')).toEqual([]);
     expect(typesFor('dev-2')).toEqual([]);
+  });
+
+  it('ADR 0142: also tells the Leader and Co-leader of each extra team of the project', async () => {
+    db.members.push({ userId: 'extra-lead', unitId: 'team-2', position: 'HEAD' }, { userId: 'extra-co', unitId: 'team-2', position: 'DEPUTY' }, { userId: 'extra-dev', unitId: 'team-2', position: 'MEMBER' });
+    db.projects = [project('1', 20, { extraTeams: [{ teamId: 'team-2' }] })];
+    await sendDeadlineAlerts(NOW);
+    for (const who of ['dev-1', 'lead-1', 'co-1', 'extra-lead', 'extra-co']) expect(typesFor(who)).toEqual(['DEADLINE_24H']);
+    expect(typesFor('extra-dev')).toEqual([]);
+  });
+
+  it('ADR 0142: an extra team counts only while the project has a main team', async () => {
+    db.members.push({ userId: 'extra-lead', unitId: 'team-2', position: 'HEAD' });
+    db.projects = [project('1', 20, { teamId: null, extraTeams: [{ teamId: 'team-2' }] })];
+    await sendDeadlineAlerts(NOW);
+    expect(typesFor('extra-lead')).toEqual([]);
+    expect(typesFor('dev-1')).toEqual(['DEADLINE_24H']);
   });
 });

@@ -281,6 +281,7 @@ const timerSelect = {
       profileId: true,
       profile: { select: { salesTeamId: true } },
       currentOrder: { select: { assigneeId: true, deliveredByTeamId: true, opsStage: true } },
+      extraTeams: { select: { teamId: true } },
     },
   },
 } as const satisfies Prisma.ThreadTurnSelect;
@@ -289,13 +290,28 @@ type TimerTurn = Prisma.ThreadTurnGetPayload<{ select: typeof timerSelect }>;
 /**
  * The person a waiting thread belongs to now, and their Lead. Operation: the current order's assignee, else the Ops
  * Lead of the order's team. Sales: whoever holds the profile now, else every Lead of the profile's team (ADR 0099).
+ * ADR 0142: an assignee from an extra team of the project (and not of the order's team) escalates to that team's Lead.
  */
 export const turnOwnersOf = async (db: Tx | typeof prisma, turns: TimerTurn[], now: Date): Promise<Map<string, { ownerIds: string[]; leadIds: string[] }>> => {
   const salesProfiles = turns.filter((t) => t.side === 'SALES' && t.project.profileId).map((t) => t.project.profileId!);
   const holds = salesProfiles.length ? await db.profileHold.findMany({ where: { profileId: { in: salesProfiles }, endedAt: null }, select: { profileId: true, userId: true } }) : [];
   const holderOf = new Map(holds.map((h) => [h.profileId, h.userId]));
   const salesTeams = turns.filter((t) => t.side === 'SALES').map((t) => t.project.profile?.salesTeamId).filter((x): x is string => !!x);
-  const opsTeams = turns.filter((t) => t.side === 'OPERATION').map((t) => opsTeamOf({ order: t.project.currentOrder, project: t.project })).filter((x): x is string => !!x);
+  const ops = turns.filter((t) => t.side === 'OPERATION');
+  const withExtras = ops.filter((t) => t.project.currentOrder?.assigneeId && t.project.teamId && t.project.extraTeams.length);
+  const unitIds = [...new Set(withExtras.flatMap((t) => [opsTeamOf({ order: t.project.currentOrder, project: t.project }), ...t.project.extraTeams.map((e) => e.teamId)]).filter((x): x is string => !!x))];
+  const assigneeIds = [...new Set(withExtras.map((t) => t.project.currentOrder!.assigneeId!))];
+  const memberOf = withExtras.length ? await db.membership.findMany({ where: { userId: { in: assigneeIds }, unitId: { in: unitIds } }, select: { userId: true, unitId: true } }) : [];
+  const leadTeamOf = (t: TimerTurn): string | null => {
+    const main = opsTeamOf({ order: t.project.currentOrder, project: t.project });
+    const who = t.project.currentOrder?.assigneeId;
+    if (!who || !t.project.teamId || memberOf.length === 0) return main;
+    const mine = new Set(memberOf.filter((m) => m.userId === who).map((m) => m.unitId));
+    // A member of the order's own team stays with its Lead.
+    if (main && mine.has(main)) return main;
+    return t.project.extraTeams.map((e) => e.teamId).find((id) => mine.has(id)) ?? main;
+  };
+  const opsTeams = ops.map(leadTeamOf).filter((x): x is string => !!x);
   const [sl, ol] = await Promise.all([salesLeadsOf(db, salesTeams), opsLeadsOf(db, opsTeams, now)]);
   const out = new Map<string, { ownerIds: string[]; leadIds: string[] }>();
   for (const t of turns) {
@@ -305,7 +321,7 @@ export const turnOwnersOf = async (db: Tx | typeof prisma, turns: TimerTurn[], n
       const holder = t.project.profileId ? holderOf.get(t.project.profileId) : undefined;
       out.set(t.projectId, { ownerIds: holder ? [holder] : leads, leadIds: leads });
     } else {
-      const team = opsTeamOf({ order: t.project.currentOrder, project: t.project });
+      const team = leadTeamOf(t);
       const lead = team ? ol.get(team)?.id : undefined;
       const leads = lead ? [lead] : [];
       out.set(t.projectId, { ownerIds: t.project.currentOrder?.assigneeId ? [t.project.currentOrder.assigneeId] : leads, leadIds: leads });
