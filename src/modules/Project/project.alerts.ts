@@ -15,7 +15,8 @@ const STEPS: { type: NotificationType; hours: number; closerThanHours?: number }
 const FINISHED = ['DELIVERED', 'CANCELLED'] as const;
 
 /**
- * Tells each project's assignees and its team Leader and Co-leader that the deadline is near (KAM-25).
+ * Tells each project's assignees and the Leader and Co-leader of each of its Operation teams (the main team and,
+ * ADR 0142, its extra teams) that the deadline is near (KAM-25).
  * Safe to run often: an alert already sent for the same person, project and deadline is not sent again,
  * and a deadline that moves later is alerted again for the new time.
  */
@@ -33,13 +34,16 @@ export const sendDeadlineAlerts = async (now: Date = new Date()): Promise<number
       teamId: true,
       deadlineAt: true,
       assignees: { select: { userId: true } },
+      extraTeams: { select: { teamId: true } },
     },
   });
+  // ADR 0142: extra teams count only while the project has a main team, as everywhere else.
+  const teamsOf = (p: (typeof projects)[number]): string[] => (p.teamId ? [...new Set([p.teamId, ...p.extraTeams.map((t) => t.teamId)])] : []);
   if (projects.length === 0) return 0;
 
   const [leaders, sent] = await Promise.all([
     prisma.membership.findMany({
-      where: { unitId: { in: [...new Set(projects.map((p) => p.teamId).filter((t): t is string => t !== null))] }, position: { in: ['HEAD', 'DEPUTY'] } },
+      where: { unitId: { in: [...new Set(projects.flatMap(teamsOf))] }, position: { in: ['HEAD', 'DEPUTY'] } },
       select: { userId: true, unitId: true },
     }),
     prisma.notification.findMany({
@@ -66,7 +70,7 @@ export const sendDeadlineAlerts = async (now: Date = new Date()): Promise<number
       const people = [
         ...new Set([
           ...project.assignees.map((a) => a.userId),
-          ...leaders.filter((l) => l.unitId === project.teamId).map((l) => l.userId),
+          ...leaders.filter((l) => teamsOf(project).includes(l.unitId)).map((l) => l.userId),
         ]),
       ];
       for (const step of STEPS) {

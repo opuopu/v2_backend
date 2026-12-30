@@ -6,7 +6,7 @@ import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { workScope } from './work.access';
+import { projectTeamIds, workScope } from './work.access';
 import { loadProject, sidesOf } from './work.service';
 
 // ADR 0096: after a project moves to another Operation team, the old team's people on it keep the thread
@@ -30,10 +30,17 @@ export const leaveThread = async (actor: Actor, projectId: string, now: Date = n
 
 /**
  * ADR 0097 §12: the project's own team decides. Its Lead (or a Manager above it) and the Super Admin may remove
- * someone who kept the thread; the list of those people is shown to them.
+ * someone who kept the thread; the list of those people is shown to them. ADR 0142: the Lead of an extra team of
+ * the project decides as the main team's Lead does. Takes the main team alone or every team of the project.
  */
-export const canRemoveFollowers = (actor: Actor, tree: OrgTree, teamId: string | null): boolean =>
-  actor.systemRole === 'SUPER_ADMIN' || (actor.systemRole !== 'VIEWER' && !!teamId && workScope(actor, tree).leads.has(teamId));
+export const canRemoveFollowers = (actor: Actor, tree: OrgTree, teams: string | null | readonly string[]): boolean => {
+  if (actor.systemRole === 'SUPER_ADMIN') return true;
+  if (actor.systemRole === 'VIEWER') return false;
+  const ids = typeof teams === 'string' ? [teams] : (teams ?? []);
+  if (!ids.length) return false;
+  const leads = workScope(actor, tree).leads;
+  return ids.some((t) => leads.has(t));
+};
 
 export const followersOf = async (projectId: string) =>
   (await prisma.projectFollower.findMany({ where: { projectId }, orderBy: { createdAt: 'asc' }, select: { userId: true, user: { select: { fullName: true } } } })).map((f) => ({
@@ -45,7 +52,7 @@ export const NOT_ALLOWED_REMOVE = 'Only the Lead of this project\'s team can rem
 
 export const removeFollower = async (actor: Actor, tree: OrgTree, projectId: string, userId: string, now: Date = new Date()) => {
   const p = await loadProject(workScope(actor, tree), projectId, { noTeam: true });
-  if (!canRemoveFollowers(actor, tree, sidesOf(p).teamId)) throw new AppError(403, NOT_ALLOWED_REMOVE);
+  if (!canRemoveFollowers(actor, tree, projectTeamIds(sidesOf(p)))) throw new AppError(403, NOT_ALLOWED_REMOVE);
   const name = await prisma.$transaction(async (tx) => {
     const { count } = await tx.projectFollower.deleteMany({ where: { projectId, userId } });
     if (count !== 1) throw new AppError(404, 'This person does not keep this thread.');

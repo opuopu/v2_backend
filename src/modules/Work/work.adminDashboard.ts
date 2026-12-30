@@ -9,6 +9,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { listBaseWhere, OPEN_PROJECT_WHERE, projectDueWhere, projectWaitingWhere } from '../Project/project.service';
 import { salesWaitingFor } from '../Shift/shiftCover.service';
+import { extraTeamWhere } from './work.access';
 import { teamOrderWhere } from './work.desk';
 import { filterQuerySchema } from './work.validation';
 
@@ -21,8 +22,10 @@ import { filterQuerySchema } from './work.validation';
 //    openIssues              Issues, filter=open
 //    qcWaiting               the Operation Desk's QC list
 //    needsSomeone            Live profiles: free profiles with a reply waiting
-//  A project belongs to one Operation team and, through its profile, one Sales team, so it counts once in each table and
-//  once in the totals. The Operation and Sales filters are joined with AND and narrow both tables.
+//  A project has one main Operation team and, through its profile, one Sales team. ADR 0142: it also counts in the row
+//  of each extra Operation team of the project (the Operation filter matches an extra team too), but once in the
+//  totals. QC waiting stays with the order's own team, as on the Manager's dashboard. The Operation and Sales filters
+//  are joined with AND and narrow both tables.
 
 export const NOT_ADMIN = 'Only Super Admin can see this dashboard.';
 const ISSUE_OPEN = ['OPEN', 'WIP', 'DISPUTE'] as const;
@@ -45,13 +48,13 @@ export type AdminDashboard = {
 export const adminDashboard = async (actor: Actor, tree: OrgTree, f: { opsTeamIds?: string[]; salesTeamIds?: string[] } = {}, now: Date = new Date()): Promise<AdminDashboard> => {
   if (!isSuperAdmin(actor)) throw new AppError(403, NOT_ADMIN);
   const ofTeams: Prisma.ProjectWhereInput = {
-    AND: [f.opsTeamIds?.length ? { teamId: { in: f.opsTeamIds } } : {}, f.salesTeamIds?.length ? { profile: { salesTeamId: { in: f.salesTeamIds } } } : {}],
+    AND: [f.opsTeamIds?.length ? { OR: [{ teamId: { in: f.opsTeamIds } }, extraTeamWhere(f.opsTeamIds)] } : {}, f.salesTeamIds?.length ? { profile: { salesTeamId: { in: f.salesTeamIds } } } : {}],
   };
   const teams = [...tree.values()].filter((n) => n.type === 'TEAM' && n.isActive);
   const opsIds = teams.filter((n) => departmentKindOf(tree, n.id) === 'OPERATION' && (!f.opsTeamIds?.length || f.opsTeamIds.includes(n.id))).map((n) => n.id);
   const salesIds = teams.filter((n) => departmentKindOf(tree, n.id) === 'SALES' && (!f.salesTeamIds?.length || f.salesTeamIds.includes(n.id))).map((n) => n.id);
 
-  const sides = { teamId: true, profile: { select: { salesTeamId: true } } } as const;
+  const sides = { teamId: true, profile: { select: { salesTeamId: true } }, extraTeams: { select: { teamId: true } } } as const;
   const inList = (...where: Prisma.ProjectWhereInput[]) => prisma.project.findMany({ where: { AND: [listBaseWhere(), ofTeams, ...where] }, select: sides });
   const [source, names, running, delivered, late, atRisk, onOps, onSales, issues, qc, free] = await Promise.all([
     prisma.sheetSource.findFirst({ where: { isCurrent: true }, select: { month: true, lastSyncAt: true } }),
@@ -79,14 +82,16 @@ export const adminDashboard = async (actor: Actor, tree: OrgTree, f: { opsTeamId
   const counts = new Map<string, AdminCounts>([...opsIds, ...salesIds].map((id) => [id, zero()]));
   const add = (key: keyof AdminCounts, ...teamIds: (string | null | undefined)[]) => {
     totals[key] += 1;
-    for (const id of teamIds) {
+    // A team counts the project once, also when it is listed twice.
+    for (const id of new Set(teamIds)) {
       const c = id ? counts.get(id) : undefined;
       if (c) c[key] += 1;
     }
   };
   const lists: [keyof AdminCounts, typeof running][] = [['running', running], ['delivered', delivered], ['late', late], ['atRisk', atRisk], ['waitingOnOps', onOps], ['waitingOnSales', onSales]];
-  for (const [key, rows] of lists) for (const p of rows) add(key, p.teamId, p.profile?.salesTeamId);
-  for (const i of issues) add('openIssues', i.project?.teamId, i.project?.profile?.salesTeamId);
+  const extraOf = (p: { teamId: string | null; extraTeams?: { teamId: string }[] } | null | undefined): string[] => (p?.teamId ? (p.extraTeams ?? []).map((t) => t.teamId) : []);
+  for (const [key, rows] of lists) for (const p of rows) add(key, p.teamId, ...extraOf(p), p.profile?.salesTeamId);
+  for (const i of issues) add('openIssues', i.project?.teamId, ...extraOf(i.project), i.project?.profile?.salesTeamId);
   for (const o of qc) add('qcWaiting', o.deliveredByTeamId ?? o.project.teamId, o.project.profile?.salesTeamId);
   for (const p of free) if ((waiting.get(p.id)?.waiting ?? 0) > 0) add('needsSomeone', p.salesTeamId);
 
