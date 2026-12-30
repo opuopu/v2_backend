@@ -4,8 +4,8 @@ import { prisma } from '../../lib/prisma';
 // ADR 0118: what a KAM import did, kept on its row in the sync log (sync_runs.details) for Super Admin.
 // ADR 0120: the sync's rows also list the orders it updated, field by field.
 
-/** One field the sync changed on an order the portal has: Order status, Deadline, Amount or Instruction Sheet. */
-export type FieldChange = { field: 'Order status' | 'Deadline' | 'Amount' | 'Instruction Sheet'; from: string | null; to: string | null };
+/** One field the sync changed on an order the portal has: Order status, Deadline, Amount, Instruction Sheet, or (ADR 0143) its Order Number. */
+export type FieldChange = { field: 'Order status' | 'Deadline' | 'Amount' | 'Instruction Sheet' | 'Order Number'; from: string | null; to: string | null };
 
 export type ImportLogItem = {
   kind: 'created' | 'joined' | 'updated' | 'skipped';

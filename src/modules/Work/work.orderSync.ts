@@ -25,7 +25,9 @@ import { projectKeyOf } from '../Sync/project.name';
 import { groupsOf, keysInPortal, placeOrders, readCurrentTab, requireImporter, requireOwnProfile, worthAThread } from './work.kamImport';
 import { addPlaced, emptyImportLog, logImportRun, type FieldChange } from '../Sync/sync.importLog';
 import { noticeProjectSelect, projectEventPeople, workNotice, type NoticeProject } from './work.notify';
-import { isClosedStatus, mergePhases, orderKeyOf, pickCurrentOrder, type MergedOrder, type PhaseRow } from './work.orders';
+import { isClosedStatus, mergePhases, normaliseOrderKey, normaliseOrderNumber, orderKeyOf, pickCurrentOrder, tipMainKeyOf, type MergedOrder, type PhaseRow } from './work.orders';
+import { ordersWithKeys, raiseDuplicateOrder, type OrderElsewhere } from './work.duplicateOrder';
+import { syncTips, type TipCounts } from './work.tips';
 
 // T-270 / T-271, ADR 0060 §2.4-2.5, §3.3-3.4: one function adds new orders to an existing project and keeps its
 // orders in step with KAM. Three paths call it: "Add order to project" on the import card, "Sync from KAM" on the
@@ -58,6 +60,11 @@ export type ExistingOrder = {
   kamStatus: string;
   opsStage: string;
   createdAt: Date;
+  /** ADR 0143: where the order was last read, to know a row whose Order Number changed. */
+  sourceId?: string | null;
+  sheetRow?: number | null;
+  /** ADR 0143: tips counted in the value. */
+  tips?: { amountCents: bigint }[];
 };
 
 const orderSelect = {
@@ -73,6 +80,9 @@ const orderSelect = {
   kamStatus: true,
   opsStage: true,
   createdAt: true,
+  sourceId: true,
+  sheetRow: true,
+  tips: { select: { amountCents: true } },
 } as const;
 
 export type Group = { key: string; rows: KeyRow[]; merged: MergedOrder; latest: ParsedRow; latestSheetRow: number };
@@ -120,6 +130,8 @@ export type OrderUpdate = {
   filled: string[];
   /** ADR 0120: the sync's fields that changed, old → new, for the sync log. */
   changes: FieldChange[];
+  /** ADR 0143: the row's Order Number changed and the old one is no longer in the sheet; the order takes the new one. */
+  renamed?: { fromKey: string; toKey: string; fromNumber: string | null; toNumber: string };
 };
 
 /** A sheet link replaces the stored one when it is a different real address, or the stored one is empty or only words. */
@@ -152,20 +164,64 @@ export const kamStageFor = (status: string, current: OpsStage): OpsStage | undef
  * start date. `brief` (ADR 0120, the KAM sync: the 10-minute run, Update order statuses and the webhook): exactly
  * those four fields and nothing else.
  */
-export const planOrders = (existing: readonly ExistingOrder[], rows: readonly KeyRow[], brief = false): OrderPlan => {
-  const byKey = new Map(existing.map((o) => [o.orderKey, o]));
+export type PlanContext = {
+  /** The tab the rows come from. An order last read from this tab at a row whose number changed is renamed (ADR 0143). */
+  sourceId?: string;
+  /** Every order key of the whole tab; by default the keys of `rows`. */
+  sheetKeys?: ReadonlySet<string>;
+};
+
+export const planOrders = (existing: readonly ExistingOrder[], rows: readonly KeyRow[], brief = false, ctx: PlanContext = {}): OrderPlan => {
+  // ADR 0143: keys compare in the normalised form; of two orders with one key the older one is the order.
+  const byKey = new Map<string, ExistingOrder>();
+  for (const o of [...existing].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())) {
+    const k = normaliseOrderKey(o.orderKey);
+    if (!byKey.has(k)) byKey.set(k, o);
+  }
   const plan: OrderPlan = { adds: [], blocked: [], updates: [] };
-  for (const g of orderGroupsOf(rows)) {
-    const o = byKey.get(g.key);
+  const groups = orderGroupsOf(rows);
+  const sheetKeys = ctx.sheetKeys ?? new Set(groups.map((g) => g.key));
+  const claimed = new Set<string>();
+  for (const g of groups) {
+    let o = byKey.get(g.key);
+    let renamed: OrderUpdate['renamed'];
+    if (!o && ctx.sourceId && g.merged.latest.orderNumber) {
+      // ADR 0143: the same sheet row of the same tab held another Order Number, which is in the sheet no more.
+      const at = new Set(g.rows.map((r) => r.sheetRow));
+      const old = existing.filter(
+        (e) => e.sourceId === ctx.sourceId && e.sheetRow != null && at.has(e.sheetRow) && !e.orderKey.includes('|') && !sheetKeys.has(normaliseOrderKey(e.orderKey)) && !claimed.has(e.id),
+      );
+      if (old.length === 1) {
+        o = old[0];
+        renamed = { fromKey: o.orderKey, toKey: g.key, fromNumber: o.orderNumber, toNumber: g.merged.latest.orderNumber };
+      }
+    }
     if (!o) {
       const missing = missingOf(g.latest);
       if (missing.length > 0) plan.blocked.push({ group: g, missing });
       else plan.adds.push(g);
       continue;
     }
+    claimed.add(o.id);
     const data: Prisma.OrderUncheckedUpdateInput = {};
     const u: OrderUpdate = { order: o, data, status: null, dates: [], filled: [], changes: [] };
     const m = g.merged;
+    if (renamed) {
+      data.orderKey = renamed.toKey;
+      data.orderNumber = renamed.toNumber;
+      u.renamed = renamed;
+      u.changes.push({ field: 'Order Number', from: renamed.fromNumber ?? renamed.fromKey, to: renamed.toNumber });
+    } else {
+      // ADR 0143: the number is shown as the sheet has it; a key stored before the normaliser takes the normalised form.
+      const shown = m.latest.orderNumber;
+      if (shown && shown !== o.orderNumber) data.orderNumber = shown;
+      if (o.orderKey !== g.key && !existing.some((e) => e.orderKey === g.key)) data.orderKey = g.key;
+    }
+    // ADR 0143: where the order is in the tab now, so a later change of its number is known by its row.
+    if (ctx.sourceId && (o.sourceId !== ctx.sourceId || o.sheetRow !== g.latestSheetRow)) {
+      data.sourceId = ctx.sourceId;
+      data.sheetRow = g.latestSheetRow;
+    }
     if (m.status && m.status !== o.kamStatus) {
       data.kamStatus = m.status;
       const stage = kamStageFor(m.status, o.opsStage as OpsStage);
@@ -183,10 +239,12 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       u.changes.push({ field: 'Deadline', from: iso(o.deadlineAt), to: iso(m.deadlineAt) });
     }
     // ADR 0083: the order's amount follows the sheet when it changes, not only when blank (ADR 0120: in the sync too).
-    if (m.valueCents !== null && m.valueCents !== o.valueCents) {
-      data.valueCents = m.valueCents;
+    // ADR 0143: plus the tips counted in it.
+    const value = m.valueCents === null ? null : m.valueCents + (o.tips ?? []).reduce((a, t) => a + t.amountCents, BigInt(0));
+    if (value !== null && value !== o.valueCents) {
+      data.valueCents = value;
       u.filled.push('valueCents');
-      u.changes.push({ field: 'Amount', from: money(o.valueCents), to: money(m.valueCents) });
+      u.changes.push({ field: 'Amount', from: money(o.valueCents), to: money(value) });
     }
     if (linkChanged(o.instructionUrl, m.instructionUrl)) {
       data.instructionUrl = m.instructionUrl;
@@ -226,6 +284,8 @@ export type OrderSyncResult = {
   statusChanged: number;
   datesChanged: number;
   filled: number;
+  /** ADR 0143: orders not added (or not renamed) because another project has the number; each raised a sync issue. */
+  duplicates: { orderNumber: string; sheetRow: number; projectId: string }[];
   /** After the commit: the notices, the live event and the chat line. Never throws. */
   publish: () => Promise<void>;
 };
@@ -240,10 +300,14 @@ export type OrderSyncInput = {
   addKeys?: ReadonlySet<string>;
   /** The automatic run: of the thread's own orders only the status and the deadline follow the sheet. */
   brief?: boolean;
+  /** ADR 0143: every order key of the tab (an order whose number changed is renamed only when its old key is gone). */
+  sheetKeys?: ReadonlySet<string>;
+  /** The tab's raw rows, kept with a duplicate-order issue. */
+  tabRows?: readonly string[][];
   now: Date;
 };
 
-const EMPTY: Omit<OrderSyncResult, 'publish'> = { added: [], updated: [], blocked: [], statusChanged: 0, datesChanged: 0, filled: 0 };
+const EMPTY: Omit<OrderSyncResult, 'publish'> = { added: [], updated: [], blocked: [], statusChanged: 0, datesChanged: 0, filled: 0, duplicates: [] };
 
 /**
  * The shared function. Call inside a transaction that holds the KAM lock, with the project's rows from a fresh read.
@@ -256,7 +320,7 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
   const addKeys = input.addKeys ?? new Set<string>();
   if (existing.length === 0 && addKeys.size === 0) return { ...EMPTY, publish: async () => undefined };
 
-  const plan = planOrders(existing, input.rows, input.brief);
+  const plan = planOrders(existing, input.rows, input.brief, { sourceId: input.sourceId, sheetKeys: input.sheetKeys });
   // Stage and ticket events gathered in the transaction, sent by `publish` after the commit.
   const afterCommit: (() => Promise<void>)[] = [];
   const wanted = (g: Group) => addKeys.has(g.key);
@@ -264,10 +328,26 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
     ...EMPTY,
     added: [],
     updated: [],
+    duplicates: [],
     blocked: plan.blocked.filter((b) => wanted(b.group)).map((b) => ({ orderNumber: b.group.merged.latest.orderNumber ?? b.group.key, missing: b.missing })),
   };
 
+  // ADR 0143: a number another project has is never added here, nor taken by a rename; a person decides.
+  const groupOf = new Map(orderGroupsOf(input.rows).map((g) => [g.key, g]));
+  const askedKeys = [...plan.adds.filter(wanted).map((g) => g.key), ...plan.updates.flatMap((u) => (u.renamed ? [u.renamed.toKey] : []))];
+  const elsewhere = askedKeys.length ? await ordersWithKeys(tx, askedKeys) : new Map<string, OrderElsewhere>();
+  const isDuplicate = async (key: string): Promise<boolean> => {
+    const at = elsewhere.get(key);
+    const g = groupOf.get(key);
+    if (!at || at.projectId === p.id || !g) return false;
+    const orderNumber = g.merged.latest.orderNumber ?? key;
+    await raiseDuplicateOrder(tx, { sourceId: input.sourceId, sheetRow: g.latestSheetRow, orderNumber, at, cells: input.tabRows?.[g.latestSheetRow - 1], employeeId: g.latest.salesEmployeeId });
+    out.duplicates.push({ orderNumber, sheetRow: g.latestSheetRow, projectId: at.projectId });
+    return true;
+  };
+
   for (const u of plan.updates) {
+    if (u.renamed && (await isDuplicate(u.renamed.toKey))) continue;
     const label = orderLabel(u.order);
     if (u.changes.length > 0) out.updated.push({ orderId: u.order.id, orderNumber: label, changes: u.changes });
     const { opsStage: wantedStage, ...rest } = u.data;
@@ -299,9 +379,20 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
       out.datesChanged++;
     }
     out.filled += u.filled.length;
+    if (u.renamed) {
+      await writeAudit(tx, {
+        entity: 'ORDER',
+        entityId: u.order.id,
+        action: 'UPDATE',
+        actorId,
+        changes: { orderKey: [u.renamed.fromKey, u.renamed.toKey], orderNumber: [u.renamed.fromNumber, u.renamed.toNumber] },
+        meta: { projectId: p.id, kind: 'ORDER_NUMBER_CHANGED', trigger: input.trigger },
+      });
+    }
   }
 
   for (const g of plan.adds.filter(wanted)) {
+    if (await isDuplicate(g.key)) continue;
     const m = g.merged;
     const kamStatus = m.status ?? 'WIP';
     const { count } = await tx.order.createMany({
@@ -458,7 +549,18 @@ export const createImportOrders = async (tx: Tx, projectId: string, teamId: stri
 
 /** ADR 0120: an order the sync updated, with where it is, for the sync log. */
 export type SyncedOrder = UpdatedOrder & { projectId: string; teamId: string | null; client: string; profile: string | null };
-export type JobOrderCounts = { projects: number; added: number; blocked: number; statusChanged: number; datesChanged: number; filled: number; failed: number; updated: SyncedOrder[] };
+export type JobOrderCounts = {
+  projects: number;
+  added: number;
+  blocked: number;
+  statusChanged: number;
+  datesChanged: number;
+  filled: number;
+  failed: number;
+  updated: SyncedOrder[];
+  /** ADR 0143: tip rows counted, changed and taken back. */
+  tips?: TipCounts;
+};
 
 /**
  * The job's part (ADR 0060 §3.3): the tab it has just read, grouped by client + profile. Only projects whose orders
@@ -476,6 +578,21 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
   });
   if (byKey.size === 0) return counts;
 
+  // ADR 0143: tip rows first, so the order values planned below already hold them. A failure here never stops the sync.
+  const allGroups = orderGroupsOf([...byKey.values()].flat());
+  const sheetKeys = new Set(allGroups.map((g) => g.key));
+  try {
+    counts.tips = await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
+        return syncTips(tx, sourceId, allGroups, now, rows);
+      },
+      { timeout: 60_000, maxWait: 60_000 },
+    );
+  } catch (err) {
+    console.error('Counting KAM tip rows failed', (err as Error).message);
+  }
+
   const found = await prisma.project.findMany({
     where: { projectKey: { in: [...byKey.keys()] }, orders: { some: {} } },
     orderBy: { createdAt: 'asc' },
@@ -488,7 +605,7 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
   for (const o of orders) ordersOf.set(o.projectId, [...(ordersOf.get(o.projectId) ?? []), o]);
 
   const todo = found.filter((f) => {
-    return planOrders(ordersOf.get(f.id) ?? [], byKey.get(f.projectKey) ?? [], brief).updates.length > 0;
+    return planOrders(ordersOf.get(f.id) ?? [], byKey.get(f.projectKey) ?? [], brief, { sourceId, sheetKeys }).updates.length > 0;
   });
   if (todo.length === 0) return counts;
 
@@ -500,7 +617,7 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
           await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
           const project = await tx.project.findUnique({ where: { id: f.id }, select: syncProjectSelect });
           if (!project) return null;
-          const res = await syncProjectOrders(tx, tree, { project, rows: byKey.get(f.projectKey) ?? [], sourceId, actorId: null, trigger: 'JOB', brief, now });
+          const res = await syncProjectOrders(tx, tree, { project, rows: byKey.get(f.projectKey) ?? [], sourceId, actorId: null, trigger: 'JOB', brief, sheetKeys, tabRows: rows, now });
           return { ...res, teamId: project.teamId };
         },
         { timeout: 60_000, maxWait: 60_000 },
@@ -569,7 +686,7 @@ export const addOrderToProject = async (actor: Actor, tree: OrgTree, body: AddOr
       const [g] = groupsOf(tab, { ...lookups, profiles: profiles.byKey }, (r) => r.projectKey === key);
       if (!g) throw new AppError(404, ROW_GONE);
       await requireOwnProfile(tx, actor, tree, g.latest.row.profileId ?? project.profileId);
-      const named = (o: Group) => o.key === body.orderNumber || o.merged.latest.orderNumber === body.orderNumber;
+      const named = (o: Group) => !!body.orderNumber && (o.key === normaliseOrderNumber(body.orderNumber) || o.merged.latest.orderNumber === body.orderNumber);
       const asked = orderGroupsOf(g.rows).filter((o) => !body.orderNumber || named(o));
       if (asked.length === 0) throw new AppError(404, ROW_GONE);
       const known = await keysInPortal(tx, key);
@@ -581,6 +698,7 @@ export const addOrderToProject = async (actor: Actor, tree: OrgTree, body: AddOr
     },
     { timeout: 60_000, maxWait: 60_000 },
   );
+  if (placed.projects.length === 0) throw new AppError(409, placed.held[0]?.reason ?? ALREADY_IN);
   await placed.publish();
   // ADR 0118: a row in the sync log, started by this person.
   const log = emptyImportLog();
@@ -618,5 +736,5 @@ export const waitingOrders = async (projectId: string): Promise<{ orderNumber: s
     const parsed = parseRow(raw, tab.columns, lookups);
     return parsed.kind === 'row' ? [{ row: parsed.row, sheetRow }] : [];
   });
-  return planOrders(p.orders, rows).blocked.filter((b) => !known.has(b.group.key) && b.group.latest.team?.teamId === p.teamId).map((b) => ({ orderNumber: b.group.merged.latest.orderNumber ?? b.group.key, missing: b.missing }));
+  return planOrders(p.orders, rows, false, { sourceId: source.id }).blocked.filter((b) => !known.has(b.group.key) && !tipMainKeyOf(b.group.key) && b.group.latest.team?.teamId === p.teamId).map((b) => ({ orderNumber: b.group.merged.latest.orderNumber ?? b.group.key, missing: b.missing }));
 };

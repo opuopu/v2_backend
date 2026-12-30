@@ -68,7 +68,7 @@ describe('mirror rows', () => {
     const tab = [HEADER, row(1), ['', '', '', '', '', '', ''], row(2, { order: '' }), ['', 'WIP', '', '', '', '', '']];
     const rows = mirrorRowsOf(tab, columns(tab));
     expect(rows.map((r) => [r.sheetRow, r.orderKey])).toEqual([
-      [2, `KM-${tag}-1`],
+      [2, `KM-${tag.toUpperCase()}-1`],
       [4, `KM${tag}-2|km_${tag}|2026-11-20`],
     ]);
     expect(rows[0]).toMatchObject({ clientUserId: `KM${tag}-1`, profileName: `km_${tag}`, projectKey: `km${tag}-1|km_${tag}` });

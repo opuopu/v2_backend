@@ -9,7 +9,7 @@ import { SYNC_LOCK_KEY } from './kam.sync';
 import { keepsMaintenance, latestStatus } from './kam.plan';
 import { parseRow, type Lookups, type ParsedRow } from './kam.row';
 import { refreshMirrorSafely } from './kam.mirror';
-import { orderKeyOf } from '../Work/work.orders';
+import { normaliseOrderKey, orderKeyOf } from '../Work/work.orders';
 import { syncOrdersFromTabSafely, type SyncedOrder } from '../Work/work.orderSync';
 
 // ADR 0058 §4, ADR 0107: moves the status of projects that came from KAM, and the status and deadline of their orders
@@ -178,7 +178,7 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
           // ADR 0040: a project made in the portal keeps its status.
           if (p.origin !== 'KAM') continue;
           // ADR 0106: a client may have several threads; each follows the rows of its own orders.
-          const own = new Set(p.orders.map((o) => o.orderKey));
+          const own = new Set(p.orders.map((o) => normaliseOrderKey(o.orderKey)));
           const all = byKey.get(p.projectKey) ?? [];
           const latest = latestStatus(own.size ? all.filter((r) => own.has(orderKeyOf(r.row))) : all);
           if (!latest || latest === p.status || keepsMaintenance(p.status, latest)) continue;

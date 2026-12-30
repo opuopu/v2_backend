@@ -45,7 +45,7 @@ const units: string[] = [];
 const shifts: string[] = [];
 const alpha = `ot_${tag}_alpha`;
 const client = (n: number) => `OT${tag}-${n}`;
-const num = (n: number) => `OT-${tag}-${n}`;
+const num = (n: number) => `OT-${tag.toUpperCase()}-${n}`; // ADR 0143: order keys are upper case
 const NAME_A = `OT Team A ${tag}`;
 const NAME_B = `OT Team B ${tag}`;
 // The service lines carry the names of the sheet's categories.

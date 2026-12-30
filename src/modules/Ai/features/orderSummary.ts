@@ -13,6 +13,7 @@ import type { AiData } from '../ai.privacy';
 import { getAiProvider } from '../ai.provider';
 import { registerAiFeature } from '../ai.registry';
 import { checkAiGate } from '../ai.settings';
+import { normaliseOrderKey } from '../../Sync/kam.mirror';
 
 // T-313 / ADR 0063 §9 item 3, spec Part 6 and Part 8: the new order summary for the Ops Lead. What the client wants,
 // the budget and what is missing, from that one order's fields and the KAM sheet rows the portal holds for it.
@@ -88,7 +89,7 @@ registerAiFeature({
     if (!o) throw new Error('order not found');
     const p = o.project;
     const rows = await ctx.db.kamRow.findMany({
-      where: { orderKey: o.orderKey, projectKey: p.projectKey },
+      where: { orderKey: normaliseOrderKey(o.orderKey), projectKey: p.projectKey },
       orderBy: [{ lastSeenAt: 'desc' }, { sheetRow: 'asc' }],
       take: MAX_KAM_ROWS,
       select: { values: true },

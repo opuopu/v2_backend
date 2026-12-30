@@ -157,7 +157,7 @@ describe('backfill', () => {
     // Phases make one order: status, dates and sheet from the latest row, value summed.
     const [m] = await ordersOf(ids.mirror);
     expect(m).toMatchObject({
-      orderKey: `OB-${tag}-1`,
+      orderKey: `OB-${tag.toUpperCase()}-1`,
       orderNumber: `OB-${tag}-1`,
       kamStatus: 'DELIVERED',
       opsStage: 'DONE',
@@ -172,7 +172,7 @@ describe('backfill', () => {
     });
     // Row gone: from the project's own fields.
     const [g] = await ordersOf(ids.gone);
-    expect(g).toMatchObject({ orderKey: `OB-${tag}-2`, kamStatus: 'WIP', opsStage: 'TODO', valueCents: 7000n, instructionUrl: 'https://docs.example/own', sheetRow: 42 });
+    expect(g).toMatchObject({ orderKey: `OB-${tag.toUpperCase()}-2`, kamStatus: 'WIP', opsStage: 'TODO', valueCents: 7000n, instructionUrl: 'https://docs.example/own', sheetRow: 42 });
     const [pt] = await ordersOf(ids.portal);
     expect(pt).toMatchObject({ orderKey: `${client(3)}|${profile}|2026-11-20`, orderNumber: null });
 

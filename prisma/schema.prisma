@@ -1717,6 +1717,7 @@ model Order {
   checklistConfirmedById String?      @db.Uuid
   tasks                  OrderTask[]
   files                  OrderFile[]
+  tips                   OrderTip[] // ADR 0143
 
   @@unique([projectId, orderKey])
   @@index([projectId, startDate])
@@ -2444,4 +2445,23 @@ model ProjectExtraTeam {
   @@id([projectId, teamId])
   @@index([teamId])
   @@map("project_extra_teams")
+}
+
+/// ADR 0143: a tip row of the KAM sheet (Order Number FO123_, FO123_1, ...) counted in its main order's value.
+/// The order's valueCents is the sum of its own rows plus these amounts; a changed or removed tip row moves only its own amount.
+model OrderTip {
+  id          String   @id @default(uuid()) @db.Uuid
+  orderId     String   @db.Uuid
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  tipKey      String   @unique // the normalised tip number, e.g. FO123_1
+  orderNumber String // as the sheet has it
+  amountCents BigInt
+  sourceId    String?  @db.Uuid // the KAM tab it was last read from
+  sheetRow    Int?
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+
+  @@index([orderId])
+  @@index([sourceId])
+  @@map("order_tips")
 }

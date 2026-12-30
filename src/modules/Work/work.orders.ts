@@ -2,7 +2,7 @@ import type { ProjectStatusValue } from '../Sync/kam.values';
 
 // ADR 0060 §2: orders. Shared by the backfill (T-269) and the job that adds orders (T-270).
 
-export { orderKeyOf } from '../Sync/kam.mirror';
+export { normaliseOrderKey, normaliseOrderNumber, orderKeyOf, tipMainKeyOf } from '../Sync/kam.mirror';
 
 /** Delivered and Cancelled close an order; it leaves the board (opsStage DONE). */
 export const isClosedStatus = (status: ProjectStatusValue | string): boolean => status === 'DELIVERED' || status === 'CANCELLED';

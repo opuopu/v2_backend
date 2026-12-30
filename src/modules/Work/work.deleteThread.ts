@@ -11,6 +11,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
 import { deleteProjectRows, filesOf } from './work.bdtCleanup';
+import { normaliseOrderKey } from './work.orders';
 
 // ADR 0109: a thread made by mistake. Until one of its orders has a team, the Super Admin deletes all of it: messages,
 // orders, issues, meetings and files. The KAM sheet is not touched, so Sales can create the thread again.
@@ -64,7 +65,7 @@ export const deletedOrders = async (now: Date): Promise<Set<string>> => {
   return new Set(
     rows.flatMap(({ meta }) => {
       const m = meta as { projectKey?: string; orderKeys?: string[] } | null;
-      return m?.projectKey && m.orderKeys ? m.orderKeys.map((k) => `${m.projectKey} ${k}`) : [];
+      return m?.projectKey && m.orderKeys ? m.orderKeys.map((k) => `${m.projectKey} ${normaliseOrderKey(k)}`) : [];
     }),
   );
 };
