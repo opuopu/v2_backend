@@ -48,6 +48,8 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
     $transaction: async (fn: (tx: Row) => unknown) => fn(fake),
     // ADR 0043: nobody has muted the project here.
     projectMute: { findMany: async () => [] },
+    // ADR 0142: no project here has an extra Operation team.
+    projectExtraTeam: { findMany: async () => [] },
     user: {
       findUnique: async ({ where }: Row) => {
         const u = db.users.find((x) => x.id === where.id);

@@ -34,7 +34,7 @@ const desiredMembers = async (projectId: string) => {
       })
     : [];
   // ADR 0142: the extra Operation teams after the main team, Leaders first.
-  const extraIds = project.extraTeams.map((t) => t.teamId).filter((t) => t !== project.teamId);
+  const extraIds = (project.extraTeams ?? []).map((t) => t.teamId).filter((t) => t !== project.teamId);
   const extra = extraIds.length
     ? await prisma.membership.findMany({ where: { unitId: { in: extraIds } }, select: { userId: true, position: true }, orderBy: { position: 'asc' } })
     : [];
