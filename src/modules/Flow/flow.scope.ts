@@ -6,7 +6,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { listBaseWhere } from '../Project/project.service';
-import { projectWhere, workScope, type WorkScope } from '../Work/work.access';
+import { extraTeamWhere, projectWhere, workScope, type WorkScope } from '../Work/work.access';
 import { teamOrderWhere } from '../Work/work.orderTeam';
 import { boardTeamsOf } from '../Work/work.stage';
 import { ISSUE_OPEN, NO_TEAM_WHERE } from './flow.step';
@@ -145,7 +145,8 @@ export const flowCtx = async (actor: Actor, tree: OrgTree, now: Date = new Date(
         { OR: [scope.opsManager ? { AND: [{ project: projectWhere(led) }, { NOT: NO_TEAM_WHERE }] } : { project: projectWhere(led) }, ...own, ...noTeam] },
       ],
     };
-    scopeWhere = standIn.length ? { OR: [usual, teamOrderWhere(standIn)] } : usual;
+    // ADR 0142: the stand-in also reads the orders of projects where that team is an extra team.
+    scopeWhere = standIn.length ? { OR: [usual, teamOrderWhere(standIn), { project: extraTeamWhere(standIn) }] } : usual;
   }
   return { actor, tree, now, scope, role, boardTeams, standIn, lines, matcher, scopeWhere, where: { AND: [baseOrderWhere(), scopeWhere] } };
 };
