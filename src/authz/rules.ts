@@ -294,14 +294,15 @@ const leadsOpsLine = (tree: OrgTree, m: MembershipRef): boolean => (m.position =
 
 /**
  * ADR 0106: one Operation Manager may manage several service lines, one for each category of the KAM sheet. An Operation
- * Manager may also be the Lead (HEAD) of Operation teams. Everyone else is in one unit.
+ * Manager may also be the Lead (HEAD) of Operation teams, and an Operation team Lead may be made a Manager (Head of an
+ * Operation line) and keep the team post. Everyone else is in one unit.
  */
 export const managesAnotherLine = (tree: OrgTree, target: Pick<Person, 'memberships'>, unitId: string, position: Position): boolean => {
   if (position !== 'HEAD' || target.memberships.length === 0) return false;
   if (target.memberships.some((m) => m.unitId === unitId)) return false;
+  // ADR 0146: a Manager adds another line, and an Operation team Lead may be made a Manager and keep the team post.
   if (isOpsLine(tree, unitId)) {
-    return target.memberships.every((m) => m.position === 'HEAD' && (isOpsLine(tree, m.unitId) || isOpsTeam(tree, m.unitId))) &&
-      target.memberships.some((m) => isOpsLine(tree, m.unitId));
+    return target.memberships.every((m) => leadsOpsLine(tree, m) || (m.position === 'HEAD' && isOpsTeam(tree, m.unitId)));
   }
   if (isOpsTeam(tree, unitId)) {
     return target.memberships.every((m) => leadsOpsLine(tree, m) || (m.position === 'HEAD' && isOpsTeam(tree, m.unitId))) &&
@@ -309,6 +310,45 @@ export const managesAnotherLine = (tree: OrgTree, target: Pick<Person, 'membersh
   }
   return false;
 };
+
+/** ADR 0146: the person holds a Head or Deputy post on an Operation service line (an Operations Manager). */
+export const holdsOpsLinePost = (tree: OrgTree, memberships: MembershipRef[]): boolean => memberships.some((m) => leadsOpsLine(tree, m));
+
+/** ADR 0146: the person is Head of this Operation team. */
+export const isOpsTeamHead = (tree: OrgTree, m: MembershipRef): boolean => m.position === 'HEAD' && isOpsTeam(tree, m.unitId);
+
+/**
+ * ADR 0146 "Take the lead": the Head of an Operation service line makes themself the Lead of an open team of that line.
+ * Not the Super Admin (no unit), not a Deputy of the line, not a Sales or BDT Manager, not someone already its Lead.
+ */
+export const canTakeLead = (actor: Actor, tree: OrgTree, teamId: string): boolean => {
+  if (!isWriter(actor) || actor.systemRole === 'SUPER_ADMIN') return false;
+  const team = tree.get(teamId);
+  if (!team || !team.isActive || !team.parentId || !isOpsTeam(tree, teamId)) return false;
+  if (!actor.memberships.some((m) => m.position === 'HEAD' && m.unitId === team.parentId)) return false;
+  if (actor.memberships.some((m) => m.unitId === teamId && m.position === 'HEAD')) return false;
+  return managesAnotherLine(tree, actor, teamId, 'HEAD');
+};
+
+/** Shown when the last Operation line post of a Manager who still leads Operation teams would go. */
+export const REMOVE_TEAM_LEAD_FIRST = 'Remove their team Lead posts first.';
+
+/**
+ * ADR 0146: removing (`newPosition` null) or demoting the person's Operation line post (Head or Deputy) would leave
+ * their Operation team Head posts without the line post that allows them. Refused while no other line post stays.
+ */
+export const leavesTeamLeadOrphaned = (tree: OrgTree, target: Pick<Person, 'memberships'>, membership: MembershipRef, newPosition: Position | null): boolean => {
+  if (!leadsOpsLine(tree, membership)) return false;
+  if (newPosition === 'HEAD' || newPosition === 'DEPUTY') return false;
+  const others = target.memberships.filter((m) => m.unitId !== membership.unitId);
+  return others.some((m) => m.position === 'HEAD' && isOpsTeam(tree, m.unitId)) && !others.some((m) => leadsOpsLine(tree, m));
+};
+
+/** The person without their Operation team Head posts: to tell "remove them first" from a plain refusal. */
+export const withoutTeamLeadPosts = <T extends Pick<Person, 'memberships'>>(tree: OrgTree, target: T): T => ({
+  ...target,
+  memberships: target.memberships.filter((m) => !(m.position === 'HEAD' && isOpsTeam(tree, m.unitId))),
+});
 
 export const canAddMember = (actor: Actor, tree: OrgTree, input: AddMemberInput): boolean => {
   if (!canAddPeopleTo(actor, tree, input.unitId)) return false;
@@ -345,6 +385,7 @@ export const canRemoveMember = (
   if (!isWriter(actor) || !holds(target, membership)) return false;
   // U-09: undecided, denied until decided (Super Admin acting on another Super Admin).
   if (isProtectedTarget(actor, target)) return false;
+  if (leavesTeamLeadOrphaned(tree, target, membership, null)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   // ADR 0077: a team's Lead removes a plain member of their own team.
   if (membership.position === 'MEMBER' && leadsTeam(actor, tree, membership.unitId)) return true;
@@ -404,6 +445,7 @@ export const canChangePosition = (
   if (isProtectedTarget(actor, target)) return false;
   if (newPosition === membership.position) return false;
   if (positionProblem(tree, membership.unitId, newPosition)) return false;
+  if (leavesTeamLeadOrphaned(tree, target, membership, newPosition)) return false;
   // A Manager who also leads a team stays its Lead or leaves it: a team post beside other posts is only ever HEAD.
   const others = target.memberships.filter((x) => x.unitId !== membership.unitId);
   if (tree.get(membership.unitId)?.type === 'TEAM' && others.length > 0 && !managesAnotherLine(tree, { memberships: others }, membership.unitId, newPosition)) {

@@ -3,6 +3,7 @@ import { writeAudit } from '../../lib/audit';
 import { teamOrderWhere } from '../Work/work.orderTeam';
 import { dhakaDay, ownersOf, ownerSelect } from '../Ticket/ticket.owner';
 import { memberUsesChats } from '../DirectClient/dc.access';
+import { dropContactGrants } from '../DirectClient/dc.contact-access';
 
 export type MemberMoved = { userId: string; fromUnitId: string; toUnitId: string; actorId: string };
 
@@ -93,13 +94,15 @@ export type HeadChanged = {
  * Called inside the makeRoomForLeader transaction when a team's Head is replaced (the old Head is already a plain
  * member, the new Head's row may not exist yet). Past audit lines and history are left as they are.
  *   - Open tickets the old Head held as this team's Lead now belong to the new Head: one audit line each.
- *   - Backup rows of this team for the old Head that still count (today or later) point to the new Head; a row whose
- *     backup is the new Head has nobody left to cover and is removed.
+ *   - The old Head's backup rows of this team end (endOldHeadBackups): the new Head sets his own away dates.
  *   - Direct Clients chats of this team: the new Head joins as Team leader; the old Head, still in the team, stays as
- *     a plain team member instead of leaving at the next resync. Returns what to publish after the commit.
+ *     a plain team member instead of leaving at the next resync; an old Head who left the team leaves the chat now.
+ *     Returns what to publish after the commit.
  */
-export const onHeadChanged = async (tx: Prisma.TransactionClient, c: HeadChanged): Promise<{ dcClientIds: string[] }> => {
-  if (c.oldHeadId === c.newHeadId) return { dcClientIds: [] };
+export type HeadChangeResult = { dcClientIds: string[]; dcRemoved: { clientId: string; userIds: string[] }[] };
+
+export const onHeadChanged = async (tx: Prisma.TransactionClient, c: HeadChanged): Promise<HeadChangeResult> => {
+  if (c.oldHeadId === c.newHeadId) return { dcClientIds: [], dcRemoved: [] };
   const now = c.now ?? new Date();
   for (const t of c.heldTickets) {
     await writeAudit(tx, {
@@ -112,13 +115,26 @@ export const onHeadChanged = async (tx: Prisma.TransactionClient, c: HeadChanged
     });
   }
 
+  await endOldHeadBackups(tx, c, now);
+  return moveDcTeamLeader(tx, c, now);
+};
+
+/**
+ * ADR 0146 §3: the old Head's away dates for this team end with the Head post (`awayBackupsOf` reads rows by team, not
+ * by Lead, so a kept row would hand the new Head's work to the backup). A row starting today or later is removed; a row
+ * that started before today and still runs ends yesterday (Asia/Dhaka). Past rows are history and stay.
+ */
+const endOldHeadBackups = async (tx: Prisma.TransactionClient, c: HeadChanged, now: Date): Promise<void> => {
+  const today = dhakaDay(now);
+  const yesterday = new Date(today.getTime() - 86400000);
   const backups = await tx.leadBackup.findMany({
-    where: { teamId: c.teamId, leadId: c.oldHeadId, awayTo: { gte: dhakaDay(now) } },
+    where: { teamId: c.teamId, leadId: c.oldHeadId, awayTo: { gte: today } },
     select: { id: true, backupUserId: true, awayFrom: true, awayTo: true },
   });
+  const ymd = (d: Date) => d.toISOString().slice(0, 10);
   for (const b of backups) {
-    const days = { awayFrom: b.awayFrom.toISOString().slice(0, 10), awayTo: b.awayTo.toISOString().slice(0, 10) };
-    if (b.backupUserId === c.newHeadId) {
+    const days = { awayFrom: ymd(b.awayFrom), awayTo: ymd(b.awayTo) };
+    if (b.awayFrom.getTime() >= today.getTime()) {
       await tx.leadBackup.delete({ where: { id: b.id } });
       await writeAudit(tx, {
         entity: 'LEAD_BACKUP',
@@ -126,31 +142,30 @@ export const onHeadChanged = async (tx: Prisma.TransactionClient, c: HeadChanged
         action: 'DELETE',
         actorId: c.actorId,
         changes: { teamId: c.teamId, leadId: c.oldHeadId, backupUserId: b.backupUserId, ...days },
-        meta: { reason: 'BACKUP_IS_NEW_HEAD' },
+        meta: { reason: 'HEAD_CHANGED' },
       });
     } else {
-      await tx.leadBackup.update({ where: { id: b.id }, data: { leadId: c.newHeadId } });
+      await tx.leadBackup.update({ where: { id: b.id }, data: { awayTo: yesterday } });
       await writeAudit(tx, {
         entity: 'LEAD_BACKUP',
         entityId: b.id,
         action: 'UPDATE',
         actorId: c.actorId,
-        changes: { leadId: { from: c.oldHeadId, to: c.newHeadId } },
-        meta: { teamId: c.teamId, reason: 'HEAD_CHANGED', ...days },
+        changes: { awayTo: { from: days.awayTo, to: ymd(yesterday) } },
+        meta: { teamId: c.teamId, leadId: c.oldHeadId, reason: 'HEAD_CHANGED' },
       });
     }
   }
-
-  return { dcClientIds: await moveDcTeamLeader(tx, c, now) };
 };
 
 /** ADR 0140 §6 / 0144: the Team leader rows of this team's client chats follow the Head. */
-const moveDcTeamLeader = async (tx: Prisma.TransactionClient, c: HeadChanged, now: Date): Promise<string[]> => {
+const moveDcTeamLeader = async (tx: Prisma.TransactionClient, c: HeadChanged, now: Date): Promise<HeadChangeResult> => {
   const clients = await tx.directClient.findMany({
     where: { status: { not: 'ARCHIVED' }, OR: [{ teamId: c.teamId }, { teamLinks: { some: { teamId: c.teamId } } }] },
-    select: { id: true, teamId: true, teamLinks: { select: { teamId: true } } },
+    select: { id: true, teamId: true, teamLinks: { select: { teamId: true } }, opsManagerId: true, opsManagerLinks: { select: { userId: true } } },
   });
-  if (clients.length === 0) return [];
+  const dcRemoved: HeadChangeResult['dcRemoved'] = [];
+  if (clients.length === 0) return { dcClientIds: [], dcRemoved };
   const newHead = await tx.user.findFirst({
     where: { id: c.newHeadId, accountStatus: 'ACTIVE', deletedAt: null },
     select: { systemRole: true, dcAccess: { select: { useChats: true, manageClients: true, automation: true } } },
@@ -172,12 +187,23 @@ const moveDcTeamLeader = async (tx: Prisma.TransactionClient, c: HeadChanged, no
     const changes: Record<string, unknown> = {};
     // The old Head leads another of this client's teams: the Team leader row still holds.
     const oldStillLeads = [...opsTeams].some((t) => oldHeadOf.has(t));
-    if (oldRow && oldRow.source === 'AUTO' && oldRow.reason === 'TEAM_LEADER' && !oldStillLeads && oldInTeam) {
-      await tx.dcMember.update({
-        where: { clientId_userId: { clientId: cl.id, userId: c.oldHeadId } },
-        data: { source: 'MANUAL', reason: 'TEAM_MEMBER', side: 'OPERATION' },
-      });
-      changes.member = [c.oldHeadId];
+    const oldManagesClient = cl.opsManagerId === c.oldHeadId || cl.opsManagerLinks.some((l) => l.userId === c.oldHeadId);
+    const oldKey = { clientId_userId: { clientId: cl.id, userId: c.oldHeadId } };
+    if (oldRow && oldRow.source === 'AUTO' && oldRow.reason === 'TEAM_LEADER' && !oldStillLeads) {
+      if (oldInTeam) {
+        await tx.dcMember.update({ where: oldKey, data: { source: 'MANUAL', reason: 'TEAM_MEMBER', side: 'OPERATION' } });
+        changes.member = [c.oldHeadId];
+      } else if (oldManagesClient) {
+        // A dual Manager who is this client's Ops Manager stays in the chat for that reason.
+        await tx.dcMember.update({ where: oldKey, data: { reason: 'OPS_MANAGER' } });
+        changes.manager = [c.oldHeadId];
+      } else {
+        // ADR 0146: a Manager replaced as Head left the team (makeRoomForLeader); he leaves the chat now, not at the resync.
+        await tx.dcMember.update({ where: oldKey, data: { leftAt: now, unreadCount: 0 } });
+        await dropContactGrants(tx, { clientIds: [cl.id], userIds: [c.oldHeadId] }, c.actorId, 'left the team');
+        changes.removed = [c.oldHeadId];
+        dcRemoved.push({ clientId: cl.id, userIds: [c.oldHeadId] });
+      }
     }
     // A higher automatic reason (Ops Manager of this client) already holds the new Head: one row, left as it is.
     if (newHeadChats && (!newRow || newRow.source === 'MANUAL')) {
@@ -194,5 +220,5 @@ const moveDcTeamLeader = async (tx: Prisma.TransactionClient, c: HeadChanged, no
       touched.push(cl.id);
     }
   }
-  return touched;
+  return { dcClientIds: touched, dcRemoved };
 };

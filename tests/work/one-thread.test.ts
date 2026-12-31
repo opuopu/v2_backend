@@ -256,7 +256,7 @@ describe('Managers of service lines', () => {
     expect(await sees(leadA, res.body.data.projectId)).toBe(true);
   });
 
-  it('the Super Admin gives one Manager several lines and one line several Managers; a team Leader cannot take a line', async () => {
+  it('the Super Admin gives one Manager several lines and one line several Managers; a team Leader may also be a Manager (ADR 0146)', async () => {
     const line = await unit(`AI Development ${tag}`, 'SERVICE_LINE', await dept('OPERATION'));
     invalidateOrgTree();
     const designationId = (await prisma.designation.create({ data: { name: `OT role ${tag}` }, select: { id: true } })).id;
@@ -265,14 +265,15 @@ describe('Managers of service lines', () => {
     const second = await add(opu.id, 'HEAD');
     expect(second.status, JSON.stringify(second.body)).toBe(201);
     expect(await prisma.membership.count({ where: { unitId: line, position: 'HEAD' } })).toBe(2);
-    expect((await add(leadA.id, 'HEAD')).status).toBe(409);
+    const leaderToo = await add(leadA.id, 'HEAD');
+    expect(leaderToo.status, JSON.stringify(leaderToo.body)).toBe(201);
+    expect(await prisma.membership.count({ where: { unitId: line, position: 'HEAD' } })).toBe(3);
     // The same from Settings, Service lines, Add Operations Manager.
     const lead = (as: U, userId: string, unitId = line) => request(app).patch(`/api/v1/org-units/${unitId}/lead`).set(auth(as.id)).send({ userId });
-    expect((await lead(admin, leadA.id)).status).toBe(409);
     expect((await lead(opu, fahim.id)).status).toBe(403);
-    const third = await lead(admin, fahim.id);
-    expect(third.status, JSON.stringify(third.body)).toBe(200);
-    expect(await prisma.membership.count({ where: { unitId: line, position: 'HEAD' } })).toBe(3);
+    const fourth = await lead(admin, fahim.id);
+    expect(fourth.status, JSON.stringify(fourth.body)).toBe(200);
+    expect(await prisma.membership.count({ where: { unitId: line, position: 'HEAD' } })).toBe(4);
     await prisma.membership.deleteMany({ where: { unitId: line, userId: fahim.id } });
     expect((await add(fahim.id, 'MEMBER')).status).toBe(409);
     expect((await post(opu, '/memberships', { userId: fahim.id, unitId: line, position: 'HEAD', designationId })).status).toBe(403);
