@@ -40,7 +40,7 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
       ? (() => {
           const p = db.projects.find((x) => x.id === i.projectId)!;
           // T-334: a Sales member sees the project while holding its profile.
-          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, assignees: p.assignees, currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId } : null };
+          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, assignees: p.assignees, orders: p.orders ?? [], extraTeams: p.extraTeams ?? [], currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId } : null };
         })()
       : null,
   });
@@ -271,6 +271,7 @@ beforeEach(() => {
       profileId: '34000000-0000-4000-8000-000000000001',
       profile: { salesTeamId: SALES_TEAM }, // ADR 0025: the profile belongs to the sales person's team
       assignees: [{ userId: DEV_ASSIGNED }],
+      orders: [],
     },
   ];
   db.users = [
@@ -376,6 +377,14 @@ describe('raising an issue', () => {
     db.sent = [];
     await api(TL_A1).post('/', raise);
     expect(db.sent[0].to).not.toContain(TL_A1);
+  });
+
+  it('notifies an extra-team member who is the assignee of one of the project\'s orders', async () => {
+    // DEV_B1 is in TEAM_B1, an extra Operation team of the project, and is assigned to one of its orders.
+    db.projects[0].extraTeams = [{ teamId: TEAM_B1 }];
+    db.projects[0].orders = [{ assigneeId: DEV_B1 }];
+    await api(SALES_PERSON).post('/', raise);
+    expect(db.sent[0].to).toEqual([MGR_A, TL_A1, CO_A1, DEV_ASSIGNED, DEV_B1].sort());
   });
 
   it('tells only the service line Manager when there is no project', async () => {
