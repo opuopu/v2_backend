@@ -91,6 +91,7 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
         return m ? pickM(m) : null;
       },
       findMany: async ({ where }: Row) => db.memberships.filter((x) => matches(x, where)).map(pickM),
+      count: async ({ where }: Row) => db.memberships.filter((x) => x.userId === where.userId && x.id !== where.NOT?.id).length,
       create: async ({ data }: Row) => {
         if (db.memberships.some((m) => m.userId === data.userId && m.unitId === data.unitId))
           throw new Error('unique violated');
@@ -136,7 +137,12 @@ vi.mock('../../src/authz/rules', async (orig) => ({
   ...(await orig<typeof import('../../src/authz/rules')>()),
   canMoveMember: () => moveAllowed.value,
 }));
-vi.mock('../../src/modules/Membership/membership.hooks', () => ({ onMemberMoved: hook, onMemberRemoved: async () => undefined }));
+vi.mock('../../src/modules/Membership/membership.hooks', () => ({
+  onMemberMoved: hook,
+  onMemberRemoved: async () => undefined,
+  leadTicketsHeldBy: async () => [],
+  onHeadChanged: async () => ({ dcClientIds: [] }),
+}));
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
@@ -543,5 +549,37 @@ describe('candidate search', () => {
   it('is refused for members and short queries', async () => {
     expect((await search(MEMBER, 'Person')).status).toBe(403);
     expect((await search(SA, 'a')).status).toBe(400);
+  });
+});
+
+describe('an Operations Manager who also leads a team', () => {
+  it('the Super Admin makes the Manager HEAD of a team of their line: the old Head becomes a Member, the line post stays', async () => {
+    const res = await add(SA, body(TEAM_A1, 'HEAD', SLM));
+    expect(res.status).toBe(201);
+    expect(heads(TEAM_A1).map((m) => m.userId)).toEqual([SLM]);
+    expect(db.memberships.find((m) => m.userId === TL && m.unitId === TEAM_A1)?.position).toBe('MEMBER');
+    expect(db.memberships.find((m) => m.userId === SLM && m.unitId === LINE_A)?.position).toBe('HEAD');
+  });
+
+  it('refuses the Manager as a plain Member of a team, and a member of another team as HEAD', async () => {
+    expect((await add(SA, body(TEAM_A1, 'MEMBER', SLM))).status).toBe(409);
+    expect((await add(SA, body(TEAM_A1, 'HEAD', B1_MEMBER))).status).toBe(409);
+    expect((await add(SA, body(SALES_TEAM, 'HEAD', SLM))).status).toBe(409);
+    expect(heads(TEAM_A1).map((m) => m.userId)).toEqual([TL]);
+  });
+
+  it('the team post cannot be turned into Member; removing it leaves the line post', async () => {
+    expect((await add(SA, body(TEAM_A1, 'HEAD', SLM))).status).toBe(201);
+    expect((await setPos(SA, mid(SLM, TEAM_A1), 'MEMBER')).status).toBe(403);
+    const res = await remove(SA, mid(SLM, TEAM_A1));
+    expect(res.status).toBeLessThan(300);
+    expect(db.memberships.filter((m) => m.userId === SLM).map((m) => [m.unitId, m.position])).toEqual([[LINE_A, 'HEAD']]);
+  });
+
+  it('when someone else becomes HEAD later, the Manager leaves the team instead of becoming a Member', async () => {
+    expect((await add(SA, body(TEAM_A1, 'HEAD', SLM))).status).toBe(201);
+    expect((await setPos(SA, mid(TL, TEAM_A1), 'HEAD')).status).toBeLessThan(300);
+    expect(heads(TEAM_A1).map((m) => m.userId)).toEqual([TL]);
+    expect(db.memberships.filter((m) => m.userId === SLM).map((m) => [m.unitId, m.position])).toEqual([[LINE_A, 'HEAD']]);
   });
 });

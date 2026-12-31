@@ -283,8 +283,32 @@ export const canAddPeopleSomewhere = (actor: Actor, tree: OrgTree): boolean =>
 export const isOpsLine = (tree: OrgTree, unitId: string): boolean => tree.get(unitId)?.type === 'SERVICE_LINE' && departmentKindOf(tree, unitId) === 'OPERATION';
 
 /** ADR 0106: one Operation Manager may manage several service lines, one for each category of the KAM sheet. Everyone else is in one unit. */
-export const managesAnotherLine = (tree: OrgTree, target: Pick<Person, 'memberships'>, unitId: string, position: Position): boolean =>
-  position === 'HEAD' && isOpsLine(tree, unitId) && target.memberships.every((m) => m.unitId !== unitId && m.position === 'HEAD' && isOpsLine(tree, m.unitId));
+/** An Operation team: a team under an Operation service line. */
+const isOpsTeam = (tree: OrgTree, unitId: string): boolean => {
+  const unit = tree.get(unitId);
+  return unit?.type === 'TEAM' && !!unit.parentId && isOpsLine(tree, unit.parentId);
+};
+
+/** A Manager's leading post on an Operation service line (Head or Deputy). */
+const leadsOpsLine = (tree: OrgTree, m: MembershipRef): boolean => (m.position === 'HEAD' || m.position === 'DEPUTY') && isOpsLine(tree, m.unitId);
+
+/**
+ * ADR 0106: one Operation Manager may manage several service lines, one for each category of the KAM sheet. An Operation
+ * Manager may also be the Lead (HEAD) of Operation teams. Everyone else is in one unit.
+ */
+export const managesAnotherLine = (tree: OrgTree, target: Pick<Person, 'memberships'>, unitId: string, position: Position): boolean => {
+  if (position !== 'HEAD' || target.memberships.length === 0) return false;
+  if (target.memberships.some((m) => m.unitId === unitId)) return false;
+  if (isOpsLine(tree, unitId)) {
+    return target.memberships.every((m) => m.position === 'HEAD' && (isOpsLine(tree, m.unitId) || isOpsTeam(tree, m.unitId))) &&
+      target.memberships.some((m) => isOpsLine(tree, m.unitId));
+  }
+  if (isOpsTeam(tree, unitId)) {
+    return target.memberships.every((m) => leadsOpsLine(tree, m) || (m.position === 'HEAD' && isOpsTeam(tree, m.unitId))) &&
+      target.memberships.some((m) => leadsOpsLine(tree, m));
+  }
+  return false;
+};
 
 export const canAddMember = (actor: Actor, tree: OrgTree, input: AddMemberInput): boolean => {
   if (!canAddPeopleTo(actor, tree, input.unitId)) return false;
@@ -380,6 +404,11 @@ export const canChangePosition = (
   if (isProtectedTarget(actor, target)) return false;
   if (newPosition === membership.position) return false;
   if (positionProblem(tree, membership.unitId, newPosition)) return false;
+  // A Manager who also leads a team stays its Lead or leaves it: a team post beside other posts is only ever HEAD.
+  const others = target.memberships.filter((x) => x.unitId !== membership.unitId);
+  if (tree.get(membership.unitId)?.type === 'TEAM' && others.length > 0 && !managesAnotherLine(tree, { memberships: others }, membership.unitId, newPosition)) {
+    return false;
+  }
   const needs = (p: Position): boolean =>
     p === 'HEAD' || p === 'MANAGER'
       ? canAppointHead(actor, tree, membership.unitId)

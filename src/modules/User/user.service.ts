@@ -26,7 +26,7 @@ import { generateTempPassword, TEMP_PASSWORD_TTL_MS } from '../Auth/auth.utils';
 import { safeUserSelect, toSafeUser, type SafeUser } from '../../lib/safeUser';
 import { buildMeta, getPagination } from '../../utils/pagination';
 import { unassignOpenOrders } from '../Membership/membership.hooks';
-import { makeRoomForLeader } from '../Membership/membership.service';
+import { makeRoomForLeader, type AfterLeaderChange } from '../Membership/membership.service';
 import { disconnectUser } from './user.hooks';
 import type { AddTeamMemberInput, ListUsersQuery } from './user.validation';
 
@@ -295,6 +295,7 @@ export const addTeamMember = async (
 
   const temp = await tempPassword();
   const now = new Date();
+  let afterCommit: AfterLeaderChange = async () => undefined;
   const created = await prisma.$transaction(async (tx) => {
     const user = await tx.user.create({
       data: {
@@ -310,7 +311,7 @@ export const addTeamMember = async (
       },
       select: { id: true },
     });
-    await makeRoomForLeader(tx, actor, tree, teamId, input.position);
+    afterCommit = await makeRoomForLeader(tx, actor, tree, teamId, input.position, null, user.id);
     const membership = await tx.membership.create({
       data: { userId: user.id, unitId: teamId, position: input.position, addedById: actor.id },
       select: { id: true },
@@ -332,6 +333,7 @@ export const addTeamMember = async (
     return tx.user.findUniqueOrThrow({ where: { id: user.id }, select: safeUserSelect });
   });
   invalidateOrgTree();
+  await afterCommit();
   return { user: toSafeUser(created), temporaryPassword: temp.password, tempPasswordExpiresAt: temp.expiresAt };
 };
 
