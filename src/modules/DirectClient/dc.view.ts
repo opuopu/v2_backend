@@ -1,6 +1,8 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import type { DcAccessFlags } from './dc.access';
 import { canSeeDcClient } from './dc.access';
+import { loadContactGrantedClientIds, seesContacts } from './dc.contact-access';
+import { contactSpans, maskContacts, type DcContactSpan } from './dc.contact';
 import { dcClientLinksInclude, linksOf } from './dc.links';
 import { maskNumber } from './dc.phone';
 import type { DcRoles } from './dc.roles';
@@ -41,6 +43,50 @@ export type DcClientDetail = DcClientRow & {
 export type DcViewer = {
   roles: DcRoles;
   access: DcAccessFlags;
+  /** ADR 0145: clients where the viewer holds a contact grant and is an active member (from `withContactAccess`). */
+  contactClientIds?: ReadonlySet<string>;
+};
+
+/** ADR 0145: the viewer sees this client's contact details (name, number, contacts in its messages). */
+export const dcSeesContacts = (viewer: Pick<DcViewer, 'roles' | 'contactClientIds'>, clientId: string): boolean => {
+  const has = viewer.contactClientIds?.has(clientId) === true;
+  return seesContacts(viewer, { id: clientId, grants: has ? [{ userId: viewer.roles.userId }] : [], viewerIsMember: has });
+};
+
+/** What the name-hiding helpers read, for this client. */
+export const namesFor = (viewer: Pick<DcViewer, 'roles' | 'contactClientIds'>, clientId: string): { maySeeNames: boolean } => ({
+  maySeeNames: dcSeesContacts(viewer, clientId),
+});
+
+/** The viewer with its contact grants for these clients loaded (one query; none for people who see by role). */
+export const withContactAccess = async <V extends DcViewer>(db: Parameters<typeof loadContactGrantedClientIds>[0], viewer: V, clientIds: string[]): Promise<V> => {
+  const r = viewer.roles;
+  if (!r.live || r.superAdmin || r.maySeeNames || !clientIds.length) return viewer;
+  const granted = await loadContactGrantedClientIds(db, r.userId, clientIds);
+  return { ...viewer, contactClientIds: new Set([...(viewer.contactClientIds ?? []), ...granted]) };
+};
+
+export type DcContactInfo = { hidden: boolean; spans: DcContactSpan[] };
+
+/**
+ * ADR 0145: a message body as this viewer may see it. Only the client's own (IN) messages are scanned: a viewer without
+ * contact access gets the contacts replaced by labels; one with access gets the text unchanged and where the contacts are.
+ */
+export const dcBodyFor = (
+  viewer: Pick<DcViewer, 'roles' | 'contactClientIds'>,
+  clientId: string,
+  m: { direction: string; kind: string; body: string | null; templateVars?: unknown },
+  name: string,
+): { body: string | null; contact?: DcContactInfo } => {
+  const allowed = dcSeesContacts(viewer, clientId);
+  const body = dcSafeBody({ maySeeNames: allowed }, m.kind, m.body, name, m.templateVars);
+  if (m.direction !== 'IN' || !body) return { body };
+  if (allowed) {
+    const spans = contactSpans(body);
+    return spans.length ? { body, contact: { hidden: false, spans } } : { body };
+  }
+  const masked = maskContacts(body);
+  return masked.spans.length ? { body: masked.text, contact: { hidden: true, spans: masked.spans } } : { body };
 };
 
 /** The client row with what the serializer reads. `viewerIsMember`: the viewer has an active dc_members row here. */
@@ -105,6 +151,10 @@ export const dcBadge = (c: Pick<DcClientInput, 'status' | 'optedOut' | 'reachabi
 
 /** The client name, or "Client" for a viewer who may not see names. */
 export const dcClientLabel = (roles: Pick<DcRoles, 'maySeeNames'>, c: { name: string }): string => (roles.maySeeNames ? c.name : HIDDEN_LABEL);
+
+/** The client name for this viewer: by role, or by a contact grant for this client. */
+export const dcClientLabelFor = (viewer: Pick<DcViewer, 'roles' | 'contactClientIds'>, c: { id: string; name: string }): string =>
+  dcSeesContacts(viewer, c.id) ? c.name : HIDDEN_LABEL;
 
 /** Placeholder names the server fills with the client's name (ADR 0140 §4/§5). */
 export const DC_NAME_VAR = /^(name|client_?name|customer_?name|first_?name)$/i;
@@ -171,7 +221,7 @@ export const dcClientCan = (viewer: DcViewer, c: DcClientInput): DcClientDetail[
 export function dcClientView(viewer: DcViewer, c: DcClientInput, opts?: { detail?: false; now?: Date }): DcClientRow;
 export function dcClientView(viewer: DcViewer, c: DcClientInput, opts: { detail: true; now?: Date }): DcClientDetail;
 export function dcClientView(viewer: DcViewer, c: DcClientInput, opts: { detail?: boolean; now?: Date } = {}): DcClientRow | DcClientDetail {
-  const show = viewer.roles.maySeeNames;
+  const show = dcSeesContacts(viewer, c.id);
   const closes = windowClosesAt(c);
   const row: DcClientRow = {
     id: c.id,

@@ -4,7 +4,8 @@ import { departmentKindOf } from '../../authz/rules';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { loadVisibleClient, opsManagerRefs } from './dc.client.service';
-import { linesHeadedBy, superAdminIds, teamsUnderLines, unitsOfKind, type DcCtx } from './dc.context';
+import { addContactGrants, contactCandidates, contactRightsOf, contactSub, dropContactGrants, type ContactCandidate } from './dc.contact-access';
+import { linesHeadedBy, loadDcViewers, superAdminIds, teamsUnderLines, unitsOfKind, type DcCtx } from './dc.context';
 import { publishDcClient, publishDcRemoved } from './dc.events';
 import { grantChatAccess } from './dc.grant';
 import { loadLinks, writeLinks, type DcLinks } from './dc.links';
@@ -40,16 +41,19 @@ type MemberRow = {
   unreadCount: number;
 };
 
-type State = { links: DcLinks; rows: MemberRow[]; version: string };
+/** `grants`: people given the contact details (ADR 0145). */
+type State = { links: DcLinks; rows: MemberRow[]; grants: string[]; version: string };
 
-const versionOf = (links: DcLinks, rows: MemberRow[]): string =>
+const versionOf = (links: DcLinks, rows: MemberRow[], grants: string[]): string =>
   createHash('sha1')
-    .update(JSON.stringify([links.managers, links.opsTeams, links.salesTeams, rows.map((r) => `${r.userId}:${r.source}:${r.reason}`).sort()]))
+    .update(
+      JSON.stringify([links.managers, links.opsTeams, links.salesTeams, rows.map((r) => `${r.userId}:${r.source}:${r.reason}`).sort(), [...grants].sort()]),
+    )
     .digest('hex')
     .slice(0, 16);
 
 const loadState = async (db: Db | typeof prisma, clientId: string): Promise<State> => {
-  const [links, rows] = await Promise.all([
+  const [links, rows, grantRows] = await Promise.all([
     loadLinks(db as Db, clientId),
     (db as Db).dcMember.findMany({
       where: { clientId, leftAt: null },
@@ -62,11 +66,14 @@ const loadState = async (db: Db | typeof prisma, clientId: string): Promise<Stat
         unreadCount: true,
       },
     }),
+    (db as Db).dcContactAccess.findMany({ where: { clientId }, select: { userId: true } }),
   ]);
+  const grants = grantRows.map((g) => g.userId);
   return {
     links,
     rows: rows as MemberRow[],
-    version: versionOf(links, rows as MemberRow[]),
+    grants,
+    version: versionOf(links, rows as MemberRow[], grants),
   };
 };
 
@@ -244,11 +251,12 @@ const REASON_ROLE: Record<DcMemberReason, 'OPS_MANAGER' | 'TEAM_LEADER' | 'SALES
 const build = async (ctx: DcCtx, st: State) => {
   const { links, rows } = st;
   const rights = rightsOf(ctx, links);
-  const [opsMembersOfTeams, salesMembersOfTeams, admins, byManager] = await Promise.all([
+  const [opsMembersOfTeams, salesMembersOfTeams, admins, byManager, viewers] = await Promise.all([
     unitMembers(links.opsTeams),
     unitMembers(links.salesTeams),
     superAdminIds(prisma),
     teamsByManager(ctx, links.managers),
+    loadDcViewers(prisma, rows.map((r) => r.userId), ctx.tree),
   ]);
   const people = await peopleById([...links.managers, ...rows.map((r) => r.userId), ...admins]);
   const name = (id: string) => people.get(id)?.fullName ?? '';
@@ -339,10 +347,39 @@ const build = async (ctx: DcCtx, st: State) => {
     })),
   ].sort((a, b) => a.name.localeCompare(b.name));
 
+  // ---- Contact details (ADR 0145): eligible members with their saved grant, then the people who see by role.
+  const crights = contactRightsOf(rights.role, ctx.roles);
+  const candidates = contactCandidates({ rows, opsPeople: opsMembersOfTeams, salesPeople: salesMembersOfTeams, viewers });
+  const contactRow = (c: ContactCandidate) => ({
+    userId: c.userId,
+    name: name(c.userId),
+    sub: contactSub(c, (id) => unitName(ctx, id)),
+    granted: c.kind !== 'BY_ROLE' && st.grants.includes(c.userId),
+    byRole: c.kind === 'BY_ROLE',
+    locked: !crights.may(c),
+  });
+  const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name);
+  const contact = {
+    can: crights.can,
+    people: [
+      ...candidates
+        .filter((c) => c.kind !== 'BY_ROLE')
+        .map(contactRow)
+        .sort(byName),
+      ...[
+        ...admins
+          .filter((id) => active(id))
+          .map((id) => contactRow({ userId: id, kind: 'BY_ROLE', teamIds: [], leader: false, roleLabel: 'Super Admin' })),
+        ...candidates.filter((c) => c.kind === 'BY_ROLE' && !admins.includes(c.userId)).map(contactRow),
+      ].sort(byName),
+    ],
+  };
+
   return {
     version: st.version,
     role: rights.role,
     can: rights.can,
+    contact,
     managers,
     opsTeams,
     opsMembers,
@@ -484,28 +521,9 @@ export const panelOptions = async (ctx: DcCtx, clientId: string, q: PanelOptions
     return { groups: [{ id: 'salesTeams', title: 'Sales teams', items }] };
   }
 
-  // others: "Add someone from another team" (Super Admin or this client's Ops Manager, as before)
-  if (!(rights.role === 'SUPER_ADMIN' || rights.role === 'OPS_MANAGER')) throw none();
-  const exclude = new Set(ids(q.teamIds) ?? st.links.opsTeams);
-  const teams = unitsOfKind(ctx.tree, 'OPERATION').filter((t) => !exclude.has(t));
-  const members = (await unitMembers(teams)).filter((m) => m.userId !== me && matches(q.search, m.fullName));
-  const inExcluded = new Set((await unitMembers([...exclude])).map((m) => m.userId));
-  const seen = new Set<string>();
-  const items: Item[] = [];
-  for (const m of members) {
-    if (seen.has(m.userId) || inExcluded.has(m.userId)) continue;
-    seen.add(m.userId);
-    items.push({
-      id: m.userId,
-      name: m.fullName,
-      sub: unitName(ctx, m.unitId),
-      auto: false,
-      locked: false,
-    });
-    if (items.length >= 30) break;
-  }
+  // others: people from other teams can no longer be added; old app builds get an empty list.
   return {
-    groups: [{ id: 'others', title: 'People from other teams', items }],
+    groups: [{ id: 'others', title: 'People from other teams', items: [] as Item[] }],
   };
 };
 
@@ -653,13 +671,9 @@ export const putPanel = async (ctx: DcCtx, clientId: string, body: PutPanelBody)
     curOthers.map((r) => r.userId),
     want.others,
   );
-  const othersAllowed = rights.role === 'SUPER_ADMIN' || rights.role === 'OPS_MANAGER';
-  if (dOthers.added.length) {
-    if (!othersAllowed) throw deny("You can't add people from other teams");
-    if (dOthers.added.includes(me)) throw deny("You can't add yourself here");
-    const ok = new Set((await unitMembers(unitsOfKind(ctx.tree, 'OPERATION'))).map((m) => m.userId));
-    if (dOthers.added.some((u) => !ok.has(u))) throw new AppError(422, 'Someone you picked cannot be added to this chat');
-  }
+  // New people from other teams are no longer accepted (also from old app builds).
+  // People already linked this way stay until removed.
+  if (dOthers.added.length) throw new AppError(400, 'People from other teams can no longer be added. Add their team instead.');
   if (dOthers.removed.length) {
     const opsAll = await unitMembers(unitsOfKind(ctx.tree, 'OPERATION'));
     for (const u of dOthers.removed) {
@@ -688,6 +702,38 @@ export const putPanel = async (ctx: DcCtx, clientId: string, body: PutPanelBody)
     if (!p || !p.active || p.systemRole === 'SUPER_ADMIN') desired.delete(u);
   }
   if (st.rows.some((r) => r.userId === me) && !desired.has(me)) throw deny("You can't remove yourself from this chat");
+
+  // ---- 6b. Contact details (ADR 0145), checked against the people after this save.
+  const viewersAfter = await loadDcViewers(prisma, [...desired.keys()], ctx.tree);
+  const eligibleAfter = new Map(
+    contactCandidates({
+      rows: [...desired].map(([userId, reason]) => ({ userId, reason })),
+      opsPeople: opsAfter,
+      salesPeople: salesAfter,
+      viewers: viewersAfter,
+    })
+      .filter((c) => c.kind !== 'BY_ROLE')
+      .map((c) => [c.userId, c] as const),
+  );
+  // Grants of people who are no longer eligible (left the chat, team removed) always go.
+  const keptGrants = st.grants.filter((u) => eligibleAfter.has(u));
+  let grants = keptGrants;
+  if (body.contactIds !== undefined) {
+    const wanted = uniq(body.contactIds);
+    // A current grant whose person stops being eligible in this save is dropped quietly; anyone else must be eligible.
+    if (wanted.some((u) => !eligibleAfter.has(u) && !st.grants.includes(u))) {
+      throw new AppError(400, 'Only people from the teams chosen above can be given access.');
+    }
+    grants = wanted.filter((u) => eligibleAfter.has(u));
+    const dc = diff(keptGrants, grants);
+    const crights = contactRightsOf(rights.role, ctx.roles);
+    for (const u of [...dc.added, ...dc.removed]) {
+      if (!crights.may(eligibleAfter.get(u)!)) throw deny("You can't change who sees the contact details for this person");
+    }
+  }
+  const grantsAdded = grants.filter((u) => !st.grants.includes(u));
+  const grantsTaken = st.grants.filter((u) => eligibleAfter.has(u) && !grants.includes(u));
+  const grantsLapsed = st.grants.filter((u) => !eligibleAfter.has(u));
 
   // ---- 7. Save
   const now = new Date();
@@ -762,6 +808,9 @@ export const putPanel = async (ctx: DcCtx, clientId: string, body: PutPanelBody)
         },
       });
     }
+    await dropContactGrants(tx, { clientIds: [clientId], userIds: grantsLapsed }, me, 'no longer eligible');
+    await dropContactGrants(tx, { clientIds: [clientId], userIds: grantsTaken }, me, 'panel');
+    await addContactGrants(tx, clientId, grantsAdded, me);
     await grantChatAccess(tx, added, me, client);
     const notice = await notifyDc(
       tx,

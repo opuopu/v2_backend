@@ -1,5 +1,6 @@
 import { getOrgTree } from '../../authz/orgTree';
 import { prisma } from '../../lib/prisma';
+import { dropContactGrants } from './dc.contact-access';
 import { loadDcViewers } from './dc.context';
 import { publishDcClient, publishDcRemoved } from './dc.events';
 import { dcClientLinksInclude, linksOf, type DcLinks } from './dc.links';
@@ -50,6 +51,7 @@ export const dcResyncUser = async (userId: string, now: Date = new Date()): Prom
   if (!leave.length) return [];
   await prisma.$transaction(async (tx) => {
     await tx.dcMember.updateMany({ where: { userId, clientId: { in: leave }, leftAt: null }, data: { leftAt: now, unreadCount: 0 } });
+    await dropContactGrants(tx, { clientIds: leave, userIds: [userId] }, null, 'resync');
     await tx.dcAuditLog.createMany({ data: leave.map((clientId) => ({ clientId, actorId: null, action: 'PEOPLE_CHANGED', changes: { removed: [userId], by: 'resync' } })) });
   });
   for (const clientId of leave) {

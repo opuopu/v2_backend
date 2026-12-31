@@ -1,5 +1,6 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import { memberUsesChats } from './dc.access';
+import { dropContactGrants } from './dc.contact-access';
 import { writeLinks } from './dc.links';
 
 // ADR 0140 §6: who joins a client's chat automatically when its routing changes.
@@ -133,6 +134,7 @@ export const applyRouting = async (
 
   if (diff.end.length) {
     await tx.dcMember.updateMany({ where: { clientId: args.clientId, userId: { in: diff.end }, leftAt: null }, data: { leftAt: now, unreadCount: 0 } });
+    await dropContactGrants(tx, { clientIds: [args.clientId], userIds: diff.end }, args.actorId, 'left the chat');
   }
   for (const a of diff.add) {
     const data = { side: a.side, source: a.source, reason: a.reason, addedById: args.actorId, leftAt: null };

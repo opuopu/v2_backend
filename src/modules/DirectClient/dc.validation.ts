@@ -69,6 +69,8 @@ export const putPanelBody = z.object({
   salesTeamIds: idList,
   salesMemberIds: idList,
   otherIds: idList,
+  /** ADR 0145: the full list of people given the contact details after the save. Omitted = unchanged. */
+  contactIds: idList.optional(),
 });
 export type PutPanelBody = z.infer<typeof putPanelBody>;
 

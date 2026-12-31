@@ -22,7 +22,7 @@ import {
   type DcMessageView,
 } from './dc.events';
 import { DC_FILE_LIMITS, DC_TEXT_MAX, dcFileProblem } from './dc.limits';
-import { DC_NAME_VAR, dcClientCan, dcSearchWhere, HIDDEN_LABEL, windowClosesAt, windowOpen, type DcClientInput } from './dc.view';
+import { DC_NAME_VAR, dcClientCan, dcSearchWhere, dcSeesContacts, HIDDEN_LABEL, windowClosesAt, windowOpen, withContactAccess, type DcClientInput } from './dc.view';
 import { loadVisibleClient } from './dc.client.service';
 import type { ChatsQuery, SendBody, TemplateSendBody } from './dc.validation';
 
@@ -63,8 +63,10 @@ const limit = async (userId: string) => {
   if (!r.allowed) throw new AppError(429, `You are sending messages too fast. Try again in ${Math.max(1, r.retryAfterSeconds)} seconds.`);
 };
 
-const loadView = async (ctx: DcCtx, id: bigint): Promise<DcMessageView> =>
-  dcMessageView(ctx, await prisma.dcMessage.findUniqueOrThrow({ where: { id }, select: dcMessageSelect }));
+const loadView = async (ctx: DcCtx, id: bigint): Promise<DcMessageView> => {
+  const msg = await prisma.dcMessage.findUniqueOrThrow({ where: { id }, select: dcMessageSelect });
+  return dcMessageView(await withContactAccess(prisma, ctx, [msg.clientId]), msg);
+};
 
 // ---------------------------------------------------------------- chat list and header
 
@@ -92,8 +94,9 @@ export const listChats = async (ctx: DcCtx, q: ChatsQuery) => {
   const lastIds = page.map((r) => r.lastMessageId).filter((v): v is bigint => v !== null);
   const lasts = lastIds.length ? await prisma.dcMessage.findMany({ where: { id: { in: lastIds } }, select: dcLastMessageSelect }) : [];
   const byId = new Map(lasts.map((m) => [m.id.toString(), m]));
+  const viewer = await withContactAccess(prisma, ctx, page.map((r) => r.id));
   return {
-    items: page.map((r) => dcChatItem(ctx, r, r.lastMessageId ? (byId.get(r.lastMessageId.toString()) ?? null) : null, r.members[0]?.unreadCount ?? 0, ctx.tree)),
+    items: page.map((r) => dcChatItem(viewer, r, r.lastMessageId ? (byId.get(r.lastMessageId.toString()) ?? null) : null, r.members[0]?.unreadCount ?? 0, ctx.tree)),
     nextCursor: rows.length > q.limit ? page[page.length - 1].id : null,
     ...(total !== undefined ? { total } : {}),
   };
@@ -102,7 +105,7 @@ export const listChats = async (ctx: DcCtx, q: ChatsQuery) => {
 export const chatHeader = async (ctx: DcCtx, clientId: string) => {
   const c = await requireChat(ctx, clientId);
   const can = dcClientCan(ctx, c);
-  const show = ctx.roles.maySeeNames;
+  const show = dcSeesContacts(await withContactAccess(prisma, ctx, [clientId]), clientId);
   const memberCount = await prisma.dcMember.count({ where: { clientId, leftAt: null } });
   const archived = c.status === 'ARCHIVED';
   const readOnlyReason = archived ? ARCHIVED : !ctx.roles.writer ? 'You have view-only access' : null;
@@ -127,6 +130,7 @@ export const chatHeader = async (ctx: DcCtx, clientId: string) => {
 
 export const listMessages = async (ctx: DcCtx, clientId: string, q: { before?: string; limit: number }) => {
   await requireChat(ctx, clientId);
+  const viewer = await withContactAccess(prisma, ctx, [clientId]);
   const rows = await prisma.dcMessage.findMany({
     where: { clientId, ...(q.before ? { id: { lt: BigInt(q.before) } } : {}) },
     select: dcMessageSelect,
@@ -135,7 +139,7 @@ export const listMessages = async (ctx: DcCtx, clientId: string, q: { before?: s
   });
   const page = rows.slice(0, q.limit).reverse();
   return {
-    items: await Promise.all(page.map((m) => dcMessageView(ctx, m))),
+    items: await Promise.all(page.map((m) => dcMessageView(viewer, m))),
     nextCursor: rows.length > q.limit && page.length ? page[0].id.toString() : null,
   };
 };

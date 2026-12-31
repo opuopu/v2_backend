@@ -5,6 +5,7 @@ import { prisma } from '../../lib/prisma';
 import { FORBIDDEN, linesHeadedBy, loadDcViewers, opsManages, salesManages, teamsUnderLines, unitsOfKind, type DcCtx } from './dc.context';
 import { publishDcClient, publishDcRemoved } from './dc.events';
 import { grantChatAccess } from './dc.grant';
+import { dropContactGrants } from './dc.contact-access';
 import { applyRouting, type ApplyRoutingResult, type DcRouting } from './dc.membership';
 import { DC_NOTICE, notifyDc, type DcNoticeClient } from './dc.notify';
 import type { DcClientInput, Ref } from './dc.view';
@@ -282,7 +283,10 @@ export const putPeople = async (ctx: DcCtx, clientId: string, body: PutPeopleBod
       const have = active.filter((m) => m.source === 'MANUAL' && m.reason === reason).map((m) => m.userId);
       const remove = have.filter((u) => !want.has(u));
       const add = [...want].filter((u) => !activeBy.has(u));
-      if (remove.length) await tx.dcMember.updateMany({ where: { clientId, userId: { in: remove }, leftAt: null }, data: { leftAt: now, unreadCount: 0 } });
+      if (remove.length) {
+        await tx.dcMember.updateMany({ where: { clientId, userId: { in: remove }, leftAt: null }, data: { leftAt: now, unreadCount: 0 } });
+        await dropContactGrants(tx, { clientIds: [clientId], userIds: remove }, ctx.roles.userId, 'left the chat');
+      }
       for (const userId of add) {
         const data = { side: SIDE[reason], source: 'MANUAL' as const, reason, addedById: ctx.roles.userId, leftAt: null, joinedAt: now, unreadCount: 0 };
         await tx.dcMember.upsert({ where: { clientId_userId: { clientId, userId } }, create: { clientId, userId, ...data }, update: data });
