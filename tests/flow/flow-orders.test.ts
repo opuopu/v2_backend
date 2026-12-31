@@ -442,18 +442,18 @@ describe('assign a team', () => {
     expect(names((await list(sMem, { tab: 'delivered' })).data)).toEqual(['upkeep']);
   });
 
-  it('the order’s member may start work on its open issue, but only the Leader resolves it', async () => {
+  it('a member of the project’s Operation team may move its issue to any status; Sales may not', async () => {
     const issue = await prisma.issueEntry.findFirstOrThrow({ where: { projectId: projects.checklist }, select: { id: true, version: true } });
     const set = (who: { id: string }, status: string) => request(app).post(`/api/v1/issues/${issue.id}/status`).set(auth(who.id)).send({ status, note: 'Started work', version: issue.version, attachments: [] });
     const choices = async (who: { id: string }) =>
       (await request(app).get('/api/v1/work/issues?filter=open').set(auth(who.id))).body.data.items.find((i: { id: string }) => i.id === issue.id)?.statusChoices;
-    for (const who of [memA, sMem, sLead]) expect([403, 404]).toContain((await set(who, 'RESOLVED')).status);
-    expect(await choices(memA)).toEqual(['WIP']);
+    for (const who of [sMem, sLead]) expect([403, 404]).toContain((await set(who, 'RESOLVED')).status);
+    expect(await choices(memA)).toEqual(expect.arrayContaining(['WIP', 'RESOLVED', 'CANCELLED', 'DISPUTE']));
     expect(await choices(leadA)).toEqual(expect.arrayContaining(['WIP', 'RESOLVED']));
     const res = await set(memA, 'WIP');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const page = async (who: { id: string }) => (await request(app).get(`/api/v1/flow/projects/${projects.checklist}`).set(auth(who.id))).body.data;
-    expect(await choices(memA)).toEqual([]);
+    expect(await choices(memA)).toContain('RESOLVED');
     expect(await choices(leadA)).toContain('RESOLVED');
     expect(await page(memA)).toMatchObject({ nextStep: 'Fix the issue', yourTurn: true });
     const shown = (await request(app).get('/api/v1/work/issues?filter=open').set(auth(memA.id))).body.data.items.find((i: { id: string }) => i.id === issue.id);

@@ -307,21 +307,11 @@ describe('routing it', () => {
     ).toEqual(['ISSUE_CREATED', 'TEAM_ASSIGNED', 'MEMBERS_ASSIGNED']);
   });
 
-  it('an assigned member sees it and only starts work; others in the team do not see it', async () => {
+  it('an assigned member sees it and may move it to any status; others in the team do not see it', async () => {
     expect(await openIds(memA2)).not.toContain(issueId);
     const row = await rowOf(memA1, issueId);
-    expect(row?.statusChoices).toEqual(['WIP']);
+    expect(row?.statusChoices).toEqual(expect.arrayContaining(['WIP', 'RESOLVED', 'CANCELLED', 'DISPUTE']));
     const version = row?.version as number;
-    expect(
-      (
-        await post(memA1, `/issues/${issueId}/status`, {
-          status: 'RESOLVED',
-          note: 'done',
-          version,
-          attachments: [shotBy(memA1)],
-        })
-      ).status,
-    ).toBe(403);
     expect(
       (
         await post(memA1, `/issues/${issueId}/status`, {

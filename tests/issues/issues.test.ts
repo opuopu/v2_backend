@@ -420,10 +420,10 @@ describe('changing status (ISS-05, ISS-06)', () => {
     expect((await change(who, id, { version: 0, status: 'WIP', note: 'Looking into it' })).status).toBe(403);
   });
 
-  it('the assigned member may not resolve it', async () => {
+  it('a member of the project’s Operation team may resolve it (2026-12-31)', async () => {
     const { id } = await raised();
-    expect((await change(DEV_ASSIGNED, id, { version: 0, status: 'RESOLVED', note: 'Done' })).status).toBe(403);
-    expect(db.issues[0].status).toBe('OPEN');
+    expect((await change(DEV_ASSIGNED, id, { version: 0, status: 'RESOLVED', note: 'Done' })).status).toBe(200);
+    expect(db.issues[0].status).toBe('RESOLVED');
   });
 
   it('the raiser may cancel it while it is Open (ADR 0033)', async () => {
