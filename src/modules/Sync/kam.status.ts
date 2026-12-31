@@ -183,7 +183,7 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
           // in the current tab moves to it, so the screens (current tab only) keep showing it. A project made in the
           // portal (no tab) and one whose orders are not here (last month's Delivered or Cancelled) stay as they are.
           const sheetRow = mine.length > 0 ? Math.min(...mine.map((r) => r.sheetRow)) : null;
-          if (sheetRow !== null && p.sourceId !== null && (p.sourceId !== source.id || p.notInSheetAt !== null)) {
+          if (sheetRow !== null && p.sourceId && (p.sourceId !== source.id || p.notInSheetAt)) {
             await tx.project.update({ where: { id: p.id }, data: { sourceId: source.id, sheetRow, notInSheetAt: null } });
           }
           // ADR 0040: a project made in the portal keeps its status.
