@@ -381,7 +381,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     }
     // ADR 0121: a Super Admin's plain message is seen by both sides and changes nothing else.
     if (neutral) {
-      const n = await workNotice(tx, tree, p, { type: opts.noticeType ?? NOTIFICATION_TYPE.WORK_ITEM_NEW, to: ['OPERATION', 'SALES'], fromSide: side, actorId: actor.id, itemId: item.id, popup: true, kind: body.kind, updateType, preview: text }, now);
+      const n = await workNotice(tx, tree, p, { type: opts.noticeType ?? NOTIFICATION_TYPE.WORK_ITEM_NEW, to: ['OPERATION', 'SALES'], fromSide: side, actorId: actor.id, itemId: item.id, popup: true, kind: body.kind, updateType, preview: text, orderId: item.orderId }, now);
       return n.publish;
     }
     // T-333 / ADR 0070: every post moves the thread's turn to the other side.
@@ -424,7 +424,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     }
     // T-308: the Meeting and Daily log notice lines name the time and the progress (v4 wording, Notifications).
     const extra = meeting ? { scheduledAt: meeting.when.toISOString() } : progress !== null ? { progress } : undefined;
-    const n = await workNotice(tx, tree, p, { type: opts.noticeType ?? NOTIFICATION_TYPE.WORK_ITEM_NEW, to: [otherSide(side)], fromSide: side, actorId: actor.id, itemId: item.id, popup: true, kind: body.kind, updateType, preview: text, ...(extra ? { extra } : {}) }, now);
+    const n = await workNotice(tx, tree, p, { type: opts.noticeType ?? NOTIFICATION_TYPE.WORK_ITEM_NEW, to: [otherSide(side)], fromSide: side, actorId: actor.id, itemId: item.id, popup: true, kind: body.kind, updateType, preview: text, orderId: item.orderId, ...(extra ? { extra } : {}) }, now);
     return n.publish;
   });
   await publish();

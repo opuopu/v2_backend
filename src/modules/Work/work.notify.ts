@@ -278,28 +278,35 @@ export const currentHolderId = async (db: Tx, p: NoticeProject): Promise<string 
 export const opsLinks = async (
   db: Tx,
   p: NoticeProject,
-  opts: { last?: boolean } = {},
+  opts: { last?: boolean; orderId?: string | null } = {},
 ): Promise<{ assignee: string | null; helpers: string[]; linked: string[] }> => {
   const none = { assignee: null, helpers: [], linked: [] };
   if (!p.teamId) return none;
-  const [orders, helperRows, current] = await Promise.all([
+  const [orders, helperRows, current, posted] = await Promise.all([
     db.order.findMany({ where: { projectId: p.id, assigneeId: { not: null } }, select: { id: true, assigneeId: true, assignedAt: true } }),
     db.projectHelper.findMany({ where: { projectId: p.id }, select: { userId: true } }),
     db.project.findUnique({ where: { id: p.id }, select: { currentOrder: { select: { assigneeId: true } } } }),
+    // A post on a chosen order (e.g. a Client issue on a Delivered order) goes to that order's assignee, not the current one's.
+    opts.orderId
+      ? db.order.findFirst({ where: { id: opts.orderId, projectId: p.id }, select: { assigneeId: true, deliveredByTeamId: true } })
+      : Promise.resolve(null),
   ]);
   const candidates = [...new Set([...orders.map((o) => o.assigneeId!), ...helperRows.map((h) => h.userId)])];
   if (candidates.length === 0) return none;
+  const units = await teamUnitWhere(db, p, p.teamId);
+  const unitIds = typeof units === 'string' ? [units] : units.in;
+  if (posted?.deliveredByTeamId && !unitIds.includes(posted.deliveredByTeamId)) unitIds.push(posted.deliveredByTeamId);
   const inTeam = new Set(
     (
       await db.membership.findMany({
-        // ADR 0142: people of an extra Operation team count as the main team's do.
-        where: { unitId: await teamUnitWhere(db, p, p.teamId), userId: { in: candidates }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
+        // ADR 0142: people of an extra Operation team count as the main team's do; so do the chosen order's Delivered By team.
+        where: { unitId: unitIds.length === 1 ? unitIds[0] : { in: unitIds }, userId: { in: candidates }, user: { accountStatus: 'ACTIVE', deletedAt: null } },
         select: { userId: true },
       })
     ).map((m) => m.userId),
   );
   const latest = [...orders].sort((a, b) => (b.assignedAt?.getTime() ?? 0) - (a.assignedAt?.getTime() ?? 0))[0]?.assigneeId ?? null;
-  const pick = opts.last ? latest : (current?.currentOrder?.assigneeId ?? null);
+  const pick = opts.last ? latest : posted ? posted.assigneeId : (current?.currentOrder?.assigneeId ?? null);
   return {
     assignee: pick && inTeam.has(pick) ? pick : null,
     helpers: helperRows.map((h) => h.userId).filter((id) => inTeam.has(id)),
@@ -377,7 +384,7 @@ export const noticeAudience = async (
   to: Side[],
   fromSide: Side | null,
   actorId: string | null,
-  opts: { leadersOnly?: boolean; type?: string; kind?: string } = {},
+  opts: { leadersOnly?: boolean; type?: string; kind?: string; orderId?: string | null } = {},
 ): Promise<{ delivery: Map<string, Delivery>; quiet: string[] }> => {
   const escalation = !!opts.type && isEscalationType(opts.type);
   const m = new Map<string, Delivery>();
@@ -457,7 +464,7 @@ export const noticeAudience = async (
         everyone.add(id);
         put(m, id, loud);
       }
-      const links = await opsLinks(db, p, { last: opts.type === NOTIFICATION_TYPE.ORDER_ADDED });
+      const links = await opsLinks(db, p, { last: opts.type === NOTIFICATION_TYPE.ORDER_ADDED, orderId: opts.orderId });
       for (const id of links.linked) everyone.add(id);
       const teams = [teamId, ...extras];
       const leadOf = await opsLeadsOf(db, teams);
@@ -537,6 +544,8 @@ export type WorkNoticeInput = {
   /** ADR 0043: the post's text; only its first 100 characters are kept. */
   preview?: string | null;
   extra?: Record<string, unknown>;
+  /** The post's order: its assignee is the Operation person who hears it (else the project's current order). */
+  orderId?: string | null;
 };
 
 export const itemUrl = (projectId: string, itemId?: string) =>
@@ -551,7 +560,7 @@ export const mutedAmong = async (db: Tx, projectId: string, userIds: string[]): 
 
 /** Saves the rows in the caller's transaction; `publish()` after the commit sends them live and, for popups, to Web Push. */
 export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: WorkNoticeInput, at: Date = new Date()) => {
-  const { delivery, quiet } = await noticeAudience(tx, tree, p, n.to, n.fromSide, n.actorId, { leadersOnly: n.leadersOnly, type: n.type, kind: n.kind });
+  const { delivery, quiet } = await noticeAudience(tx, tree, p, n.to, n.fromSide, n.actorId, { leadersOnly: n.leadersOnly, type: n.type, kind: n.kind, orderId: n.orderId });
   const ids = [...delivery.keys()];
   // T-281: the target sides' people who get no notice still see their lists and counts change.
   const announceQuiet = () => (quiet.length ? queueFanout({ userIds: quiet, event: { type: 'work_changed', projectId: p.id, byId: n.actorId } }) : Promise.resolve());
