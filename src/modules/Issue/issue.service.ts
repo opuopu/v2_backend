@@ -324,8 +324,8 @@ const canEdit = (actor: Actor, tree: OrgTree, row: IssueRow): boolean =>
  */
 /**
  * ADR 0102 §16 (narrows ADR 0046): a note, and the Leader of the project's Operation team, the Operation Manager
- * above it, or a Super Admin. The member who has the current order may only move an Open issue to WIP. The person
- * who raised it may cancel it while it is Open. Nobody else. An issue with no project keeps the old rule.
+ * above it, a Super Admin, or (2026-12-31) any member of the project's Operation team, to any status. The person
+ * who raised it may cancel it while it is Open. An issue with no project keeps the old rule.
  */
 export const mayChangeStatus = (
   actor: Actor,
@@ -340,6 +340,9 @@ export const mayChangeStatus = (
   const ref: IssueRef = { ...routeOf(row), project: row.project ? issueProjectRef(row.project) : null };
   // ADR 0142 follow-up: the Leader of an extra Operation team acts as the main team's Leader does.
   const extraLead = isWriter(actor) && leadsExtraTeam(actor, tree, row.project);
+  // 2026-12-31: a member of the project's Operation team (main or extra) moves the issue to any status, as a Leader does.
+  const opsMember = isWriter(actor) && !!row.project && [row.project.teamId, ...(row.project.extraTeams ?? []).map((t) => t.teamId)].some((t) => !!t && workScope(actor, tree).opsMemberTeams.has(t));
+  if (opsMember) return true;
   if (!extraLead && !canResolveIssue(actor, tree, ref, row.createdById)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (row.createdById === actor.id && row.status === 'OPEN' && (to === undefined || to === 'CANCELLED')) return true;

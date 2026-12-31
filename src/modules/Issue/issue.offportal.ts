@@ -147,7 +147,8 @@ export const offPortalMayChange = (
     (to === undefined || to === 'CANCELLED')
   )
     return true;
-  return memberIds(r).includes(actor.id) && r.status === 'OPEN' && to === 'WIP';
+  // 2026-12-31: an assigned Operation member moves it to any status.
+  return memberIds(r).includes(actor.id);
 };
 
 /** The Issues list filter for issues without a project the person may see; null when none can show. */
