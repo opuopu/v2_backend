@@ -173,6 +173,36 @@ describe('Sales action, Ops side', () => {
       await prisma.order.delete({ where: { id: second } });
     }
   });
+
+  it('a Client issue on a Delivered order goes to that order\'s assignee, even from its Delivered By team', async () => {
+    // The current order belongs to Rafi; an older Delivered order was done by Sami of another team (its Delivered By team).
+    await setAssignee(rafi);
+    const sami = await mk('Sami');
+    const opsLine = (await prisma.orgUnit.findUniqueOrThrow({ where: { id: crafters }, select: { parentId: true } })).parentId!;
+    const harborside = await unit('OR harborside', 'TEAM', opsLine);
+    await prisma.membership.create({ data: { userId: sami.id, unitId: harborside } });
+    invalidateOrgTree();
+    const old = (
+      await prisma.order.create({
+        data: { projectId: harbor, orderKey: `OR-${tag}-0`, orderNumber: `OR-${tag}-0`, kamStatus: 'DELIVERED', opsStage: 'DELIVERED', deliveredByTeamId: harborside, assigneeId: sami.id, assignedAt: new Date('2026-10-01') },
+        select: { id: true },
+      })
+    ).id;
+    try {
+      const p = await prisma.project.findUniqueOrThrow({ where: { id: harbor }, select: noticeProjectSelect });
+      const tree = await getOrgTree();
+      const onOld = await noticeAudience(prisma, tree, p, ['OPERATION'], 'SALES', nadia.id, { type: 'WORK_ITEM_NEW', kind: 'CLIENT_ISSUE', orderId: old });
+      expect(onOld.delivery.get(sami.id)).toBe('normal');
+      expect(onOld.delivery.get(imran.id)).toBe('silent');
+      expect(onOld.delivery.has(rafi.id)).toBe(false);
+      // No order given: unchanged, the current order's assignee.
+      const plain = await noticeAudience(prisma, tree, p, ['OPERATION'], 'SALES', nadia.id, { type: 'WORK_ITEM_NEW', kind: 'CLIENT_ISSUE' });
+      expect(plain.delivery.get(rafi.id)).toBe('normal');
+      expect(plain.delivery.has(sami.id)).toBe(false);
+    } finally {
+      await prisma.order.delete({ where: { id: old } });
+    }
+  });
 });
 
 describe('Managers hear new projects, tickets, issues and meetings (ADR 0077)', () => {

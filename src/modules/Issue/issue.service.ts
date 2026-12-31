@@ -49,6 +49,7 @@ const projectSelect = {
   profile: REF_PROFILE_SELECT,
   serviceLine: { select: { name: true } },
   assignees: { select: { userId: true } },
+  orders: { where: { assigneeId: { not: null } }, select: { assigneeId: true } },
   extraTeams: { select: { teamId: true } }, // ADR 0142
 } satisfies Prisma.ProjectSelect;
 
@@ -89,6 +90,7 @@ export const issueSelect = {
       salesPersonId: true,
       profile: REF_PROFILE_SELECT,
       assignees: { select: { userId: true } },
+      orders: { where: { assigneeId: { not: null } }, select: { assigneeId: true } },
       currentOrder: { select: { assigneeId: true } },
       extraTeams: { select: { teamId: true } }, // ADR 0142: read only by leadsExtraTeam
     },
@@ -96,6 +98,8 @@ export const issueSelect = {
 } satisfies Prisma.IssueEntrySelect;
 
 type IssueRow = Prisma.IssueEntryGetPayload<{ select: typeof issueSelect }>;
+/** An issue's project; its order assignees are read only for notices. */
+type IssueProject = Omit<NonNullable<IssueRow['project']>, 'orders'>;
 
 const projectRef = refOf;
 
@@ -103,7 +107,7 @@ const projectRef = refOf;
  * An issue's project as the rules see it. Its extra teams are left out on purpose: on an issue an extra team counts
  * only through its Leader (`leadsExtraTeam`); its plain members keep the rights they had before (ADR 0142 follow-up).
  */
-const issueProjectRef = (p: NonNullable<IssueRow['project']>) => {
+const issueProjectRef = (p: IssueProject) => {
   const { extraTeams: _extra, ...rest } = p;
   return projectRef(rest);
 };
@@ -123,7 +127,7 @@ export const leadsExtraTeam = (actor: Actor, tree: OrgTree, project: { teamId: s
  * ADR 0130: an issue with a project goes to the project's current team and service line, even when the stored row
  * is older than a team change. The line column cannot be empty, so the stored one stays when the project has none.
  */
-const routeOf = (row: Pick<IssueRow, 'teamId' | 'serviceLineId' | 'project'>) =>
+const routeOf = (row: Pick<IssueRow, 'teamId' | 'serviceLineId'> & { project: IssueProject | null }) =>
   row.project
     ? { teamId: row.project.teamId, serviceLineId: row.project.serviceLineId ?? row.serviceLineId }
     : { teamId: row.teamId, serviceLineId: row.serviceLineId };
@@ -171,6 +175,10 @@ const requireServiceLine = (tree: OrgTree, id: string | undefined): string => {
 };
 
 // ───────────────────────── Notifications ─────────────────────────
+
+/** The project's assignees: its ProjectAssignee rows and the assignee of each of its orders. */
+const assigneeIdsOf = (p: { assignees: { userId: string }[]; orders: { assigneeId: string | null }[] } | null | undefined): string[] =>
+  p ? [...p.assignees.map((a) => a.userId), ...p.orders.flatMap((o) => (o.assigneeId ? [o.assigneeId] : []))] : [];
 
 /** The service line's Manager, every member of the team (Leader included) and the project's assignees, never the actor (ADR 0019). */
 export const recipientsFor = async (
@@ -287,7 +295,7 @@ export const createIssue = async (actor: Actor, tree: OrgTree, input: CreateIssu
     tree,
     { teamId: data.teamId, serviceLineId: data.serviceLineId, project: project ? projectRef(project) : null },
     actor.id,
-    await recipientsFor(data, project?.assignees.map((a) => a.userId) ?? [], [], actor.id),
+    await recipientsFor(data, assigneeIdsOf(project), [], actor.id),
     data.projectId ?? null,
   );
 
@@ -351,7 +359,7 @@ export const mayChangeStatus = (
   return extraLead || (isWriter(actor) && leadsOperation(workScope(actor, tree), row.project.teamId));
 };
 
-type OffFields = Pick<IssueRow, 'createdById' | 'status' | 'teamId' | 'serviceLineId' | 'project'> & { offPortal?: boolean; members?: { userId: string }[] | null };
+type OffFields = Pick<IssueRow, 'createdById' | 'status' | 'teamId' | 'serviceLineId'> & { project: IssueProject | null } & { offPortal?: boolean; members?: { userId: string }[] | null };
 
 const ISSUE_STATUSES = ['OPEN', 'WIP', 'RESOLVED', 'CANCELLED', 'DISPUTE'] as const;
 
@@ -432,7 +440,7 @@ export const changeStatus = async (actor: Actor, tree: OrgTree, id: string, inpu
         row.createdById,
         await recipientsFor(
           routeOf(row),
-          row.project?.assignees.map((a) => a.userId) ?? [],
+          assigneeIdsOf(row.project),
           row.project?.salesPersonId ? [row.project.salesPersonId] : [],
           actor.id,
         ),
