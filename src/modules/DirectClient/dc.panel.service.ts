@@ -484,28 +484,9 @@ export const panelOptions = async (ctx: DcCtx, clientId: string, q: PanelOptions
     return { groups: [{ id: 'salesTeams', title: 'Sales teams', items }] };
   }
 
-  // others: "Add someone from another team" (Super Admin or this client's Ops Manager, as before)
-  if (!(rights.role === 'SUPER_ADMIN' || rights.role === 'OPS_MANAGER')) throw none();
-  const exclude = new Set(ids(q.teamIds) ?? st.links.opsTeams);
-  const teams = unitsOfKind(ctx.tree, 'OPERATION').filter((t) => !exclude.has(t));
-  const members = (await unitMembers(teams)).filter((m) => m.userId !== me && matches(q.search, m.fullName));
-  const inExcluded = new Set((await unitMembers([...exclude])).map((m) => m.userId));
-  const seen = new Set<string>();
-  const items: Item[] = [];
-  for (const m of members) {
-    if (seen.has(m.userId) || inExcluded.has(m.userId)) continue;
-    seen.add(m.userId);
-    items.push({
-      id: m.userId,
-      name: m.fullName,
-      sub: unitName(ctx, m.unitId),
-      auto: false,
-      locked: false,
-    });
-    if (items.length >= 30) break;
-  }
+  // others: people from other teams can no longer be added; old app builds get an empty list.
   return {
-    groups: [{ id: 'others', title: 'People from other teams', items }],
+    groups: [{ id: 'others', title: 'People from other teams', items: [] as Item[] }],
   };
 };
 
@@ -653,13 +634,9 @@ export const putPanel = async (ctx: DcCtx, clientId: string, body: PutPanelBody)
     curOthers.map((r) => r.userId),
     want.others,
   );
-  const othersAllowed = rights.role === 'SUPER_ADMIN' || rights.role === 'OPS_MANAGER';
-  if (dOthers.added.length) {
-    if (!othersAllowed) throw deny("You can't add people from other teams");
-    if (dOthers.added.includes(me)) throw deny("You can't add yourself here");
-    const ok = new Set((await unitMembers(unitsOfKind(ctx.tree, 'OPERATION'))).map((m) => m.userId));
-    if (dOthers.added.some((u) => !ok.has(u))) throw new AppError(422, 'Someone you picked cannot be added to this chat');
-  }
+  // New people from other teams are no longer accepted (also from old app builds).
+  // People already linked this way stay until removed.
+  if (dOthers.added.length) throw new AppError(400, 'People from other teams can no longer be added. Add their team instead.');
   if (dOthers.removed.length) {
     const opsAll = await unitMembers(unitsOfKind(ctx.tree, 'OPERATION'));
     for (const u of dOthers.removed) {

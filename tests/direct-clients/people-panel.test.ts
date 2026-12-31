@@ -528,7 +528,7 @@ describe('Sales Leader and read-only people', () => {
     expect(p.salesMembers.find((m) => m.userId === s1m1.id)?.locked).toBe(false);
     expect((await putPanel(sl1, clientId, stateOf(p, { opsTeamIds: [teamA1] }))).status).toBe(403);
     expect((await putPanel(sl1, clientId, stateOf(p, { salesTeamIds: [salesT1, salesT2] }))).status).toBe(403);
-    expect((await putPanel(sl1, clientId, stateOf(p, { otherIds: [helper.id] }))).status).toBe(403);
+    expect((await putPanel(sl1, clientId, stateOf(p, { otherIds: [helper.id] }))).status).toBe(400);
 
     const res = await putPanel(sl1, clientId, stateOf(p, { salesMemberIds: [s1m2.id] }));
     expect(res.status, JSON.stringify(res.body)).toBe(200);
@@ -620,6 +620,41 @@ describe('edge cases', () => {
     expect(c).toEqual({ opsManagerId: null, teamId: null });
     expect(await activeMembers(clientId)).toEqual(sorted(sl1, s1m2));
     expect(await prisma.dcClientTeam.count({ where: { clientId } })).toBe(0);
+  });
+});
+
+describe('people from other teams', () => {
+  it('no new ones are offered or accepted; linked ones are kept and can be removed', async () => {
+    const id = await newClient('Morium Begum');
+    const opts = await options(sa, id, 'kind=others');
+    expect(opts.status).toBe(200);
+    expect(opts.body.data.groups[0].items).toEqual([]);
+
+    // Super Admin and an Ops Manager cannot add a new one.
+    let p = await panel(sa, id);
+    const refused = await putPanel(sa, id, stateOf(p, { otherIds: [helper.id] }));
+    expect(refused.status).toBe(400);
+    expect(refused.body.message).toBe('People from other teams can no longer be added. Add their team instead.');
+    expect(await activeMembers(id)).not.toContain(helper.id);
+
+    // Already linked (e.g. from before): kept on save, then removed.
+    await prisma.dcMember.createMany({
+      data: [
+        { clientId: id, userId: helper.id, side: 'OPERATION', source: 'MANUAL', reason: 'OTHER_TEAM', addedById: sa.id },
+        { clientId: id, userId: b1m1.id, side: 'OPERATION', source: 'MANUAL', reason: 'OTHER_TEAM', addedById: sa.id },
+      ],
+    });
+    p = await panel(sa, id);
+    expect(p.others.map((o) => o.userId).sort()).toEqual(sorted(helper, b1m1));
+    const kept = await putPanel(sa, id, stateOf(p));
+    expect(kept.status, JSON.stringify(kept.body)).toBe(200);
+    expect(await activeMembers(id)).toEqual(sorted(helper, b1m1));
+
+    p = await panel(sa, id);
+    expect((await putPanel(sa, id, stateOf(p, { otherIds: [helper.id, a2m1.id] }))).status).toBe(400);
+    const removed = await putPanel(sa, id, stateOf(p, { otherIds: [helper.id] }));
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect(await activeMembers(id)).toEqual(sorted(helper));
   });
 });
 
