@@ -342,7 +342,7 @@ export const mayChangeStatus = (
   const extraLead = isWriter(actor) && leadsExtraTeam(actor, tree, row.project);
   // 2026-12-31: a member of the project's Operation team (main or extra) moves the issue to any status, as a Leader does.
   const opsMember = isWriter(actor) && !!row.project && [row.project.teamId, ...(row.project.extraTeams ?? []).map((t) => t.teamId)].some((t) => !!t && workScope(actor, tree).opsMemberTeams.has(t));
-  if (opsMember) return true;
+  if (opsMember && canResolveIssue(actor, tree, ref, row.createdById)) return true;
   if (!extraLead && !canResolveIssue(actor, tree, ref, row.createdById)) return false;
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (row.createdById === actor.id && row.status === 'OPEN' && (to === undefined || to === 'CANCELLED')) return true;

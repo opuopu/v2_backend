@@ -174,13 +174,10 @@ describe('raise issue', () => {
 
 describe('issue status', () => {
   let id = '';
-  it('an Operation member is refused, a leader with a note changes it and the history notes it', async () => {
+  it('an Operation member with a note changes it (2026-12-31), a note is needed, and the history notes it', async () => {
     id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'DEADLINE_AT_RISK', attachments: [shotBy(lina)] })).body.data.issueId;
-    // Rakib has the order, so he could start work (ADR 0102 §16); Sumaiya does not, and neither may resolve it.
-    expect((await issueStatus(rakib, id, 'RESOLVED', 'looking', 0)).status).toBe(403);
-    expect((await issueStatus(sumaiya, id, 'WIP', 'looking', 0)).status).toBe(403);
     expect((await issueStatus(imran, id, 'WIP', '', 0)).status).toBe(400);
-    expect((await issueStatus(imran, id, 'WIP', 'On it', 0)).status).toBe(200);
+    expect((await issueStatus(rakib, id, 'WIP', 'On it', 0)).status).toBe(200);
     const ev = (await view(lina)).events.filter((e: { type: string }) => e.type === 'ISSUE_STATUS').at(-1);
     expect(ev).toMatchObject({ meta: { issueId: id, from: 'OPEN', to: 'WIP', note: 'On it' } });
   });
@@ -209,7 +206,7 @@ describe('issue status', () => {
     if (firstClosed >= 0) expect(statuses.slice(firstClosed).every(closed)).toBe(true);
     expect((await get(outsider, '/issues?filter=all')).body.data.items).toHaveLength(0);
     expect((await get(imran, '/issues?filter=open')).body.data.items[0].canChangeStatus).toBe(true);
-    expect((await get(sumaiya, '/issues?filter=open')).body.data.items[0].canChangeStatus).toBe(false);
+    expect((await get(sumaiya, '/issues?filter=open')).body.data.items[0].canChangeStatus).toBe(true);
   });
 
   it('the Issues page can be limited to one project', async () => {
@@ -336,14 +333,10 @@ describe('meetings', () => {
 // ADR 0102 §16: an issue is resolved by the Operation Lead or Manager, or the Super Admin. The assigned member may
 // only start work. The Sales side, Viewers and outsiders are refused.
 describe('who may change issues and meetings', () => {
-  it('issue status: the Operation Lead and Manager may; Sales, other members, Viewer and outsider may not', async () => {
+  it('issue status: the Operation team (Lead, Manager, members) may; Sales, Viewer and outsider may not', async () => {
     const id = (await post(lina, `/projects/${harbor}/issues`, { reason: 'CLIENT_UNHAPPY', attachments: [shotBy(lina)] })).body.data.issueId;
-    expect((await issueStatus(rakib, id, 'RESOLVED', 'x', 0)).status).toBe(403);
-    expect((await issueStatus(rakib, id, 'DISPUTE', 'x', 0)).status).toBe(403);
     for (const who of [tanvir, salesMgr]) for (const to of ['WIP', 'RESOLVED', 'CANCELLED']) expect((await issueStatus(who, id, to, 'x', 0)).status).toBe(403);
     expect((await issueStatus(lina, id, 'RESOLVED', 'x', 0)).status).toBe(403);
-    expect((await issueStatus(sumaiya, id, 'WIP', 'x', 0)).status).toBe(403);
-    expect((await issueStatus(sumaiya, id, 'RESOLVED', 'x', 0)).status).toBe(403);
     expect((await issueStatus(viewer, id, 'WIP', 'x', 0)).status).toBe(403);
     expect((await issueStatus(outsider, id, 'WIP', 'x', 0)).status).toBe(404);
     const steps: [U, string][] = [[rakib, 'WIP'], [imran, 'DISPUTE'], [mona, 'RESOLVED']];
@@ -356,8 +349,8 @@ describe('who may change issues and meetings', () => {
     const id = (await post(tanvir, `/projects/${harbor}/issues`, { reason: 'LONG_NO_UPDATE', attachments: [shotBy(tanvir)] })).body.data.issueId;
     const flag = async (who: U) => (await get(who, `/issues?filter=open&projectId=${harbor}`)).body.data.items.find((i: { id: string }) => i.id === id)?.canChangeStatus;
     // Tanvir raised it (may cancel) and Rakib has the order (may start work).
-    for (const who of [tanvir, rakib, imran, mona, admin]) expect(await flag(who)).toBe(true);
-    for (const who of [lina, salesMgr, sumaiya, viewer]) expect(await flag(who)).toBe(false);
+    for (const who of [tanvir, rakib, imran, mona, sumaiya, admin]) expect(await flag(who)).toBe(true);
+    for (const who of [lina, salesMgr, viewer]) expect(await flag(who)).toBe(false);
     expect(await flag(outsider)).toBeUndefined();
   });
 
