@@ -24,7 +24,7 @@ import type { OrgTree } from '../../authz/types';
 import { broadcast } from '../../lib/realtime';
 import { presignDownload } from '../../lib/storage';
 import { loadDcViewers, superAdminIds } from './dc.context';
-import { dcSafeBody, HIDDEN_LABEL, type DcViewer } from './dc.view';
+import { dcBodyFor, dcClientLabelFor, dcSeesContacts, HIDDEN_LABEL, type DcContactInfo, type DcViewer } from './dc.view';
 
 type Db = Prisma.TransactionClient;
 
@@ -61,6 +61,8 @@ export type DcMessageView = {
   direction: 'IN' | 'OUT';
   kind: 'TEXT' | 'FILE' | 'TEMPLATE' | 'AUTO_REPLY' | 'SYSTEM';
   body: string | null;
+  /** ADR 0145: contact details in a client message. hidden = replaced by labels; spans are positions in `body`. */
+  contact?: DcContactInfo;
   author: string;
   mine: boolean;
   replyTo: { id: string; author: string; body: string | null } | null;
@@ -75,7 +77,6 @@ export type DcMessageView = {
 
 export const AUTO_REPLY_AUTHOR = 'Auto reply';
 
-const clientLabelFor = (viewer: DcViewer, name: string) => (viewer.roles.maySeeNames ? name : HIDDEN_LABEL);
 
 /** "Raju · Code Crafters" for internal readers; the client never sees it. */
 const ourAuthor = (s: SenderRow): string => {
@@ -84,8 +85,8 @@ const ourAuthor = (s: SenderRow): string => {
   return team ? `${s.fullName} · ${team}` : s.fullName;
 };
 
-const authorOf = (viewer: DcViewer, m: { direction: string; sender: SenderRow }, clientName: string): string =>
-  m.direction === 'IN' ? clientLabelFor(viewer, clientName) : ourAuthor(m.sender);
+const authorOf = (viewer: DcViewer, m: { direction: string; sender: SenderRow }, client: { id: string; name: string }): string =>
+  m.direction === 'IN' ? dcClientLabelFor(viewer, client) : ourAuthor(m.sender);
 
 export const dcMessageView = async (viewer: DcViewer, msg: DcMessageRow): Promise<DcMessageView> => {
   const deleted = msg.clientDeletedAt !== null;
@@ -101,15 +102,22 @@ export const dcMessageView = async (viewer: DcViewer, msg: DcMessageRow): Promis
       removed: a.state === 'READY' && !a.storageKey,
     })),
   );
+  const client = { id: msg.clientId, name: msg.client.name };
+  const shown = deleted ? { body: null } : dcBodyFor(viewer, msg.clientId, msg, client.name);
   return {
     id: msg.id.toString(),
     direction: msg.direction,
     kind: msg.kind,
-    body: deleted ? null : dcSafeBody(viewer.roles, msg.kind, msg.body, msg.client.name, msg.templateVars),
-    author: authorOf(viewer, msg, msg.client.name),
+    body: shown.body,
+    ...(shown.contact ? { contact: shown.contact } : {}),
+    author: authorOf(viewer, msg, client),
     mine: msg.senderId !== null && msg.senderId === viewer.roles.userId,
     replyTo: msg.replyTo
-      ? { id: msg.replyTo.id.toString(), author: authorOf(viewer, msg.replyTo, msg.client.name), body: msg.replyTo.clientDeletedAt ? null : dcSafeBody(viewer.roles, msg.replyTo.kind, msg.replyTo.body, msg.client.name, msg.replyTo.templateVars) }
+      ? {
+          id: msg.replyTo.id.toString(),
+          author: authorOf(viewer, msg.replyTo, client),
+          body: msg.replyTo.clientDeletedAt ? null : dcBodyFor(viewer, msg.clientId, msg.replyTo, client.name).body,
+        }
       : null,
     attachments: deleted ? [] : attachments,
     sendStatus: msg.sendStatus,
@@ -171,16 +179,16 @@ export const isWaiting = (c: Pick<DcChatClient, 'lastClientMessageAt' | 'lastMes
   !!c.lastClientMessageAt && !!c.lastMessageAt && c.lastClientMessageAt.getTime() >= c.lastMessageAt.getTime();
 
 export const dcChatItem = (viewer: DcViewer, c: DcChatClient, last: DcLastMessage | null, unread: number, tree: OrgTree): DcChatItem => {
-  const show = viewer.roles.maySeeNames;
+  const show = dcSeesContacts(viewer, c.id);
   return {
     clientId: c.id,
     title: show ? c.name : (c.projectName ?? HIDDEN_LABEL),
     subtitle: show ? (c.projectName ?? 'Direct client') : `Direct client · ${c.team?.name ?? 'No team'}`,
     lastMessage: last
       ? {
-          body: last.clientDeletedAt ? null : dcSafeBody(viewer.roles, last.kind, last.body, c.name, last.templateVars),
+          body: last.clientDeletedAt ? null : dcBodyFor(viewer, c.id, last, c.name).body,
           mine: last.senderId !== null && last.senderId === viewer.roles.userId,
-          author: last.direction === 'IN' ? clientLabelFor(viewer, c.name) : listAuthor(last.sender, tree),
+          author: last.direction === 'IN' ? dcClientLabelFor(viewer, c) : listAuthor(last.sender, tree),
           at: last.createdAt.toISOString(),
         }
       : null,
@@ -247,10 +255,16 @@ export const publishDcMessage = (db: Db, clientId: string, messageId: bigint): P
     ]);
     if (!msg || !client || msg.clientId !== clientId) return;
     const lastRow = client.lastMessageId ? await db.dcMessage.findUnique({ where: { id: client.lastMessageId }, select: dcLastMessageSelect }) : null;
-    const viewers = await loadDcViewers(db, aud.ids, tree);
+    // ADR 0145: one lookup for the audience's contact grants (only active members count).
+    const [viewers, grantRows] = await Promise.all([
+      loadDcViewers(db, aud.ids, tree),
+      db.dcContactAccess.findMany({ where: { clientId, userId: { in: [...aud.unread.keys()] } }, select: { userId: true } }),
+    ]);
+    const granted = new Set(grantRows.map((g) => g.userId));
     const items: { userId: string; event: unknown }[] = [];
-    for (const [userId, viewer] of viewers) {
-      if (!viewer.roles.live) continue;
+    for (const [userId, base] of viewers) {
+      if (!base.roles.live) continue;
+      const viewer: DcViewer = granted.has(userId) ? { ...base, contactClientIds: new Set([clientId]) } : base;
       const message = await dcMessageView(viewer, msg);
       const chat = dcChatItem(viewer, client, lastRow, aud.unread.get(userId) ?? 0, tree);
       items.push({ userId, event: { type: 'dc.message', clientId, message, chat } });

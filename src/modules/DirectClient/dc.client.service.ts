@@ -22,7 +22,7 @@ import { applyRouting, type DcRouting } from './dc.membership';
 import { checkDcNumber, type DcPhoneInput } from './dc.phone';
 import { checkRoutingRequest, routingNotices, type RoutingNotices } from './dc.people.service';
 import { createTemplateMessage, loadSendableTemplate, queueSend } from './dc.chat.service';
-import { dcClientInclude, dcClientLabel, dcClientView, dcSearchWhere, type DcClientDetail, type DcClientInput, type Ref } from './dc.view';
+import { dcClientInclude, dcClientLabel, dcClientView, dcSearchWhere, withContactAccess, type DcClientDetail, type DcClientInput, type Ref } from './dc.view';
 import type { CreateClientBody, ListClientsQuery, PatchClientBody, PhoneBody } from './dc.validation';
 
 export const ctxOf = (actor: Actor, tree: OrgTree) => dcContext(prisma, actor, tree);
@@ -56,7 +56,10 @@ export const loadVisibleClient = async (ctx: DcCtx, id: string): Promise<DcClien
   return c;
 };
 
-export const detailFor = async (ctx: DcCtx, id: string): Promise<DcClientDetail> => dcClientView(ctx, await loadVisibleClient(ctx, id), { detail: true });
+export const detailFor = async (ctx: DcCtx, id: string): Promise<DcClientDetail> => {
+  const c = await loadVisibleClient(ctx, id);
+  return dcClientView(await withContactAccess(prisma, ctx, [id]), c, { detail: true });
+};
 
 // ---------------------------------------------------------------- me and unread
 

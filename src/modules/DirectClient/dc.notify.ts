@@ -4,6 +4,7 @@ import { departmentKindOf } from '../../authz/rules';
 import { NOTIFICATION_TYPE, type NotificationType } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
 import { loadDcViewers, superAdminIds } from './dc.context';
+import { dcSeesContacts } from './dc.view';
 
 // ADR 0140 §12: Direct Clients notices. Payloads hold clientId and projectName, and clientName only for people who
 // may see names. Call inside the transaction; run the returned publish() after it commits.
@@ -28,9 +29,20 @@ export const notifyDc = async (
 ): Promise<{ publish: () => Promise<void> }> => {
   const ids = [...new Set(recipients)];
   if (!ids.length) return { publish: async () => undefined };
-  const viewers = await loadDcViewers(tx, ids);
-  const named = ids.filter((id) => viewers.get(id)?.roles.maySeeNames);
-  const hidden = ids.filter((id) => viewers.has(id) && !viewers.get(id)?.roles.maySeeNames);
+  // ADR 0145: a contact grant for this client (while an active member) also gives the name.
+  const [viewers, grantRows] = await Promise.all([
+    loadDcViewers(tx, ids),
+    tx.dcContactAccess.findMany({ where: { clientId: client.id, userId: { in: ids } }, select: { userId: true } }),
+  ]);
+  const grantees = grantRows.length
+    ? (await tx.dcMember.findMany({ where: { clientId: client.id, userId: { in: grantRows.map((g) => g.userId) }, leftAt: null }, select: { userId: true } })).map((m) => m.userId)
+    : [];
+  const sees = (id: string) => {
+    const v = viewers.get(id);
+    return !!v && dcSeesContacts({ ...v, contactClientIds: grantees.includes(id) ? new Set([client.id]) : undefined }, client.id);
+  };
+  const named = ids.filter((id) => sees(id));
+  const hidden = ids.filter((id) => viewers.has(id) && !sees(id));
   const base = { ...extra, clientId: client.id, projectName: client.projectName };
   const a = await notify(tx, named, type, { ...base, clientName: client.name });
   const b = await notify(tx, hidden, type, base);

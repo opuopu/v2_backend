@@ -451,6 +451,8 @@ model User {
   dcAuditLogs       DcAuditLog[]   @relation("DcAuditActor")
   waConfigUpdated   WaConfig[]     @relation("WaConfigUpdatedBy")
   dcClientOpsLinks  DcClientOpsManager[] @relation("DcClientOpsManagerUser") // ADR 0144
+  dcContactAccess   DcContactAccess[] @relation("DcContactAccessUser") // ADR 0145
+  dcContactGranted  DcContactAccess[] @relation("DcContactAccessGrantedBy")
 
   @@index([accountStatus])
   @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_name_trgm")
@@ -2262,6 +2264,9 @@ model DirectClient {
   teamLinks       DcClientTeam[]
   salesTeamLinks  DcClientSalesTeam[]
 
+  // ADR 0145: who else may see the contact details in this chat.
+  contactAccess DcContactAccess[]
+
   @@index([status])
   @@index([opsManagerId])
   @@index([teamId])
@@ -2310,6 +2315,22 @@ model DcClientSalesTeam {
   @@id([clientId, teamId])
   @@index([teamId])
   @@map("dc_client_sales_teams")
+}
+
+/// ADR 0145: a person given the client's contact details in its chat. Counts only while they are an active member.
+model DcContactAccess {
+  id          String       @id @default(uuid()) @db.Uuid
+  clientId    String       @db.Uuid
+  client      DirectClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  userId      String       @db.Uuid
+  user        User         @relation("DcContactAccessUser", fields: [userId], references: [id], onDelete: Cascade)
+  grantedById String?      @db.Uuid
+  grantedBy   User?        @relation("DcContactAccessGrantedBy", fields: [grantedById], references: [id], onDelete: SetNull)
+  createdAt   DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@unique([clientId, userId])
+  @@index([userId])
+  @@map("dc_contact_access")
 }
 
 /// Who is in a client's chat. A removed person keeps the row with leftAt set.
