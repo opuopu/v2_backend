@@ -43,12 +43,13 @@ export const dcMessageSelect = {
   sendStatus: true,
   failReason: true,
   templateName: true,
+  templateVars: true,
   clientEditedAt: true,
   clientDeletedAt: true,
   createdAt: true,
   client: { select: { name: true } },
   sender: { select: senderSelect },
-  replyTo: { select: { id: true, direction: true, senderId: true, kind: true, body: true, clientDeletedAt: true, sender: { select: senderSelect } } },
+  replyTo: { select: { id: true, direction: true, senderId: true, kind: true, body: true, templateVars: true, clientDeletedAt: true, sender: { select: senderSelect } } },
   attachments: { select: { id: true, fileName: true, mimeType: true, size: true, state: true, storageKey: true }, orderBy: { createdAt: 'asc' as const } },
 } satisfies Prisma.DcMessageSelect;
 
@@ -104,11 +105,11 @@ export const dcMessageView = async (viewer: DcViewer, msg: DcMessageRow): Promis
     id: msg.id.toString(),
     direction: msg.direction,
     kind: msg.kind,
-    body: deleted ? null : dcSafeBody(viewer.roles, msg.kind, msg.body, msg.client.name),
+    body: deleted ? null : dcSafeBody(viewer.roles, msg.kind, msg.body, msg.client.name, msg.templateVars),
     author: authorOf(viewer, msg, msg.client.name),
     mine: msg.senderId !== null && msg.senderId === viewer.roles.userId,
     replyTo: msg.replyTo
-      ? { id: msg.replyTo.id.toString(), author: authorOf(viewer, msg.replyTo, msg.client.name), body: msg.replyTo.clientDeletedAt ? null : dcSafeBody(viewer.roles, msg.replyTo.kind, msg.replyTo.body, msg.client.name) }
+      ? { id: msg.replyTo.id.toString(), author: authorOf(viewer, msg.replyTo, msg.client.name), body: msg.replyTo.clientDeletedAt ? null : dcSafeBody(viewer.roles, msg.replyTo.kind, msg.replyTo.body, msg.client.name, msg.replyTo.templateVars) }
       : null,
     attachments: deleted ? [] : attachments,
     sendStatus: msg.sendStatus,
@@ -140,6 +141,7 @@ export const dcLastMessageSelect = {
   kind: true,
   senderId: true,
   body: true,
+  templateVars: true,
   clientDeletedAt: true,
   createdAt: true,
   sender: { select: senderSelect },
@@ -176,7 +178,7 @@ export const dcChatItem = (viewer: DcViewer, c: DcChatClient, last: DcLastMessag
     subtitle: show ? (c.projectName ?? 'Direct client') : `Direct client · ${c.team?.name ?? 'No team'}`,
     lastMessage: last
       ? {
-          body: last.clientDeletedAt ? null : dcSafeBody(viewer.roles, last.kind, last.body, c.name),
+          body: last.clientDeletedAt ? null : dcSafeBody(viewer.roles, last.kind, last.body, c.name, last.templateVars),
           mine: last.senderId !== null && last.senderId === viewer.roles.userId,
           author: last.direction === 'IN' ? clientLabelFor(viewer, c.name) : listAuthor(last.sender, tree),
           at: last.createdAt.toISOString(),

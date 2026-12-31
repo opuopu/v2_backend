@@ -13,6 +13,8 @@ import { queueFanout, REALTIME_EVENT } from '../Notification/notification.fanout
 import { notify } from '../Notification/notification.service';
 import { isAwayBackupToday } from '../OpsTeam/opsTeam.service';
 import { opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
+// Read only inside functions, so the import cycle with work.stage is harmless.
+import { BOARD_STAGES } from './work.stage';
 import { closeOrderTickets } from '../Ticket/ticket.service';
 
 // T-292 / ADR 0060 §6.3: an Ops Lead gives an order to one person of the order's team, with a priority and an
@@ -221,7 +223,7 @@ export const assignList = async (actor: Actor, tree: OrgTree, orderId: string, n
   const ids = [...new Set([...(self ? [self.id] : []), ...members.map((m) => m.id)])];
   const projectTeamIds = new Set(orderTeams(tree, o).map((t) => t.teamId));
   const [active, off, suggestion] = await Promise.all([
-    ids.length ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: ids }, opsStage: { not: 'DONE' } }, _count: { _all: true } }) : Promise.resolve([]),
+    ids.length ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: ids }, opsStage: { in: [...BOARD_STAGES] } }, _count: { _all: true } }) : Promise.resolve([]),
     ids.length ? prisma.opsOffDay.findMany({ where: { userId: { in: ids }, day: dhakaToday(now) }, select: { userId: true } }) : Promise.resolve([]),
     suggestionFor(prisma, o, projectTeamIds, members),
   ]);

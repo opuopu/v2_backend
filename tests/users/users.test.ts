@@ -73,6 +73,8 @@ const { db, fake, hook } = vi.hoisted(() => {
     },
     // ADR 0097 §10: block and delete drop the person's followed threads.
     projectFollower: { deleteMany: async () => ({ count: 0 }) },
+    // Block and delete unassign the person's open orders (ADR 0077); this fake holds none.
+    order: { findMany: async () => [], updateMany: async () => ({ count: 0 }) },
     auditLog: {
       create: async ({ data }: Row) => {
         db.audits.push(data);

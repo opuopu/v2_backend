@@ -1,5 +1,6 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import { writeAudit } from '../../lib/audit';
+import { teamOrderWhere } from '../Work/work.orderTeam';
 
 export type MemberMoved = { userId: string; fromUnitId: string; toUnitId: string; actorId: string };
 
@@ -20,8 +21,22 @@ export type MemberRemoved = { userId: string; unitId: string; actorId: string };
 export const onMemberRemoved = async (tx: Prisma.TransactionClient, removed: MemberRemoved): Promise<void> => {
   // ADR 0097 §10: threads the person kept because of this team (after a team change, ADR 0096) end with the team.
   await tx.projectFollower.deleteMany({ where: { userId: removed.userId, fromTeamId: removed.unitId } });
+  await unassignOpenOrders(tx, removed.userId, teamOrderWhere([removed.unitId]), removed.actorId, 'assignee removed from the team');
+};
+
+/**
+ * ADR 0077: the person's open orders (not Delivered or Done) matching `where` lose their assignee, so the Lead
+ * assigns them again. Delivered and done orders keep their assignee.
+ */
+export const unassignOpenOrders = async (
+  tx: Prisma.TransactionClient,
+  userId: string,
+  where: Prisma.OrderWhereInput,
+  actorId: string,
+  reason: string,
+): Promise<void> => {
   const open = await tx.order.findMany({
-    where: { assigneeId: removed.userId, deliveredByTeamId: removed.unitId, opsStage: { notIn: ['DELIVERED', 'DONE'] } },
+    where: { AND: [{ assigneeId: userId, opsStage: { notIn: ['DELIVERED', 'DONE'] } }, where] },
     select: { id: true, projectId: true },
   });
   if (open.length === 0) return;
@@ -31,9 +46,9 @@ export const onMemberRemoved = async (tx: Prisma.TransactionClient, removed: Mem
       entity: 'ORDER',
       entityId: o.id,
       action: 'UPDATE',
-      actorId: removed.actorId,
-      changes: { assigneeId: { from: removed.userId, to: null } },
-      meta: { projectId: o.projectId, reason: 'assignee removed from the team' },
+      actorId,
+      changes: { assigneeId: { from: userId, to: null } },
+      meta: { projectId: o.projectId, reason },
     });
   }
 };

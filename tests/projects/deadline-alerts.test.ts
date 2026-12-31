@@ -137,4 +137,17 @@ describe('deadline alerts (KAM-25)', () => {
     expect(typesFor('extra-lead')).toEqual([]);
     expect(typesFor('dev-1')).toEqual(['DEADLINE_24H']);
   });
+
+  it('one failing project does not drop the alerts of the others (one transaction per project)', async () => {
+    db.projects = [project('1', 20), project('2', 20)];
+    notify.mockImplementationOnce(async () => {
+      throw new Error('Transaction timeout');
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const created = await sendDeadlineAlerts(NOW);
+    errors.mockRestore();
+    expect(db.sent.length).toBeGreaterThan(0);
+    expect(db.sent.every((s) => s.payload.projectId === '2')).toBe(true);
+    expect(created).toBe(db.sent.length);
+  });
 });

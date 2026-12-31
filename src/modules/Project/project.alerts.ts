@@ -63,32 +63,43 @@ export const sendDeadlineAlerts = async (now: Date = new Date()): Promise<number
 
   const publishers: (() => Promise<void>)[] = [];
   let created = 0;
-  await prisma.$transaction(async (tx) => {
-    for (const project of projects) {
-      const deadline = project.deadlineAt!;
-      const left = deadline.getTime() - now.getTime();
-      const people = [
-        ...new Set([
-          ...project.assignees.map((a) => a.userId),
-          ...leaders.filter((l) => teamsOf(project).includes(l.unitId)).map((l) => l.userId),
-        ]),
-      ];
-      for (const step of STEPS) {
-        if (left > step.hours * HOUR) continue;
-        if (step.closerThanHours && left <= step.closerThanHours * HOUR) continue;
-        const deadlineText = deadline.toISOString();
-        const recipients = people.filter((id) => !already.has(`${step.type}:${project.id}:${deadlineText}:${id}`));
-        if (recipients.length === 0) continue;
-        const { publish } = await notify(tx, recipients, step.type, {
-          projectId: project.id,
-          orderNumber: project.orderNumber,
-          deadlineAt: deadlineText,
-        });
-        publishers.push(publish);
-        created += recipients.length;
+  // One transaction per project, so a slow or failing project does not drop every other project's alerts.
+  for (const project of projects) {
+    const deadline = project.deadlineAt!;
+    const left = deadline.getTime() - now.getTime();
+    const people = [
+      ...new Set([
+        ...project.assignees.map((a) => a.userId),
+        ...leaders.filter((l) => teamsOf(project).includes(l.unitId)).map((l) => l.userId),
+      ]),
+    ];
+    try {
+      const mine = await prisma.$transaction(async (tx) => {
+        const out: { publish: () => Promise<void>; count: number }[] = [];
+        for (const step of STEPS) {
+          if (left > step.hours * HOUR) continue;
+          if (step.closerThanHours && left <= step.closerThanHours * HOUR) continue;
+          const deadlineText = deadline.toISOString();
+          const recipients = people.filter((id) => !already.has(`${step.type}:${project.id}:${deadlineText}:${id}`));
+          if (recipients.length === 0) continue;
+          const { publish } = await notify(tx, recipients, step.type, {
+            projectId: project.id,
+            orderNumber: project.orderNumber,
+            deadlineAt: deadlineText,
+          });
+          out.push({ publish, count: recipients.length });
+        }
+        return out;
+      });
+      for (const m of mine) {
+        publishers.push(m.publish);
+        created += m.count;
       }
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error('Deadline alert failed', JSON.stringify({ projectId: project.id, error: (err as Error).name }));
     }
-  });
+  }
   await Promise.all(publishers.map((publish) => publish()));
   return created;
 };

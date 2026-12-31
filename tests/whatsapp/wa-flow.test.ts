@@ -68,7 +68,8 @@ import { maybeAutoReply, runDcReminder } from '../../src/modules/WhatsApp/wa.aut
 import { encryptSecret } from '../../src/modules/WhatsApp/wa.crypto';
 import { processWaEvent, WaRetryLater } from '../../src/modules/WhatsApp/wa.inbound';
 import { runDcReconcile } from '../../src/modules/WhatsApp/wa.jobs';
-import { runDcSend } from '../../src/modules/WhatsApp/wa.outbound';
+import { OPTED_OUT_NOT_SENT, runDcSend } from '../../src/modules/WhatsApp/wa.outbound';
+import { OPTED_OUT_TEMPLATE } from '../../src/modules/DirectClient/dc.chat.service';
 
 // The shared dev database is remote; a few tests make many round trips.
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 60_000 });
@@ -288,6 +289,35 @@ describe('inbound messages', () => {
     expect(await prisma.dcMessage.count({ where: { clientId: c.id } })).toBe(1);
   });
 
+  it('ignores changes for another phone number once ours is saved', async () => {
+    const from = randomBd();
+    const other: any = inText(from, `wamid.in.${tag}.othernum`, 'Hello there');
+    other.entry[0].changes[0].value.metadata.phone_number_id = '999888';
+    const id = await postEvent(other);
+    await processWaEvent(id);
+    expect((await prisma.waWebhookEvent.findUnique({ where: { id } }))!.processedAt).not.toBeNull();
+    expect(await msgByWa(`wamid.in.${tag}.othernum`)).toBeNull();
+    expect(await prisma.directClient.count({ where: { whatsappNumber: `+${from}` } })).toBe(0);
+  });
+
+  it('an edit or delete of a message not saved yet is retried while fresh, then dropped', async () => {
+    const from = randomBd();
+    const orig = `wamid.in.${tag}.notyet`;
+    const evs = [
+      value({ messages: [{ from, id: `wamid.in.${tag}.notyet-e`, timestamp: nowTs(), type: 'edit', edit: { original_message_id: orig, message: { type: 'text', text: { body: 'Budget 900' } } } }] }),
+      value({ messages: [{ from, id: `wamid.in.${tag}.notyet-r`, timestamp: nowTs(), type: 'revoke', revoke: { original_message_id: orig } }] }),
+    ];
+    for (const ev of evs) {
+      const id = await postEvent(ev);
+      await expect(processWaEvent(id)).rejects.toBeInstanceOf(WaRetryLater);
+      expect(await prisma.waWebhookEvent.findUnique({ where: { id } })).toMatchObject({ processedAt: null, attempts: 1 });
+      await prisma.waWebhookEvent.update({ where: { id }, data: { receivedAt: new Date(Date.now() - 6 * 60 * 1000) } });
+      await processWaEvent(id);
+      expect((await prisma.waWebhookEvent.findUnique({ where: { id } }))!.processedAt).not.toBeNull();
+    }
+    expect(await prisma.directClient.count({ where: { whatsappNumber: `+${from}` } })).toBe(0);
+  });
+
   it('a message to an ARCHIVED client reopens it (audited)', async () => {
     const c = await mkClient({ status: 'ARCHIVED', archivedAt: new Date() });
     await run(inText(c.whatsappNumber.slice(1), `wamid.in.${tag}.arch`, 'Hello again'));
@@ -438,6 +468,26 @@ describe('sending (dc-send)', () => {
       template: { name, language: { code: 'en' }, components: [{ type: 'body', parameters: [{ type: 'text', text: 'Rahim' }, { type: 'text', text: 'Website redesign' }] }] },
     });
     expect((await prisma.dcMessage.findUnique({ where: { id: m.id } }))!.sendStatus).toBe('SENT');
+  });
+
+  it('a template or auto reply to an opted-out client is not sent and fails with the reason; text still goes; a template retry is refused', async () => {
+    const c = await mkClient({ optedOut: true });
+    const tpl = await queuedOut(c.id, { kind: 'TEMPLATE', body: null, templateName: `t418_${tag}_none`, templateLanguage: 'en', templateVars: {} });
+    const auto = await queuedOut(c.id, { kind: 'AUTO_REPLY', body: 'We got your message', senderId: null });
+    const text = await queuedOut(c.id);
+    for (const m of [tpl, auto]) {
+      await runDcSend(m.id, { final: false });
+      expect(await prisma.dcMessage.findUnique({ where: { id: m.id } })).toMatchObject({ sendStatus: 'FAILED', failCode: null, failReason: OPTED_OUT_NOT_SENT });
+    }
+    expect(meta.sent).toHaveLength(0);
+    await runDcSend(text.id, { final: false });
+    expect(meta.sent).toHaveLength(1);
+    expect((await prisma.dcMessage.findUnique({ where: { id: text.id } }))!.sendStatus).toBe('SENT');
+
+    const r = await request(app).post(`/api/v1/direct-clients/messages/${tpl.id}/retry`).set(auth(admin));
+    expect(r.status).toBe(409);
+    expect(r.body.message).toBe(OPTED_OUT_TEMPLATE);
+    expect((await prisma.dcMessage.findUnique({ where: { id: tpl.id } }))!.sendStatus).toBe('FAILED');
   });
 
   it('uploads a file and sends it with the text as caption', async () => {

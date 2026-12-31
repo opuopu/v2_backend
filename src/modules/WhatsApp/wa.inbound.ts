@@ -5,7 +5,7 @@ import { putObject } from '../../lib/storage';
 import { bumpUnreadForIn, publishDcClient, publishDcMessage, publishDcStatus } from '../DirectClient/dc.events';
 import { fromWaId } from '../DirectClient/dc.phone';
 import { maybeAutoReply, scheduleReminders } from './wa.automation';
-import { loadWaCredentials } from './wa.config';
+import { loadWaCredentials, WA_CONFIG_ID } from './wa.config';
 import { waFailReason } from './wa.errors';
 import { graphDownloadMedia } from './wa.graph';
 import { DC_INBOUND_MAX_BYTES } from '../DirectClient/dc.limits';
@@ -31,13 +31,16 @@ export type WaInMessage = {
   revoke?: { original_message_id?: string };
 };
 export type WaStatus = { id: string; status: string; timestamp?: string; errors?: { code?: number; title?: string; message?: string; error_data?: { details?: string } }[] };
-type WaValue = { contacts?: { wa_id?: string; profile?: { name?: string } }[]; messages?: WaInMessage[]; statuses?: WaStatus[] };
+type WaValue = { metadata?: { phone_number_id?: string }; contacts?: { wa_id?: string; profile?: { name?: string } }[]; messages?: WaInMessage[]; statuses?: WaStatus[] };
 type WaPayload = { entry?: { changes?: { field?: string; value?: WaValue }[] }[] };
 
 const MEDIA_TYPES = ['image', 'video', 'audio', 'document', 'sticker'] as const;
 const RANK: Record<string, number> = { QUEUED: 0, SENT: 1, DELIVERED: 2, READ: 3 };
 const STATUS_OF: Record<string, 'SENT' | 'DELIVERED' | 'READ' | 'FAILED'> = { sent: 'SENT', delivered: 'DELIVERED', read: 'READ', failed: 'FAILED' };
-/** A status for a message we have not saved its id for yet (the send is still committing) is tried again for this long. */
+/**
+ * A status for a message we have not saved its id for yet (the send is still committing), or an edit or delete of a
+ * message still being saved, is tried again for this long.
+ */
 const UNKNOWN_STATUS_RETRY_MS = 5 * 60 * 1000;
 
 export class WaRetryLater extends Error {}
@@ -60,15 +63,20 @@ export const processWaEvent = async (eventId: bigint, now: Date = new Date()): P
   if (!ev || ev.processedAt) return;
   try {
     const payload = ev.payload as WaPayload;
+    const mayRetry = now.getTime() - ev.receivedAt.getTime() < UNKNOWN_STATUS_RETRY_MS;
+    // Once our number is saved, changes for another number on the same app are not ours.
+    const ourNumber = (await prisma.waConfig.findUnique({ where: { id: WA_CONFIG_ID }, select: { phoneNumberId: true } }))?.phoneNumberId ?? null;
     for (const entry of payload.entry ?? []) {
       for (const change of entry.changes ?? []) {
         if (change.field && change.field !== 'messages') continue;
         const v = change.value ?? {};
+        const number = v.metadata?.phone_number_id;
+        if (ourNumber && number && number !== ourNumber) continue;
         for (const m of v.messages ?? []) {
           const contact = v.contacts?.find((c) => c.wa_id === m.from) ?? v.contacts?.[0];
-          await handleMessage(m, contact?.profile?.name ?? null, now);
+          await handleMessage(m, contact?.profile?.name ?? null, now, mayRetry);
         }
-        for (const s of v.statuses ?? []) await handleStatus(s, now.getTime() - ev.receivedAt.getTime() < UNKNOWN_STATUS_RETRY_MS);
+        for (const s of v.statuses ?? []) await handleStatus(s, mayRetry);
       }
     }
     await prisma.waWebhookEvent.update({ where: { id: eventId }, data: { processedAt: new Date(), attempts: { increment: 1 }, error: null } });
@@ -113,11 +121,11 @@ const handleStatus = async (s: WaStatus, mayRetry: boolean): Promise<void> => {
   if (clientChanged) await publishDcClient(prisma, m.clientId);
 };
 
-const handleMessage = async (m: WaInMessage, profileName: string | null, now: Date): Promise<void> => {
+const handleMessage = async (m: WaInMessage, profileName: string | null, now: Date, mayRetry = false): Promise<void> => {
   if (!m.id || !m.from) return;
   if (m.type === 'reaction') return;
-  if (m.type === 'edit') return handleEdit(m);
-  if (m.type === 'revoke') return handleRevoke(m);
+  if (m.type === 'edit') return handleEdit(m, mayRetry);
+  if (m.type === 'revoke') return handleRevoke(m, mayRetry);
   if (await prisma.dcMessage.findUnique({ where: { waMessageId: m.id }, select: { id: true } })) return;
   const phone = fromWaId(m.from);
   if (!phone) return;
@@ -215,22 +223,24 @@ export const downloadMedia = async (clientId: string, messageId: bigint): Promis
   }
 };
 
-const handleEdit = async (m: WaInMessage): Promise<void> => {
+const handleEdit = async (m: WaInMessage, mayRetry: boolean): Promise<void> => {
   const id = m.edit?.original_message_id;
   if (!id) return;
   const e = m.edit?.message;
   const body = e?.text?.body ?? e?.image?.caption ?? e?.video?.caption ?? e?.document?.caption;
   if (body === undefined) return;
   const orig = await prisma.dcMessage.findUnique({ where: { waMessageId: id }, select: { id: true, clientId: true, body: true, originalBody: true, direction: true, clientDeletedAt: true } });
+  if (!orig && mayRetry) throw new WaRetryLater(`Edit of an unknown message ${id}`);
   if (!orig || orig.direction !== 'IN' || orig.clientDeletedAt || orig.body === body) return;
   await prisma.dcMessage.update({ where: { id: orig.id }, data: { body, originalBody: orig.originalBody ?? orig.body, clientEditedAt: new Date() } });
   await publishDcMessage(prisma, orig.clientId, orig.id);
 };
 
-const handleRevoke = async (m: WaInMessage): Promise<void> => {
+const handleRevoke = async (m: WaInMessage, mayRetry: boolean): Promise<void> => {
   const id = m.revoke?.original_message_id;
   if (!id) return;
   const orig = await prisma.dcMessage.findUnique({ where: { waMessageId: id }, select: { id: true, clientId: true, direction: true, clientDeletedAt: true } });
+  if (!orig && mayRetry) throw new WaRetryLater(`Delete of an unknown message ${id}`);
   if (!orig || orig.direction !== 'IN' || orig.clientDeletedAt) return;
   // ADR 0140 §8: shows "Client deleted this message"; the text is not kept.
   await prisma.dcMessage.update({ where: { id: orig.id }, data: { clientDeletedAt: new Date(), body: null, originalBody: null } });

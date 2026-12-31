@@ -325,6 +325,25 @@ describe('paging', () => {
     expect(res.body.data.messages).toHaveLength(2);
   });
 
+  it('says when more changes remain than one changedSince answer holds', async () => {
+    const g = await prisma.conversation.create({
+      data: { type: 'GROUP', name: 'Changes', createdById: alice.id, members: { create: [{ userId: alice.id, role: 'OWNER' }, { userId: bob.id }] } },
+    });
+    const editedAt = new Date();
+    const since = new Date(editedAt.getTime() - 1000).toISOString();
+    const at = (qs: string) => request(app).get(`${conv}/${g.id}/messages${qs}`).set(auth(bob.id));
+    await prisma.message.createMany({
+      data: Array.from({ length: 200 }, (_, i) => ({ conversationId: g.id, senderId: alice.id, body: `ch ${i}`, clientId: `ch-${tag}-${i}`, editedAt })),
+    });
+    const full = await at(`?changedSince=${since}`);
+    expect(full.body.data.messages).toHaveLength(200);
+    expect(full.body.data.hasMoreAfter).toBe(false);
+    await prisma.message.create({ data: { conversationId: g.id, senderId: alice.id, body: 'ch 200', clientId: `ch-${tag}-200`, editedAt } });
+    const over = await at(`?changedSince=${since}`);
+    expect(over.body.data.messages).toHaveLength(200);
+    expect(over.body.data.hasMoreAfter).toBe(true);
+  });
+
   it('rejects mixed cursors and bad ids', async () => {
     expect((await get(`?before=1&after=2`)).status).toBe(400);
     expect((await get(`?before=abc`)).status).toBe(400);

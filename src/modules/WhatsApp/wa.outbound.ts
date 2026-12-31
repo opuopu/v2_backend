@@ -17,6 +17,8 @@ export const enqueueDcSend = async (messageId: bigint): Promise<void> => {
 };
 
 const NOT_SET_UP = 'WhatsApp is not set up yet';
+/** ADR 0140: templates (and automatic replies) stop for a client who opted out; free text inside the window is still sent. */
+export const OPTED_OUT_NOT_SENT = 'This client opted out of WhatsApp messages. Templates and automatic replies are not sent.';
 
 export class WaSendFailure extends Error {
   constructor(
@@ -128,6 +130,8 @@ export const runDcSend = async (messageId: bigint, opts: { final: boolean }): Pr
   });
   // Already sent, or failed for good: nothing to do (the queue may run a job twice).
   if (!m || m.direction !== 'OUT' || m.sendStatus !== 'QUEUED' || m.waMessageId) return;
+  // The client may have opted out after this row was queued.
+  if (m.client.optedOut && (m.kind === 'TEMPLATE' || m.kind === 'AUTO_REPLY')) return markSendFailed(messageId, null, OPTED_OUT_NOT_SENT);
   await prisma.dcMessage.update({ where: { id: messageId }, data: { attempts: { increment: 1 } } });
   try {
     const creds = await loadWaCredentials();

@@ -110,4 +110,13 @@ describe('dcSafeBody', () => {
     expect(dcSafeBody({ maySeeNames: true }, 'TEMPLATE', 'Hello Nusrat', 'Nusrat')).toBe('Hello Nusrat');
     expect(dcSafeBody(hidden, 'TEXT', 'Hello Nusrat', 'Nusrat')).toBe('Hello Nusrat');
   });
+  it('also hides the name filled in at send time (templateVars), after the client was renamed', () => {
+    const vars = { name: 'Nusrat Karim', project: 'Website redesign', '1': 'Thursday' };
+    expect(dcSafeBody(hidden, 'TEMPLATE', 'Hello Nusrat Karim, about Website redesign on Thursday. Thanks Nusrat.', 'Nusrat Jahan Rupa', vars)).toBe(
+      'Hello Client, about Website redesign on Thursday. Thanks Client.',
+    );
+    expect(dcSafeBody(hidden, 'TEMPLATE', 'Dear Rahim', 'Karim Traders', { client_name: 'Rahim' })).toBe('Dear Client');
+    expect(dcSafeBody({ maySeeNames: true }, 'TEMPLATE', 'Dear Rahim', 'Karim Traders', { client_name: 'Rahim' })).toBe('Dear Rahim');
+    expect(dcSafeBody(hidden, 'TEMPLATE', 'Dear Rahim', 'Karim Traders', null)).toBe('Dear Rahim');
+  });
 });

@@ -10,6 +10,7 @@ vi.mock('../src/lib/prisma', () => ({
 
 import { invalidateOrgTree } from '../src/authz/orgTree';
 import { authorize, requireActor } from '../src/middlewares/requireActor';
+import { verifyAccessToken } from '../src/modules/Auth/auth.utils';
 
 const SECRET = 'test_access_secret'; // from tests/setup-env.ts
 
@@ -64,6 +65,14 @@ describe('requireActor', () => {
     expect(raw.status).toBe(200);
     expect(raw.body).toEqual({ id: 'u1', units: 2 });
     expect(bearer.status).toBe(200);
+  });
+
+  it('refuses a refresh token (typ refresh) signed with the access secret', async () => {
+    findUnique.mockResolvedValue(userRow());
+    const res = await request(app).get('/me').set('Authorization', token({ userId: 'u1', sessionVersion: 3, typ: 'refresh' }));
+    expect(res.status).toBe(401);
+    expect(verifyAccessToken(token({ userId: 'u1', sessionVersion: 3, typ: 'refresh' }))).toBeNull();
+    expect(verifyAccessToken(token())).toEqual({ userId: 'u1', sessionVersion: 3 });
   });
 
   it('P-001 / P-241 no session returns 401', async () => {
