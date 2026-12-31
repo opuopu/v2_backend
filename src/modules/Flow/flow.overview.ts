@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import type { Prisma } from '../../../generated/prisma/client';
+import { departmentKindOf, leadsTeam } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
@@ -156,6 +157,8 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     issuesToResolve: [] as { issueId: string; projectId: string; title: string; client: string; orderNumber: string; at: string }[],
     nextSteps: [] as { orderId: string; projectId: string; client: string; orderNumber: string | null; text: string; urgent: boolean }[],
     myOrders: [] as OrderRow[],
+    /** Operations Manager only: the teams they also head as Lead, with the Lead counts of those teams; null otherwise. */
+    lead: null as { teams: Unit[]; needsMember: number; inQc: number } | null,
   };
   const names = async (ids: string[]): Promise<Unit[]> => (ids.length ? prisma.orgUnit.findMany({ where: { id: { in: ids } }, orderBy: { name: 'asc' }, select: { id: true, name: true } }) : []);
   const group = (u: Unit, lead: Person | null, t: Tally | undefined): GroupRow => ({ id: u.id, name: u.name, lead, ...(t ?? zeroTally()) });
@@ -216,8 +219,8 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
       })
     ).flatMap((i) => (i.projectId ? [{ issueId: i.id, projectId: i.projectId, title: i.summary, client: i.clientName, orderNumber: i.orderNumber, at: i.createdAt.toISOString() }] : []));
 
-  if (role === 'OPS_LEADER') {
-    const teamIds = ctx.boardTeams;
+  // The Lead part of a team's dashboard: its issues, its orders waiting for a member and its people.
+  const fillLead = async (teamIds: string[]): Promise<Unit[]> => {
     const [units, people, waiting, issues] = await Promise.all([
       names(teamIds),
       prisma.membership.findMany({
@@ -228,7 +231,6 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
       prisma.order.findMany({ where: { AND: [ctx.where, teamOrderWhere(teamIds), statusWhere('needsMember')] }, orderBy: DUE_FIRST, take: CARD_LIMIT, select: rowSelect }),
       openIssuesOf({ AND: [teamOrderWhere(teamIds), { currentFor: { some: {} } }] }),
     ]);
-    out.scope = units.map((u) => u.name);
     out.issuesToResolve = issues;
     const seen = new Map<string, MemberRow>();
     for (const m of people) {
@@ -248,6 +250,38 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
         .sort((a, b) => a.inProgress - b.inProgress || a.name.localeCompare(b.name));
       return { ...b.row, ...facts(b), members };
     });
+    return units;
+  };
+
+  if (role === 'OPS_LEADER') {
+    out.scope = (await fillLead(ctx.boardTeams)).map((u) => u.name);
+  }
+
+  // A Manager who is also the Lead (Head) of a team, inside or outside their own line, gets that team's Lead parts on
+  // the Manager dashboard: issues to resolve, orders to give a member, its people and its backup. Only teams they head.
+  if (role === 'OPS_MANAGER') {
+    const headed = actor.memberships.filter((m) => leadsTeam(actor, tree, m.unitId) && tree.get(m.unitId)?.isActive && departmentKindOf(tree, m.unitId) === 'OPERATION').map((m) => m.unitId);
+    const leadIds = [...new Set(headed)];
+    if (leadIds.length) {
+      const units = await fillLead(leadIds);
+      const led = new Set(leadIds);
+      // The same team rule as the cards (teamOrderWhere), so the number equals the list it opens.
+      const mine = (o: (typeof light)[number]) => led.has(teamOf(o) ?? '');
+      out.lead = {
+        teams: units,
+        needsMember: light.filter((o) => mine(o) && statusOf({ ...o, teamId: teamOf(o) }) === 'needsMember').length,
+        inQc: light.filter((o) => mine(o) && statusOf({ ...o, teamId: teamOf(o) }) === 'inQc').length,
+      };
+      // A team they head outside their line is listed with the teams they manage.
+      const extra = units.filter((u) => !out.teams.some((t) => t.id === u.id));
+      if (extra.length) {
+        const leads = await opsLeadsOf(prisma, extra.map((u) => u.id), now);
+        out.teams.push(...extra.map((u) => {
+          const lead = leads.get(u.id);
+          return group(u, lead ? { id: lead.id, name: lead.fullName } : null, byTeam.get(u.id));
+        }));
+      }
+    }
   }
 
   if (role === 'OPS_MEMBER') {

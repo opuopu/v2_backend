@@ -19,7 +19,8 @@ import {
 import type { Actor, OrgTree, Person, Position } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
-import { onMemberMoved, onMemberRemoved } from './membership.hooks';
+import { leadTicketsHeldBy, onHeadChanged, onMemberMoved, onMemberRemoved } from './membership.hooks';
+import { publishDcClient } from '../DirectClient/dc.events';
 import type { AddMemberInput, MoveMemberInput } from './membership.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -71,9 +72,14 @@ const load = async (id: string): Promise<{ membership: MembershipView; target: P
   return { membership, target: toPerson(user) };
 };
 
+/** What to run after the commit of a leader change (live updates of the Direct Clients chats it touched). */
+export type AfterLeaderChange = () => Promise<void>;
+const nothingAfter: AfterLeaderChange = async () => undefined;
+
 /**
  * Makes room for a new leader: the unit's current Head (or, on BDT, its Manager) becomes a plain member. ADR 0099: a
- * Sales team may have several leaders, so nobody is moved there. Runs inside the transaction.
+ * Sales team may have several leaders, so nobody is moved there. Runs inside the transaction. With `newLeaderId`, a
+ * replaced Head hands over the team's Lead work (`onHeadChanged`): open Lead tickets, backups, client chats.
  */
 export const makeRoomForLeader = async (
   tx: Prisma.TransactionClient,
@@ -82,23 +88,51 @@ export const makeRoomForLeader = async (
   unitId: string,
   position: Position,
   exceptMembershipId: string | null = null,
-): Promise<void> => {
-  if ((position !== 'HEAD' && position !== 'MANAGER') || mayHaveSeveralLeaders(tree, unitId)) return;
+  newLeaderId: string | null = null,
+): Promise<AfterLeaderChange> => {
+  if ((position !== 'HEAD' && position !== 'MANAGER') || mayHaveSeveralLeaders(tree, unitId)) return nothingAfter;
   const current = await tx.membership.findMany({
     where: { unitId, position, ...(exceptMembershipId ? { NOT: { id: exceptMembershipId } } : {}) },
     select: membershipSelect,
   });
+  const dcClientIds = new Set<string>();
   for (const m of current) {
-    await tx.membership.update({ where: { id: m.id }, data: { position: 'MEMBER' } });
-    await writeAudit(tx, {
-      entity: 'MEMBERSHIP',
-      entityId: m.id,
-      action: 'UPDATE',
-      actorId: actor.id,
-      changes: { before: { position }, after: { position: 'MEMBER' } },
-      meta: { userId: m.userId, unitId, reason: 'REPLACED_BY_NEW_HEAD' },
-    });
+    const handOver = position === 'HEAD' && !!newLeaderId && newLeaderId !== m.userId;
+    const heldTickets = handOver ? await leadTicketsHeldBy(tx, unitId, m.userId) : [];
+    // A Manager who also led this team leaves it instead of becoming a plain member: a team post next to other posts
+    // can only be HEAD (rules.ts canChangePosition), and a member post would narrow his Manager screens.
+    const otherPosts = await tx.membership.count({ where: { userId: m.userId, NOT: { id: m.id } } });
+    if (otherPosts > 0) {
+      await tx.membership.delete({ where: { id: m.id } });
+      await onMemberRemoved(tx, { userId: m.userId, unitId, actorId: actor.id });
+      await writeAudit(tx, {
+        entity: 'MEMBERSHIP',
+        entityId: m.id,
+        action: 'DELETE',
+        actorId: actor.id,
+        changes: { before: { unitId, position }, after: null },
+        meta: { userId: m.userId, unitId, reason: 'REPLACED_BY_NEW_HEAD' },
+      });
+    } else {
+      await tx.membership.update({ where: { id: m.id }, data: { position: 'MEMBER' } });
+      await writeAudit(tx, {
+        entity: 'MEMBERSHIP',
+        entityId: m.id,
+        action: 'UPDATE',
+        actorId: actor.id,
+        changes: { before: { position }, after: { position: 'MEMBER' } },
+        meta: { userId: m.userId, unitId, reason: 'REPLACED_BY_NEW_HEAD' },
+      });
+    }
+    if (handOver) {
+      const r = await onHeadChanged(tx, { teamId: unitId, oldHeadId: m.userId, newHeadId: newLeaderId!, actorId: actor.id, heldTickets });
+      for (const id of r.dcClientIds) dcClientIds.add(id);
+    }
   }
+  if (dcClientIds.size === 0) return nothingAfter;
+  return async () => {
+    for (const id of dcClientIds) await publishDcClient(prisma, id);
+  };
 };
 
 export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInput): Promise<MembershipView> => {
@@ -156,6 +190,7 @@ export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInp
     throw new AppError(403, FORBIDDEN);
   }
 
+  let afterCommit: AfterLeaderChange = nothingAfter;
   const created = await prisma.$transaction(async (tx) => {
     if (upper) {
       const row = await tx.membership.findUniqueOrThrow({ where: { userId_unitId: { userId: input.userId, unitId: upper.unitId } }, select: { id: true } });
@@ -169,7 +204,7 @@ export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInp
         meta: { userId: input.userId, reason: 'MOVED_TO_TEAM', teamId: input.unitId },
       });
     }
-    await makeRoomForLeader(tx, actor, tree, input.unitId, input.position);
+    afterCommit = await makeRoomForLeader(tx, actor, tree, input.unitId, input.position, null, input.userId);
     const row = await tx.membership.create({
       data: { userId: input.userId, unitId: input.unitId, position: input.position, addedById: actor.id },
       select: membershipSelect,
@@ -186,6 +221,7 @@ export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInp
     return row;
   });
   invalidateOrgTree();
+  await afterCommit();
   return view(created);
 };
 
@@ -200,8 +236,9 @@ export const changePosition = async (
   if (problem && position !== membership.position) throw new AppError(400, problem);
   if (!canChangePosition(actor, tree, target, membership, position)) throw new AppError(403, FORBIDDEN);
 
+  let afterCommit: AfterLeaderChange = nothingAfter;
   const updated = await prisma.$transaction(async (tx) => {
-    await makeRoomForLeader(tx, actor, tree, membership.unitId, position, membership.id);
+    afterCommit = await makeRoomForLeader(tx, actor, tree, membership.unitId, position, membership.id, membership.userId);
     const row = await tx.membership.update({ where: { id }, data: { position }, select: membershipSelect });
     await writeAudit(tx, {
       entity: 'MEMBERSHIP',
@@ -214,6 +251,7 @@ export const changePosition = async (
     return row;
   });
   invalidateOrgTree();
+  await afterCommit();
   return view(updated);
 };
 
