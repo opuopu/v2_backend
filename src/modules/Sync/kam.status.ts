@@ -170,17 +170,25 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
         const found = await tx.project.findMany({
           where: { projectKey: { in: [...byKey.keys()] } },
           orderBy: { createdAt: 'asc' },
-          select: { id: true, projectKey: true, status: true, origin: true, orders: { select: { orderKey: true } } },
+          select: { id: true, projectKey: true, status: true, origin: true, sourceId: true, sheetRow: true, notInSheetAt: true, orders: { select: { orderKey: true } } },
         });
 
         let n = 0;
         for (const p of found) {
-          // ADR 0040: a project made in the portal keeps its status.
-          if (p.origin !== 'KAM') continue;
           // ADR 0106: a client may have several threads; each follows the rows of its own orders.
           const own = new Set(p.orders.map((o) => normaliseOrderKey(o.orderKey)));
           const all = byKey.get(p.projectKey) ?? [];
-          const latest = latestStatus(own.size ? all.filter((r) => own.has(orderKeyOf(r.row))) : all);
+          const mine = own.size ? all.filter((r) => own.has(orderKeyOf(r.row))) : all;
+          // A new month's tab is a copy of the last one without Delivered and Cancelled rows. A project whose orders are
+          // in the current tab moves to it, so the screens (current tab only) keep showing it. A project made in the
+          // portal (no tab) and one whose orders are not here (last month's Delivered or Cancelled) stay as they are.
+          const sheetRow = mine.length > 0 ? Math.min(...mine.map((r) => r.sheetRow)) : null;
+          if (sheetRow !== null && p.sourceId !== null && (p.sourceId !== source.id || p.notInSheetAt !== null)) {
+            await tx.project.update({ where: { id: p.id }, data: { sourceId: source.id, sheetRow, notInSheetAt: null } });
+          }
+          // ADR 0040: a project made in the portal keeps its status.
+          if (p.origin !== 'KAM') continue;
+          const latest = latestStatus(mine);
           if (!latest || latest === p.status || keepsMaintenance(p.status, latest)) continue;
           await tx.workEvent.create({ data: { projectId: p.id, type: 'KAM_STATUS', meta: { from: p.status, to: latest }, createdAt: now } });
           await tx.project.update({ where: { id: p.id }, data: { status: latest, workActivityAt: now } });
