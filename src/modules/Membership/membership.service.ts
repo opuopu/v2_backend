@@ -12,15 +12,21 @@ import {
   canChangePosition,
   canMoveMember,
   canRemoveMember,
+  holdsOpsLinePost,
+  isOpsTeamHead,
+  leavesTeamLeadOrphaned,
   managesAnotherLine,
   mayHaveSeveralLeaders,
   positionProblem,
+  REMOVE_TEAM_LEAD_FIRST,
+  withoutTeamLeadPosts,
 } from '../../authz/rules';
 import type { Actor, OrgTree, Person, Position } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { leadTicketsHeldBy, onHeadChanged, onMemberMoved, onMemberRemoved } from './membership.hooks';
-import { publishDcClient } from '../DirectClient/dc.events';
+import { publishDcClient, publishDcRemoved } from '../DirectClient/dc.events';
+import { dcResyncClient } from '../DirectClient/dc.resync';
 import type { AddMemberInput, MoveMemberInput } from './membership.validation';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -96,6 +102,8 @@ export const makeRoomForLeader = async (
     select: membershipSelect,
   });
   const dcClientIds = new Set<string>();
+  const dcRemoved: { clientId: string; userIds: string[] }[] = [];
+  let handedOver = false;
   for (const m of current) {
     const handOver = position === 'HEAD' && !!newLeaderId && newLeaderId !== m.userId;
     const heldTickets = handOver ? await leadTicketsHeldBy(tx, unitId, m.userId) : [];
@@ -125,14 +133,31 @@ export const makeRoomForLeader = async (
       });
     }
     if (handOver) {
+      handedOver = true;
       const r = await onHeadChanged(tx, { teamId: unitId, oldHeadId: m.userId, newHeadId: newLeaderId!, actorId: actor.id, heldTickets });
       for (const id of r.dcClientIds) dcClientIds.add(id);
+      dcRemoved.push(...r.dcRemoved);
     }
   }
-  if (dcClientIds.size === 0) return nothingAfter;
+  // A team that had no Head: nobody hands over, so the new Head joins the team's client chats right after the commit
+  // instead of at the next 10-minute resync.
+  const joinChats = position === 'HEAD' && !!newLeaderId && !handedOver && tree.get(unitId)?.type === 'TEAM';
+  if (dcClientIds.size === 0 && dcRemoved.length === 0 && !joinChats) return nothingAfter;
   return async () => {
+    for (const r of dcRemoved) await publishDcRemoved(prisma, r.clientId, r.userIds);
     for (const id of dcClientIds) await publishDcClient(prisma, id);
+    // Saved already: a failed resync is caught up by the 10-minute job instead of failing the request.
+    if (joinChats) await resyncTeamClients(unitId).catch(() => undefined);
   };
+};
+
+/** Runs the per-client resync for every open Direct Clients chat of this team (adds missing automatic people). */
+export const resyncTeamClients = async (teamId: string): Promise<void> => {
+  const clients = await prisma.directClient.findMany({
+    where: { status: { not: 'ARCHIVED' }, OR: [{ teamId }, { teamLinks: { some: { teamId } } }] },
+    select: { id: true },
+  });
+  for (const c of clients) await dcResyncClient(c.id);
 };
 
 export const addMember = async (actor: Actor, tree: OrgTree, input: AddMemberInput): Promise<MembershipView> => {
@@ -234,7 +259,13 @@ export const changePosition = async (
   const { membership, target } = await load(id);
   const problem = positionProblem(tree, membership.unitId, position);
   if (problem && position !== membership.position) throw new AppError(400, problem);
-  if (!canChangePosition(actor, tree, target, membership, position)) throw new AppError(403, FORBIDDEN);
+  if (!canChangePosition(actor, tree, target, membership, position)) {
+    // Allowed but for the team Lead posts that still hang on this line post: say what to do first.
+    if (leavesTeamLeadOrphaned(tree, target, membership, position) && canChangePosition(actor, tree, withoutTeamLeadPosts(tree, target), membership, position)) {
+      throw new AppError(409, REMOVE_TEAM_LEAD_FIRST);
+    }
+    throw new AppError(403, FORBIDDEN);
+  }
 
   let afterCommit: AfterLeaderChange = nothingAfter;
   const updated = await prisma.$transaction(async (tx) => {
@@ -257,7 +288,12 @@ export const changePosition = async (
 
 export const removeMember = async (actor: Actor, tree: OrgTree, id: string): Promise<void> => {
   const { membership, target } = await load(id);
-  if (!canRemoveMember(actor, tree, target, membership)) throw new AppError(403, FORBIDDEN);
+  if (!canRemoveMember(actor, tree, target, membership)) {
+    if (leavesTeamLeadOrphaned(tree, target, membership, null) && canRemoveMember(actor, tree, withoutTeamLeadPosts(tree, target), membership)) {
+      throw new AppError(409, REMOVE_TEAM_LEAD_FIRST);
+    }
+    throw new AppError(403, FORBIDDEN);
+  }
 
   await prisma.$transaction(async (tx) => {
     await tx.membership.delete({ where: { id } });
@@ -314,7 +350,15 @@ export const moveMember = async (
   return view(moved);
 };
 
-export type CandidateView = { id: string; employeeId: string; fullName: string };
+export type CandidateView = {
+  id: string;
+  employeeId: string;
+  fullName: string;
+  /** ADR 0146: Head or Deputy of an Operation service line. */
+  isManager: boolean;
+  /** ADR 0146: the name of an Operation team the person leads (first by name), or null. */
+  leadsTeam: string | null;
+};
 
 /**
  * Search of active users. The Super Admin finds anyone, to add them. ADR 0102 §9: a Manager choosing a team's Lead
@@ -322,7 +366,7 @@ export type CandidateView = { id: string; employeeId: string; fullName: string }
  */
 export const searchCandidates = async (actor: Actor, tree: OrgTree, q: string, teamId?: string): Promise<CandidateView[]> => {
   if (!canAddPeople(actor) && !(teamId && canChangeLead(actor, tree, teamId))) throw new AppError(403, ADD_PEOPLE_ONLY);
-  return prisma.user.findMany({
+  const rows = await prisma.user.findMany({
     where: {
       accountStatus: 'ACTIVE',
       deletedAt: null,
@@ -331,8 +375,13 @@ export const searchCandidates = async (actor: Actor, tree: OrgTree, q: string, t
         { OR: [{ fullName: { contains: q, mode: 'insensitive' as const } }, { employeeId: { contains: q, mode: 'insensitive' as const } }] },
       ],
     },
-    select: { id: true, employeeId: true, fullName: true },
+    select: { id: true, employeeId: true, fullName: true, memberships: { select: { unitId: true, position: true, unit: { select: { name: true } } } } },
     orderBy: { fullName: 'asc' },
     take: 20,
   });
+  return rows.map(({ memberships, ...u }) => ({
+    ...u,
+    isManager: holdsOpsLinePost(tree, memberships),
+    leadsTeam: memberships.filter((m) => isOpsTeamHead(tree, m)).map((m) => m.unit.name).sort((a, b) => a.localeCompare(b))[0] ?? null,
+  }));
 };

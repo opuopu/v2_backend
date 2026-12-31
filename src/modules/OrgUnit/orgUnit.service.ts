@@ -10,6 +10,8 @@ import {
   canAppointHead,
   canBlock,
   canChangeLead,
+  canTakeLead,
+  holdsOpsLinePost,
   canCreateDepartmentOrServiceLine,
   canCreateTeam,
   canEditDepartmentOrServiceLine,
@@ -35,6 +37,7 @@ import {
 import type { Actor, OrgTree } from '../../authz/types';
 import { writeAudit } from '../../lib/audit';
 import { onMemberRemoved } from '../Membership/membership.hooks';
+import { makeRoomForLeader, type AfterLeaderChange } from '../Membership/membership.service';
 import { prisma } from '../../lib/prisma';
 import { mustChangePasswordNow } from '../../lib/testAccounts';
 import { listBaseWhere, OPEN_PROJECT_WHERE } from '../Project/project.service';
@@ -291,10 +294,17 @@ export const changeLead = async (
   if (!team || (team.type !== 'TEAM' && !line)) throw new AppError(404, 'Team not found');
   if (!team.isActive) throw new AppError(400, line ? 'This service line is closed' : 'This team is closed');
   if (line ? !canAddPeople(actor) : !canChangeLead(actor, tree, teamId)) throw new AppError(403, FORBIDDEN);
+  // ADR 0146 "Take the lead": the line's Head makes themself the team's Lead; nobody else names themself.
+  const self = input.userId === actor.id;
+  if (self) {
+    if (actor.memberships.some((m) => m.unitId === teamId && m.position === 'HEAD')) throw new AppError(400, 'You are already the Lead');
+    if (!canTakeLead(actor, tree, teamId)) throw new AppError(403, FORBIDDEN);
+  }
 
+  let afterCommit: AfterLeaderChange = async () => undefined;
   const result = await prisma.$transaction(async (tx) => {
     // Before anything about the person is said, so a refused caller learns nothing.
-    if (!canAddPeople(actor) && !(await tx.membership.findFirst({ where: { userId: input.userId, unitId: teamId }, select: { id: true } }))) {
+    if (!self && !canAddPeople(actor) && !(await tx.membership.findFirst({ where: { userId: input.userId, unitId: teamId }, select: { id: true } }))) {
       throw new AppError(403, ADD_PEOPLE_ONLY);
     }
     await loadLead(tx, input.userId);
@@ -314,7 +324,10 @@ export const changeLead = async (
           where: { unitId: teamId, position: 'HEAD' },
           select: { id: true, userId: true },
         });
-    if (current) await tx.membership.update({ where: { id: current.id }, data: { position: 'MEMBER' } });
+    // ADR 0146: the same hand-over as Settings › People: open Lead tickets, backups and client chats move to the new
+    // Lead, and a Manager who led the team leaves it instead of becoming a plain member. With no Head yet, the new Lead
+    // joins the team's client chats right after the commit.
+    if (current || team.type === 'TEAM') afterCommit = await makeRoomForLeader(tx, actor, tree, teamId, 'HEAD', here?.id ?? null, input.userId);
     const lead = here
       ? await tx.membership.update({ where: { id: here.id }, data: { position: 'HEAD' }, select: { id: true, userId: true } })
       : await tx.membership.create({
@@ -333,6 +346,7 @@ export const changeLead = async (
     return { ...unit, lead: { membershipId: lead.id, userId: lead.userId } };
   });
   invalidateOrgTree();
+  await afterCommit();
   return result;
 };
 
@@ -498,6 +512,8 @@ export type TreeMember = {
   canManage: boolean;
   /** Only filled for Super Admin and for people allowed to manage this member. */
   email: string | null;
+  /** ADR 0146: Head of this team and also an Operations Manager (Head or Deputy of an Operation service line). */
+  alsoManager: boolean;
 };
 
 export type TreeUnit = UnitView & {
@@ -514,6 +530,8 @@ export type TreeUnit = UnitView & {
   canAppointHead: boolean;
   /** Change this team's Lead with the one-step route (ADR 0036). */
   canChangeLead: boolean;
+  /** ADR 0146: the caller (Head of this team's Operation line) may make themself its Lead. */
+  canTakeLead: boolean;
   /** ADR 0099: a Sales team may have several leaders. */
   severalLeaders: boolean;
   /** ADR 0099: move this team to another sub-department (Super Admin). */
@@ -608,6 +626,7 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
     canEdit: canEdit(actor, tree, unit),
     canAppointHead: canAppointHead(actor, tree, unit.id),
     canChangeLead: canChangeLead(actor, tree, unit.id),
+    canTakeLead: unit.type === 'TEAM' && canTakeLead(actor, tree, unit.id),
     severalLeaders: mayHaveSeveralLeaders(tree, unit.id),
     canMove: unit.type === 'TEAM' && isSuperAdmin(actor),
     canClose: unit.type !== 'DEPARTMENT' && canEdit(actor, tree, unit),
@@ -643,6 +662,7 @@ export const getOrgTreeView = async (actor: Actor, tree: OrgTree, scope?: TeamSc
           mustChangePassword: mustChangePasswordNow(u),
           lastLoginAt: u.lastLoginAt,
           canManage: canManageMember,
+          alsoManager: m.position === 'HEAD' && holdsOpsLinePost(tree, u.memberships),
         };
       })
       .sort((a, b) => rank[a.position] - rank[b.position] || a.name.localeCompare(b.name)),

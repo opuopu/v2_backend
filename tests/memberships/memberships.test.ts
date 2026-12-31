@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // An in-memory stand-in for the Prisma calls of requireActor and the membership routes.
 // It also enforces the real database rule: one HEAD per unit, except a Sales team (ADR 0099).
-const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
+const { db, fake, moveAllowed, hook, resync } = vi.hoisted(() => {
   type Row = Record<string, any>;
   const db = {
     users: [] as Row[],
@@ -12,6 +12,7 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
     memberships: [] as Row[],
     designations: [] as Row[],
     audits: [] as Row[],
+    clients: [] as Row[],
   };
   let seq = 0;
   const id = () => `90000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
@@ -60,7 +61,14 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
       findMany: async ({ where }: Row) =>
         db.users
           .filter((x) => matches(x, where))
-          .map((u) => ({ id: u.id, employeeId: u.employeeId, fullName: u.fullName })),
+          .map((u) => ({
+            id: u.id,
+            employeeId: u.employeeId,
+            fullName: u.fullName,
+            memberships: db.memberships
+              .filter((m) => m.userId === u.id)
+              .map((m) => ({ unitId: m.unitId, position: m.position, unit: { name: db.units.find((x) => x.id === m.unitId)?.name } })),
+          })),
       update: async ({ where, data }: Row) => {
         Object.assign(db.users.find((x) => x.id === where.id)!, data);
         return { id: where.id };
@@ -79,6 +87,11 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
         const u = db.units.find((x) => x.id === (where as { id: string }).id);
         return u ? { name: u.id } : null;
       },
+    },
+    // Direct Clients chats of a team (the after-commit resync of a new Head).
+    directClient: {
+      findMany: async ({ where }: Row) =>
+        db.clients.filter((c) => (where.OR as Row[]).some((w) => w.teamId === c.teamId || w.teamLinks?.some?.teamId === c.teamId)).map((c) => ({ id: c.id })),
     },
     designation: { findFirst: async ({ where }: Row) => db.designations.find((d) => matches(d, where)) ?? null },
     membership: {
@@ -127,7 +140,7 @@ const { db, fake, moveAllowed, hook } = vi.hoisted(() => {
       }
     },
   };
-  return { db, fake, moveAllowed: { value: false }, hook: vi.fn(async () => undefined) };
+  return { db, fake, moveAllowed: { value: false }, hook: vi.fn(async () => undefined), resync: vi.fn(async () => [] as string[]) };
 });
 
 vi.mock('../../src/lib/prisma', () => ({ prisma: fake }));
@@ -141,8 +154,9 @@ vi.mock('../../src/modules/Membership/membership.hooks', () => ({
   onMemberMoved: hook,
   onMemberRemoved: async () => undefined,
   leadTicketsHeldBy: async () => [],
-  onHeadChanged: async () => ({ dcClientIds: [] }),
+  onHeadChanged: async () => ({ dcClientIds: [], dcRemoved: [] }),
 }));
+vi.mock('../../src/modules/DirectClient/dc.resync', () => ({ dcResyncClient: resync }));
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
@@ -226,7 +240,9 @@ beforeEach(() => {
   invalidateOrgTree();
   moveAllowed.value = false;
   hook.mockClear();
+  resync.mockClear();
   db.audits = [];
+  db.clients = [{ id: 'client-a1', teamId: TEAM_A1 }];
   db.users = [
     person(SA, 'SUPER_ADMIN'),
     ...[SALES_LEAD, OPS_HEAD, SLM, TL, CO, CO2, STL, MEMBER, SMEMBER, FREE, B1_MEMBER].map((id) => person(id)),
@@ -522,7 +538,18 @@ describe('candidate search', () => {
     const res = await search(SA, 'Person 011');
     expect(res.status).toBe(200);
     expect(res.body.data.map((x: any) => x.id)).toEqual([FREE]);
-    expect(Object.keys(res.body.data[0]).sort()).toEqual(['employeeId', 'fullName', 'id']);
+    expect(Object.keys(res.body.data[0]).sort()).toEqual(['employeeId', 'fullName', 'id', 'isManager', 'leadsTeam']);
+  });
+
+  it('ADR 0146: marks Operations Managers and the Operation team a person leads', async () => {
+    const one = async (q: string) => (await search(SA, q)).body.data[0];
+    expect(await one('Person 004')).toMatchObject({ id: SLM, isManager: true, leadsTeam: null });
+    expect(await one('Person 005')).toMatchObject({ id: TL, isManager: false, leadsTeam: 'Team A1' });
+    expect(await one('Person 011')).toMatchObject({ isManager: false, leadsTeam: null });
+    // A Sales Team Lead leads no Operation team.
+    expect(await one('Person 007')).toMatchObject({ id: STL, isManager: false, leadsTeam: null });
+    expect((await add(SA, body(TEAM_A1, 'HEAD', SLM))).status).toBe(201);
+    expect(await one('Person 004')).toMatchObject({ isManager: true, leadsTeam: 'Team A1' });
   });
 
   it("offers a team's own members (not its Lead) when picking that team's Lead, and only then", async () => {
@@ -581,5 +608,59 @@ describe('an Operations Manager who also leads a team', () => {
     expect((await setPos(SA, mid(TL, TEAM_A1), 'HEAD')).status).toBeLessThan(300);
     expect(heads(TEAM_A1).map((m) => m.userId)).toEqual([TL]);
     expect(db.memberships.filter((m) => m.userId === SLM).map((m) => [m.unitId, m.position])).toEqual([[LINE_A, 'HEAD']]);
+  });
+});
+
+describe('the line post of a Manager who leads a team (ADR 0146)', () => {
+  it('removing or demoting the only line post is refused with what to do first, until the team post is gone', async () => {
+    expect((await add(SA, body(TEAM_A1, 'HEAD', SLM))).status).toBe(201);
+    const rm = await remove(SA, mid(SLM, LINE_A));
+    expect(rm.status).toBe(409);
+    expect(rm.body.message).toBe('Remove their team Lead posts first.');
+    const demote = await setPos(SA, mid(SLM, LINE_A), 'MEMBER');
+    expect(demote.status).toBe(409);
+    expect(demote.body.message).toBe('Remove their team Lead posts first.');
+    // Someone who may not act on the line post learns nothing more.
+    expect((await remove(TL, mid(SLM, LINE_A))).status).toBe(403);
+    expect((await remove(SA, mid(SLM, TEAM_A1))).status).toBeLessThan(300);
+    expect((await remove(SA, mid(SLM, LINE_A))).status).toBeLessThan(300);
+  });
+});
+
+describe('a team Lead made Operations Manager (ADR 0146)', () => {
+  it('the Super Admin adds the team Lead as Head of a line: the team Lead post stays', async () => {
+    const res = await add(SA, body(LINE_B, 'HEAD', TL));
+    expect(res.status).toBe(201);
+    expect(db.memberships.filter((m) => m.userId === TL).map((m) => [m.unitId, m.position]).sort()).toEqual(
+      [[LINE_B, 'HEAD'], [TEAM_A1, 'HEAD']].sort(),
+    );
+  });
+
+  it('a plain team Member or Deputy is still refused as a line Head', async () => {
+    expect((await add(SA, body(LINE_B, 'HEAD', B1_MEMBER))).status).toBe(409);
+    expect((await add(SA, body(LINE_B, 'HEAD', CO))).status).toBe(409);
+  });
+
+  it('changing the team Lead later: he leaves the team and stays Manager', async () => {
+    expect((await add(SA, body(LINE_B, 'HEAD', TL))).status).toBe(201);
+    expect((await setPos(SA, mid(MEMBER, TEAM_A1), 'HEAD')).status).toBe(200);
+    expect(db.memberships.filter((m) => m.userId === TL).map((m) => [m.unitId, m.position])).toEqual([[LINE_B, 'HEAD']]);
+  });
+});
+
+describe('a new Head of a team with no Head joins its client chats right away', () => {
+  it('a hand-over from an old Head does not run it (the hand-over moves the chats)', async () => {
+    expect((await setPos(SA, mid(MEMBER, TEAM_A1), 'HEAD')).status).toBe(200);
+    expect(resync).not.toHaveBeenCalled();
+  });
+
+  it('changePosition and addMember on a team with no Head run the client resync after the commit', async () => {
+    db.memberships = db.memberships.filter((m) => !(m.userId === TL && m.unitId === TEAM_A1));
+    expect((await setPos(SA, mid(MEMBER, TEAM_A1), 'HEAD')).status).toBe(200);
+    expect(resync).toHaveBeenCalledWith('client-a1');
+    resync.mockClear();
+    db.memberships = db.memberships.filter((m) => m.userId !== MEMBER);
+    expect((await add(SA, body(TEAM_A1, 'HEAD'))).status).toBe(201);
+    expect(resync).toHaveBeenCalledWith('client-a1');
   });
 });

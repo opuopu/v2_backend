@@ -448,11 +448,10 @@ describe('ADR 0116: Operations Manager from a team', () => {
     expect(audit?.meta).toMatchObject({ reason: 'MOVED_UP_TO_MANAGER' });
   });
 
-  it('never moves a team Leader or someone outside Operation, and names their post', async () => {
+  it('ADR 0146: a team Leader becomes Manager and stays Lead; someone outside Operation is never moved', async () => {
     const lead = await makeManager(admin, lineB, tlA1.id, true);
-    expect(lead.status).toBe(409);
-    expect(lead.body.message).toMatch(/ is a Leader of Team A1 .+\. Remove them from that team first/);
-    expect(lead.body.code).toBeUndefined();
+    expect(lead.status, JSON.stringify(lead.body)).toBe(200);
+    expect(await headOf(lineB)).toContain(tlA1.id);
     const salesDev = await makeManager(admin, lineB, devSales.id, true);
     expect(salesDev.status).toBe(409);
     expect(salesDev.body.code).toBeUndefined();
