@@ -150,6 +150,8 @@ export const itemSelect = {
   meeting: { select: { id: true, scheduledAt: true, link: true, joinIds: true, cancelledAt: true } },
   // T-289: items sent before T-308 have no meeting row link; their card comes from the MEETING_SCHEDULED line.
   events: { where: { type: 'MEETING_SCHEDULED' as const }, select: { meta: true }, orderBy: { id: 'asc' as const }, take: 1 },
+  // ADR 0153: the quoted message of a reply.
+  replyTo: { select: { id: true, body: true, kind: true, cancelledAt: true, qcState: true, createdBy: person } },
 } as const;
 export type ItemRow = Prisma.WorkItemGetPayload<{ select: typeof itemSelect }>;
 
@@ -200,7 +202,18 @@ export const itemView = (i: ItemRow) => ({
   createdBy: i.createdBy,
   owner: i.owner,
   attachments: i.attachments,
+  replyTo: replyQuote(i.replyTo),
 });
+
+/**
+ * ADR 0153: the quote on a reply. A message held for QC (PENDING or FAILED, which Sales never sees) or deleted shows
+ * no text, so a reply never shows a reader something they could not open.
+ */
+const replyQuote = (r: ItemRow['replyTo']) => {
+  if (!r) return null;
+  const hidden = !!r.cancelledAt || r.qcState === 'PENDING' || r.qcState === 'FAILED';
+  return { id: r.id, author: r.createdBy.fullName, body: hidden ? null : r.body.slice(0, 300) };
+};
 
 // ───────────────────────── Open queue ─────────────────────────
 

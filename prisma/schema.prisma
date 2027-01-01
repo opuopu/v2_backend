@@ -440,19 +440,19 @@ model User {
   bdtUpdatesMarked    BdtUpdate[]        @relation("BdtUpdateSentBy")
 
   // ADR 0140: Direct Clients back-relations (no SQL)
-  dcClientsManaged  DirectClient[] @relation("DcOpsManager")
-  dcClientsCreated  DirectClient[] @relation("DcCreatedBy")
-  dcMemberships     DcMember[]     @relation("DcMemberUser")
-  dcMembersAdded    DcMember[]     @relation("DcMemberAddedBy")
-  dcMessagesSent    DcMessage[]    @relation("DcMessageSender")
-  dcAccess          DcAccess?      @relation("DcAccessUser")
-  dcAccessUpdated   DcAccess[]     @relation("DcAccessUpdatedBy")
-  dcSettingsUpdated DcSettings[]   @relation("DcSettingsUpdatedBy")
-  dcAuditLogs       DcAuditLog[]   @relation("DcAuditActor")
-  waConfigUpdated   WaConfig[]     @relation("WaConfigUpdatedBy")
+  dcClientsManaged  DirectClient[]       @relation("DcOpsManager")
+  dcClientsCreated  DirectClient[]       @relation("DcCreatedBy")
+  dcMemberships     DcMember[]           @relation("DcMemberUser")
+  dcMembersAdded    DcMember[]           @relation("DcMemberAddedBy")
+  dcMessagesSent    DcMessage[]          @relation("DcMessageSender")
+  dcAccess          DcAccess?            @relation("DcAccessUser")
+  dcAccessUpdated   DcAccess[]           @relation("DcAccessUpdatedBy")
+  dcSettingsUpdated DcSettings[]         @relation("DcSettingsUpdatedBy")
+  dcAuditLogs       DcAuditLog[]         @relation("DcAuditActor")
+  waConfigUpdated   WaConfig[]           @relation("WaConfigUpdatedBy")
   dcClientOpsLinks  DcClientOpsManager[] @relation("DcClientOpsManagerUser") // ADR 0144
-  dcContactAccess   DcContactAccess[] @relation("DcContactAccessUser") // ADR 0145
-  dcContactGranted  DcContactAccess[] @relation("DcContactAccessGrantedBy")
+  dcContactAccess   DcContactAccess[]    @relation("DcContactAccessUser") // ADR 0145
+  dcContactGranted  DcContactAccess[]    @relation("DcContactAccessGrantedBy")
 
   @@index([accountStatus])
   @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "users_name_trgm")
@@ -477,21 +477,21 @@ model OrgUnit {
 
   memberships         Membership[]
   authTokens          AuthToken[]
-  teamProjects        Project[]          @relation("ProjectTeam")
-  serviceLineProjects Project[]          @relation("ProjectServiceLine")
+  teamProjects        Project[]           @relation("ProjectTeam")
+  serviceLineProjects Project[]           @relation("ProjectServiceLine")
   teamAliases         TeamAlias[]
-  updateEntriesTeam   UpdateSheetEntry[] @relation("UpdateTeam")
-  updateEntriesLine   UpdateSheetEntry[] @relation("UpdateServiceLine")
-  issuesTeam          IssueEntry[]       @relation("IssueTeam")
-  issuesLine          IssueEntry[]       @relation("IssueServiceLine")
-  salesProfiles       Profile[]          @relation("ProfileSalesTeam")
-  deliveredOrders     Order[]            @relation("OrderDeliveredByTeam")
-  profileStations     ProfileStation[]   @relation("StationSalesTeam")
-  defaultOpsProfiles  Profile[]          @relation("ProfileDefaultOpsTeam") // ADR 0060 Q3
-  leadBackups         LeadBackup[]       @relation("BackupTeam")
-  dcClientsTeam       DirectClient[]     @relation("DcTeam") // ADR 0140, no SQL
-  dcClientsSalesTeam  DirectClient[]     @relation("DcSalesTeam")
-  extraTeamProjects   ProjectExtraTeam[] @relation("ProjectExtraTeam") // ADR 0142
+  updateEntriesTeam   UpdateSheetEntry[]  @relation("UpdateTeam")
+  updateEntriesLine   UpdateSheetEntry[]  @relation("UpdateServiceLine")
+  issuesTeam          IssueEntry[]        @relation("IssueTeam")
+  issuesLine          IssueEntry[]        @relation("IssueServiceLine")
+  salesProfiles       Profile[]           @relation("ProfileSalesTeam")
+  deliveredOrders     Order[]             @relation("OrderDeliveredByTeam")
+  profileStations     ProfileStation[]    @relation("StationSalesTeam")
+  defaultOpsProfiles  Profile[]           @relation("ProfileDefaultOpsTeam") // ADR 0060 Q3
+  leadBackups         LeadBackup[]        @relation("BackupTeam")
+  dcClientsTeam       DirectClient[]      @relation("DcTeam") // ADR 0140, no SQL
+  dcClientsSalesTeam  DirectClient[]      @relation("DcSalesTeam")
+  extraTeamProjects   ProjectExtraTeam[]  @relation("ProjectExtraTeam") // ADR 0142
   dcClientTeamLinks   DcClientTeam[]      @relation("DcClientTeamUnit") // ADR 0144
   dcClientSalesLinks  DcClientSalesTeam[] @relation("DcClientSalesTeamUnit")
 
@@ -1578,6 +1578,10 @@ model WorkItem {
   qcBy            User?           @relation("WorkItemQcBy", fields: [qcById], references: [id], onDelete: Restrict)
   qcAt            DateTime?       @db.Timestamptz(3)
   qcNote          String?
+  // ADR 0153: the message this one replies to, in the same thread. Cleared if that message is removed.
+  replyToId       String?         @db.Uuid
+  replyTo         WorkItem?       @relation("WorkItemReplies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies         WorkItem[]      @relation("WorkItemReplies")
   createdAt       DateTime        @default(now()) @db.Timestamptz(3)
 
   attachments WorkItemAttachment[]
@@ -1588,6 +1592,7 @@ model WorkItem {
   @@index([orderId, createdAt, id])
   @@index([status, fromSide, createdAt, id])
   @@index([orderId, qcState])
+  @@index([replyToId])
   @@map("work_items")
 }
 
