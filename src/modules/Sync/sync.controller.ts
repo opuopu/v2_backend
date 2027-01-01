@@ -1,4 +1,5 @@
 import { Request } from 'express';
+import { z } from 'zod';
 import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
@@ -40,4 +41,13 @@ const runs = catchAsync(async (req, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Sync runs retrieved', data: rows, meta });
 });
 
-export const SyncController = { statusNow, webhook, status, runs };
+/** ADR 0151: PUT /sync/fill-delivered-by { on }. */
+const fillBody = z.object({ on: z.boolean() });
+const setFill = catchAsync(async (req, res) => {
+  const { actor, tree } = context(req);
+  const { on } = fillBody.parse(req.body);
+  const data = await Service.setFillDeliveredBy(actor, tree, on);
+  sendResponse(res, { statusCode: 200, success: true, message: on ? 'Empty Delivered By cells will be filled' : 'Delivered By cells will not be filled', data });
+});
+
+export const SyncController = { statusNow, webhook, status, runs, setFill };

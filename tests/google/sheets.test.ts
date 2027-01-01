@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { describe, expect, it } from 'vitest';
 import { findHeaders } from '../../src/lib/google/headers';
-import { createSheetsClient, parseServiceAccount, SheetNotSharedError, SheetsError } from '../../src/lib/google/sheetsClient';
+import { createSheetsClient, parseServiceAccount, SheetNotSharedError, SheetNotWritableError, SheetsError } from '../../src/lib/google/sheetsClient';
 
 const HEADERS = [
   'Order Number',
@@ -97,7 +97,7 @@ describe('sheets client', () => {
     return { fetchFn, calls };
   };
 
-  it('reads a tab in one call as text with a read-only token', async () => {
+  it('reads a tab in one call as text', async () => {
     const { fetchFn, calls } = makeFetch([HEADERS, ['A1', 5, null]]);
     const client = createSheetsClient(account, { fetchFn });
     const rows = await client.readTab('sheetid', "Income 'Dec'");
@@ -110,7 +110,7 @@ describe('sheets client', () => {
     expect(calls.filter((c) => c.url.includes('sheets.googleapis.com'))).toHaveLength(1);
   });
 
-  it('asks for the read-only scope and reuses the token', async () => {
+  it('asks for the Sheets scope (ADR 0151: writes need it) and reuses the token', async () => {
     const { fetchFn, calls } = makeFetch([[]]);
     const client = createSheetsClient(account, { fetchFn });
     await client.readTab('s', 't');
@@ -118,7 +118,7 @@ describe('sheets client', () => {
     expect(calls.filter((c) => c.url.includes('oauth2'))).toHaveLength(1);
     const assertion = new URLSearchParams(String(calls[0].init?.body)).get('assertion')!;
     const claims = JSON.parse(Buffer.from(assertion.split('.')[1], 'base64url').toString());
-    expect(claims.scope).toBe('https://www.googleapis.com/auth/spreadsheets.readonly');
+    expect(claims.scope).toBe('https://www.googleapis.com/auth/spreadsheets');
   });
 
   describe('links hidden behind words in the Instruction Sheet column', () => {
@@ -156,5 +156,49 @@ describe('sheets client', () => {
     await expect(
       createSheetsClient(account, { fetchFn: makeFetch(undefined, 404).fetchFn }).readTab('s', 't'),
     ).rejects.toThrow('cannot be found (404)');
+  });
+
+  describe('ADR 0151: dropdown options, cell reads and writes', () => {
+    const route = (answer: (url: string, init?: RequestInit) => Response) => {
+      const calls: { url: string; init?: RequestInit }[] = [];
+      const fetchFn = (async (url: string, init?: RequestInit) => {
+        calls.push({ url, init });
+        if (url.includes('oauth2')) return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }));
+        return answer(url, init);
+      }) as unknown as typeof fetch;
+      return { client: createSheetsClient(account, { fetchFn, wait: async () => undefined }), calls: () => calls.filter((c) => !c.url.includes('oauth2')) };
+    };
+
+    it('reads the first dropdown list of the column', async () => {
+      const list = { type: 'ONE_OF_LIST', values: [{ userEnteredValue: 'Team Astra | Rabby' }, { userEnteredValue: ' ' }, { userEnteredValue: 'Game Rangers | Rafsan' }] };
+      const { client, calls } = route(() => new Response(JSON.stringify({ sheets: [{ data: [{ rowData: [{ values: [{}] }, { values: [{ dataValidation: { condition: list } }] }] }] }] })));
+      expect(await client.listOptions('s', 'Jan', 3)).toEqual(['Team Astra | Rabby', 'Game Rangers | Rafsan']);
+      expect(new URL(calls()[0].url).searchParams.get('ranges')).toBe("'Jan'!D2:D201");
+    });
+
+    it('reads single cells and writes them in one batchUpdate as typed text', async () => {
+      const { client, calls } = route((url) => (url.includes('batchGet') ? new Response(JSON.stringify({ valueRanges: [{ values: [['x']] }, {}] })) : new Response('{}')));
+      expect([...(await client.readCells('s', 'Jan', ['D2', 'D3']))]).toEqual([['D2', 'x'], ['D3', '']]);
+      await client.writeCells('s', 'Jan', [{ cell: 'D3', value: 'Team Astra | Rabby' }]);
+      const write = calls()[1];
+      expect(write.url).toContain('/values:batchUpdate');
+      expect(write.init?.method).toBe('POST');
+      expect(JSON.parse(String(write.init?.body))).toEqual({ valueInputOption: 'RAW', data: [{ range: "'Jan'!D3", values: [['Team Astra | Rabby']] }] });
+    });
+
+    it('a refused write names the account to share as Editor; 429 is tried once more', async () => {
+      const denied = route(() => new Response('{}', { status: 403 }));
+      const w = denied.client.writeCells('s', 'Jan', [{ cell: 'D3', value: 'x' }]);
+      await expect(w).rejects.toBeInstanceOf(SheetNotWritableError);
+      await expect(w).rejects.toThrow(`The portal can't write to the sheet: share it as Editor with ${account.client_email}`);
+
+      let n = 0;
+      const busy = route(() => new Response('{}', { status: ++n === 1 ? 429 : 200 }));
+      await busy.client.writeCells('s', 'Jan', [{ cell: 'D3', value: 'x' }]);
+      expect(busy.calls()).toHaveLength(2);
+      const down = route(() => new Response('{}', { status: 503 }));
+      await expect(down.client.writeCells('s', 'Jan', [{ cell: 'D3', value: 'x' }])).rejects.toThrow('503');
+      expect(down.calls()).toHaveLength(2);
+    });
   });
 });

@@ -20,7 +20,7 @@ vi.mock('../../src/lib/prisma', () => ({
     orgUnit: { findMany: async () => [{ id: 'team-a', name: 'FSD Team 4' }] },
   },
 }));
-vi.mock('../../src/lib/google/readTab', () => ({ readSheetTab: vi.fn() }));
+vi.mock('../../src/lib/google/readTab', () => ({ readSheetTab: vi.fn(), sheetCells: undefined }));
 vi.mock('../../src/modules/Sync/kam.status', () => ({ runStatusSyncInSlot: statusRun }));
 vi.mock('../../src/modules/Work/work.kamImport', () => ({ autoImportNew: importRun }));
 

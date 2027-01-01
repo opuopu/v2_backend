@@ -61,12 +61,14 @@ const { db, fake, readTab, counters } = vi.hoisted(() => {
     },
     workEvent: { create: async ({ data }: Row) => db.events.push(data) },
     syncRun: { create: async ({ data }: Row) => db.runs.push(data) },
+    // ADR 0151: the Delivered By switch, never set here (on).
+    appSetting: { findUnique: async () => null },
   };
   return { db, fake, readTab, counters };
 });
 
 vi.mock('../../src/lib/prisma', () => ({ prisma: fake }));
-vi.mock('../../src/lib/google/readTab', () => ({ readSheetTab: readTab }));
+vi.mock('../../src/lib/google/readTab', () => ({ readSheetTab: readTab, sheetCells: undefined }));
 vi.mock('../../src/modules/Notification/notification.service', async (orig) => ({
   ...(await orig<object>()),
   notifyNow: vi.fn(async () => undefined),
