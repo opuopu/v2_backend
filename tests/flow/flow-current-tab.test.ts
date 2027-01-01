@@ -49,7 +49,8 @@ beforeAll(async () => {
       select: { id: true },
     })
   ).id;
-  const year = 1000 + randomInt(0, 800);
+  // Far ahead, so this file's December tab is the newest older tab and its rows lead the safety list.
+  const year = 3000 + randomInt(0, 5000);
   dec = (await prisma.sheetSource.create({ data: { month: new Date(Date.UTC(year, 11, 1)), spreadsheetId: `ct-${tag}`, tabName: `CT December ${tag}`, createdById: adminId }, select: { id: true } })).id;
   // One tab may be Current: this file borrows the flag and gives it back in afterAll.
   realCurrent = (await prisma.sheetSource.findFirst({ where: { isCurrent: true }, select: { id: true } }))?.id ?? null;
@@ -93,6 +94,27 @@ describe('ADR 0147: only the current KAM tab', () => {
     } finally {
       await prisma.sheetSource.update({ where: { id: dec }, data: { isCurrent: false } });
       await prisma.sheetSource.update({ where: { id: jan }, data: { isCurrent: true } });
+    }
+  });
+
+  it('the Super Admin sees an open order of an older tab in the safety list; nobody else gets the list', async () => {
+    const res = await request(app).get('/api/v1/flow/overview').set(auth(adminId));
+    expect(res.status).toBe(200);
+    const list = res.body.data.notInTab as { total: number; rows: { orderId: string; client: string; orderNumber: string; lastMonth: string }[] };
+    const mine = list.rows.filter((r) => Object.values(orders).includes(r.orderId));
+    expect(mine.map((r) => r.orderId)).toEqual([orders.decOpen]);
+    expect(mine[0]).toMatchObject({ client: `Client ${tag}`, orderNumber: num('decOpen') });
+    expect(mine[0].lastMonth).toMatch(/^\d{4}-12$/);
+    expect(list.total).toBeGreaterThanOrEqual(1);
+    const viewer = (
+      await prisma.user.create({ data: { employeeId: `CT-${tag}-Viewer`, fullName: `Viewer ${tag}`, email: `ct-${tag}-v@example.test`, accountStatus: 'ACTIVE', systemRole: 'VIEWER' }, select: { id: true } })
+    ).id;
+    try {
+      const v = await request(app).get('/api/v1/flow/overview').set(auth(viewer));
+      expect(v.status).toBe(200);
+      expect(v.body.data.notInTab).toBeNull();
+    } finally {
+      await prisma.user.deleteMany({ where: { id: viewer } });
     }
   });
 

@@ -143,6 +143,12 @@ export const listBaseWhere = (includeGone = false): Prisma.ProjectWhereInput => 
   AND: [{ OR: [{ source: { isCurrent: true } }, { sourceId: null }] }, includeGone ? {} : { notInSheetAt: null }],
 });
 
+/**
+ * ADR 0147: an order synced from the tab marked Current, or made in the portal. Every order list and count uses it,
+ * next to `listBaseWhere` on its project. Follows the Current flag live; a direct link to an older order still opens.
+ */
+export const currentTabOrderWhere = (): Prisma.OrderWhereInput => ({ OR: [{ source: { isCurrent: true } }, { sourceId: null }] });
+
 /** T-322: the `status=open` filter of the list: every KAM status that is not Delivered or Cancelled. */
 export const OPEN_PROJECT_WHERE: Prisma.ProjectWhereInput = { status: { notIn: ['DELIVERED', 'CANCELLED'] } };
 

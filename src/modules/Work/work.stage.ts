@@ -7,6 +7,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
+import { currentTabOrderWhere } from '../Project/project.service';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { queueFanout, REALTIME_EVENT } from '../Notification/notification.fanout';
@@ -377,7 +378,8 @@ export const board = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, no
   const rows = await prisma.order.findMany({
     where: {
       opsStage: { in: [...BOARD_STAGES] },
-      AND: [sales],
+      // ADR 0147: only orders of the Current KAM tab (or made in the portal).
+      AND: [sales, currentTabOrderWhere()],
       // ADR 0142 follow-up: also the orders of projects where one of the caller's teams is an extra team.
       OR: [{ deliveredByTeamId: { in: teams } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } }, { project: { extraTeams: { some: { teamId: { in: teams } } } } }],
     },

@@ -6,6 +6,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
+import { currentTabOrderWhere } from '../Project/project.service';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
@@ -223,7 +224,7 @@ export const assignList = async (actor: Actor, tree: OrgTree, orderId: string, n
   const ids = [...new Set([...(self ? [self.id] : []), ...members.map((m) => m.id)])];
   const projectTeamIds = new Set(orderTeams(tree, o).map((t) => t.teamId));
   const [active, off, suggestion] = await Promise.all([
-    ids.length ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: ids }, opsStage: { in: [...BOARD_STAGES] } }, _count: { _all: true } }) : Promise.resolve([]),
+    ids.length ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: ids }, opsStage: { in: [...BOARD_STAGES] }, AND: [currentTabOrderWhere()] }, _count: { _all: true } }) : Promise.resolve([]),
     ids.length ? prisma.opsOffDay.findMany({ where: { userId: { in: ids }, day: dhakaToday(now) }, select: { userId: true } }) : Promise.resolve([]),
     suggestionFor(prisma, o, projectTeamIds, members),
   ]);

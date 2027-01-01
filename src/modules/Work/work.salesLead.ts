@@ -5,6 +5,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import { features } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
+import { currentTabOrderWhere } from '../Project/project.service';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { freeSinceFor, salesWaitingFor } from '../Shift/shiftCover.service';
@@ -79,7 +80,8 @@ export const salesLeadDesk = async (actor: Actor, tree: OrgTree, now: Date = new
   const teams = teamId ? [teamId] : led;
   const project: Prisma.ProjectWhereInput = { AND: [projectListWhere(workScope(actor, tree)), { profile: { salesTeamId: { in: teams } } }] };
   const dayStart = new Date(dhakaDay(now).getTime() - DHAKA);
-  const current = { currentFor: { some: project } } satisfies Prisma.OrderWhereInput;
+  // ADR 0147: only orders of the Current KAM tab (or made in the portal).
+  const current = { currentFor: { some: project }, AND: [currentTabOrderWhere()] } satisfies Prisma.OrderWhereInput;
 
   const [units, profiles, owned, late, proof, delivered, issues, waitingRows] = await Promise.all([
     prisma.orgUnit.findMany({ where: { id: { in: teams } }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
@@ -92,7 +94,7 @@ export const salesLeadDesk = async (actor: Actor, tree: OrgTree, now: Date = new
     prisma.order.findMany({ where: { AND: [lateOrderWhere(now), current] }, select: orderSelect }),
     prisma.order.findMany({ where: { opsStage: 'DELIVERY_REQUESTED', ...current }, orderBy: { updatedAt: 'asc' }, select: orderSelect }),
     prisma.workEvent.findMany({
-      where: { type: 'STAGE_CHANGED', createdAt: { gte: dayStart, lt: new Date(dayStart.getTime() + DAY) }, meta: { path: ['to'], equals: 'DELIVERED' }, order: { project } },
+      where: { type: 'STAGE_CHANGED', createdAt: { gte: dayStart, lt: new Date(dayStart.getTime() + DAY) }, meta: { path: ['to'], equals: 'DELIVERED' }, order: { project, AND: [currentTabOrderWhere()] } },
       orderBy: { createdAt: 'desc' },
       select: { createdAt: true, order: { select: orderSelect } },
     }),

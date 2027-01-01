@@ -5,7 +5,7 @@ import { ancestorsOf, departmentKindOf, flowRoleOf, isAtOrBelow, isLive, type Fl
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
-import { listBaseWhere } from '../Project/project.service';
+import { currentTabOrderWhere, listBaseWhere } from '../Project/project.service';
 import { extraTeamWhere, projectWhere, workScope, type WorkScope } from '../Work/work.access';
 import { teamOrderWhere } from '../Work/work.orderTeam';
 import { boardTeamsOf } from '../Work/work.stage';
@@ -24,11 +24,9 @@ import { ISSUE_OPEN, NO_TEAM_WHERE } from './flow.step';
 // a thread that also has January orders) is never counted. An order made in the portal has no tab and stays.
 
 export type { FlowRole };
+export { currentTabOrderWhere };
 type OW = Prisma.OrderWhereInput;
 type PW = Prisma.ProjectWhereInput;
-
-/** ADR 0147: an order synced from the tab marked Current, or made in the portal. Follows the Current flag live. */
-export const currentTabOrderWhere = (): OW => ({ OR: [{ source: { isCurrent: true } }, { sourceId: null }] });
 
 export const baseOrderWhere = (): OW => ({
   kamStatus: { not: 'CANCELLED' },

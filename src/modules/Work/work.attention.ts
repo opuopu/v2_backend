@@ -8,6 +8,7 @@ import { features } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
+import { currentTabOrderWhere } from '../Project/project.service';
 import { stripTags } from '../../lib/sanitize';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
@@ -91,7 +92,8 @@ export const needsAttention = async (actor: Actor, tree: OrgTree, filter?: DeskF
   const hours = await readHours();
   const h = (key: string) => hours.get(key)! * HOUR;
   const rows = await prisma.order.findMany({
-    where: { opsStage: { in: [...BOARD_STAGES] }, AND: [sales], ...teamWhere(teams) },
+    // ADR 0147: only orders of the Current KAM tab (or made in the portal).
+    where: { opsStage: { in: [...BOARD_STAGES] }, AND: [sales, currentTabOrderWhere()], ...teamWhere(teams) },
     select: {
       id: true,
       projectId: true,

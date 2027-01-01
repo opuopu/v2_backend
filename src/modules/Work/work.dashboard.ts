@@ -8,7 +8,7 @@ import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { ACTIVE as RUNNING_ISSUE, visible as visibleIssues } from '../Issue/issue.list';
-import { listBaseWhere, OPEN_PROJECT_WHERE, visibleWhere } from '../Project/project.service';
+import { currentTabOrderWhere, listBaseWhere, OPEN_PROJECT_WHERE, visibleWhere } from '../Project/project.service';
 import { opsTeamOf, opsTicketTeamsOf } from '../Ticket/ticket.owner';
 import { extraTeamWhere, managedTeamIds, workScope, type Side } from './work.access';
 import { dhakaToday } from './work.assign';
@@ -147,8 +147,12 @@ const oversightOf = async (
   now: Date,
 ) => {
   // ADR 0142: an order also shows for each extra Operation team of its project (active, late, due soon, delivered).
+  // ADR 0147: only orders of the Current KAM tab (or made in the portal), for the stages and the deliveries alike.
   const byTeam: Prisma.OrderWhereInput = {
-    OR: [{ deliveredByTeamId: { in: ops } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: ops } } }, { project: extraTeamWhere(ops) }],
+    AND: [
+      { OR: [{ deliveredByTeamId: { in: ops } }, { ...USES_PROJECT_TEAM, project: { teamId: { in: ops } } }, { project: extraTeamWhere(ops) }] },
+      currentTabOrderWhere(),
+    ],
   };
   const day = dhakaToday(now);
   const [orders, members, backups, events, waiting] = await Promise.all([
@@ -352,7 +356,7 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
       select: { unitId: true, userId: true },
     }),
     // The Ops desk "New orders" filter itself: an order belongs to its Delivered By team, else the project's team.
-    prisma.order.groupBy({ by: ['deliveredByTeamId', 'projectId'], where: opsDeskNewOrderWhere(ops), _count: { _all: true } }),
+    prisma.order.groupBy({ by: ['deliveredByTeamId', 'projectId'], where: { AND: [opsDeskNewOrderWhere(ops), currentTabOrderWhere()] }, _count: { _all: true } }),
     // Each open project once, whichever of its two teams brought it in.
     prisma.project.aggregate({ where: openIn(onTeams), _count: { _all: true }, _sum: { valueCents: true } }),
     // The open Escalations of the Operation teams (the Manager's box). 2026-12-30: also those on an order whose assignee

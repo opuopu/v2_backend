@@ -6,6 +6,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import { features } from '../../config/features';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
+import { currentTabOrderWhere } from '../Project/project.service';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { orderSummariesFor } from '../Ai/features/orderSummary';
@@ -150,7 +151,8 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
   if (teams.length === 0) throw new AppError(403, DESK_NOT_ALLOWED);
   const byTeam = teamOrderWhere(teams);
   // ADR 0142 follow-up: plus the projects where the caller's team is an extra team (marked `extraTeam`, not counted).
-  const newOrderWhere: Prisma.OrderWhereInput = { AND: [{ OR: [opsDeskNewOrderWhere(teams), extraTeamNewOrderWhere(teams)] }, sales] };
+  // ADR 0147: every order list and count below keeps only orders of the Current KAM tab (or made in the portal).
+  const newOrderWhere: Prisma.OrderWhereInput = { AND: [{ OR: [opsDeskNewOrderWhere(teams), extraTeamNewOrderWhere(teams)] }, sales, currentTabOrderWhere()] };
   const day = dhakaDay(now);
   const [newRows, qcCount, attention, threads, memberRows, standIn] = await Promise.all([
     prisma.order.findMany({
@@ -173,7 +175,7 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
         project: { select: { teamId: true, name: true, clientUserId: true, profileName: true, instructionUrl: true, extraTeams: { select: { teamId: true } } } },
       },
     }),
-    prisma.order.count({ where: { opsStage: 'QC', AND: [sales], ...byTeam } }),
+    prisma.order.count({ where: { opsStage: 'QC', AND: [sales, currentTabOrderWhere()], ...byTeam } }),
     needsAttention(actor, tree, filter, now),
     // T-337 / ADR 0070 §5-6: the threads waiting on Operation, the same count as the badge. QC waiting and the other
     // reminders have their own boxes and are never in it.
@@ -193,7 +195,7 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
   const memberIds = [...new Set(memberRows.map((m) => m.user.id))];
   const [active, off, prev] = await Promise.all([
     memberIds.length
-      ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: memberIds }, opsStage: { notIn: [...CLOSED_STAGES] } }, _count: { _all: true } })
+      ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: memberIds }, opsStage: { notIn: [...CLOSED_STAGES] }, AND: [currentTabOrderWhere()] }, _count: { _all: true } })
       : Promise.resolve([]),
     memberIds.length ? prisma.opsOffDay.findMany({ where: { userId: { in: memberIds }, day: dhakaToday(now) }, select: { userId: true } }) : Promise.resolve([]),
     // "Assign to <last assignee>" for every new order at once (the batch form of work.assign's suggestionFor).
@@ -310,7 +312,8 @@ export const myTasks = async (actor: Actor, tree: OrgTree, now: Date = new Date(
   const projectSelect = { select: { name: true, clientUserId: true } } as const;
   const [assigned, helping] = await Promise.all([
     prisma.order.findMany({
-      where: { assigneeId: me, opsStage: { notIn: [...CLOSED_STAGES] }, project: visible },
+      // ADR 0147: only orders of the Current KAM tab (or made in the portal).
+      where: { assigneeId: me, opsStage: { notIn: [...CLOSED_STAGES] }, project: visible, AND: [currentTabOrderWhere()] },
       select: { ...taskOrderSelect, project: projectSelect },
     }),
     prisma.projectHelper.findMany({
