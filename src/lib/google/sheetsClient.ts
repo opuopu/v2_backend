@@ -3,12 +3,13 @@ import { z } from 'zod';
 import { isWebUrl } from '../webUrl';
 import { OPTIONAL_HEADERS } from './headers';
 
-// Reads one tab of a Google Sheet with a read-only service account. No Google library: the access
-// token is a signed JWT exchanged at Google's token endpoint, and the data comes from one REST call, plus one for the
-// links hidden behind words in the Instruction Sheet column.
+// Reads one tab of a Google Sheet with the service account. No Google library: the access token is a signed JWT
+// exchanged at Google's token endpoint, and the data comes from one REST call, plus one for the links hidden behind words
+// in the Instruction Sheet column. ADR 0151: the same account fills empty Delivered By cells (writeCells), which needs
+// Editor access; reading still works with Viewer.
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const SCOPE = 'https://www.googleapis.com/auth/spreadsheets.readonly';
+const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 const SHEETS_URL = 'https://sheets.googleapis.com/v4/spreadsheets';
 
 const credentialsSchema = z.object({
@@ -20,6 +21,10 @@ export type ServiceAccount = z.infer<typeof credentialsSchema>;
 export class SheetsError extends Error {}
 /** Google answered 403: the sheet is not shared with the service account. The message is safe to show. */
 export class SheetNotSharedError extends SheetsError {}
+/** ADR 0151: Google refused a write (403): the account is not an Editor of the sheet. The message is safe to show. */
+export class SheetNotWritableError extends SheetsError {}
+
+export const notWritableMessage = (email: string): string => `The portal can't write to the sheet: share it as Editor with ${email}`;
 
 export const notSharedMessage = (email: string): string => `The KAM sheet is not shared with the portal. Share it as Viewer with ${email}, then try again.`;
 
@@ -57,6 +62,12 @@ const signAssertion = (account: ServiceAccount, nowSeconds: number): string => {
 export type SheetsClient = {
   /** Every row of the tab as formatted text, header row first. */
   readTab: (spreadsheetId: string, tabName: string) => Promise<string[][]>;
+  /** ADR 0151: the dropdown options of a column (the first data-validation list found in its first 200 rows). */
+  listOptions: (spreadsheetId: string, tabName: string, columnIndex: number) => Promise<string[]>;
+  /** ADR 0151: the formatted text of single cells, by A1 address such as "G427". */
+  readCells: (spreadsheetId: string, tabName: string, cells: string[]) => Promise<Map<string, string>>;
+  /** ADR 0151: writes single cells in one batchUpdate, as typed text. */
+  writeCells: (spreadsheetId: string, tabName: string, cells: { cell: string; value: string }[]) => Promise<void>;
 };
 
 type LinkCell = {
@@ -71,13 +82,18 @@ const linkOf = (c: LinkCell | undefined): string | null =>
   [c?.hyperlink, ...(c?.textFormatRuns ?? []).map((r) => r.format?.link?.uri), ...(c?.chipRuns ?? []).map((r) => r.chip?.richLinkProperties?.uri)].find((u) => isWebUrl(u)) ?? null;
 
 /** 0 is A, 26 is AA. */
-const columnName = (index: number): string => (index < 26 ? '' : columnName(Math.floor(index / 26) - 1)) + String.fromCharCode(65 + (index % 26));
+export const columnName = (index: number): string => (index < 26 ? '' : columnName(Math.floor(index / 26) - 1)) + String.fromCharCode(65 + (index % 26));
 
-type Deps = { fetchFn?: typeof fetch; now?: () => number };
+type Deps = { fetchFn?: typeof fetch; now?: () => number; wait?: (ms: number) => Promise<void> };
+
+const quoteTab = (tabName: string) => `'${tabName.replace(/'/g, "''")}'`;
+/** 429 and 5xx are worth one more try. */
+const retryable = (status: number) => status === 429 || status >= 500;
 
 export const createSheetsClient = (account: ServiceAccount, deps: Deps = {}): SheetsClient => {
   const fetchFn = deps.fetchFn ?? fetch;
   const now = deps.now ?? Date.now;
+  const wait = deps.wait ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   let token: { value: string; expiresAt: number } | null = null;
 
   const accessToken = async (): Promise<string> => {
@@ -97,7 +113,56 @@ export const createSheetsClient = (account: ServiceAccount, deps: Deps = {}): Sh
     return token.value;
   };
 
+  /** One call, tried once more after a pause on 429 or 5xx. */
+  const call = async (url: string, init: RequestInit = {}): Promise<Response> => {
+    const go = async () => fetchFn(url, { ...init, headers: { ...(init.headers ?? {}), Authorization: `Bearer ${await accessToken()}` } });
+    const first = await go();
+    if (!retryable(first.status)) return first;
+    await wait(first.status === 429 ? 5000 : 1000);
+    return go();
+  };
+  const base = (spreadsheetId: string) => `${SHEETS_URL}/${encodeURIComponent(spreadsheetId)}`;
+
   return {
+    async listOptions(spreadsheetId, tabName, columnIndex) {
+      const column = columnName(columnIndex);
+      const ask = new URLSearchParams({ ranges: `${quoteTab(tabName)}!${column}2:${column}201`, fields: 'sheets.data.rowData.values.dataValidation.condition' });
+      const res = await call(`${base(spreadsheetId)}?${ask}`);
+      if (res.status === 403) throw new SheetNotSharedError(notSharedMessage(account.client_email));
+      if (!res.ok) throw new SheetsError(`Google Sheets returned ${res.status}`);
+      type Cond = { type?: string; values?: { userEnteredValue?: string }[] };
+      const body = (await res.json()) as { sheets?: { data?: { rowData?: { values?: { dataValidation?: { condition?: Cond } }[] }[] }[] }[] };
+      for (const row of body.sheets?.[0]?.data?.[0]?.rowData ?? []) {
+        const c = row.values?.[0]?.dataValidation?.condition;
+        if (c?.type === 'ONE_OF_LIST' && c.values?.length) return c.values.map((v) => String(v.userEnteredValue ?? '')).filter((v) => v.trim() !== '');
+      }
+      return [];
+    },
+
+    async readCells(spreadsheetId, tabName, cells) {
+      const out = new Map<string, string>();
+      if (cells.length === 0) return out;
+      const ask = new URLSearchParams({ valueRenderOption: 'FORMATTED_VALUE' });
+      for (const c of cells) ask.append('ranges', `${quoteTab(tabName)}!${c}`);
+      const res = await call(`${base(spreadsheetId)}/values:batchGet?${ask}`);
+      if (res.status === 403) throw new SheetNotSharedError(notSharedMessage(account.client_email));
+      if (!res.ok) throw new SheetsError(`Google Sheets returned ${res.status}`);
+      const body = (await res.json()) as { valueRanges?: { values?: unknown[][] }[] };
+      cells.forEach((c, i) => out.set(c, String(body.valueRanges?.[i]?.values?.[0]?.[0] ?? '')));
+      return out;
+    },
+
+    async writeCells(spreadsheetId, tabName, cells) {
+      if (cells.length === 0) return;
+      const res = await call(`${base(spreadsheetId)}/values:batchUpdate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ valueInputOption: 'RAW', data: cells.map((c) => ({ range: `${quoteTab(tabName)}!${c.cell}`, values: [[c.value]] })) }),
+      });
+      if (res.status === 403) throw new SheetNotWritableError(notWritableMessage(account.client_email));
+      if (!res.ok) throw new SheetsError(`Google Sheets returned ${res.status} on write`);
+    },
+
     async readTab(spreadsheetId, tabName) {
       const range = encodeURIComponent(`'${tabName.replace(/'/g, "''")}'`);
       const url = `${SHEETS_URL}/${encodeURIComponent(spreadsheetId)}/values/${range}?valueRenderOption=FORMATTED_VALUE&majorDimension=ROWS`;

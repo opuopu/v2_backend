@@ -35,6 +35,8 @@ export type ImportLog = {
   skipped: number;
   items: ImportLogItem[];
   importError?: string | null;
+  /** ADR 0151: empty Delivered By cells the sync filled with the portal team. */
+  filledDeliveredBy?: { sheetRow: number; orderNumber: string; text: string }[];
 };
 
 export const emptyImportLog = (): ImportLog => ({ created: 0, joined: 0, skipped: 0, items: [] });

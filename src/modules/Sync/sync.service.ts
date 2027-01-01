@@ -3,17 +3,19 @@ import AppError from '../../errors/AppError';
 import { canRegisterSheetTab, canSyncStatus, isSuperAdmin } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
 import config from '../../config';
-import { readSheetTab } from '../../lib/google/readTab';
+import { readSheetTab, sheetCells } from '../../lib/google/readTab';
 import { parseServiceAccount } from '../../lib/google/sheetsClient';
 import { prisma } from '../../lib/prisma';
 import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/sharedRateLimit';
-import { dhakaClock, statusSlotFreeAt, type StatusDeps } from './kam.status';
-import { runKamSync } from './kam.run';
+import { dhakaClock, statusSlotFreeAt } from './kam.status';
+import { runKamSync, type KamSyncDeps } from './kam.run';
+import { fillProblem, fillSwitchOn, setFillSwitch } from './kam.writeBack';
 
 const FORBIDDEN = 'You are not allowed to do this';
 export const SHEET_DOWN = 'KAM sheet not reachable, try again later.';
 export const NO_TAB = 'No KAM sheet is set for this month yet.';
-const defaultDeps: StatusDeps = { readTab: readSheetTab };
+// ADR 0151: the button and the webhook fill empty Delivered By cells too.
+const defaultDeps: KamSyncDeps = { readTab: readSheetTab, cells: sheetCells };
 
 /** ADR 0117: the address the KAM sheet must be shared with, or null when no key is set. Not a secret. */
 export const serviceAccountEmail = (): string | null => {
@@ -44,7 +46,7 @@ export const secretMatches = (given: string | undefined, expected: string | null
 };
 
 /** ADR 0058 §4.4: "Sync status now" under the shared 5-minute slot. */
-export const syncStatusNow = async (actor: Actor, tree: OrgTree, deps: StatusDeps = defaultDeps): Promise<{ changed: number; syncedAt: Date }> => {
+export const syncStatusNow = async (actor: Actor, tree: OrgTree, deps: KamSyncDeps = defaultDeps): Promise<{ changed: number; syncedAt: Date }> => {
   if (!canSyncStatus(actor, tree)) throw new AppError(403, FORBIDDEN);
   const source = await prisma.sheetSource.findFirst({ where: { isCurrent: true }, select: { id: true } });
   if (!source) throw new AppError(409, NO_TAB);
@@ -62,7 +64,7 @@ export const syncStatusNow = async (actor: Actor, tree: OrgTree, deps: StatusDep
 /** ADR 0058 §4.6: the webhook runs the status sync under the same slot; a taken slot skips quietly. */
 export const handleWebhook = async (
   secret: string | undefined,
-  deps: StatusDeps = defaultDeps,
+  deps: KamSyncDeps = defaultDeps,
 ): Promise<{ ran: boolean; changed: number }> => {
   if (!secretMatches(secret, config.sync_webhook_secret)) throw new AppError(401, 'Wrong or missing secret');
   const { allowed, retryAfterSeconds } = await webhookLimiter.consume('sync-webhook');
@@ -97,7 +99,15 @@ export const syncStatus = async (actor: Actor, tree: OrgTree, _now: Date = new D
   // ADR 0058 §4.5: lastSyncAt is the status sync's time.
   const base = { registered: true, month: source.month, lastSyncAt: source.lastSyncAt, stale, canSyncStatus: canSync, nextAllowedAt };
   if (!canRegisterSheetTab(actor, tree)) return base;
-  return { ...base, tabName: source.tabName, lastError: source.lastError, ...shareWith };
+  // ADR 0151: the "Fill empty Delivered By" switch and the last "can't write" message.
+  const [on, problem] = await Promise.all([fillSwitchOn(), fillProblem()]);
+  return { ...base, tabName: source.tabName, lastError: source.lastError, ...shareWith, fillDeliveredBy: { on, problem: on ? problem : null } };
+};
+
+/** ADR 0151: turns the Delivered By write-back on or off. Whoever registers the tab (Super Admin). */
+export const setFillDeliveredBy = async (actor: Actor, tree: OrgTree, on: boolean): Promise<{ on: boolean }> => {
+  if (!canRegisterSheetTab(actor, tree)) throw new AppError(403, FORBIDDEN);
+  return { on: await setFillSwitch(on, actor.id) };
 };
 
 /** ADR 0035: the sync log, newest first. Super Admin only. */

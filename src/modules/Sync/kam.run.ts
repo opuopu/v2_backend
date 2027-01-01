@@ -1,12 +1,14 @@
 import { autoImportNew } from '../Work/work.kamImport';
 import { runStatusSyncInSlot, type SlotOutcome, type StatusDeps } from './kam.status';
 import { lastSyncLog, logImportRun, skippedKey, type ImportLog, type ImportLogItem } from './sync.importLog';
+import { fillDeliveredBy, filledLines, type SheetCells, type WriteBackResult } from './kam.writeBack';
 
 // ADR 0120: one KAM sync, the same for the 10-minute run, the Super Admin's "Update order statuses" and the webhook.
 // 1. Orders the portal has: order status, deadline, amount and Instruction Sheet follow the sheet (kam.status).
 // 2. New orders, any status: into their team's thread for the client + profile, or a new one; none without a team.
-// 3. One row in the sync log listing each new thread, joined order, updated order (field, old → new) and skipped
-//    order; no row when nothing changed and nothing new was skipped.
+// 3. ADR 0151: an empty Delivered By cell of an order with a portal team gets that team's dropdown text (kam.writeBack).
+// 4. One row in the sync log listing each new thread, joined order, updated order (field, old → new), skipped order and
+//    filled Delivered By cell; no row when nothing changed and nothing new was skipped.
 
 export type KamSyncOptions = {
   trigger: 'SCHEDULE' | 'MANUAL';
@@ -30,7 +32,10 @@ const updatedItems = (updated: NonNullable<Extract<SlotOutcome, { status: 'done'
     changes: u.changes,
   }));
 
-export const runKamSync = async (deps: StatusDeps, opts: KamSyncOptions): Promise<KamSyncResult> => {
+/** `cells`: the sheet writer for the Delivered By write-back; without it nothing is written (ADR 0151). */
+export type KamSyncDeps = StatusDeps & { cells?: SheetCells };
+
+export const runKamSync = async (deps: KamSyncDeps, opts: KamSyncOptions): Promise<KamSyncResult> => {
   const startedAt = new Date();
   const outcome = await runStatusSyncInSlot(deps, { trigger: opts.trigger, userId: opts.userId ?? null, defer: true });
   // A failed read wrote its own failed row; no tab means nothing to do.
@@ -45,6 +50,18 @@ export const runKamSync = async (deps: StatusDeps, opts: KamSyncOptions): Promis
     found = { status: 'failed', message: (err as Error).message.slice(0, 200) };
   }
 
+  // ADR 0151: never fails the sync; only when this run read the tab.
+  let wrote: WriteBackResult = { status: 'nothing' };
+  if (pending?.tab && deps.cells) {
+    try {
+      wrote = await fillDeliveredBy(pending.tab, deps.cells);
+    } catch (err) {
+      wrote = { status: 'failed', message: (err as Error).message.slice(0, 200) };
+    }
+    if (wrote.status === 'failed' || wrote.status === 'no-access') console.warn('KAM sync could not fill Delivered By:', wrote.message);
+  }
+  const filled = wrote.status === 'done' ? wrote.filled : [];
+
   const updated = pending ? updatedItems(pending.updated) : [];
   const fromImport = found.status === 'done' ? found.log : null;
   const log: ImportLog = {
@@ -55,6 +72,7 @@ export const runKamSync = async (deps: StatusDeps, opts: KamSyncOptions): Promis
     skipped: fromImport?.skipped ?? 0,
     items: [...(fromImport?.items.filter((i) => i.kind !== 'skipped') ?? []), ...updated, ...(fromImport?.items.filter((i) => i.kind === 'skipped') ?? [])],
     importError: found.status === 'failed' ? found.message : null,
+    ...(filled.length ? { filledDeliveredBy: filled } : {}),
   };
   if (found.status === 'done' && (found.created > 0 || found.joined > 0 || found.skipped.length > 0)) {
     console.warn(`KAM sync: ${found.created} new threads, ${found.joined} orders joined, ${updated.length} orders updated, ${found.skipped.length} skipped`);
@@ -66,11 +84,12 @@ export const runKamSync = async (deps: StatusDeps, opts: KamSyncOptions): Promis
   const last = await lastSyncLog().catch(() => null);
   const statusQuiet = !pending || (pending.quiet && updated.length === 0);
   const importQuiet = log.created === 0 && log.joined === 0 && skippedKey(log) === skippedKey(last) && (log.importError ?? null) === (last?.importError ?? null);
-  if (statusQuiet && importQuiet) return { outcome, log, logged: false };
+  if (statusQuiet && importQuiet && filled.length === 0) return { outcome, log, logged: false };
 
   const message = [
     pending?.message ?? 'Looked for new orders (the status sync had just run)',
     log.importError ? `New orders not looked for: ${log.importError}` : '',
+    ...filledLines(filled),
   ]
     .filter(Boolean)
     .join('; ');
