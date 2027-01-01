@@ -7,7 +7,7 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
-import { listBaseWhere, OPEN_PROJECT_WHERE, projectDueWhere, projectWaitingWhere } from '../Project/project.service';
+import { currentTabOrderWhere, listBaseWhere, OPEN_PROJECT_WHERE, projectDueWhere, projectWaitingWhere } from '../Project/project.service';
 import { salesWaitingFor } from '../Shift/shiftCover.service';
 import { extraTeamWhere } from './work.access';
 import { teamOrderWhere } from './work.desk';
@@ -70,6 +70,8 @@ export const adminDashboard = async (actor: Actor, tree: OrgTree, f: { opsTeamId
       where: {
         opsStage: 'QC',
         ...teamOrderWhere(opsIds),
+        // ADR 0147: only orders of the Current KAM tab (or made in the portal).
+        AND: [currentTabOrderWhere()],
         ...(f.salesTeamIds?.length ? { project: { profile: { salesTeamId: { in: f.salesTeamIds } } } } : {}),
       },
       select: { deliveredByTeamId: true, project: { select: sides } },

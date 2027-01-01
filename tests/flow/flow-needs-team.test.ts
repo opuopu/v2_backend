@@ -34,6 +34,7 @@ const mk = (name: string, over: Record<string, unknown> = {}): Promise<U> =>
 
 let admin: U, mgrA: U, mgrA2: U, mgrB: U;
 let lineA = '', lineB = '', tA1 = '', tA2 = '', tB = '', sourceId = '';
+let realCurrent: string | null = null;
 const units: string[] = [];
 const projects: Record<string, string> = {};
 const orders: Record<string, string> = {};
@@ -105,7 +106,11 @@ beforeAll(async () => {
     ],
   });
   invalidateOrgTree();
-  sourceId = (await prisma.sheetSource.create({ data: { month: new Date(Date.UTC(1000 + randomInt(0, 800), randomInt(0, 12), 1)), spreadsheetId: `nt-${tag}`, tabName: `NT ${tag}`, createdById: admin.id }, select: { id: true } })).id;
+  // ADR 0147: lists show only orders of the tab marked Current. One tab may be Current: this file borrows the flag
+  // and gives it back in afterAll.
+  realCurrent = (await prisma.sheetSource.findFirst({ where: { isCurrent: true }, select: { id: true } }))?.id ?? null;
+  if (realCurrent) await prisma.sheetSource.update({ where: { id: realCurrent }, data: { isCurrent: false } });
+  sourceId = (await prisma.sheetSource.create({ data: { month: new Date(Date.UTC(1000 + randomInt(0, 800), randomInt(0, 12), 1)), spreadsheetId: `nt-${tag}`, tabName: `NT ${tag}`, isCurrent: true, createdById: admin.id }, select: { id: true } })).id;
 
   // The service line from the category, whatever its case; from the project's own line; none; two lines of one name.
   await order('lineA', { category: LINE_A.toUpperCase(), sheetRow: 5 });
@@ -130,8 +135,9 @@ afterAll(async () => {
   await prisma.conversation.deleteMany({ where: { id: { in: convs } } });
   await prisma.project.deleteMany({ where: { id: { in: ids } } });
   await prisma.auditLog.deleteMany({ where: { OR: [{ actorId: { in: userIds } }, { entityId: { in: [...ids, ...Object.values(orders)] } }] } });
-  await prisma.syncIssue.deleteMany({ where: { sourceId } });
-  await prisma.sheetSource.deleteMany({ where: { id: sourceId } });
+  if (sourceId) await prisma.syncIssue.deleteMany({ where: { sourceId } });
+  if (sourceId) await prisma.sheetSource.deleteMany({ where: { id: sourceId } });
+  if (realCurrent) await prisma.sheetSource.update({ where: { id: realCurrent }, data: { isCurrent: true } });
   await prisma.membership.deleteMany({ where: { userId: { in: userIds } } });
   for (const id of [...units].reverse()) await prisma.orgUnit.deleteMany({ where: { id } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });

@@ -12,6 +12,7 @@ import { matchProjectType } from './flow.projectTypes';
 import { buildRows, DUE_FIRST, hasOpenIssue, KAM_STATUS_LABEL, rowSelect, teamOf, type BuiltRow, type OrderRow, type Unit } from './flow.rows';
 import { callerOf, flowCtx, headsOf, lineOfTeam, openIssueCount, opsLines, teamOrderWhere, type FlowRole } from './flow.scope';
 import { raiseNoLineIssues, whyOf } from './flow.needsTeam';
+import { openNotInTab, type NotInTab } from './flow.notInTab';
 import { isDueSoon, isOpen, isOverdue, ISSUE_OPEN, OPEN_WHERE, statusOf, statusWhere, zeroCounts, type FlowCounts, type Person, type StatusKey } from './flow.step';
 
 // ADR 0102: the dashboards of the Super Admin, the Viewer and the three Operation roles (GET /flow/overview).
@@ -159,6 +160,8 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     myOrders: [] as OrderRow[],
     /** Operations Manager only: the teams they also head as Lead, with the Lead counts of those teams; null otherwise. */
     lead: null as { teams: Unit[]; needsMember: number; inQc: number } | null,
+    /** ADR 0147, Super Admin only: open orders last synced from an older tab; null for every other role. */
+    notInTab: null as NotInTab | null,
   };
   const names = async (ids: string[]): Promise<Unit[]> => (ids.length ? prisma.orgUnit.findMany({ where: { id: { in: ids } }, orderBy: { name: 'asc' }, select: { id: true, name: true } }) : []);
   const group = (u: Unit, lead: Person | null, t: Tally | undefined): GroupRow => ({ id: u.id, name: u.name, lead, ...(t ?? zeroTally()) });
@@ -172,6 +175,7 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     ]);
     out.serviceLines = units.map((u) => group(u, heads.get(u.id) ?? null, byLine.get(u.id)));
     out.whoHasWork = (await buildRows(ctx, work)).map((b) => b.row);
+    if (role === 'SUPER_ADMIN') out.notInTab = await openNotInTab();
   }
 
   if (role === 'OPS_MANAGER') {

@@ -4,6 +4,7 @@ import type { OpsStage, OrderPriority, Prisma } from '../../../generated/prisma/
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
+import { currentTabOrderWhere } from '../Project/project.service';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { dhakaDay, opsTeamOf } from '../Ticket/ticket.owner';
@@ -107,7 +108,10 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
 
   // The orders and Maintenance projects of the caller's scope. A member's are matched on the person, never on a team.
   // ADR 0142: a Lead's also include the orders of projects where their team is an extra team.
-  const ownOrders: Prisma.OrderWhereInput = role === 'MEMBER' ? { assigneeId: me, project: visible } : { OR: [teamOrderWhere(teams), { project: extraTeamWhere(teams) }] };
+  // ADR 0147: only orders of the Current KAM tab (or made in the portal), open and delivered alike.
+  const ownOrders: Prisma.OrderWhereInput = {
+    AND: [role === 'MEMBER' ? { assigneeId: me, project: visible } : { OR: [teamOrderWhere(teams), { project: extraTeamWhere(teams) }] }, currentTabOrderWhere()],
+  };
   const maintenanceWhere: Prisma.ProjectWhereInput =
     role === 'MEMBER' ? { AND: [visible, { status: 'MAINTENANCE' }, opsLinkWhere(me)] } : { AND: [{ status: 'MAINTENANCE' }, projectTeamWhere(teams)] };
 
@@ -115,7 +119,7 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
     prisma.order.findMany({ where: { AND: [ownOrders, { opsStage: { notIn: [...CLOSED_STAGES] }, project: NOT_MAINTENANCE }] }, select: orderSelect }),
     role === 'MEMBER'
       ? prisma.projectHelper.findMany({
-          where: { userId: me, project: { AND: [visible, NOT_MAINTENANCE, { currentOrder: { opsStage: { notIn: [...CLOSED_STAGES] }, NOT: { assigneeId: me } } }] } },
+          where: { userId: me, project: { AND: [visible, NOT_MAINTENANCE, { currentOrder: { opsStage: { notIn: [...CLOSED_STAGES] }, NOT: { assigneeId: me }, AND: [currentTabOrderWhere()] } }] } },
           select: { project: { select: { currentOrder: { select: orderSelect } } } },
         })
       : Promise.resolve([]),

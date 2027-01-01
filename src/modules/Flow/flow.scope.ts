@@ -5,7 +5,7 @@ import { ancestorsOf, departmentKindOf, flowRoleOf, isAtOrBelow, isLive, type Fl
 import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
-import { listBaseWhere } from '../Project/project.service';
+import { currentTabOrderWhere, listBaseWhere } from '../Project/project.service';
 import { extraTeamWhere, projectWhere, workScope, type WorkScope } from '../Work/work.access';
 import { teamOrderWhere } from '../Work/work.orderTeam';
 import { boardTeamsOf } from '../Work/work.stage';
@@ -20,14 +20,18 @@ import { ISSUE_OPEN, NO_TEAM_WHERE } from './flow.step';
 //
 // Every list and count is inside `baseOrderWhere`: the current KAM tab as every projects list decides it
 // (`listBaseWhere`), no Cancelled order. A Maintenance project is listed like any other.
+// ADR 0147: the same tab rule holds for each order, so an order last synced from an older tab (a December delivery in
+// a thread that also has January orders) is never counted. An order made in the portal has no tab and stays.
 
 export type { FlowRole };
+export { currentTabOrderWhere };
 type OW = Prisma.OrderWhereInput;
 type PW = Prisma.ProjectWhereInput;
 
 export const baseOrderWhere = (): OW => ({
   kamStatus: { not: 'CANCELLED' },
   project: listBaseWhere(),
+  ...currentTabOrderWhere(),
 });
 
 /** The same team rule as the board. */

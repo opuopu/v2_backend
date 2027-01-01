@@ -7,6 +7,7 @@ import type { Actor, OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
+import { currentTabOrderWhere } from '../Project/project.service';
 import { stripTags } from '../../lib/sanitize';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
@@ -371,8 +372,9 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
   // The caller's QC scope: orders of the Operation teams they lead, manage or stand in for. Only such a caller gets
   // this far, so the held messages below never reach a Sales reader.
   // ADR 0142 follow-up: also the orders of a project where one of those teams is an extra team, worked by its member.
+  // ADR 0147: only orders of the Current KAM tab (or made in the portal).
   const inScope: Prisma.OrderWhereInput = {
-    AND: [sales],
+    AND: [sales, currentTabOrderWhere()],
     OR: [
       { deliveredByTeamId: { in: teams } },
       { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } },
