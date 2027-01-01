@@ -347,10 +347,22 @@ export type Placed = {
 };
 
 /**
- * ADR 0106: puts orders the portal does not have into their threads. Orders whose Delivered By names the same team
- * share that team's thread, the one it has already or a new one; an order with no team gets a thread of its own.
- * The automatic import places them the same way (ADR 0117).
+ * ADR 0150: the project an order with no Delivered By team joins: of the projects with this client + profile key (never
+ * limited by month), one with a team, the one with the newest order. None when no project has a team: the order then gets
+ * its own project in Needs a team.
  */
+export const homeThread = async (tx: Prisma.TransactionClient, projectKey: string): Promise<{ id: string; teamId: string } | null> => {
+  if (!projectKey) return null;
+  const all = await tx.project.findMany({
+    where: { projectKey, teamId: { not: null } },
+    orderBy: { createdAt: 'asc' },
+    select: { id: true, teamId: true, orders: { orderBy: { createdAt: 'desc' }, take: 1, select: { createdAt: true } } },
+  });
+  const newest = (p: (typeof all)[number]) => p.orders[0]?.createdAt.getTime() ?? 0;
+  const pick = [...all].sort((a, b) => newest(b) - newest(a))[0];
+  return pick?.teamId ? { id: pick.id, teamId: pick.teamId } : null;
+};
+
 export const placeOrders = async (
   tx: Prisma.TransactionClient,
   tree: OrgTree,
@@ -363,9 +375,12 @@ export const placeOrders = async (
 ): Promise<Placed> => {
   // ADR 0143: never a second order for a number the portal has, and never an order for a tip of a main order.
   const { keep, held } = await holdBack(tx, { sourceId: tab.source.id, tabRows: tab.rows }, orders);
+  // ADR 0150: an order with no Delivered By team goes into the project with a team this client + profile already has, in
+  // any month, and takes that team. With none, it gets its own project in Needs a team.
+  const home = keep.some((o) => !o.latest.team) ? await homeThread(tx, g.key) : null;
   const threads = new Map<string, OrderGroup[]>();
   for (const o of keep) {
-    const id = o.latest.team ? o.latest.team.teamId : `order:${o.key}`;
+    const id = o.latest.team ? o.latest.team.teamId : home ? `home:${home.id}` : `order:${o.key}`;
     threads.set(id, [...(threads.get(id) ?? []), o]);
   }
   const placed: Placed['projects'] = [];
@@ -373,12 +388,12 @@ export const placeOrders = async (
   const after: (() => Promise<void>)[] = [];
   for (const group of threads.values()) {
     const team = group[0].latest.team;
-    const there = team ? await teamThread(tx, g.key, team.teamId) : null;
+    const there = team ? await teamThread(tx, g.key, team.teamId) : home;
     if (there) {
       const project = await tx.project.findUniqueOrThrow({ where: { id: there.id }, select: syncProjectSelect });
       const res = await syncProjectOrders(tx, tree, { project, rows: g.rows, sourceId: tab.source.id, actorId, trigger: 'ADD_ORDER', addKeys: new Set(group.map((o) => o.key)), brief: actorId === null, now });
       placed.push({ id: project.id, name: project.name });
-      list.push(...res.added.map((a) => ({ id: a.id, orderNumber: a.orderNumber, joined: true, projectId: project.id, teamId: team?.teamId ?? null })));
+      list.push(...res.added.map((a) => ({ id: a.id, orderNumber: a.orderNumber, joined: true, projectId: project.id, teamId: team?.teamId ?? project.teamId ?? null })));
       after.push(res.publish);
       continue;
     }

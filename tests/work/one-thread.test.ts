@@ -281,7 +281,7 @@ describe('Managers of service lines', () => {
 });
 
 describe('a client the portal has', () => {
-  it('says so, and Create new thread makes a thread of its own for the new order', async () => {
+  it('ADR 0150: says so, and New order with an empty Delivered By adds the order to the project with a team', async () => {
     const c = client(3);
     sheet({ order: num(30), client: c, team: NAME_A });
     const id = (await create(c)).body.data.project.id as string;
@@ -289,20 +289,15 @@ describe('a client the portal has', () => {
     const card = (await get(sales, `/work/kam-import?clientUserId=${c}`)).body.data.rows[0];
     expect(card.existing.id).toBe(id);
     const res = await newThread(c, num(31));
-    expect(res.status, JSON.stringify(res.body)).toBe(201);
-    expect(res.body.data.project.id).not.toBe(id);
-    expect(res.body.message).toBe(`New thread created for order #${num(31)}.`);
-    expect(await shape(c)).toEqual([[[num(30)], teamA], [[num(31)], null]]);
+    expect(res.status, JSON.stringify(res.body)).toBeLessThan(300);
+    expect(res.body.message).toBe(`Order #${num(31)} added to ${c}.`);
+    expect(await shape(c)).toEqual([[[num(30), num(31)], teamA]]);
+    expect(await prisma.order.findFirstOrThrow({ where: { projectId: id, orderKey: num(31) }, select: { deliveredByTeamId: true } })).toEqual({ deliveredByTeamId: teamA });
     // ADR 0118: a row in the sync log, started by this person.
     const run = await prisma.syncRun.findFirst({ where: { userId: sales.id, message: 'New order from KAM' }, orderBy: { startedAt: 'desc' } });
     expect(run).toMatchObject({ trigger: 'MANUAL', created: 1 });
-    expect(run!.details).toEqual({
-      created: 1,
-      joined: 0,
-      skipped: 0,
-      items: [{ kind: 'created', client: c, profile: alpha, orderNumber: num(31), teamId: null, team: null, projectId: res.body.data.project.id, reason: null }],
-    });
-    expect(await sees(leadA, res.body.data.project.id)).toBe(false);
+    expect(run!.details).toMatchObject({ created: 0, joined: 1, skipped: 0, items: [expect.objectContaining({ kind: 'joined', orderNumber: num(31), teamId: teamA, projectId: id })] });
+    expect(await sees(leadA, id)).toBe(true);
     // The same order never comes in twice.
     expect((await newThread(c, num(31))).status).toBe(409);
     expect((await newThread(c)).status).toBe(409);
@@ -310,9 +305,9 @@ describe('a client the portal has', () => {
 
   it('an order whose Delivered By names the team joins that team thread', async () => {
     const c = client(3);
-    sheet({ order: num(30), client: c, team: NAME_A }, { order: num(32), client: c, team: NAME_A });
+    sheet({ order: num(30), client: c, team: NAME_A }, { order: num(31), client: c }, { order: num(32), client: c, team: NAME_A });
     expect((await newThread(c)).body.message).toBe(`Order #${num(32)} added to ${c}.`);
-    expect(await shape(c)).toEqual([[[num(30), num(32)], teamA], [[num(31)], null]]);
+    expect(await shape(c)).toEqual([[[num(30), num(31), num(32)], teamA]]);
     const run = await prisma.syncRun.findFirst({ where: { userId: sales.id, message: 'New order from KAM' }, orderBy: { startedAt: 'desc' } });
     expect(run).toMatchObject({ created: 1, details: { created: 0, joined: 1, skipped: 0, items: [expect.objectContaining({ kind: 'joined', orderNumber: num(32), team: NAME_A })] } });
   });
@@ -488,7 +483,7 @@ describe('the automatic run (ADR 0107)', () => {
     expect((await order()).startDate).not.toEqual(was.startDate);
   });
 
-  it('ADR 0149: a known client: a new order with blank Delivered By gets a thread with no team, a missing sheet is skipped; another team gets its own thread; a delivered order joins', async () => {
+  it('ADR 0150: a known client: a new order with blank or unknown Delivered By joins the project with a team, a missing sheet is skipped; another team gets its own thread; a delivered order joins', async () => {
     const c = client(33);
     sheet({ order: num(330), client: c, team: NAME_A });
     const id = (await create(c)).body.data.project.id as string;
@@ -501,10 +496,10 @@ describe('the automatic run (ADR 0107)', () => {
       { order: num(335), client: c, team: 'Nobody Crew' },
     );
     const out = await autoImportNew();
-    expect(out).toMatchObject({ status: 'done', created: 3, joined: 1 });
+    expect(out).toMatchObject({ status: 'done', created: 1, joined: 3 });
     if (out.status !== 'done') throw new Error('not done');
-    expect(await shape(c)).toEqual([[[num(330), num(333)], teamA], [[num(331)], null], [[num(332)], teamB], [[num(335)], null]]);
-    const [a, , b] = await threads(c);
+    expect(await shape(c)).toEqual([[[num(330), num(331), num(333), num(335)], teamA], [[num(332)], teamB]]);
+    const [a, b] = await threads(c);
     expect(a.id).toBe(id);
     // The new thread has its team and the order's own status.
     expect(await prisma.order.findFirstOrThrow({ where: { projectId: b.id }, select: { kamStatus: true, deliveredByTeamId: true } })).toEqual({ kamStatus: 'WIP', deliveredByTeamId: teamB });

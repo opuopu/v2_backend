@@ -18,12 +18,14 @@ vi.mock('../../src/lib/jobQueue', () => ({ enqueueJob: async () => true, enqueue
 
 import type { PrismaClient } from '../../generated/prisma/client';
 import { assignLines, planFromMirror } from '../../scripts/kam-delivered-by';
+import { applyMerge, loadRows, planLines, planMerges, strongKey } from '../../scripts/kam-merge-projects';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
 import { findHeaders } from '../../src/lib/google/headers';
 import { prisma } from '../../src/lib/prisma';
 import { refreshMirror } from '../../src/modules/Sync/kam.mirror';
 import { DIFFERS_PREFIX, differsLine, normaliseTeamName } from '../../src/modules/Work/work.deliveredBy';
 import { syncOrdersFromTab } from '../../src/modules/Work/work.orderSync';
+import { autoImportNew } from '../../src/modules/Work/work.kamImport';
 
 const tag = randomUUID().slice(0, 8);
 const TAG = tag.toUpperCase();
@@ -220,5 +222,88 @@ describe('npm run kam:delivered-by', () => {
     expect(lines[1]).toBe(`- #${num(6)} · ${t.client} · sheet: "${NAME_A}" → ${NAME_A}`);
     expect(await orderOf(t.orderId)).toEqual(before);
     expect(await prisma.workEvent.count({ where: { projectId: t.projectId } })).toBe(0);
+  });
+});
+
+describe('ADR 0150: a new order with an empty Delivered By and a client + profile the portal has', () => {
+  const importNew = () => {
+    if (!headers.ok) throw new Error('headers');
+    return autoImportNew(new Date(), { source: { id: sourceId, spreadsheetId: 'x', tabName: `db ${tag}` }, rows: tab, headers });
+  };
+  const projectsOf = (c: string) => prisma.project.findMany({ where: { clientUserId: { equals: c, mode: 'insensitive' } }, select: { id: true, teamId: true } });
+
+  it('rule 1 and 4: joins the project with a team (no order this month needed); a later other team raises a sync issue and the team stays', async () => {
+    const t = await thread(20, teamA, NAME_A);
+    // The project's own order stays in its row (row 2); the new order is below it.
+    sheet({ order: num(20), client: t.client, team: NAME_A }, { order: num(21), client: t.client });
+    expect(await importNew()).toMatchObject({ status: 'done', created: 0, joined: 1 });
+    const added = await prisma.order.findFirstOrThrow({ where: { orderKey: num(21) }, select: { id: true, projectId: true, deliveredByTeamId: true } });
+    expect(added).toMatchObject({ projectId: t.projectId, deliveredByTeamId: teamA });
+    expect(await projectsOf(t.client)).toHaveLength(1);
+
+    sheet({ order: num(20), client: t.client, team: NAME_A }, { order: num(21), client: t.client, team: NAME_B });
+    expect((await sync()).teams).toMatchObject({ differs: 1 });
+    expect(await orderOf(added.id)).toMatchObject({ deliveredByTeamId: teamA, project: { teamId: teamA } });
+    expect(await differs(21)).toHaveLength(1);
+  });
+
+  it('"Client " and "client" find the same project', async () => {
+    const t = await thread(22, teamA, NAME_A);
+    sheet({ order: num(22), client: t.client, team: NAME_A }, { order: num(23), client: `  ${t.client.toUpperCase()} ` });
+    expect(await importNew()).toMatchObject({ created: 0, joined: 1 });
+    expect(await prisma.order.findFirstOrThrow({ where: { orderKey: num(23) }, select: { projectId: true } })).toEqual({ projectId: t.projectId });
+  });
+
+  it('rule 3: when the only project has no team, the order gets its own project in Needs a team', async () => {
+    const t = await thread(24, null);
+    sheet({ order: num(24), client: t.client }, { order: num(25), client: t.client });
+    expect(await importNew()).toMatchObject({ created: 1, joined: 0 });
+    const all = await projectsOf(t.client);
+    expect(all).toHaveLength(2);
+    expect(all.every((p) => p.teamId === null)).toBe(true);
+  });
+
+  it('rule 2: a Delivered By of another team still gets that team its own project', async () => {
+    const t = await thread(26, teamA, NAME_A);
+    sheet({ order: num(26), client: t.client, team: NAME_A }, { order: num(27), client: t.client, team: NAME_B });
+    expect(await importNew()).toMatchObject({ created: 1, joined: 0 });
+    expect((await projectsOf(t.client)).map((p) => p.teamId).sort()).toEqual([teamA, teamB].sort());
+  });
+});
+
+describe('ADR 0150: kam:merge-projects', () => {
+  it('strongKey ignores case, spaces and invisible characters', () => {
+    expect(strongKey(' Bob\u200B  Lee |  Web_X ')).toBe(strongKey('bob lee|web_x'));
+  });
+
+  it('the dry run lists the pair and changes nothing; apply moves the order into the project with the team and deletes the other', async () => {
+    const t = await thread(30, teamA, NAME_A);
+    const dup = await prisma.project.create({
+      data: { projectKey: `${t.client.toLowerCase()}|${alpha}`, name: `${t.client} | ${alpha} | $300`, clientUserId: t.client, profileName: alpha, sourceId, rowHash: 'h2', status: 'WIP', lastSyncedAt: new Date() },
+      select: { id: true },
+    });
+    const o = await prisma.order.create({
+      data: { projectId: dup.id, orderKey: num(31), orderNumber: num(31), kamStatus: 'WIP', valueCents: BigInt(30000), instructionUrl: `https://docs.example/${num(31)}`, sourceId, sheetRow: 3 },
+      select: { id: true },
+    });
+    await prisma.project.update({ where: { id: dup.id }, data: { currentOrderId: o.id } });
+    const note = await prisma.workItem.create({ data: { projectId: dup.id, orderId: o.id, kind: 'QUICK_UPDATE', fromSide: 'SALES', body: 'Logo files are in the shared folder', createdById: userId }, select: { id: true } });
+
+    const db = prisma as unknown as PrismaClient;
+    const plan = planMerges(await loadRows(db));
+    const mine = plan.merges.filter((m) => m.from.id === dup.id);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ into: { id: t.projectId }, conflicts: [] });
+    expect(planLines({ ...plan, merges: mine }).join('\n')).toContain(NAME_A);
+    expect(await prisma.project.count({ where: { id: dup.id } })).toBe(1);
+
+    await applyMerge(db, mine[0]);
+    expect(await prisma.project.count({ where: { id: dup.id } })).toBe(0);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: o.id }, select: { projectId: true, deliveredByTeamId: true } })).toEqual({ projectId: t.projectId, deliveredByTeamId: teamA });
+    expect(await prisma.workItem.findUniqueOrThrow({ where: { id: note.id }, select: { projectId: true } })).toEqual({ projectId: t.projectId });
+    const audit = await prisma.auditLog.findFirst({ where: { entity: 'PROJECT', entityId: dup.id, action: 'DELETE' }, select: { meta: true } });
+    expect(audit?.meta).toMatchObject({ mergedInto: t.projectId });
+    await prisma.auditLog.deleteMany({ where: { entityId: dup.id } });
+    await prisma.workItem.deleteMany({ where: { projectId: t.projectId } });
   });
 });
