@@ -330,7 +330,7 @@ const createThread = async (
   // With no team, the Managers of its service line hear of it (ADR 0106).
   const notice: WorkNoticeInput = team
     ? newProjectNotice(team.teamId, name)
-    : { type: NOTIFICATION_TYPE.ORDER_ADDED, to: ['OPERATION'], fromSide: null, actorId: null, popup: true, extra: { orderNumber: r.orderNumber ?? orders[0].key } };
+    : { type: NOTIFICATION_TYPE.ORDER_ADDED, to: ['OPERATION'], fromSide: null, actorId: null, popup: true, extra: { orderNumber: r.orderNumber ?? orders[0].key, needsTeam: true } };
   const { publish } = await projectNotice(tx, tree, created.id, notice, now);
   return { project: created, publish, teamId: team?.teamId ?? null, url: r.instructionUrl as string };
 };

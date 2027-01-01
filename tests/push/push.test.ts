@@ -203,13 +203,17 @@ describe('push routes', () => {
   });
 
   it('changes the two settings, with groups off and preview on by default', async () => {
-    const defaults = { showLastSeen: true, pushAllGroupMessages: false, pushShowPreview: true, notifySound: true, notifyBrowser: true, notifyPush: true, openActivityOnLogin: false, leadSoundAll: false };
+    const defaults = { showLastSeen: true, pushAllGroupMessages: false, pushShowPreview: true, notifySound: true, notifyBrowser: true, notifyPush: true, openActivityOnLogin: false, leadSoundAll: false, popupText: true };
     expect((await request(app).get('/api/v1/users/me/settings').set(auth(reader.id))).body.data).toEqual(defaults);
     const res = await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({ pushAllGroupMessages: true, pushShowPreview: false });
     expect(res.body.data).toEqual({ ...defaults, pushAllGroupMessages: true, pushShowPreview: false });
     // ADR 0043: the Web Push switch and open Activity on login, for the caller only.
     const more = await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({ notifyPush: false, openActivityOnLogin: true });
     expect(more.body.data).toMatchObject({ notifyPush: false, openActivityOnLogin: true });
+    // "Show message text in pop-ups": on by default, off for the caller only.
+    const text = await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({ popupText: false });
+    expect(text.body.data).toMatchObject({ popupText: false });
+    expect((await request(app).get('/api/v1/users/me/settings').set(auth(reader.id))).body.data.popupText).toBe(false);
     expect((await request(app).get('/api/v1/users/me/settings').set(auth(other.id))).body.data).toEqual(defaults);
     expect((await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({})).status).toBe(400);
     expect((await request(app).patch('/api/v1/users/me/notification-settings').set(auth(reader.id)).send({ showLastSeen: false })).status).toBe(400);

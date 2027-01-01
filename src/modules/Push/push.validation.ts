@@ -44,6 +44,8 @@ export const notificationSettingsSchema = z
     openActivityOnLogin: z.boolean().optional(),
     // ADR 0060 §5.4 (T-281): a Lead's "Play sound for every notification".
     leadSoundAll: z.boolean().optional(),
+    // On-screen notification: "Show message text in pop-ups".
+    popupText: z.boolean().optional(),
   })
   .strict()
   .refine((v) => Object.values(v).some((x) => x !== undefined), 'Nothing to change');

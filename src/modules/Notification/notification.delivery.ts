@@ -32,6 +32,19 @@ export const leadSoundOnAmong = async (db: Db, userIds: string[]): Promise<Set<s
 
 export const getLeadSound = async (userId: string, db: Db = prisma): Promise<boolean> => (await leadSoundOnAmong(db, [userId])).has(userId);
 
+/** On-screen notification: app_settings key of one person's "Show message text in pop-ups". Absent means on. */
+export const popupTextKey = (userId: string) => `notify.popupText.${userId}`;
+
+export const getPopupText = async (userId: string, db: Db = prisma): Promise<boolean> =>
+  (await db.appSetting.findUnique({ where: { key: popupTextKey(userId) }, select: { value: true } }))?.value !== false;
+
+/** Changes only the caller's own key. */
+export const setPopupText = async (userId: string, on: boolean, db: Db = prisma): Promise<boolean> => {
+  const key = popupTextKey(userId);
+  await db.appSetting.upsert({ where: { key }, create: { key, value: on, updatedById: userId }, update: { value: on, updatedById: userId } });
+  return on;
+};
+
 /** Changes only the caller's own key. */
 export const setLeadSound = async (userId: string, on: boolean, db: Db = prisma): Promise<boolean> => {
   const key = leadSoundKey(userId);
