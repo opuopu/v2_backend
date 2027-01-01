@@ -1,7 +1,7 @@
 import { autoImportNew } from '../Work/work.kamImport';
 import { runStatusSyncInSlot, type SlotOutcome, type StatusDeps } from './kam.status';
 import { lastSyncLog, logImportRun, skippedKey, type ImportLog, type ImportLogItem } from './sync.importLog';
-import { fillDeliveredBy, filledLines, type SheetCells, type WriteBackResult } from './kam.writeBack';
+import { fillSummary, runFill, type SheetCells } from './kam.writeBack';
 
 // ADR 0120: one KAM sync, the same for the 10-minute run, the Super Admin's "Update order statuses" and the webhook.
 // 1. Orders the portal has: order status, deadline, amount and Instruction Sheet follow the sheet (kam.status).
@@ -40,7 +40,11 @@ export const runKamSync = async (deps: KamSyncDeps, opts: KamSyncOptions): Promi
   const outcome = await runStatusSyncInSlot(deps, { trigger: opts.trigger, userId: opts.userId ?? null, defer: true });
   // A failed read wrote its own failed row; no tab means nothing to do.
   if (outcome.status === 'failed' || outcome.status === 'no-source') return { outcome, log: null, logged: false };
-  if (outcome.status === 'busy' && !opts.importWhenBusy) return { outcome, log: null, logged: false };
+  // The write-back runs on every run, also when the status slot was taken (it reads the tab itself then).
+  if (outcome.status === 'busy' && !opts.importWhenBusy) {
+    await runFill(opts.trigger === 'MANUAL' ? 'Update order statuses' : 'sync', deps);
+    return { outcome, log: null, logged: false };
+  }
   const pending = outcome.status === 'done' ? (outcome.pending ?? null) : null;
 
   let found: Awaited<ReturnType<typeof autoImportNew>>;
@@ -50,16 +54,8 @@ export const runKamSync = async (deps: KamSyncDeps, opts: KamSyncOptions): Promi
     found = { status: 'failed', message: (err as Error).message.slice(0, 200) };
   }
 
-  // ADR 0151: never fails the sync; only when this run read the tab.
-  let wrote: WriteBackResult = { status: 'nothing' };
-  if (pending?.tab && deps.cells) {
-    try {
-      wrote = await fillDeliveredBy(pending.tab, deps.cells);
-    } catch (err) {
-      wrote = { status: 'failed', message: (err as Error).message.slice(0, 200) };
-    }
-    if (wrote.status === 'failed' || wrote.status === 'no-access') console.warn('KAM sync could not fill Delivered By:', wrote.message);
-  }
+  // ADR 0151: every run, whether or not a status changed; never fails the sync. Without this run's tab it reads it.
+  const wrote = await runFill(opts.trigger === 'MANUAL' ? 'Update order statuses' : 'sync', deps, pending?.tab ?? null);
   const filled = wrote.status === 'done' ? wrote.filled : [];
 
   const updated = pending ? updatedItems(pending.updated) : [];
@@ -89,7 +85,8 @@ export const runKamSync = async (deps: KamSyncDeps, opts: KamSyncOptions): Promi
   const message = [
     pending?.message ?? 'Looked for new orders (the status sync had just run)',
     log.importError ? `New orders not looked for: ${log.importError}` : '',
-    ...filledLines(filled),
+    // The write-back's result, every logged run (without a sheet writer there is nothing to say).
+    deps.cells ? fillSummary(wrote) : '',
   ]
     .filter(Boolean)
     .join('; ');

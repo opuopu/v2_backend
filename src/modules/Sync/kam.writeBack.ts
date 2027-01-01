@@ -1,4 +1,5 @@
 import type { Prisma } from '../../../generated/prisma/client';
+import { findHeaders } from '../../lib/google/headers';
 import { columnName, SheetNotWritableError } from '../../lib/google/sheetsClient';
 import { prisma } from '../../lib/prisma';
 import { normaliseAliasText } from '../TeamAlias/teamAlias.utils';
@@ -86,7 +87,8 @@ const resolveOthers = async (sourceId: string, keep: Set<number>, now: Date) => 
   if (ids.length) await prisma.syncIssue.updateMany({ where: { id: { in: ids } }, data: { resolvedAt: now } });
 };
 
-export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now: Date = new Date()): Promise<WriteBackResult> => {
+/** `projectIds`: only these projects' orders (a team just given in the portal); other rows' issues are left alone. */
+export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now: Date = new Date(), projectIds?: string[]): Promise<WriteBackResult> => {
   if (!(await fillSwitchOn())) return { status: 'off' };
   const { deliveredBy: col, orderNumber: numCol } = tab.headers.columns.optional;
   if (col === undefined || numCol === undefined) return { status: 'nothing' };
@@ -94,7 +96,7 @@ export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now:
 
   // Main orders of this tab whose project has a team (the main team when it has several).
   const orders = await prisma.order.findMany({
-    where: { sourceId, sheetRow: { not: null }, project: { teamId: { not: null } } },
+    where: { sourceId, sheetRow: { not: null }, project: { teamId: { not: null } }, ...(projectIds ? { projectId: { in: projectIds } } : {}) },
     select: { orderKey: true, orderNumber: true, sheetRow: true, project: { select: { teamId: true, team: { select: { name: true } } } } },
   });
   const rowOf = new Map<string, number>();
@@ -117,8 +119,9 @@ export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now:
     seen.add(at);
     wants.push({ sheetRow: at, cell: `${columnName(col)}${at}`, orderNumber: o.orderNumber ?? key, teamId: o.project.teamId, team: o.project.team.name, row });
   }
+  const resolve = (keep: Set<number>) => (projectIds ? Promise.resolve() : resolveOthers(sourceId, keep, now));
   if (wants.length === 0) {
-    await resolveOthers(sourceId, new Set(), now);
+    await resolve(new Set());
     return { status: 'nothing' };
   }
 
@@ -142,7 +145,7 @@ export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now:
   const batch = ready.slice(0, PER_RUN);
   const openRows = new Set(noOption.map((n) => n.sheetRow));
   if (batch.length === 0) {
-    await resolveOthers(sourceId, openRows, now);
+    await resolve(openRows);
     return { status: 'done', filled: [], noOption };
   }
 
@@ -152,7 +155,7 @@ export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now:
     const still = batch.filter((b) => (fresh.get(b.cell) ?? '').trim() === '');
     if (still.length) await cells.writeCells(spreadsheetId, tabName, still.map((b) => ({ cell: b.cell, value: b.text })));
     await setProblem(null);
-    await resolveOthers(sourceId, openRows, now);
+    await resolve(openRows);
     return { status: 'done', filled: still.map((b) => ({ sheetRow: b.sheetRow, orderNumber: b.orderNumber, text: b.text })), noOption };
   } catch (err) {
     const message = (err as Error).message.slice(0, 200);
@@ -167,3 +170,51 @@ export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now:
 
 /** "Filled Delivered By: row 427 → Game Rangers | Rafsan" for each write. */
 export const filledLines = (filled: readonly Filled[]): string[] => filled.map((f) => `Filled Delivered By: row ${f.sheetRow} → ${f.text}`);
+
+export type ReadTab = (spreadsheetId: string, tabName: string) => Promise<string[][]>;
+export type FillRun = WriteBackResult | { status: 'skipped'; reason: string };
+
+/** The current tab, read for the write-back when the run has none (a busy slot, a project's own sync, a team given). */
+export const readTabForFill = async (readTab: ReadTab): Promise<WriteBackTab | string> => {
+  const source = await prisma.sheetSource.findFirst({ where: { isCurrent: true }, select: { id: true, spreadsheetId: true, tabName: true } });
+  if (!source) return 'no current KAM tab';
+  const rows = await readTab(source.spreadsheetId, source.tabName);
+  const headers = findHeaders(rows[0] ?? []);
+  if (!headers.ok) return `missing column(s): ${headers.missing.join(', ')}`;
+  return { source, rows, headers };
+};
+
+/**
+ * Runs the write-back and never throws: reads the tab when none is given, and says in the log what happened or why
+ * it was skipped, so a run is never silent. `where` names the caller in the log line.
+ */
+type FillDeps = { readTab?: ReadTab; cells?: SheetCells };
+
+export const runFill = async (where: string, given: FillDeps | (() => FillDeps), tab?: WriteBackTab | null, projectIds?: string[]): Promise<FillRun> => {
+  let out: FillRun;
+  try {
+    // A function is resolved here, so a sheet client that cannot be loaded is a skipped run, never a thrown one.
+    const deps = typeof given === 'function' ? given() : given;
+    if (!deps.cells) out = { status: 'skipped', reason: 'no sheet writer' };
+    else {
+      const t = tab ?? (deps.readTab ? await readTabForFill(deps.readTab) : 'no sheet reader');
+      out = typeof t === 'string' ? { status: 'skipped', reason: t } : await fillDeliveredBy(t, deps.cells, new Date(), projectIds);
+    }
+  } catch (err) {
+    out = { status: 'failed', message: (err as Error).message.slice(0, 200) };
+  }
+  if (out.status === 'skipped') console.info(`KAM write-back (${where}) skipped: ${out.reason}`);
+  else if (out.status === 'off') console.info(`KAM write-back (${where}) skipped: switched off in Settings`);
+  else if (out.status === 'failed' || out.status === 'no-access') console.warn(`KAM write-back (${where}) could not fill Delivered By:`, out.message);
+  else console.info(`KAM write-back (${where}): ${fillSummary(out)}`);
+  return out;
+};
+
+/** "Filled Delivered By: 0", or one "row 427 → Game Rangers | Rafsan" per write. */
+export const fillSummary = (r: FillRun): string => {
+  if (r.status === 'done' && r.filled.length) return filledLines(r.filled).join('; ');
+  if (r.status === 'done' || r.status === 'nothing') return 'Filled Delivered By: 0';
+  if (r.status === 'skipped') return `Delivered By not filled: ${r.reason}`;
+  if (r.status === 'off') return 'Delivered By not filled: switched off';
+  return `Delivered By not filled: ${'message' in r ? r.message : r.status}`;
+};
