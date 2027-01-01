@@ -42,6 +42,8 @@ export const postBodySchema = z.object({
     .optional(),
   /** T-325 / ADR 0068 §4: the order the post is about; the server checks the caller may act on it. Default: the current order. */
   orderId: z.string().uuid('Pick one of the project orders').optional(),
+  /** ADR 0153: the message of this thread this one replies to. */
+  replyToId: z.string().uuid('That message is not in this thread').optional(),
 });
 export type PostBody = z.infer<typeof postBodySchema>;
 

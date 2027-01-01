@@ -247,6 +247,11 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   // ADR 0078: no posts 14 days after delivery.
   await requireThreadOpen(p);
   await requirePostRate(projectId, actor.id);
+  // ADR 0153: a reply names a message of this thread that is still there.
+  if (body.replyToId) {
+    const to = await prisma.workItem.findFirst({ where: { id: body.replyToId, projectId, cancelledAt: null }, select: { id: true } });
+    if (!to) throw new AppError(400, 'That message is not in this thread');
+  }
   // ADR 0059: only a work update can be a Draft or a Delivery.
   const updateType = body.updateType ?? 'UPDATE';
   // ADR 0104: a BDT order takes messages and Deliveries, nothing else.
@@ -326,6 +331,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
         createdById: actor.id,
         createdAt: now,
         progress,
+        ...(body.replyToId ? { replyToId: body.replyToId } : {}),
         // T-325: the chosen order; left out, the database trigger stamps the project's current order (ADR 0060).
         ...(held ? { orderId: holdOrderId } : chosenOrder ? { orderId: chosenOrder } : {}),
         attachments: { create: files.map((f) => ({ key: f.key, name: stripTags(f.name), contentType: f.contentType, size: f.size })) },

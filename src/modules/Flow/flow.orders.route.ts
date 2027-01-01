@@ -7,7 +7,7 @@ import { orderPageHandler } from './flow.page';
 import { salesOverviewHandler } from './flow.sales';
 import { deleteThreadHandler } from '../Work/work.deleteThread';
 import { sheetTeamHandler } from './flow.sheetTeam';
-import { assignTeamHandler, teamChoicesHandler } from './flow.team';
+import { assignTeamHandler, orderLinkHandler, teamChoicesHandler } from './flow.team';
 
 // ADR 0102 / T-383: the version 2 dashboards, the Orders page and the order page header. Each handler works out the
 // caller's scope on the server (flow.scope.ts); nothing here trusts a role or a team sent by the browser.
@@ -22,6 +22,8 @@ router.get('/projects/:projectId', requireActor(), orderPageHandler);
 router.delete('/projects/:projectId', requireActor(), deleteThreadHandler);
 router.get('/team-choices', requireActor(), teamChoicesHandler);
 router.post('/orders/:orderId/team', requireActor(), assignTeamHandler);
+// ADR 0153: where a shared order link opens.
+router.get('/orders/:orderId/link', requireActor(), orderLinkHandler);
 // 2026-12-30: the order's Delivered By, read again from the KAM sheet for the "Choose team" dialog.
 router.get('/orders/:orderId/sheet-team', requireActor(), sheetTeamHandler);
 

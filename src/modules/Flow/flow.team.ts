@@ -226,6 +226,16 @@ export const teamChoicesHandler = catchAsync(async (req: Request, res) => {
   sendResponse(res, { statusCode: 200, success: true, message: 'Teams', data: await teamChoicesFor(actor, tree, idOf(req.query.orderId)) });
 });
 
+/**
+ * ADR 0153: GET /flow/orders/:orderId/link. Where a shared link (/o/<orderId>) opens: the order's thread, for whoever
+ * may open it today (the same check as the order page); 404 for anyone else.
+ */
+export const orderLinkHandler = catchAsync(async (req: Request, res) => {
+  const { actor, tree } = callerOf(req);
+  const o = await loadOrder(await flowCtx(actor, tree), idOf(req.params.orderId));
+  sendResponse(res, { statusCode: 200, success: true, message: 'Order', data: { projectId: o.projectId, orderId: o.id } });
+});
+
 /** POST /flow/orders/:orderId/team { teamIds, projectTypeId? } (or the older { teamId }) */
 export const assignTeamHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = callerOf(req);
