@@ -5,6 +5,8 @@ import { createSharedRateLimiter, newSharedRateLimitStore } from '../../lib/shar
 import { applyUpdate, loadLookups, loadProfiles, shownProfile } from '../Sync/kam.create';
 import { planSync, type ExistingProject } from '../Sync/kam.plan';
 import { refreshMirrorSafely } from '../Sync/kam.mirror';
+import { runFill } from '../Sync/kam.writeBack';
+import { readSheetTab, sheetCells } from '../../lib/google/readTab';
 import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
 import { canKamFill, workScope } from './work.access';
 import { groupsOf, keysInPortal, readCurrentTab } from './work.kamImport';
@@ -73,6 +75,9 @@ export const kamFill = async (actor: Actor, tree: OrgTree, projectId: string, sh
   }
   try {
     const res = await fillOne(actor, tree, projectId, sheet);
+    // ADR 0151: this project's empty Delivered By cells are filled too (never fails the press). The "sync all" run
+    // (its own sheet) leaves it to the KAM sync.
+    if (!sheet) await runFill('project Sync from KAM', () => ({ readTab: readSheetTab, cells: sheetCells }), null, [res.projectId ?? projectId]);
     // The person is told to fill the sheet and press again, so that press is not made to wait.
     if (limited && (res.noTeam?.length || res.orders?.blocked.length)) await kamFillLimiter.refund(projectId).catch(() => undefined);
     return res;

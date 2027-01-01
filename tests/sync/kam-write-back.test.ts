@@ -5,11 +5,21 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 // nothing else. A fake sheet stands in for Google.
 
 vi.mock('../../src/lib/prisma', async () => ({ prisma: (await import('../helpers/db')).createTestPrisma() }));
+// The status sync and the new-order import are stood in for: these tests are about the write-back step of a run.
+const { statusRun, logged } = vi.hoisted(() => ({ statusRun: vi.fn(), logged: [] as { message: string }[] }));
+vi.mock('../../src/modules/Sync/kam.status', () => ({ runStatusSyncInSlot: statusRun }));
+vi.mock('../../src/modules/Work/work.kamImport', () => ({ autoImportNew: async () => ({ status: 'done', created: 0, joined: 0, skipped: [], log: { created: 0, joined: 0, skipped: 0, items: [] } }) }));
+vi.mock('../../src/modules/Sync/sync.importLog', () => ({
+  lastSyncLog: async () => null,
+  skippedKey: () => '',
+  logImportRun: async (row: { message: string }) => void logged.push(row),
+}));
 
 import { findHeaders } from '../../src/lib/google/headers';
 import { SheetNotWritableError, SheetsError } from '../../src/lib/google/sheetsClient';
 import { prisma } from '../../src/lib/prisma';
-import { FILL_PROBLEM_KEY, FILL_SWITCH_KEY, fillDeliveredBy, filledLines, fillProblem, NO_OPTION_PREFIX, optionFor, setFillSwitch, WRITE_FAILED_PREFIX, type SheetCells } from '../../src/modules/Sync/kam.writeBack';
+import { FILL_PROBLEM_KEY, FILL_SWITCH_KEY, fillDeliveredBy, filledLines, fillProblem, NO_OPTION_PREFIX, optionFor, runFill, setFillSwitch, WRITE_FAILED_PREFIX, type SheetCells } from '../../src/modules/Sync/kam.writeBack';
+import { runKamSync } from '../../src/modules/Sync/kam.run';
 
 const tag = randomUUID().slice(0, 8);
 const TAG = tag.toUpperCase();
@@ -165,5 +175,59 @@ describe('fillDeliveredBy', () => {
     const { cells, written } = fake();
     await fillDeliveredBy(tabOf([8, ''], [9, '']), cells);
     expect(written).toEqual([[{ cell: 'D3', value: `${ASTRA} | Rabby` }]]);
+  });
+});
+
+describe('every run fills, not only when a status changed (bug: FO2153988D044)', () => {
+  // The run reads the current tab itself when the status step gave it none; the current tab here is this test's.
+  const asCurrent = () => vi.spyOn(prisma.sheetSource, 'findFirst').mockResolvedValue({ id: sourceId, spreadsheetId: 'sheet', tabName: 'January 2027' } as never);
+  const readTabOf = (tab: ReturnType<typeof tabOf>) => vi.fn(async () => tab.rows);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    logged.length = 0;
+  });
+
+  it('"Update order statuses" with the slot just used (no status run, no tab): the empty cell is filled', async () => {
+    await order(20, rangers, 2);
+    asCurrent();
+    statusRun.mockResolvedValue({ status: 'busy', syncedAt: new Date(), nextAt: new Date() });
+    const { cells, written } = fake();
+    await runKamSync({ readTab: readTabOf(tabOf([20, ''])), cells }, { trigger: 'MANUAL', userId });
+    expect(written).toEqual([[{ cell: 'D2', value: `${RANGERS} | Rafsan` }]]);
+  });
+
+  it('a run where no status changed and the tab was not handed on still fills, and the log names the row', async () => {
+    await order(21, rangers, 2);
+    asCurrent();
+    statusRun.mockResolvedValue({ status: 'done', changed: 0, rowsRead: 1, syncedAt: new Date() });
+    const { cells, written } = fake();
+    const res = await runKamSync({ readTab: readTabOf(tabOf([21, ''])), cells }, { trigger: 'SCHEDULE', importWhenBusy: true });
+    expect(written).toEqual([[{ cell: 'D2', value: `${RANGERS} | Rafsan` }]]);
+    expect(res.logged).toBe(true);
+    expect(logged[0].message).toContain(`Filled Delivered By: row 2 → ${RANGERS} | Rafsan`);
+  });
+
+  it('says why when it is skipped, and "Filled Delivered By: 0" when there is nothing to fill', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    await runFill('sync', {});
+    expect(info).toHaveBeenCalledWith('KAM write-back (sync) skipped: no sheet writer');
+    await order(22, rangers, 2);
+    const { cells, written } = fake();
+    await runFill('sync', { cells }, tabOf([22, `${RANGERS} | Rafsan`]));
+    expect(written).toEqual([]);
+    expect(info).toHaveBeenCalledWith('KAM write-back (sync): Filled Delivered By: 0');
+  });
+
+  it('a team given in the portal fills that order only; other rows and filled cells are left alone', async () => {
+    await order(23, rangers, 2);
+    await order(24, astra, 3);
+    await order(25, astra, 4);
+    asCurrent();
+    const mine = projects[0];
+    const { cells, written } = fake();
+    const out = await runFill('team given', { readTab: readTabOf(tabOf([23, ''], [24, ''], [25, `${ASTRA} | Karim`])), cells }, null, [mine]);
+    expect(out).toMatchObject({ status: 'done', filled: [{ sheetRow: 2 }] });
+    expect(written).toEqual([[{ cell: 'D2', value: `${RANGERS} | Rafsan` }]]);
   });
 });

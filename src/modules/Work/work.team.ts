@@ -6,6 +6,8 @@ import { actingSide, canChangeTeam, workScope } from './work.access';
 import { getProject, loadProject, sidesOf } from './work.service';
 import { moveToTeam } from './work.thread';
 import { SYNC_LOCK_KEY } from '../Sync/kam.sync';
+import { runFill } from '../Sync/kam.writeBack';
+import { readSheetTab, sheetCells } from '../../lib/google/readTab';
 
 // ADR 0035: change team in the portal, manual refresh with a per-user limit, and the sync status.
 
@@ -55,6 +57,8 @@ export const changeTeam = async (actor: Actor, tree: OrgTree, projectId: string,
     { timeout: 60_000, maxWait: 60_000 },
   );
   await moved.publish();
+  // ADR 0151: the order's empty Delivered By cell is filled within seconds, after the answer (it never fails the change).
+  void runFill('team given', () => ({ readTab: readSheetTab, cells: sheetCells }), null, [moved.projectId]);
   // A Manager who gave the order to a team outside their own lines no longer sees it.
   const project = await getProject(actor, tree, moved.projectId, { peek: true }).catch((err) => {
     if (err instanceof AppError && err.statusCode === 404) return null;
