@@ -120,7 +120,7 @@ vi.mock('../../src/modules/Notification/notification.service', () => ({
   notifyNow: vi.fn(async () => undefined),
   notify: vi.fn(async () => ({ publish: async () => undefined })),
 }));
-vi.mock('../../src/lib/google/readTab', () => ({ readSheetTab: vi.fn(async () => []) }));
+vi.mock('../../src/lib/google/readTab', () => ({ readSheetTab: vi.fn(async () => []), sheetCells: undefined }));
 vi.mock('../../src/authz/rules', async (orig) => ({ ...(await orig<object>()), canRegisterSheetTab: () => true }));
 
 import { invalidateOrgTree } from '../../src/authz/orgTree';

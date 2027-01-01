@@ -31,12 +31,14 @@ const { db, fake, readTab } = vi.hoisted(() => {
     $executeRaw: async () => 0,
     project: { findMany: async () => [] },
     syncRun: { create: async () => ({}) },
+    // ADR 0151: the Delivered By switch, never set here (on).
+    appSetting: { findUnique: async () => null },
   };
   return { db, fake, readTab };
 });
 
 vi.mock('../../src/lib/prisma', () => ({ prisma: fake }));
-vi.mock('../../src/lib/google/readTab', () => ({ readSheetTab: readTab }));
+vi.mock('../../src/lib/google/readTab', () => ({ readSheetTab: readTab, sheetCells: undefined }));
 
 import app from '../../src/app';
 import { invalidateOrgTree } from '../../src/authz/orgTree';
