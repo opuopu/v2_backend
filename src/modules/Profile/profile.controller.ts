@@ -2,6 +2,7 @@ import { Request } from 'express';
 import AppError from '../../errors/AppError';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
+import { buildMeta } from '../../utils/pagination';
 import * as ProfileService from './profile.service';
 import { listManagedProfiles, profileLog, profileOptions } from './profile.manage';
 import { accessBodySchema, listAccess, setAccess } from './profile.access';
@@ -92,8 +93,8 @@ const sheetName = catchAsync(async (req, res) => {
 
 const log = catchAsync(async (req, res) => {
   const q = logQuerySchema.parse(req.query);
-  const { data, nextCursor } = await profileLog(actorOf(req), treeOf(req), q);
-  sendResponse(res, { statusCode: 200, success: true, message: 'Profile log', data, meta: { limit: q.limit, nextCursor } });
+  const { data, total } = await profileLog(actorOf(req), treeOf(req), q);
+  sendResponse(res, { statusCode: 200, success: true, message: 'Profile log', data, meta: buildMeta(q.page, q.limit, total) });
 });
 
 /** ADR 0048: bulk assign or move; the move rule is checked on both teams per profile. */

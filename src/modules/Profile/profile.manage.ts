@@ -13,6 +13,7 @@ import {
 import type { Actor, OrgTree } from '../../authz/types';
 import { decodeCursor, encodeCursor } from '../../lib/cursor';
 import { prisma } from '../../lib/prisma';
+import { profileLogCutoff } from './profile.logRetention';
 import { profileSheet } from './profile.sheet';
 import type { ManageQuery, LogQuery } from './profile.validation';
 
@@ -184,7 +185,8 @@ type LogRow = {
 };
 
 /**
- * Profile add, rename, remove, move and delete rows with the profile name, who and when, newest first.
+ * Profile add, rename, remove, move and delete rows of the last PROFILE_LOG_DAYS days with the profile name, who and when,
+ * newest first, one numbered page.
  * With a team: that team's editors (the team's Lead too), rows that touch the team. Without: Super Admin sees all;
  * a Sales Manager sees rows for teams under them and for unassigned profiles.
  */
@@ -204,11 +206,12 @@ export const profileLog = async (actor: Actor, tree: OrgTree, q: LogQuery) => {
           ? Prisma.sql`(${touches(teams.length ? teams : ['-'])} OR (coalesce(a."meta"->>'teamId', '') = '' AND coalesce(a."meta"->>'toTeamId', '') = ''))`
           : touches(teams.length ? teams : ['-']);
   }
-  const c = decodeCursor(q.cursor);
-  if (c && !/^\d{1,18}$/.test(c.id)) throw new AppError(400, 'Invalid cursor');
-  const after = c && c.t ? Prisma.sql`AND (a."createdAt", a."id") < (${new Date(c.t)}, ${BigInt(c.id)})` : Prisma.empty;
-
-  const rows = await prisma.$queryRaw<LogRow[]>`
+  // ADR 0148: only the last PROFILE_LOG_DAYS days; older rows are deleted each night (profile.logRetention.ts).
+  const recent = Prisma.sql`a."createdAt" >= ${profileLogCutoff(new Date())}`;
+  const where = Prisma.sql`WHERE a."entity" = 'PROFILE' AND ${recent} AND ${scope}`;
+  const [[{ total }], page] = await prisma.$transaction([
+    prisma.$queryRaw<{ total: number }[]>`SELECT count(*)::int AS "total" FROM "audit_logs" a ${where}`,
+    prisma.$queryRaw<LogRow[]>`
     SELECT a."id", a."action"::text AS "action", a."entityId", a."createdAt", u."fullName" AS "actorName",
       coalesce(a."meta"->>'name', a."changes"->'after'->>'name', a."changes"->'before'->>'name', p."name") AS "name",
       coalesce(a."meta"->>'fromName', CASE WHEN a."action" = 'UPDATE' THEN a."changes"->'before'->>'name' END) AS "fromName",
@@ -217,16 +220,14 @@ export const profileLog = async (actor: Actor, tree: OrgTree, q: LogQuery) => {
     FROM "audit_logs" a
     LEFT JOIN "users" u ON u."id" = a."actorId"
     LEFT JOIN "profiles" p ON p."id"::text = a."entityId"
-    WHERE a."entity" = 'PROFILE' AND ${scope} ${after}
+    ${where}
     ORDER BY a."createdAt" DESC, a."id" DESC
-    LIMIT ${q.limit + 1}`;
+    LIMIT ${q.limit} OFFSET ${(q.page - 1) * q.limit}`,
+  ]);
 
-  const page = rows.slice(0, q.limit);
   const teamIds = [...new Set(page.flatMap((r) => [r.teamId, r.fromTeamId, r.toTeamId]).filter((x): x is string => !!x))];
   const units = teamIds.length ? await prisma.orgUnit.findMany({ where: { id: { in: teamIds } }, select: { id: true, name: true } }) : [];
   const teamName = (id: string | null) => (id ? (units.find((u) => u.id === id)?.name ?? null) : null);
-  const last = page[page.length - 1];
-  const nextCursor = rows.length > q.limit && last ? encodeCursor({ p: 0, t: last.createdAt.toISOString(), id: last.id.toString() }) : null;
   const data = page.map((r) => ({
     id: r.id.toString(),
     action: r.action,
@@ -240,5 +241,5 @@ export const profileLog = async (actor: Actor, tree: OrgTree, q: LogQuery) => {
     actorName: r.actorName,
     createdAt: r.createdAt,
   }));
-  return { data, nextCursor };
+  return { data, total };
 };

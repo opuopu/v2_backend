@@ -372,7 +372,7 @@ describe('Sync from KAM', () => {
 });
 
 describe('the automatic run (ADR 0107)', () => {
-  it('a new client: one thread per team with that team set; an empty or unlinked Delivered By is skipped (ADR 0117)', async () => {
+  it('a new client: one thread per team with that team set; an empty or unlinked Delivered By gets its own thread with no team (ADR 0149)', async () => {
     const c = client(7);
     sheet(
       { order: num(70), client: c, team: NAME_A },
@@ -383,38 +383,38 @@ describe('the automatic run (ADR 0107)', () => {
       { order: num(75), client: c, team: 'Nobody Crew' },
     );
     const out = await autoImportNew();
-    expect(out).toMatchObject({ status: 'done', created: 2, joined: 0 });
-    expect(await shape(c)).toEqual([[[num(70), num(72)], teamA], [[num(74)], teamB]]);
-    const [a, b] = await threads(c);
+    expect(out).toMatchObject({ status: 'done', created: 5, joined: 0 });
+    expect(await shape(c)).toEqual([[[num(70), num(72)], teamA], [[num(71)], null], [[num(73)], null], [[num(74)], teamB], [[num(75)], null]]);
+    const [a, , , b] = await threads(c);
     expect(a.orders.every((o) => o.deliveredByTeamId === teamA)).toBe(true);
     expect(b.orders.every((o) => o.deliveredByTeamId === teamB)).toBe(true);
     expect(await heard(a.id)).toContain(leadA.id);
     if (out.status !== 'done') throw new Error('not done');
-    expect(out.skipped.map((s) => s.reason)).toEqual(expect.arrayContaining(['Delivered By is empty', 'Delivered By "Nobody Crew" is not linked to a team']));
     // ADR 0118: the same result, order by order, for the sync log.
     const mine = out.log.items.filter((i) => i.client === c);
-    expect(out.log).toMatchObject({ created: 2, joined: 0 });
-    expect(mine.filter((i) => i.kind === 'created').map((i) => [i.orderNumber, i.teamId, i.projectId]).sort()).toEqual([
+    expect(out.log).toMatchObject({ created: 5, joined: 0 });
+    expect(mine.filter((i) => i.kind === 'created' && i.teamId).map((i) => [i.orderNumber, i.teamId, i.projectId]).sort()).toEqual([
       [num(70), teamA, a.id],
       [num(72), teamA, a.id],
       [num(74), teamB, b.id],
     ]);
-    // ADR 0120: a delivered order is looked at like any other; with no team it is skipped too.
-    expect(mine.filter((i) => i.kind === 'skipped').map((i) => [i.orderNumber, i.reason, i.projectId]).sort()).toEqual([
-      [num(71), 'Delivered By is empty', null],
-      [num(73), 'Delivered By is empty', null],
-      [num(75), 'Delivered By "Nobody Crew" is not linked to a team', null],
-    ]);
+    // ADR 0149: a delivered order is looked at like any other; with no team it waits in Needs a team.
+    expect(mine.filter((i) => i.kind === 'created' && !i.teamId).map((i) => i.orderNumber).sort()).toEqual([num(71), num(73), num(75)]);
+    expect(mine.filter((i) => i.kind === 'skipped')).toEqual([]);
     expect(mine.every((i) => i.profile === alpha)).toBe(true);
     expect(await autoImportNew()).toMatchObject({ created: 0, joined: 0 });
-    expect(await threads(c)).toHaveLength(2);
+    expect(await threads(c)).toHaveLength(5);
   });
 
-  it('a new client whose every order has an empty Delivered By gets no thread', async () => {
+  it('ADR 0149: a new client whose orders have an empty Delivered By gets a thread per order with no team; no Order Number is skipped', async () => {
     const c = client(79);
-    sheet({ order: num(790), client: c }, { order: num(791), client: c });
+    sheet({ order: num(790), client: c }, { order: num(791), client: c }, { order: '', client: c, team: NAME_A });
+    const out = await autoImportNew();
+    expect(out).toMatchObject({ created: 2, joined: 0 });
+    expect(await shape(c)).toEqual([[[num(790)], null], [[num(791)], null]]);
+    if (out.status !== 'done') throw new Error('not done');
+    expect(out.log.items.filter((i) => i.client === c && i.kind === 'skipped').map((i) => i.reason)).toEqual(['Missing: Order Number']);
     expect(await autoImportNew()).toMatchObject({ created: 0, joined: 0 });
-    expect(await threads(c)).toHaveLength(0);
   });
 
   it("a new order joins the thread its Delivered By team has with this client, once, and both sides hear of it", async () => {
@@ -488,7 +488,7 @@ describe('the automatic run (ADR 0107)', () => {
     expect((await order()).startDate).not.toEqual(was.startDate);
   });
 
-  it('ADR 0120: a known client: blank Delivered By and a missing sheet are skipped; another team gets its own thread; a delivered order joins', async () => {
+  it('ADR 0149: a known client: a new order with blank Delivered By gets a thread with no team, a missing sheet is skipped; another team gets its own thread; a delivered order joins', async () => {
     const c = client(33);
     sheet({ order: num(330), client: c, team: NAME_A });
     const id = (await create(c)).body.data.project.id as string;
@@ -501,23 +501,19 @@ describe('the automatic run (ADR 0107)', () => {
       { order: num(335), client: c, team: 'Nobody Crew' },
     );
     const out = await autoImportNew();
-    expect(out).toMatchObject({ status: 'done', created: 1, joined: 1 });
+    expect(out).toMatchObject({ status: 'done', created: 3, joined: 1 });
     if (out.status !== 'done') throw new Error('not done');
-    expect(await shape(c)).toEqual([[[num(330), num(333)], teamA], [[num(332)], teamB]]);
-    const [a, b] = await threads(c);
+    expect(await shape(c)).toEqual([[[num(330), num(333)], teamA], [[num(331)], null], [[num(332)], teamB], [[num(335)], null]]);
+    const [a, , b] = await threads(c);
     expect(a.id).toBe(id);
     // The new thread has its team and the order's own status.
     expect(await prisma.order.findFirstOrThrow({ where: { projectId: b.id }, select: { kamStatus: true, deliveredByTeamId: true } })).toEqual({ kamStatus: 'WIP', deliveredByTeamId: teamB });
     expect(await prisma.order.findFirstOrThrow({ where: { projectId: id, orderKey: num(333) }, select: { kamStatus: true } })).toEqual({ kamStatus: 'DELIVERED' });
     const skipped = out.log.items.filter((i) => i.client === c && i.kind === 'skipped').map((i) => [i.orderNumber, i.reason]);
-    expect(skipped.sort()).toEqual([
-      [num(331), 'Delivered By is empty'],
-      [num(334), 'Missing: Instruction Sheet'],
-      [num(335), 'Delivered By "Nobody Crew" is not linked to a team'],
-    ]);
+    expect(skipped.sort()).toEqual([[num(334), 'Missing: Instruction Sheet']]);
     // Never a second order for one the portal has.
     expect(await autoImportNew()).toMatchObject({ created: 0, joined: 0 });
-    expect(await prisma.order.count({ where: { project: { clientUserId: c } } })).toBe(3);
+    expect(await prisma.order.count({ where: { project: { clientUserId: c } } })).toBe(5);
   });
 
   it('ADR 0120: a new client whose only order is delivered or cancelled gets its thread, with that status', async () => {

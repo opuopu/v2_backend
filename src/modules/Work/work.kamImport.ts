@@ -25,7 +25,7 @@ import { workScope } from './work.access';
 import { isPlainSales, namedProfilesWhere, NOT_HELD_PLAIN, PROFILE_NOT_HELD } from './work.holding';
 import { projectNotice, type WorkNoticeInput } from './work.notify';
 import { createImportOrders, missingOf as missingOfRow, orderGroupsOf, syncProjectOrders, syncProjectSelect, type Group as OrderGroup } from './work.orderSync';
-import { isClosedStatus, normaliseOrderKey, orderKeyOf } from './work.orders';
+import { isClosedStatus, normaliseOrderKey, normaliseOrderNumber, orderKeyOf } from './work.orders';
 import { holdBack, type Held } from './work.tips';
 import { deletedOrders } from './work.deleteThread';
 import { teamThread } from './work.thread';
@@ -513,22 +513,19 @@ export type AutoImportResult =
 /** Lists a skipped order (or the whole client + profile when `o` is null) for the worker console and the sync log. */
 type Skip = (g: KamGroup, o: OrderGroup | null, reason: string) => void;
 
-const noTeamReason = (deliveredBy: string | null): string =>
-  deliveredBy ? `Delivered By "${deliveredBy}" is not linked to a team` : 'Delivered By is empty';
-
 export const NO_ORDERS_YET = 'This client has a thread with no orders yet; add its orders by hand first';
 export const RENUMBERED = 'The Order Number in this row changed; the sync renames the order';
 
 /**
  * The new-order part of every KAM sync (ADR 0120: the 10-minute run, Update order statuses and the webhook).
  * Every order of the current tab the portal does not have, whatever its status:
- *  - an empty or unknown Delivered By is skipped with the reason; there is no thread without a team;
+ *  - an empty Order Number, Amount or Instruction Sheet is skipped with the reason and tried again next run;
+ *  - an empty or unknown Delivered By is placed with no team (Needs a team, ADR 0149); a later sync gives the team;
  *  - a profile the portal does not know is made first, Unassigned (ADR 0127);
  *  - otherwise it goes into the thread of the same client + profile + team, or a new thread for that team with the
  *    order's own status (placeOrders, the same as Import from KAM).
- * An order the portal has, in any thread of the client, is never added again. Also skipped with the reason: an empty
- * Amount or Instruction Sheet, a profile name of a hidden profile, and orders of a thread the Super Admin deleted
- * (ADR 0109). Each client + profile is one transaction under the KAM lock, so a person's import at the same moment
+ * An order the portal has, in any thread of the client, is never added again. Also skipped with the reason: a profile
+ * name of a hidden profile, and orders of a thread the Super Admin deleted (ADR 0109). Each client + profile is one transaction under the KAM lock, so a person's import at the same moment
  * never makes it twice.
  */
 export const autoImportNew = async (now: Date = new Date(), read?: CurrentTab): Promise<AutoImportResult> => {
@@ -598,8 +595,11 @@ export const autoImportNew = async (now: Date = new Date(), read?: CurrentTab): 
     }
     const ready: OrderGroup[] = [];
     for (const o of news) {
-      if (!o.latest.team) skip(g, o, noTeamReason(o.latest.deliveredBy));
-      else if (missingOfRow(o.latest).length > 0) skip(g, o, `Missing: ${missingOfRow(o.latest).join(', ')}`);
+      // ADR 0149: an order the portal does not have needs its Order Number, Amount and Instruction Sheet (the client is
+      // checked when the row is read); without one it is skipped and tried again next run. Delivered By is not needed:
+      // with no team the order waits in Needs a team, and a later sync gives the team.
+      const missing = [...(normaliseOrderNumber(o.latest.orderNumber ?? '') ? [] : ['Order Number']), ...missingOfRow(o.latest)];
+      if (missing.length > 0) skip(g, o, `Missing: ${missing.join(', ')}`);
       else ready.push(o);
     }
     if (ready.length === 0) continue;
