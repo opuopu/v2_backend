@@ -14,6 +14,7 @@ import './modules/Shift/shift.job';
 import './modules/Ticket/ticket.job';
 import './modules/Issue/issue.reminder';
 import './modules/File/file.retention';
+import './modules/Profile/profile.logRetention.job'; // ADR 0148
 import './modules/MeetingRecording/meetingRecording.job';
 import './modules/DirectClient/dc.job'; // ADR 0140
 import { startRealtimeFanoutWorker } from './modules/Notification/notification.job';

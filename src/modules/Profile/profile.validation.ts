@@ -35,7 +35,8 @@ export const manageQuerySchema = z.object({
 /** ADR 0048: the profile log (My Team and the Profiles page). */
 export const logQuerySchema = z.object({
   teamId: z.string().uuid().optional(),
-  cursor: z.string().max(400).optional(),
+  /** ADR 0148: a numbered page of the last PROFILE_LOG_DAYS days. */
+  page: z.coerce.number().int().min(1).max(10_000).default(1),
   limit: limit(100, 20),
 });
 
