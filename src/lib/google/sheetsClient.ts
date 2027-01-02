@@ -123,6 +123,17 @@ export const createSheetsClient = (account: ServiceAccount, deps: Deps = {}): Sh
   };
   const base = (spreadsheetId: string) => `${SHEETS_URL}/${encodeURIComponent(spreadsheetId)}`;
 
+  /** The non-empty values of a dropdown's range; a range with no tab name is on the dropdown's own tab. */
+  const readRange = async (spreadsheetId: string, tabName: string, formula: string): Promise<string[]> => {
+    const ref = formula.trim().replace(/^=/, '').trim();
+    const range = ref.includes('!') ? ref : `${quoteTab(tabName)}!${ref}`;
+    const res = await call(`${base(spreadsheetId)}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`);
+    if (res.status === 403) throw new SheetNotSharedError(notSharedMessage(account.client_email));
+    if (!res.ok) throw new SheetsError(`Google Sheets returned ${res.status}`);
+    const body = (await res.json()) as { values?: unknown[][] };
+    return (body.values ?? []).flat().map((v) => String(v ?? '').trim()).filter((v) => v !== '');
+  };
+
   return {
     async listOptions(spreadsheetId, tabName, columnIndex) {
       const column = columnName(columnIndex);
@@ -135,6 +146,8 @@ export const createSheetsClient = (account: ServiceAccount, deps: Deps = {}): Sh
       for (const row of body.sheets?.[0]?.data?.[0]?.rowData ?? []) {
         const c = row.values?.[0]?.dataValidation?.condition;
         if (c?.type === 'ONE_OF_LIST' && c.values?.length) return c.values.map((v) => String(v.userEnteredValue ?? '')).filter((v) => v.trim() !== '');
+        // "Dropdown (from a range)": the options are the values of that range, often on another tab (='Team List'!A2:A50).
+        if (c?.type === 'ONE_OF_RANGE' && c.values?.[0]?.userEnteredValue) return readRange(spreadsheetId, tabName, c.values[0].userEnteredValue);
       }
       return [];
     },
