@@ -23,6 +23,7 @@ import { canDeleteItem, inQc } from './work.itemRules';
 import { notHeldWhere } from './work.qcgate';
 import type { PostBody, StatusBody } from './work.validation';
 import { requireCleanText } from '../Flow/flow.words';
+import { keepMentionTokens, notifyOrderMentions, renderMentionTexts, resolveOrderMentions } from './work.mentions';
 
 // ADR 0033: posting and the status moves. Every change writes one WorkEvent carrying the actor's side, and
 // bumps Project.workActivityAt. Status writes are guarded on the old status and owner, so two people tapping at
@@ -291,7 +292,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
 
   // T-308: Client wants update keeps no text or files; Request info carries them (both optional).
   const noText = NO_TEXT_KINDS.includes(body.kind);
-  const text = noText ? '' : stripTags(body.body).trim();
+  const text = noText ? '' : keepMentionTokens(stripTags(body.body).trim());
   const files = noText ? [] : body.attachments;
   if (!noText) {
     if (body.kind === 'DAILY_LOG' && text.length < MIN_TEXT) throw new AppError(400, "Write a short note about today's work.");
@@ -302,6 +303,13 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   }
   // ADR 0102 §7: an Operation Draft or Delivery may not carry a restricted word, an email address or a phone number.
   if (side === 'OPERATION' && updateType !== 'UPDATE') await requireCleanText(text, projectId);
+  // ADR 0159: the people the text mentions, checked against the order the message lands on. A message held for QC
+  // notifies no Sales person, who cannot see it yet.
+  const hasTokens = text.includes('<@');
+  const mentionOrderId = !hasTokens ? null : held ? holdOrderId : (chosenOrder ?? (await prisma.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } }))?.currentOrderId ?? null);
+  const mentioned = hasTokens ? await resolveOrderMentions(projectId, mentionOrderId, actor.id, text) : { recipients: [], people: [] };
+  const mentionIds = held ? mentioned.recipients.filter((id) => !mentioned.people.some((m) => m.id === id && (m.role === 'SALES' || m.role === 'SALES_LEAD'))) : mentioned.recipients;
+  const [plain] = await renderMentionTexts([text]);
 
   let itemId = '';
   let reopened = false;
@@ -324,6 +332,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
         kind: body.kind,
         fromSide: side,
         body: text,
+        mentionIds,
         readyToShare: body.kind === 'WORK_UPDATE' && side === 'OPERATION' && body.readyToShare,
         meetingId: meetingRow?.id ?? null,
         updateType,
@@ -344,6 +353,8 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     });
     itemId = item.id;
     await logEvent(tx, { projectId, itemId, orderId: item.orderId, type: 'POSTED', actorId: actor.id, side }, now);
+    const mentionNotice = await notifyOrderMentions(tx, mentionIds, { projectId, orderId: item.orderId, itemId, senderId: actor.id, text });
+    ticketPublish.push(mentionNotice.publish);
 
     // T-338 / ADR 0072: a held message goes to QC only. The order moves to QC with the grey line Sales sees, the Lead
     // gets QC waiting; no turn move, no ticket answered, no notice to Sales and no group message until QC passes.
@@ -391,7 +402,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     }
     // ADR 0121: a Super Admin's plain message is seen by both sides and changes nothing else.
     if (neutral) {
-      const n = await workNotice(tx, tree, p, { type: opts.noticeType ?? NOTIFICATION_TYPE.WORK_ITEM_NEW, to: ['OPERATION', 'SALES'], fromSide: side, actorId: actor.id, itemId: item.id, popup: true, kind: body.kind, updateType, preview: text, orderId: item.orderId }, now);
+      const n = await workNotice(tx, tree, p, { type: opts.noticeType ?? NOTIFICATION_TYPE.WORK_ITEM_NEW, to: ['OPERATION', 'SALES'], fromSide: side, actorId: actor.id, itemId: item.id, popup: true, kind: body.kind, updateType, preview: plain, orderId: item.orderId, exclude: mentionIds }, now);
       return n.publish;
     }
     // T-333 / ADR 0070: every post moves the thread's turn to the other side.
@@ -434,7 +445,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     }
     // T-308: the Meeting and Daily log notice lines name the time and the progress (v4 wording, Notifications).
     const extra = meeting ? { scheduledAt: meeting.when.toISOString() } : progress !== null ? { progress } : undefined;
-    const n = await workNotice(tx, tree, p, { type: opts.noticeType ?? NOTIFICATION_TYPE.WORK_ITEM_NEW, to: [otherSide(side)], fromSide: side, actorId: actor.id, itemId: item.id, popup: true, kind: body.kind, updateType, preview: text, orderId: item.orderId, ...(extra ? { extra } : {}) }, now);
+    const n = await workNotice(tx, tree, p, { type: opts.noticeType ?? NOTIFICATION_TYPE.WORK_ITEM_NEW, to: [otherSide(side)], fromSide: side, actorId: actor.id, itemId: item.id, popup: true, kind: body.kind, updateType, preview: plain, orderId: item.orderId, exclude: mentionIds, ...(extra ? { extra } : {}) }, now);
     return n.publish;
   });
   await publish();
@@ -442,7 +453,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
   // ADR 0056: a reopen changes the Open count for both sides; otherwise only the actor's own side needs the list update.
   // T-338: a held message is announced to Operation only, and reaches the group only when QC passes.
   await announceWorkChange(tree, p, actor.id, held ? ['OPERATION'] : reopened || admin ? undefined : [side]);
-  if (body.kind === 'WORK_UPDATE' && !held) await postToGroup(projectId, actor.id, itemId, text);
+  if (body.kind === 'WORK_UPDATE' && !held) await postToGroup(projectId, actor.id, itemId, plain);
   // ADR 0054: answer with what this post wrote (the item, the requests it closed, their events), not the project.
   const [rows, written] = await Promise.all([
     prisma.workItem.findMany({ where: { id: { in: [itemId, ...closedIds] } }, select: itemSelect }),

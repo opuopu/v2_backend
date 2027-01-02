@@ -15,6 +15,7 @@ import { MIN_WORDS, TOO_SHORT, wordCount } from './work.validation';
 import { getProject, loadProject, sidesOf } from './work.service';
 import { keepNotHeld } from './work.holding';
 import { requireCleanText } from '../Flow/flow.words';
+import { keepMentionTokens, notifyOrderMentions, resolveOrderMentions } from './work.mentions';
 
 // T-326, ADR 0079: the author edits their own message. A Daily log: the note and the progress, for 15 minutes (the
 // order's progress follows only while it is still the order's latest Daily log). Any other message: its text, for
@@ -39,7 +40,7 @@ export type EditBody = z.infer<typeof editBodySchema>;
 export const editDailyLog = async (actor: Actor, tree: OrgTree, id: string, body: EditBody, now: Date = new Date()) => {
   const item = await prisma.workItem.findUnique({
     where: { id },
-    select: { id: true, projectId: true, kind: true, orderId: true, createdById: true, createdAt: true, cancelledAt: true, progress: true, fromSide: true, updateType: true },
+    select: { id: true, projectId: true, kind: true, orderId: true, createdById: true, createdAt: true, cancelledAt: true, progress: true, fromSide: true, updateType: true, mentionIds: true, qcState: true },
   });
   if (!item) throw new AppError(404, 'Item not found');
   const scope = workScope(actor, tree);
@@ -53,7 +54,7 @@ export const editDailyLog = async (actor: Actor, tree: OrgTree, id: string, body
   // ADR 0078: no edits once the thread is read-only.
   await requireThreadOpen(p, now);
 
-  const text = stripTags(body.body).trim();
+  const text = keepMentionTokens(stripTags(body.body).trim());
   if (daily && text.length < MIN_TEXT) throw new AppError(400, "Write a short note about today's work.");
   if (!daily && text.length < 1) throw new AppError(400, 'Write the message, or delete it.');
   // ADR 0097 §1: an edit keeps the 2-word rule of a new message (ADR 0095 §3).
@@ -65,10 +66,16 @@ export const editDailyLog = async (actor: Actor, tree: OrgTree, id: string, body
     throw new AppError(400, 'Pick a progress from 0 to 100%, in steps of 10');
   }
 
-  await prisma.$transaction(async (tx) => {
+  // ADR 0159: the mentions are checked again; only people newly named are notified.
+  const mentioned = text.includes('<@') || item.mentionIds.length ? await resolveOrderMentions(item.projectId, item.orderId, actor.id, text) : { recipients: [], people: [] };
+  const held = item.qcState === 'PENDING' || item.qcState === 'FAILED';
+  const mentionIds = held ? mentioned.recipients.filter((id) => !mentioned.people.some((m) => m.id === id && (m.role === 'SALES' || m.role === 'SALES_LEAD'))) : mentioned.recipients;
+  const added = mentionIds.filter((id) => !item.mentionIds.includes(id));
+
+  const publish = await prisma.$transaction(async (tx) => {
     const { count } = await tx.workItem.updateMany({
       where: { id, createdById: actor.id, kind: item.kind, cancelledAt: null },
-      data: { body: text, editedAt: now, ...(daily ? { progress } : {}) },
+      data: { body: text, mentionIds, editedAt: now, ...(daily ? { progress } : {}) },
     });
     if (count !== 1) throw new AppError(409, 'Someone else just changed this. Refresh the project.');
     if (daily && item.orderId) {
@@ -76,7 +83,9 @@ export const editDailyLog = async (actor: Actor, tree: OrgTree, id: string, body
       if (newer === 0) await tx.order.update({ where: { id: item.orderId }, data: { progress: progress as number } });
     }
     await logEvent(tx, { projectId: item.projectId, itemId: id, orderId: item.orderId, type: 'POSTED', actorId: actor.id, side, meta: { edited: true } }, now);
+    return (await notifyOrderMentions(tx, added, { projectId: item.projectId, orderId: item.orderId, itemId: id, senderId: actor.id, text })).publish;
   });
+  await publish();
   return getProject(actor, tree, item.projectId, { peek: true });
 };
 

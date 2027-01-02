@@ -1587,6 +1587,7 @@ model WorkItem {
   kind            WorkItemKind
   fromSide        UpdateSide
   body            String          @default("") // plain text
+  mentionIds      String[]        @default([]) @db.Uuid // ADR 0159: the people this message mentioned and notified
   editedAt        DateTime?       @db.Timestamptz(3) // ADR 0079: last edit by its author
   readyToShare    Boolean         @default(false)
   updateType      WorkUpdateType  @default(UPDATE) // ADR 0059

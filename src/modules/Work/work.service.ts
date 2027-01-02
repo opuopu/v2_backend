@@ -39,6 +39,7 @@ import { unreadByProject, unreadTotal } from './work.unread';
 import { lockAtOf } from './work.archive';
 import { canDeleteItem, canEditItem, editUntilOf } from './work.itemRules';
 import { searchTerm } from '../../utils/searchTerm';
+import { renderMentionTexts, withMentions, type MentionRef } from './work.mentions';
 
 // ADR 0033: the read side of My Work: the Open queue, the project list by KAM tab, one project's history and
 // the menu counts. Scope is applied in the query, so a project outside it is simply not found.
@@ -151,7 +152,7 @@ export const itemSelect = {
   // T-289: items sent before T-308 have no meeting row link; their card comes from the MEETING_SCHEDULED line.
   events: { where: { type: 'MEETING_SCHEDULED' as const }, select: { meta: true }, orderBy: { id: 'asc' as const }, take: 1 },
   // ADR 0153: the quoted message of a reply.
-  replyTo: { select: { id: true, body: true, kind: true, cancelledAt: true, qcState: true, createdBy: person } },
+  replyTo: { select: { id: true, body: true, kind: true, cancelledAt: true, qcState: true, orderId: true, createdBy: person } },
 } as const;
 export type ItemRow = Prisma.WorkItemGetPayload<{ select: typeof itemSelect }>;
 
@@ -171,7 +172,8 @@ const meetingCard = (i: ItemRow): MeetingCard | null => {
 };
 
 /** T-308: fills the names of who joins on Meeting cards, with one query for the whole list. */
-export const withJoinNames = async <T extends { meeting: MeetingCard | null }>(items: T[]): Promise<T[]> => {
+export const withJoinNames = async <T extends { meeting: MeetingCard | null; body?: string; orderId?: string | null; replyTo?: { body: string | null } | null }>(items: T[]): Promise<T[]> => {
+  await mentionsOnViews(items);
   const ids = [...new Set(items.flatMap((i) => i.meeting?.joinIds ?? []))];
   if (ids.length === 0) return items;
   const rows = await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, fullName: true } });
@@ -180,7 +182,42 @@ export const withJoinNames = async <T extends { meeting: MeetingCard | null }>(i
   return items;
 };
 
-export const itemView = (i: ItemRow) => ({
+/** ADR 0159: the project of each item view, so `mentions` can be checked against the item's order list. */
+const viewProject = new WeakMap<object, string>();
+/** ADR 0159: the order of each reply quote, for its `mentions`. */
+const quoteOrder = new WeakMap<object, string | null>();
+
+/** ADR 0159: `mentions` on each thread item and `@Name` in its reply quote. */
+const mentionsOnViews = async (items: { body?: string; orderId?: string | null; replyTo?: { body: string | null } | null }[]) => {
+  const views = items.filter((i): i is typeof i & { body: string } => typeof i.body === 'string');
+  const byProject = new Map<string, typeof views>();
+  for (const v of views) {
+    const pid = viewProject.get(v);
+    if (!pid) continue;
+    byProject.set(pid, [...(byProject.get(pid) ?? []), v]);
+  }
+  for (const [pid, list] of byProject) await withMentions(list.map((v) => Object.assign(v, { orderId: v.orderId ?? null })), pid);
+  const quotes = items.map((i) => i.replyTo).filter((r): r is { body: string | null } => !!r && !!r.body?.includes('<@'));
+  // The quote carries `mentions` like its message, then its text shows @Name.
+  for (const i of items) {
+    const pid = viewProject.get(i);
+    const q = i.replyTo as ({ body: string | null; mentions?: MentionRef[] } | null | undefined);
+    if (!pid || !q?.body?.includes('<@') || !quoteOrder.has(q)) continue;
+    const [m] = await withMentions([{ body: q.body, orderId: quoteOrder.get(q) ?? null }], pid);
+    q.mentions = m.mentions;
+  }
+  const rendered = await renderMentionTexts(quotes.map((q) => q.body));
+  quotes.forEach((q, n) => (q.body = rendered[n]));
+};
+
+const tagged = <T extends object>(projectId: string, view: T): T => {
+  viewProject.set(view, projectId);
+  return view;
+};
+
+export const itemView = (i: ItemRow) => tagged(i.projectId, itemViewOf(i));
+
+const itemViewOf = (i: ItemRow) => ({
   id: i.id,
   kind: i.kind,
   fromSide: i.fromSide,
@@ -203,6 +240,8 @@ export const itemView = (i: ItemRow) => ({
   owner: i.owner,
   attachments: i.attachments,
   replyTo: replyQuote(i.replyTo),
+  /** ADR 0159: the people the text names, with their current names; filled by withJoinNames. */
+  mentions: [] as MentionRef[],
 });
 
 /**
@@ -212,7 +251,9 @@ export const itemView = (i: ItemRow) => ({
 const replyQuote = (r: ItemRow['replyTo']) => {
   if (!r) return null;
   const hidden = !!r.cancelledAt || r.qcState === 'PENDING' || r.qcState === 'FAILED';
-  return { id: r.id, author: r.createdBy.fullName, body: hidden ? null : r.body.slice(0, 300) };
+  const quote = { id: r.id, author: r.createdBy.fullName, body: hidden ? null : r.body.slice(0, 300), mentions: [] as MentionRef[] };
+  if (!hidden) quoteOrder.set(quote, r.orderId);
+  return quote;
 };
 
 // ───────────────────────── Open queue ─────────────────────────
@@ -459,6 +500,8 @@ const listRows = async (actor: Actor, scope: WorkScope, projects: ProjectRow[]) 
       select: { projectId: true, createdAt: true },
     }),
   ]);
+  const plainLast = await renderMentionTexts(lastItems.map((i) => i.body));
+  lastItems.forEach((i, n) => (i.body = plainLast[n]));
   const last = new Map(lastItems.map((i) => [i.projectId, i]));
   const read = new Map(reads.map((r) => [r.projectId, r.lastReadAt]));
   const other = new Map(lastEvents.map((e) => [e.projectId, e.createdAt]));
@@ -599,7 +642,7 @@ export const eventView = (e: EventRow) => ({
 /** An item as the caller sees it on the project screen, with what they may do to it. */
 export const itemFor = (actor: Actor, scope: WorkScope, p: ProjectRow, side: Side | null) => {
   const receivingTeam = (fromSide: Side) => (fromSide === 'SALES' ? p.teamId : (p.profile?.salesTeamId ?? null));
-  return (i: ItemRow) => ({
+  return (i: ItemRow) => tagged(i.projectId, {
     ...itemView(i),
     mine: i.createdBy.id === actor.id,
     canSetStatus: !!side && i.status !== null && side !== i.fromSide && (!i.owner || i.owner.id === actor.id),

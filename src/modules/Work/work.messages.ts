@@ -10,6 +10,7 @@ import { hidesBdtOrderId, projectWhere, workScope } from './work.access';
 import { OPEN_PROJECT_WHERE } from '../Project/project.service';
 import { lineText, searchWhere, teamNamesOf } from './work.service';
 import { readableMessages, unreadByProject, unreadTotal } from './work.unread';
+import { renderMentionTexts, unreadMentionsByProject } from './work.mentions';
 
 // ADR 0102 §20: the Messages page (GET /work/messages). One row per project conversation the person can open, the
 // newest message first, with its last message and how many are unread. After them come the running projects nobody has
@@ -25,6 +26,8 @@ export const messagesQuerySchema = z.object({
   bdt: z.enum(['1']).optional(),
   /** Only chats with unread messages, inside the tab (all or archived) and the search. */
   unread: z.enum(['1']).optional(),
+  /** ADR 0159: only chats with an unread mention of me. */
+  mentions: z.enum(['1']).optional(),
   profileId: z.string().uuid().optional(),
   q: z.string().trim().max(100).optional(),
   page: z.coerce.number().int().min(1).max(1_000_000).default(1),
@@ -39,7 +42,9 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
   const place: Prisma.ProjectWhereInput = q.tab === 'unread' ? {} : q.tab === 'archived' ? inArchive : { archives: { none: mine } };
   // The unread numbers are of everything the person sees, whatever they search for.
   const unread = await unreadByProject(actor, scope);
-  const onlyUnread = q.tab === 'unread' || q.unread === '1';
+  // ADR 0159: unread mentions of everything the person sees, like the unread numbers.
+  const mentionsOf = await unreadMentionsByProject(actor, readableMessages(actor, scope));
+  const onlyUnread = q.tab === 'unread' || q.unread === '1' || q.mentions === '1';
   // ADR 0104: a BDT order leaves Messages once it is delivered (Orders keeps it).
   const bdtOrder = { teamId: scope.bdtTeam ?? NO_ID } satisfies Prisma.ProjectWhereInput;
   const bdtRunning: Prisma.ProjectWhereInput = { AND: [bdtOrder, OPEN_PROJECT_WHERE] };
@@ -55,7 +60,8 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
     onlyUnread ? 0 : prisma.project.count({ where: quiet }),
     prisma.threadArchive.findMany({ where: { ...mine, project: projectWhere(scope, { noTeam: true }) }, select: { projectId: true } }),
   ]);
-  const listed = onlyUnread ? { AND: [where, { projectId: { in: [...unread.keys()] } }] } : where;
+  const unreadIds = q.mentions === '1' ? [...mentionsOf.keys()] : [...unread.keys()];
+  const listed = onlyUnread ? { AND: [where, { projectId: { in: unreadIds } }] } : where;
   const written = await prisma.project.count({ where: { workItems: { some: listed } } });
   // Every list is in the order of the time each row shows: its last message.
   const ids = (
@@ -84,6 +90,8 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
       ])
     : [[], []];
   const cardOf = new Map(cards.map((c) => [c.id, c]));
+  const plain = await renderMentionTexts(lasts.map((l) => l.body));
+  lasts.forEach((l, n) => (l.body = plain[n]));
   const lastOf = new Map(lasts.map((l) => [l.projectId, l]));
   const rows = ids.flatMap((id) => {
     const c = cardOf.get(id);
@@ -101,12 +109,13 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
         team: (!!c.teamId && c.teamId === scope.bdtTeam) || (!scope.all && scope.salesTeams.size === 0 && !scope.opsManager) ? null : (teamNamesOf(c) ?? 'Needs a team'),
         bdt: !!c.teamId && c.teamId === scope.bdtTeam,
         unread: unread.get(id)?.count ?? 0,
+        unreadMentions: mentionsOf.get(id) ?? 0,
         last: l ? { text: lineText(l.kind, l.body, l.updateType), byName: l.createdBy.fullName, mine: l.createdBy.id === actor.id, side: l.fromSide, at: l.createdAt } : null,
       },
     ];
   });
   const total = written + silent;
-  return { rows, meta: { page: q.page, limit: q.limit, total, totalPage: Math.ceil(total / q.limit), unread: unreadTotal(unread), bdt: bdtIds.length, bdtUnread: bdtIds.reduce((n, p) => n + (unread.get(p.id)?.count ?? 0), 0), archived: archived.length, archivedUnread: archived.reduce((n, a) => n + (unread.get(a.projectId)?.count ?? 0), 0) } };
+  return { rows, meta: { page: q.page, limit: q.limit, total, totalPage: Math.ceil(total / q.limit), unread: unreadTotal(unread), bdt: bdtIds.length, bdtUnread: bdtIds.reduce((n, p) => n + (unread.get(p.id)?.count ?? 0), 0), archived: archived.length, archivedUnread: archived.reduce((n, a) => n + (unread.get(a.projectId)?.count ?? 0), 0), unreadMentions: [...mentionsOf.values()].reduce((n, c) => n + c, 0) } };
 };
 
 /** GET /work/messages */
