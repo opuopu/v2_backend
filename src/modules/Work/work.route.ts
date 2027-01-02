@@ -23,6 +23,7 @@ import { salesLeadDeskHandler } from './work.salesLead';
 import { salesBoardHandler } from './work.salesBoard';
 import { editItemHandler } from './work.edit';
 import { messagesHandler } from './work.messages';
+import { mentionPeopleHandler } from './work.mentions';
 
 // ADR 0033: My Work v2.
 const router = Router();
@@ -56,6 +57,7 @@ router.get('/search', requireActor(), C.search);
 // T-280 / ADR 0060: search in four groups, and Ask Sales to add (Ops).
 router.get('/search/groups', requireActor(), searchGroupsHandler);
 router.post('/search/ask-sales', requireActor(), askSalesHandler);
+router.get('/projects/:projectId/mention-people', requireActor(), mentionPeopleHandler);
 router.get('/projects/:id', requireActor(), C.project);
 router.get('/projects/:id/history', requireActor(), C.history);
 router.get('/projects/:id/changes', requireActor(), C.changes);

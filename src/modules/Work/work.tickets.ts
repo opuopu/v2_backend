@@ -15,6 +15,7 @@ import { assignedToWhere, toRefs } from './work.assignees';
 import { countThreads, loadThreads, opsThreadScope, salesThreadScope, type Thread, type ThreadScope } from './work.threads';
 import { notHeldWhere } from './work.qcgate';
 import { loadProject } from './work.service';
+import { renderMentionTexts } from './work.mentions';
 import { unpinChat } from '../Pin/pin.service';
 
 // T-325 / ADR 0068 §3, T-333 / ADR 0070 §6: the one count. Since T-333 it counts threads, not tickets (work.threads.ts):
@@ -339,6 +340,8 @@ export const myTickets = async (
         select: { projectId: true, kind: true, body: true, fromSide: true, createdAt: true, createdBy: { select: { id: true, fullName: true } } },
       })
     : [];
+  const plainLast = await renderMentionTexts(lastRows.map((l) => l.body));
+  lastRows.forEach((l, n) => (l.body = plainLast[n]));
   const lastOf = new Map(lastRows.map((l) => [l.projectId, l]));
   const teamIdOf = (t: Thread) => opsTeamOf({ order: t.currentOrder, project: t });
   const teamIds = [...new Set([...s.teams, ...shown.map(teamIdOf).filter((x): x is string => !!x)])];

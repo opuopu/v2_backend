@@ -549,6 +549,8 @@ export type WorkNoticeInput = {
   extra?: Record<string, unknown>;
   /** The post's order: its members are the Operation people who hear it (else the project's current order). */
   orderId?: string | null;
+  /** ADR 0159: people who get an ORDER_MENTION for this message instead; their lists still update. */
+  exclude?: string[];
 };
 
 export const itemUrl = (projectId: string, itemId?: string) =>
@@ -564,6 +566,7 @@ export const mutedAmong = async (db: Tx, projectId: string, userIds: string[]): 
 /** Saves the rows in the caller's transaction; `publish()` after the commit sends them live and, for popups, to Web Push. */
 export const workNotice = async (tx: Tx, tree: OrgTree, p: NoticeProject, n: WorkNoticeInput, at: Date = new Date()) => {
   const { delivery, quiet } = await noticeAudience(tx, tree, p, n.to, n.fromSide, n.actorId, { leadersOnly: n.leadersOnly, type: n.type, kind: n.kind, orderId: n.orderId });
+  for (const id of n.exclude ?? []) if (delivery.delete(id)) quiet.push(id);
   const ids = [...delivery.keys()];
   // T-281: the target sides' people who get no notice still see their lists and counts change.
   const announceQuiet = () => (quiet.length ? queueFanout({ userIds: quiet, event: { type: 'work_changed', projectId: p.id, byId: n.actorId } }) : Promise.resolve());

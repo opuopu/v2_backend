@@ -11,6 +11,7 @@ import { orderLate } from './work.late';
 import { boardTeamsOf } from './work.stage';
 import { notHeldWhere } from './work.qcgate';
 import type { ProjectRow } from './work.service';
+import { renderMentionTexts } from './work.mentions';
 
 // T-333 / ADR 0070 §6: the one count, by thread. Every reader of "Waiting on me" and "Waiting on them" comes here: the
 // sidebar badge (GET /work/counts), the dashboard boxes (GET /work/my-desk, /work/sales-desk), the My tickets list
@@ -385,13 +386,14 @@ export const turnView = async (actor: Actor, tree: OrgTree, p: ProjectRow, now: 
   const nameOf = new Map(names.map((n) => [n.id, n.fullName]));
   const side = actor.systemRole === 'VIEWER' ? null : actingSide(actor, workScope(actor, tree), { teamId: opsTeamOf({ order: p.currentOrder, project: p }), extraTeamIds: p.extraTeams.map((t) => t.teamId), salesTeamId: p.profile?.salesTeamId ?? null, followerIds: p.followers.map((f) => f.userId) });
   const waitingOn = turn?.side ?? null;
-  const preview = firstLine(latest?.body);
+  const [latestBody, issueBody] = await renderMentionTexts([latest?.body, issue?.item?.body]);
+  const preview = firstLine(latestBody);
   const since = waitingOn ? (turn?.since ?? null) : null;
   let turnLine = 'All clear';
   if (waitingOn && since) {
     turnLine = `Waiting on ${SIDE_WORD[waitingOn]} · ${shortAge(since, now)}${preview ? ` — ${preview}` : ''}`;
   }
-  const issueText = issue ? firstLine(issue.item?.body) : null;
+  const issueText = issue ? firstLine(issueBody) : null;
   const clientIssue = issue
     ? { ticketId: issue.id, itemId: issue.itemId, text: issueText, openedAt: issue.openedAt, ageMinutes: Math.max(0, Math.floor((now.getTime() - issue.openedAt.getTime()) / MINUTE)) }
     : null;

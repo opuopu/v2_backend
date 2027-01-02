@@ -32,6 +32,8 @@ export const NOTIFICATION_TYPE = {
   COMPLAINT_CREATED: 'COMPLAINT_CREATED',
   COMPLAINT_STATUS_CHANGED: 'COMPLAINT_STATUS_CHANGED',
   CHAT_MENTION: 'CHAT_MENTION',
+  // ADR 0159: someone @mentioned the person in an order thread (also when the project is muted).
+  ORDER_MENTION: 'ORDER_MENTION',
   // ADR 0060 (T-270): a new order on an existing project, to both sides.
   ORDER_ADDED: 'ORDER_ADDED',
   // ADR 0060 (T-277): profile hold changes made by someone else, to the person affected.
