@@ -361,7 +361,7 @@ describe('T-326 · Daily log edit and Meeting from Operation', () => {
     expect((await post(sumon, `/work/items/${itemId}/edit`, { body: 'Hijacked', progress: 90 })).status).toBe(404);
     expect((await post(imran, `/work/items/${itemId}/edit`, { body: 'Hijacked', progress: 90 })).status).toBe(403);
     expect([403, 404]).toContain((await post(nadia, `/work/items/${itemId}/edit`, { body: 'Hijacked', progress: 90 })).status);
-    expect((await post(rakib, `/work/items/${itemId}/edit`, { body: 'x', progress: 40 })).status).toBe(400);
+    expect((await post(rakib, `/work/items/${itemId}/edit`, { body: '   ', progress: 40 })).status).toBe(400);
     expect((await post(rakib, `/work/items/${itemId}/edit`, { body: 'Built the header and footer', progress: 45 })).status).toBe(400);
 
     const ok = await post(rakib, `/work/items/${itemId}/edit`, { body: 'Built the header and <b>footer</b>', progress: 40 });

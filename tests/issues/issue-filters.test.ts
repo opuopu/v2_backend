@@ -148,7 +148,7 @@ beforeEach(() => {
   db.views = [];
   db.projects = [
     // ADR 0025: PA is on a sales team 1 profile, PB on a sales team 2 profile.
-    { id: PA, teamId: TEAM_A1, orders: [{ assigneeId: DEV_A1 }], profile: { salesTeamId: SALES_TEAM_1 } },
+    { id: PA, teamId: TEAM_A1, orders: [{ assigneeId: DEV_A1, assignees: [{ userId: DEV_A1 }] }], profile: { salesTeamId: SALES_TEAM_1 } },
     { id: PB, teamId: TEAM_B1, profile: { salesTeamId: SALES_TEAM_2 } },
   ];
   db.issues = [

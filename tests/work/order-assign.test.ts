@@ -160,7 +160,7 @@ describe('T-292 · assign', () => {
     expect((n.payload as { text: string }).text).toBe(`Imran assigned you Harbor ${tag} #OA-${tag}-1`);
 
     const live = sent.find((s) => s.event.type === 'assignment.changed');
-    expect(live?.event).toEqual({ type: 'assignment.changed', orderId: order, projectId: harbor, assigneeId: nusrat.id, fromUserId: null });
+    expect(live?.event).toEqual({ type: 'assignment.changed', orderId: order, projectId: harbor, assigneeId: nusrat.id, fromUserId: null, assigneeIds: [nusrat.id], fromUserIds: [] });
     expect(live?.ids).toEqual(expect.arrayContaining([nusrat.id, imran.id]));
   });
 
