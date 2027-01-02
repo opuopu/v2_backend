@@ -133,7 +133,7 @@ describe('ADR 0153 · reply', () => {
       const id = r.body.data.itemId as string;
       for (const reader of [rakib, nadia, imran]) {
         const got = (await items(reader)).find((i) => i.id === id);
-        expect(got?.replyTo).toEqual({ id: firstId, author: 'Rakib', body: 'Homepage layout is ready for a look' });
+        expect(got?.replyTo).toEqual({ id: firstId, author: 'Rakib', body: 'Homepage layout is ready for a look', mentions: [] });
       }
     }
     expect((await items(rakib)).find((i) => i.id === firstId)?.replyTo).toBeNull();
@@ -155,7 +155,7 @@ describe('ADR 0153 · reply', () => {
     const replyId = reply.body.data.itemId as string;
     await prisma.workItem.update({ where: { id: origId }, data: { cancelledAt: new Date() } });
     expect((await say(nadia, 'One more note on the fonts', { replyToId: origId })).status).toBe(400);
-    expect((await items(nadia)).find((i) => i.id === replyId)?.replyTo).toEqual({ id: origId, author: 'Rakib', body: null });
+    expect((await items(nadia)).find((i) => i.id === replyId)?.replyTo).toEqual({ id: origId, author: 'Rakib', body: null, mentions: [] });
   });
 
   it('a message held for QC shows no text in a quote', async () => {
