@@ -7,6 +7,7 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { queueFanout } from '../Notification/notification.fanout';
 import type { Side } from './work.access';
 import { logEvent } from './work.actions';
+import { assigneeIdsOf, syncPrimaryAssignee } from './work.assignees';
 import { noticeProjectSelect, workNotice } from './work.notify';
 
 // ADR 0142: a project can have several Operation teams. Project.teamId stays the main team (KAM sync, reports and
@@ -66,10 +67,21 @@ export const changeExtraTeams = async (tx: Tx, tree: OrgTree, c: ExtraChange): P
     if (dropped.length) {
       await tx.projectAssignee.deleteMany({ where: { projectId: c.projectId, userId: { in: dropped } } });
       await tx.projectHelper.deleteMany({ where: { projectId: c.projectId, userId: { in: dropped } } });
-      const orders = await tx.order.findMany({ where: { projectId: c.projectId, assigneeId: { in: dropped } }, select: { id: true, assigneeId: true } });
+      // ADR 0155: the dropped people leave every order they are a member of; members from the teams that stay keep it.
+      const orders = await tx.order.findMany({ where: { projectId: c.projectId, assignees: { some: { userId: { in: dropped } } } }, select: { id: true, assigneeId: true } });
       for (const o of orders) {
-        await tx.order.update({ where: { id: o.id }, data: { assigneeId: null, assignedAt: null } });
-        await writeAudit(tx, { entity: 'ORDER', entityId: o.id, action: 'UPDATE', actorId: c.actorId, changes: { assigneeId: { from: o.assigneeId, to: null } }, meta: { projectId: c.projectId, reason: 'team removed from the project' } });
+        const from = await assigneeIdsOf(tx, o.id);
+        await tx.orderAssignee.deleteMany({ where: { orderId: o.id, userId: { in: dropped } } });
+        await syncPrimaryAssignee(tx, o.id);
+        const to = from.filter((id) => !dropped.includes(id));
+        await writeAudit(tx, {
+          entity: 'ORDER',
+          entityId: o.id,
+          action: 'UPDATE',
+          actorId: c.actorId,
+          changes: { assigneeId: { from: o.assigneeId, to: to[0] ?? null }, assigneeIds: { from, to } },
+          meta: { projectId: c.projectId, reason: 'team removed from the project' },
+        });
       }
       const groupIds = dropped.filter((id) => id !== p.salesPersonId);
       if (p.conversation && groupIds.length) {

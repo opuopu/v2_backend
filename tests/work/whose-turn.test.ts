@@ -437,11 +437,9 @@ describe('ADR 0097 · thread corner cases', () => {
     expect((await prisma.threadTurn.findUniqueOrThrow({ where: { projectId: projects.C5 } })).side).toBe('OPERATION');
   });
 
-  it('§1 and §8: an edit needs 2 words; edit and delete close 20 minutes after sending', async () => {
+  it('§1 and §8: an edit of one word is fine (2027-01-02); edit and delete close 20 minutes after sending', async () => {
     const id = await say(rafi, 'C6', 'WORK_UPDATE', 'First draft sent over');
-    const short = await post(rafi, `/work/items/${id}/edit`, { body: 'ok' });
-    expect(short.status).toBe(400);
-    expect(short.body.message).toBe('Write at least 2 words');
+    expect((await post(rafi, `/work/items/${id}/edit`, { body: 'ok' })).status).toBe(200);
     expect((await post(rafi, `/work/items/${id}/edit`, { body: 'Second draft sent over' })).status).toBe(200);
     await prisma.workItem.update({ where: { id }, data: { createdAt: new Date(Date.now() - 21 * 60_000) } });
     const late = await post(rafi, `/work/items/${id}/edit`, { body: 'Third draft sent over' });

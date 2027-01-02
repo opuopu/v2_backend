@@ -276,8 +276,8 @@ describe('3. Sales chases an update', () => {
     expect((await post(rakib, `/projects/${harbor}/items`, { kind: 'CLIENT_WANTS_UPDATE' })).status).toBe(403);
   });
 
-  it('needs 3 characters or a file, and only images and PDFs', async () => {
-    expect((await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', body: 'ok' })).status).toBe(400);
+  it('needs some text or a file, and only images and PDFs', async () => {
+    expect((await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE' })).status).toBe(400);
     const key = `WORK_ATTACHMENT/${rakib.id}/${randomUUID()}-a.docx`;
     const bad = await post(rakib, `/projects/${harbor}/items`, { kind: 'WORK_UPDATE', attachments: [{ key, name: 'a.docx', contentType: 'application/msword', size: 10 }] });
     expect(bad.status).toBe(400);

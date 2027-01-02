@@ -1,4 +1,5 @@
 import type { OpsStage, Prisma, ProjectStatus } from '../../../generated/prisma/client';
+import { hasAssigneeWhere, noAssigneeWhere } from '../Work/work.assignees';
 
 // ADR 0102: the eight steps of an order. The step is worked out from the stored data, never stored. This file is the
 // one place that decides it: `flowOf` for a row, and `statusWhere` / `tabWhere` for a query, so a count always equals
@@ -95,7 +96,7 @@ export type FlowInput = StepInput & {
   /** Every open issue on it is already being worked on. */
   issueStarted?: boolean;
   /** The real people of the order: the Operations Manager of its service line, the team Leader (or today's backup), the assignee, and the Sales member holding the profile now (else the Sales Leader). */
-  people: { manager: Person | null; leader: Person | null; assignee: Person | null; sales: Person | null };
+  people: { manager: Person | null; leader: Person | null; assignee: Person | null; sales: Person | null; assignees?: Person[] };
 };
 export type Flow = {
   step: Exclude<Step, 'RECEIVED'>;
@@ -107,6 +108,10 @@ export type Flow = {
   urgent: boolean;
   /** The order's own step, without the open issue: that person can go on with it while someone else handles the issue. */
   own: { withPerson: Person | null; nextStep: string };
+  /** ADR 0155: everyone the order is with now. A step that is with the member is with every member of the order. */
+  withIds: string[];
+  /** The same for `own`. */
+  ownIds: string[];
 };
 
 /** The one function from stored data to the step, the status, who has the order and what they do next. Pure. */
@@ -117,8 +122,11 @@ export const flowOf = (o: FlowInput): Flow => {
   const done = o.tasks.filter((t) => t.doneAt).length;
   const progress = total ? { done, total } : null;
   const { manager, leader, assignee, sales } = o.people;
+  const memberIds = o.people.assignees?.length ? o.people.assignees.map((a) => a.id) : assignee ? [assignee.id] : [];
+  const idsOf = (p: Person | null, isMember: boolean): string[] => (!p ? [] : isMember ? [...new Set([p.id, ...memberIds])] : [p.id]);
   const base = { step, status, progress };
-  if (status === 'cancelled') return { ...base, stepLabel: 'Cancelled', withPerson: null, nextStep: NEXT.cancelled, urgent: false, own: { withPerson: null, nextStep: NEXT.cancelled } };
+  if (status === 'cancelled')
+    return { ...base, stepLabel: 'Cancelled', withPerson: null, nextStep: NEXT.cancelled, urgent: false, own: { withPerson: null, nextStep: NEXT.cancelled }, withIds: [], ownIds: [] };
 
   let stepLabel: string = STEP_LABEL[step];
   let withPerson: Person | null = null;
@@ -155,9 +163,13 @@ export const flowOf = (o: FlowInput): Flow => {
     nextStep = NEXT.send;
   }
   const own = { withPerson, nextStep };
+  const ownIds = idsOf(withPerson, !!assignee && withPerson === assignee);
   // An open issue comes first, whatever the step: the person doing the work starts on it, and their Leader resolves it (ADR 0102 §16).
-  if (o.openIssue) return { ...base, stepLabel, withPerson: assignee ?? leader ?? manager, nextStep: o.issueStarted ? NEXT.issueWip : NEXT.issue, urgent: true, own };
-  return { ...base, stepLabel, withPerson, nextStep, urgent: false, own };
+  if (o.openIssue) {
+    const onIssue = assignee ?? leader ?? manager;
+    return { ...base, stepLabel, withPerson: onIssue, nextStep: o.issueStarted ? NEXT.issueWip : NEXT.issue, urgent: true, own, withIds: idsOf(onIssue, !!assignee), ownIds };
+  }
+  return { ...base, stepLabel, withPerson, nextStep, urgent: false, own, withIds: ownIds, ownIds };
 };
 
 // ───────────────────────── The same rules, for a query ─────────────────────────
@@ -184,12 +196,11 @@ export const statusWhere = (status: StatusKey): W => {
     case 'needsTeam':
       return { AND: [OPEN_WHERE, NO_TEAM_WHERE] };
     case 'needsMember':
-      return withTeam({ opsStage: { in: ['TODO', ...WORKING] }, assigneeId: null });
+      return withTeam({ opsStage: { in: ['TODO', ...WORKING] } }, noAssigneeWhere);
     case 'readyToStart':
-      return withTeam({ opsStage: 'TODO', assigneeId: { not: null }, checklistConfirmedAt: null });
+      return withTeam({ opsStage: 'TODO', checklistConfirmedAt: null }, hasAssigneeWhere);
     case 'inProgress':
-      return withTeam({
-        assigneeId: { not: null },
+      return withTeam(hasAssigneeWhere, {
         OR: [{ opsStage: { in: [...WORKING] } }, { opsStage: 'TODO', checklistConfirmedAt: { not: null } }],
       });
     case 'inQc':

@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // Needs-a-team §C: the KAM sync reads the main order's Delivered By. No team + a portal team in the sheet: the team is
-// given; the same team: nothing; another team: the portal team stays and one sync issue says so, cleared on a match;
+// given; the same team: nothing; another team: the portal team stays and no issue (ADR 0158);
 // an empty Delivered By never clears a team; case and spaces do not matter. The one-off script's dry run writes nothing.
 
 vi.mock('../../src/lib/prisma', async () => ({
@@ -167,26 +167,13 @@ describe('Delivered By from the KAM sheet', () => {
     expect(await prisma.workEvent.count({ where: { projectId: t.projectId, type: { in: ['TEAM_ASSIGNED', 'TEAM_CHANGED'] } } })).toBe(0);
   });
 
-  it('another team: the portal team stays, one sync issue, none again on the next sync, cleared when they match', async () => {
+  it('ADR 0158: another team in the sheet changes nothing and raises no issue', async () => {
     const t = await thread(3, teamA, NAME_A);
-    // A tip row of another team keeps its own rule and raises no "differs" issue.
     sheet({ order: num(3), client: t.client, team: NAME_B }, { order: `${num(3)}_Tip`, client: t.client, team: NAME_B, amount: '$5' });
-    expect((await sync()).teams).toMatchObject({ differs: 1 });
-    expect(await orderOf(t.orderId)).toMatchObject({ deliveredByTeamId: teamA, project: { teamId: teamA } });
-    const [issue, ...more] = await differs(3);
-    expect(more).toHaveLength(0);
-    expect(issue).toMatchObject({ resolvedAt: null, detail: differsLine(NAME_B, NAME_A) });
-    expect(issue.detail).toBe(`Delivered By in the sheet (${NAME_B}) differs from the portal team (${NAME_A})`);
-
     expect((await sync()).teams).toMatchObject({ differs: 0 });
-    const again = await differs(3);
-    expect(again).toHaveLength(1);
-    expect(again[0]).toMatchObject({ id: issue.id, firstSeenAt: issue.firstSeenAt, resolvedAt: null });
-
-    sheet({ order: num(3), client: t.client, team: NAME_A.toUpperCase() });
-    expect((await sync()).teams).toMatchObject({ cleared: 1 });
-    expect((await differs(3))[0].resolvedAt).not.toBeNull();
-    expect(await orderOf(t.orderId)).toMatchObject({ deliveredByTeamId: teamA });
+    expect(await orderOf(t.orderId)).toMatchObject({ deliveredByTeamId: teamA, project: { teamId: teamA } });
+    expect(await differs(3)).toHaveLength(0);
+    expect(differsLine(NAME_B, NAME_A)).toBe(`Delivered By in the sheet (${NAME_B}) differs from the portal team (${NAME_A})`);
   });
 
   it('an empty Delivered By never clears or changes a portal team', async () => {
@@ -242,9 +229,9 @@ describe('ADR 0150: a new order with an empty Delivered By and a client + profil
     expect(await projectsOf(t.client)).toHaveLength(1);
 
     sheet({ order: num(20), client: t.client, team: NAME_A }, { order: num(21), client: t.client, team: NAME_B });
-    expect((await sync()).teams).toMatchObject({ differs: 1 });
+    expect((await sync()).teams).toMatchObject({ differs: 0 });
     expect(await orderOf(added.id)).toMatchObject({ deliveredByTeamId: teamA, project: { teamId: teamA } });
-    expect(await differs(21)).toHaveLength(1);
+    expect(await differs(21)).toHaveLength(0);
   });
 
   it('"Client " and "client" find the same project', async () => {

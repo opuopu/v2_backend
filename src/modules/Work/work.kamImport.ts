@@ -24,6 +24,7 @@ import { projectKeyOf, projectName } from '../Sync/project.name';
 import { workScope } from './work.access';
 import { isPlainSales, namedProfilesWhere, NOT_HELD_PLAIN, PROFILE_NOT_HELD } from './work.holding';
 import { projectNotice, type WorkNoticeInput } from './work.notify';
+import { NO_SHEET_LINE } from '../Sync/kam.teamOwner';
 import { createImportOrders, missingOf as missingOfRow, orderGroupsOf, syncProjectOrders, syncProjectSelect, type Group as OrderGroup } from './work.orderSync';
 import { isClosedStatus, normaliseOrderKey, normaliseOrderNumber, orderKeyOf } from './work.orders';
 import { holdBack, type Held } from './work.tips';
@@ -286,7 +287,7 @@ export type ImportResult = {
 /** The Portal Bot line (ADR 0058 §1.9). */
 export const botLine = (url: string) => `Portal Bot · Instruction Sheet: ${url}`;
 
-type Made = { project: { id: string; name: string }; publish: (() => Promise<void>) | null; teamId: string | null; url: string };
+type Made = { project: { id: string; name: string }; publish: (() => Promise<void>) | null; teamId: string | null; url: string | null };
 
 /** ADR 0106: every order of this client and profile the portal has, in any of its threads (ADR 0143: normalised keys). */
 export const keysInPortal = async (db: Pick<Prisma.TransactionClient, 'order'>, projectKey: string): Promise<Set<string>> =>
@@ -324,15 +325,15 @@ const createThread = async (
     select: { id: true, name: true },
   });
   // T-270 / ADR 0060 §2: the project's orders, current from the start, so every line below carries it.
-  await createImportOrders(tx, created.id, team?.teamId ?? null, rows, tab.source.id, actorId, now);
+  const currentOrderId = await createImportOrders(tx, created.id, team?.teamId ?? null, rows, tab.source.id, actorId, now);
   // The Portal Bot line: no actor, and it does not move workActivityAt.
-  await tx.workEvent.create({ data: { projectId: created.id, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url: r.instructionUrl }, createdAt: now } });
+  await tx.workEvent.create({ data: { projectId: created.id, type: 'INSTRUCTION_SHEET', orderId: currentOrderId, actorId: null, meta: { url: r.instructionUrl, ...(currentOrderId ? { orderId: currentOrderId } : {}), ...(r.instructionUrl ? {} : { missing: true }) }, createdAt: now } });
   // With no team, the Managers of its service line hear of it (ADR 0106).
   const notice: WorkNoticeInput = team
     ? newProjectNotice(team.teamId, name)
     : { type: NOTIFICATION_TYPE.ORDER_ADDED, to: ['OPERATION'], fromSide: null, actorId: null, popup: true, extra: { orderNumber: r.orderNumber ?? orders[0].key, needsTeam: true } };
   const { publish } = await projectNotice(tx, tree, created.id, notice, now);
-  return { project: created, publish, teamId: team?.teamId ?? null, url: r.instructionUrl as string };
+  return { project: created, publish, teamId: team?.teamId ?? null, url: r.instructionUrl };
 };
 
 export type Placed = {
@@ -431,7 +432,7 @@ const afterCreate = async (made: Made, senderId: string | null): Promise<void> =
   if (!senderId) return;
   try {
     const group = await prisma.conversation.findUnique({ where: { projectId }, select: { id: true } });
-    if (group) await postSystemMessage({ conversationId: group.id, senderId, clientId: `kam-instruction-${projectId}`, body: botLine(made.url) });
+    if (group) await postSystemMessage({ conversationId: group.id, senderId, clientId: `kam-instruction-${projectId}`, body: made.url ? botLine(made.url) : NO_SHEET_LINE });
   } catch (err) {
     console.error('Posting the instruction sheet line failed', projectId, (err as Error).message);
   }
@@ -610,7 +611,7 @@ export const autoImportNew = async (now: Date = new Date(), read?: CurrentTab): 
     }
     const ready: OrderGroup[] = [];
     for (const o of news) {
-      // ADR 0149: an order the portal does not have needs its Order Number, Amount and Instruction Sheet (the client is
+      // ADR 0149: an order the portal does not have needs its Order Number and Amount (ADR 0158: no Instruction Sheet needed; the client is
       // checked when the row is read); without one it is skipped and tried again next run. Delivered By is not needed:
       // with no team the order waits in Needs a team, and a later sync gives the team.
       const missing = [...(normaliseOrderNumber(o.latest.orderNumber ?? '') ? [] : ['Order Number']), ...missingOfRow(o.latest)];

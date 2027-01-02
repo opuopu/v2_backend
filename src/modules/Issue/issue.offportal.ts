@@ -252,10 +252,36 @@ const isOpsLine = (tree: OrgTree, id: string): boolean => {
   );
 };
 
-const teamsOfLine = (tree: OrgTree, lineId: string): string[] =>
-  [...tree.values()]
-    .filter((n) => n.type === 'TEAM' && n.isActive && n.parentId === lineId)
-    .map((n) => n.id);
+/**
+ * The teams a person may give an issue without a project to: every active Operation team whose parent unit is active
+ * and managed by them (the Super Admin manages all). `lineId` is that parent, usually a service line; `isLine` is false
+ * for a team with no service line above it. The issue's own line comes first, then the other lines, then the rest.
+ * The dropdown and the assignTeam check both read this list.
+ */
+export const teamChoicesFor = (
+  actor: Actor,
+  tree: OrgTree,
+  issueLineId: string,
+): { id: string; lineId: string; isLine: boolean }[] => {
+  const rank = (c: { lineId: string; isLine: boolean }) =>
+    c.lineId === issueLineId ? 0 : c.isLine ? 1 : 2;
+  return [...tree.values()]
+    .filter((t) => {
+      const parent = t.parentId ? tree.get(t.parentId) : undefined;
+      return (
+        t.type === 'TEAM' &&
+        t.isActive &&
+        !!parent?.isActive &&
+        departmentKindOf(tree, t.id) === 'OPERATION' &&
+        managesLine(actor, tree, parent.id)
+      );
+    })
+    .map((t) => {
+      const lineId = t.parentId as string;
+      return { id: t.id, lineId, isLine: isOpsLine(tree, lineId) };
+    })
+    .sort((a, b) => rank(a) - rank(b));
+};
 
 const actorName = async (tx: Prisma.TransactionClient, id: string) =>
   (await tx.user.findUnique({ where: { id }, select: { fullName: true } }))
@@ -328,9 +354,16 @@ export const offPortalExtras = async (
   if (off.length === 0) return out;
   const lineIds = [...new Set(off.map((r) => r.serviceLineId))];
   const assignTeamOn = off.filter((r) => canAssignTeam(actor, tree, r));
-  const choiceTeams = [
-    ...new Set(assignTeamOn.flatMap((r) => teamsOfLine(tree, r.serviceLineId))),
-  ];
+  const choicesOf = new Map<string, ReturnType<typeof teamChoicesFor>>();
+  for (const r of assignTeamOn)
+    if (!choicesOf.has(r.serviceLineId))
+      choicesOf.set(
+        r.serviceLineId,
+        teamChoicesFor(actor, tree, r.serviceLineId),
+      );
+  const allChoices = [...choicesOf.values()].flat();
+  const choiceTeams = [...new Set(allChoices.map((c) => c.id))];
+  const choiceLines = [...new Set(allChoices.map((c) => c.lineId))];
   const teamIds = [
     ...new Set([
       ...off.map((r) => r.teamId).filter((t): t is string => !!t),
@@ -347,7 +380,7 @@ export const offPortalExtras = async (
   const userIds = [...new Set(off.flatMap(memberIds))];
   const [units, leads, teamPeople, users, log] = await Promise.all([
     prisma.orgUnit.findMany({
-      where: { id: { in: [...lineIds, ...teamIds] } },
+      where: { id: { in: [...new Set([...lineIds, ...choiceLines, ...teamIds])] } },
       select: { id: true, name: true },
     }),
     teamLeads(teamIds),
@@ -408,10 +441,31 @@ export const offPortalExtras = async (
         .map((id) => person.get(id))
         .filter((p): p is Person => !!p),
       canAssignTeam: canAssignTeam(actor, tree, r),
+      // The issue's own line first, then the other lines by name, then teams with no line above them (grouped by their
+      // parent unit); teams by name inside each group.
       teamChoices: canAssignTeam(actor, tree, r)
-        ? teamsOfLine(tree, r.serviceLineId)
-            .map(team)
-            .sort((a, b) => a.name.localeCompare(b.name))
+        ? (choicesOf.get(r.serviceLineId) ?? [])
+            .map((c) => ({
+              ...team(c.id),
+              rank: c.lineId === r.serviceLineId ? 0 : c.isLine ? 1 : 2,
+              serviceLine: {
+                id: c.lineId,
+                name: name.get(c.lineId) ?? 'Service line',
+              },
+            }))
+            .sort(
+              (a, b) =>
+                a.rank - b.rank ||
+                a.serviceLine.name.localeCompare(b.serviceLine.name) ||
+                a.serviceLine.id.localeCompare(b.serviceLine.id) ||
+                a.name.localeCompare(b.name),
+            )
+            .map((t) => ({
+              id: t.id,
+              name: t.name,
+              leadName: t.leadName,
+              serviceLine: t.serviceLine,
+            }))
         : [],
       canAssignMembers: canAssignMembers(actor, r),
       memberChoices: canAssignMembers(actor, r)
@@ -449,7 +503,12 @@ const blank = () => ({
   team: null as { id: string; name: string; leadName: string | null } | null,
   members: [] as Person[],
   canAssignTeam: false,
-  teamChoices: [] as { id: string; name: string; leadName: string | null }[],
+  teamChoices: [] as {
+    id: string;
+    name: string;
+    leadName: string | null;
+    serviceLine: { id: string; name: string };
+  }[],
   canAssignMembers: false,
   memberChoices: [] as Person[],
   assignLog: [] as { type: string; text: string; at: Date }[],
@@ -556,7 +615,9 @@ export const assignTeam = async (
       row.teamId ? 409 : 403,
       row.teamId ? 'A team already has this issue' : FORBIDDEN,
     );
-  if (!teamsOfLine(tree, row.serviceLineId).includes(teamId))
+  if (
+    !teamChoicesFor(actor, tree, row.serviceLineId).some((c) => c.id === teamId)
+  )
     throw new AppError(400, 'Pick a team of this service line');
   const teamName =
     (

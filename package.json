@@ -22,6 +22,7 @@
     "kam:merge-projects": "tsx scripts/kam-merge-projects.ts",
     "kam:tip-rule-dry-run": "tsx scripts/kam-tip-rule-dry-run.ts",
     "kam:project-backfill": "tsx scripts/kam-project-backfill.ts",
+    "kam:team-writeback-check": "tsx scripts/kam-team-writeback-check.ts",
     "seed:test": "tsx scripts/test-data/seed.ts",
     "seed:test:remove": "tsx scripts/test-data/remove.ts",
     "lint": "eslint src --ignore-path .eslintignore --ext .ts",

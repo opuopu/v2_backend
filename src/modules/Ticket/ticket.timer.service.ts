@@ -9,6 +9,7 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
 import { durationText, TICKET_NAME } from './ticket.constant';
 import { OPENED_AT_REMINDER, readHours, ROLE_LABEL, TICKET_STEPS, type StepDef, type StepTarget } from './ticket.hours';
+import { assigneesSelect } from '../Work/work.assignees';
 import { leadBackupsOf, opsLeadsOf, opsTeamOf, opsTicketTeamsOf, ownerOf, ownersOf, ownerSelect, salesLeadsOf } from './ticket.owner';
 
 // T-291 / ADR 0060 §6.2: the minute job. For each open ticket it works out, from the `sla.*` hours read on this run,
@@ -31,7 +32,7 @@ const timerSelect = {
   dueAt: true,
   project: { select: { teamId: true, name: true, clientUserId: true } },
   steps: { select: { step: true } },
-  order: { select: { assigneeId: true, deliveredByTeamId: true, assignee: { select: { fullName: true } }, orderNumber: true, orderKey: true } },
+  order: { select: { assigneeId: true, deliveredByTeamId: true, assignee: { select: { fullName: true } }, assignees: assigneesSelect, orderNumber: true, orderKey: true } },
 } as const;
 type TimerRow = Prisma.TicketGetPayload<{ select: typeof timerSelect }>;
 
@@ -99,7 +100,7 @@ const fireStep = async (tree: OrgTree, ticketId: string, p: Pending, nextAt: Dat
         if (target === 'SALES_LEAD') {
           for (const lead of salesTeam ? ((await salesLeadsOf(tx, [salesTeam])).get(salesTeam) ?? []) : []) to.add(lead.id);
         } else if (target === 'OPS_MANAGER') {
-          // 2026-12-30: on an assigned order, the Manager of the assignee's team's service line (ADR 0142 follow-up).
+          // 2026-12-30: on an assigned order, the Manager of the assignee's team's service line (ADR 0142 follow-up; ADR 0155: the members' team).
           const personTeam = (await opsTicketTeamsOf(tx, [t])).get(t.id) ?? opsTeam;
           for (const id of await opsManagersOf(tx, tree, personTeam)) to.add(id);
         } else {

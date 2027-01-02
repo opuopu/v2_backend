@@ -1,11 +1,12 @@
 import type { Prisma, PrismaClient } from '../../../generated/prisma/client';
 import { writeAudit } from '../../lib/audit';
+import { syncPrimaryAssignee } from '../Work/work.assignees';
 import { recomputeCurrentOrder } from '../Work/work.orderSync';
 import { normaliseOrderKey, tipMainKeyOf } from './kam.mirror';
 
 // ADR 0143: the repair of orders and projects the KAM sync made twice before the order key was normalised, and of
 // tip rows (FO123_, FO123_1, FO123_Tip) that were made into orders of their own. A plan first (dry run), then one transaction per
-// merge. The older order or project is kept: it has the team, the assignee, the tasks, the files and the messages.
+// merge. The older order or project is kept: it has the team, the members, the tasks, the files and the messages.
 
 type Tx = Prisma.TransactionClient;
 
@@ -162,9 +163,8 @@ export const loadDedupOrders = async (
 
 // ───────────────────────── Moving rows ─────────────────────────
 
+// ADR 0155: the members (and the assigneeId mirror) are merged by mergeAssignees, not filled here.
 const FILL_ORDER = [
-  'assigneeId',
-  'assignedAt',
   'internalDeadlineAt',
   'progress',
   'lastLogAt',
@@ -237,10 +237,55 @@ export const moveOrder = async (
   const fill: Record<string, unknown> = {};
   for (const k of FILL_ORDER)
     if (keep[k] === null && drop[k] !== null) fill[k] = drop[k];
+  moved.assignees = await mergeAssignees(tx, drop, keep);
   await tx.order.delete({ where: { id: dropId } });
   if (Object.keys(fill).length > 0)
     await tx.order.update({ where: { id: keepId }, data: fill });
+  await syncPrimaryAssignee(tx, keepId);
   return moved;
+};
+
+/**
+ * ADR 0155: the kept order gets every member of the dropped one it does not have yet. As before, the kept order's own
+ * member stays first: a member that comes from the dropped order is placed after the kept order's members.
+ */
+const mergeAssignees = async (
+  tx: Tx,
+  drop: { id: string; assigneeId: string | null; assignedAt: Date | null },
+  keep: { id: string; assigneeId: string | null; assignedAt: Date | null },
+): Promise<number> => {
+  const keepId = keep.id;
+  // The kept order's single assignee, when it has no member row yet, stays its member.
+  if (keep.assigneeId)
+    await tx.orderAssignee.createMany({
+      data: [{ orderId: keepId, userId: keep.assigneeId, assignedAt: keep.assignedAt ?? new Date() }],
+      skipDuplicates: true,
+    });
+  const rows = await tx.orderAssignee.findMany({
+    where: { orderId: drop.id },
+    orderBy: [{ assignedAt: 'asc' }, { id: 'asc' }],
+    select: { userId: true, assignedById: true, assignedAt: true },
+  });
+  // A single assignee that has no member row yet still counts.
+  if (drop.assigneeId && !rows.some((r) => r.userId === drop.assigneeId))
+    rows.push({ userId: drop.assigneeId, assignedById: null, assignedAt: drop.assignedAt ?? new Date() });
+  if (rows.length === 0) return 0;
+  const last = await tx.orderAssignee.findFirst({
+    where: { orderId: keepId },
+    orderBy: [{ assignedAt: 'desc' }, { id: 'desc' }],
+    select: { assignedAt: true },
+  });
+  const after = last ? last.assignedAt.getTime() + 1 : 0;
+  const { count } = await tx.orderAssignee.createMany({
+    data: rows.map((r, i) => ({
+      orderId: keepId,
+      userId: r.userId,
+      assignedById: r.assignedById,
+      assignedAt: new Date(Math.max(r.assignedAt.getTime(), after + i)),
+    })),
+    skipDuplicates: true,
+  });
+  return count;
 };
 
 /** Rows keyed by project and user (or team): moved unless the kept project has one for that user, else dropped. */

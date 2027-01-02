@@ -13,6 +13,7 @@ import { NO_TEAM_WHERE, ORDERS_TABS, STATUS_KEYS, statusWhere, tabWhere, type Or
 import { searchTerm } from '../../utils/searchTerm';
 import AppError from '../../errors/AppError';
 import { extraTeamWhere } from '../Work/work.access';
+import { assignedToWhere } from '../Work/work.assignees';
 
 // ADR 0102: the Orders page (GET /flow/orders). Every role reads the same list, cut to their own scope (flow.scope.ts).
 // `meta.tabs` counts each tab with the same filters and search as the rows, so a tab's number is its list.
@@ -41,7 +42,7 @@ export type OrdersQuery = z.infer<typeof querySchema>;
 type W = Prisma.OrderWhereInput;
 const contains = (q: string) => ({ contains: q, mode: 'insensitive' as const });
 
-/** Order number, client, profile, or a person on the order (the assignee or the sheet's Sales person). */
+/** Order number, client, profile, or a person on the order (a member or the sheet's Sales person). */
 const searchWhere = (raw: string | undefined): W => {
   const q = searchTerm(raw);
   return q
@@ -51,7 +52,7 @@ const searchWhere = (raw: string | undefined): W => {
           { project: { orderNumber: contains(q) } },
           { project: { clientUserId: contains(q) } },
           { project: { profileName: contains(q) } },
-          { assignee: { fullName: contains(q) } },
+          { assignees: { some: { user: { fullName: contains(q) } } } },
           { project: { salesPerson: { fullName: contains(q) } } },
         ],
       }
@@ -73,7 +74,7 @@ export const filtersWhere = async (ctx: FlowCtx, q: Partial<OrdersQuery>): Promi
     q.status ? statusWhere(q.status) : {},
     q.serviceLineId ? await lineWhere(ctx, q.serviceLineId) : {},
     q.teamId ? teamFilterWhere(q.teamId) : {},
-    q.assigneeId ? { assigneeId: q.assigneeId } : {},
+    q.assigneeId ? assignedToWhere(q.assigneeId) : {},
     q.profileId ? { project: { profileId: q.profileId } } : {},
     q.from || q.to ? { startDate: { ...(q.from ? { gte: new Date(q.from) } : {}), ...(q.to ? { lte: new Date(q.to) } : {}) } } : {},
     searchWhere(q.q || undefined),

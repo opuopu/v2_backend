@@ -3,6 +3,7 @@ import { registerAiFeature, type AiBuildContext } from '../ai.registry';
 import { threadLinesFor } from './askThread';
 import { MEETING_RECORDING, readRecordingResult } from './meetingRecording';
 import { STAGE_LABEL } from '../../Work/work.stage';
+import { assigneesSelect } from '../../Work/work.assignees';
 import { checkFacts } from './clientUpdate';
 import { BASE_STYLE, DATE_MARK, FEATURE_MARK, GUIDES, PRICE_MARK, SHORTER_MAX_WORDS, capWords, type GuideKey } from './writingGuides';
 
@@ -71,6 +72,7 @@ export const factsFor = async (ctx: AiBuildContext, now: Date): Promise<string> 
           deadlineAt: true,
           internalDeadlineAt: true,
           assignee: { select: { fullName: true } },
+          assignees: assigneesSelect,
         },
       },
     },
@@ -120,7 +122,7 @@ export const factsFor = async (ctx: AiBuildContext, now: Date): Promise<string> 
     o
       ? `Current order: ${o.orderNumber ?? o.orderKey}; stage ${STAGE_LABEL[o.opsStage]}; progress ${o.progress ?? 0}%; deadline ${day(
           o.deadlineAt ?? p.deadlineAt,
-        )}; internal deadline ${day(o.internalDeadlineAt)}; assigned to ${o.assignee?.fullName ?? 'nobody'}`
+        )}; internal deadline ${day(o.internalDeadlineAt)}; assigned to ${o.assignees.length ? o.assignees.map((a) => a.user.fullName).join(', ') : (o.assignee?.fullName ?? 'nobody')}`
       : `Current order: none; deadline ${day(p.deadlineAt)}`,
     `Open tickets (${tickets.length}):`,
     ...(tickets.length

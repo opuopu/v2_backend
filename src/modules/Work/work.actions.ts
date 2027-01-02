@@ -11,7 +11,7 @@ import { BDT_MESSAGES_ONLY, KIND_SIDE, MEETING_LINK_MAX, MIN_TEXT, NO_TEXT_KINDS
 import { eventSelect, eventView, getProject, itemFor, itemSelect, loadProject, NOT_FOUND, sidesOf, withJoinNames, type ProjectRow } from './work.service';
 import { keepNotHeld } from './work.holding';
 import { announceWorkChange, projectEventPeople, sideTeamId, workNotice } from './work.notify';
-import { assigneeTeamOf, opsTeamOf } from '../Ticket/ticket.owner';
+import { assigneeTeamOf, memberIdsOf, opsTeamOf } from '../Ticket/ticket.owner';
 import { canLeadTeam } from './work.assign';
 import { ALREADY_IN_QC, canEnterQc, cannotSubmitFrom, enterQc, loadQcOrder, submitForQc } from './work.qc';
 import { postToGroup } from './work.group';
@@ -56,18 +56,20 @@ export const logEvent = async (tx: Tx, e: EventInput, at: Date = new Date()) => 
 
 const leadOrderSelect = {
   assigneeId: true,
+  assignees: { orderBy: [{ assignedAt: 'asc' }, { id: 'asc' }], select: { userId: true } },
   deliveredByTeamId: true,
   project: { select: { teamId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
 } as const satisfies Prisma.OrderSelect;
 
 /**
  * The Lead of the order's team (or a Head or Manager above it, Super Admin, the backup standing in today). ADR 0142
- * follow-up: the same people of the assignee's team count too when that is an extra team of the project.
+ * follow-up: the same people of the assignee's team count too when that is an extra team of the project (ADR 0155:
+ * of any member's team).
  */
 const leadsOrder = async (actor: Actor, tree: OrgTree, o: Prisma.OrderGetPayload<{ select: typeof leadOrderSelect }>): Promise<boolean> => {
   const main = opsTeamOf({ order: o, project: o.project });
   if (await canLeadTeam(actor, tree, main)) return true;
-  const own = await assigneeTeamOf(prisma, { base: main, mainTeamId: o.project.teamId, extraTeamIds: o.project.extraTeams.map((e) => e.teamId), assigneeId: o.assigneeId });
+  const own = await assigneeTeamOf(prisma, { base: main, mainTeamId: o.project.teamId, extraTeamIds: o.project.extraTeams.map((e) => e.teamId), assigneeId: o.assigneeId, assigneeIds: memberIdsOf(o) });
   return own !== main && canLeadTeam(actor, tree, own);
 };
 
@@ -89,7 +91,9 @@ export const orderForPost = async (actor: Actor, tree: OrgTree, projectId: strin
   // Another project's order is reported as not found, so its id tells nothing.
   if (!o || o.projectId !== projectId) throw new AppError(404, ORDER_NOT_ON_PROJECT);
   if (o.opsStage === 'DONE') throw new AppError(409, ORDER_IS_CLOSED);
-  if (side === 'OPERATION' && o.assigneeId && o.assigneeId !== actor.id) {
+  // ADR 0155: any member of the order posts on it.
+  const members = memberIdsOf(o);
+  if (side === 'OPERATION' && members.length && !members.includes(actor.id)) {
     const helper = await prisma.projectHelper.findFirst({ where: { projectId, userId: actor.id }, select: { projectId: true } });
     if (!helper && !(await leadsOrder(actor, tree, o))) throw new AppError(403, NOT_YOUR_ORDER);
   }
@@ -131,8 +135,8 @@ const holdsForQc = async (actor: Actor, tree: OrgTree, side: Side, updateType: U
  */
 const firstPostMoves = async (tx: Tx, orderId: string | null, at: Date) => {
   if (features.dailyLog || !orderId) return null;
-  const o = await tx.order.findUnique({ where: { id: orderId }, select: { assigneeId: true, checklistConfirmedAt: true } });
-  if (!o?.assigneeId || !o.checklistConfirmedAt) return null;
+  const o = await tx.order.findUnique({ where: { id: orderId }, select: { checklistConfirmedAt: true, _count: { select: { assignees: true } } } });
+  if (!o?._count.assignees || !o.checklistConfirmedAt) return null;
   return setOpsStage(tx, { orderId, to: 'IN_PROGRESS', actorId: null, at, onlyFrom: ['TODO'] });
 };
 
@@ -293,7 +297,7 @@ export const post = async (actor: Actor, tree: OrgTree, projectId: string, body:
     if (body.kind === 'DAILY_LOG' && text.length < MIN_TEXT) throw new AppError(400, "Write a short note about today's work.");
     // A Meeting's card (time, link, who joins) is its content and a Request info may go bare; a note is optional.
     const textOptional = body.kind === 'MEETING' || body.kind === 'ASK_FEEDBACK';
-    if (!textOptional && text.length < MIN_TEXT && files.length === 0) throw new AppError(400, 'Write at least 3 characters or attach a file');
+    if (!textOptional && text.length < MIN_TEXT && files.length === 0) throw new AppError(400, 'Write a message or attach a file');
     checkFiles(actor, files);
   }
   // ADR 0102 §7: an Operation Draft or Delivery may not carry a restricted word, an email address or a phone number.

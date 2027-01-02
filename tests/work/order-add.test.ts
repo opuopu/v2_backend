@@ -265,13 +265,13 @@ describe('Add order to project', () => {
     expect((await projectOf(c)).currentOrderId).toBe(orders[0].id);
   });
 
-  it('blocks a row with no Amount, no Instruction Sheet, or neither; nothing is added', async () => {
+  it('blocks a row with no Amount (with or without a sheet); nothing is added', async () => {
     const c = client(4);
     const p = await imported(c, { order: num(40), client: c });
     const cases: [Partial<R>, string][] = [
       [{ total: '', amount: '' }, 'Amount'],
-      [{ sheet: '' }, 'Instruction Sheet'],
-      [{ total: '', amount: '', sheet: '' }, 'Amount, Instruction Sheet'],
+      // ADR 0158: an empty Instruction Sheet no longer blocks.
+      [{ total: '', amount: '', sheet: '' }, 'Amount'],
     ];
     for (const [over, missing] of cases) {
       tab = [HEADER, row({ order: num(40), client: c }), row({ order: num(41), client: c, date: '21/12/2026', ...over } as R)];
@@ -353,10 +353,10 @@ describe('Sync from KAM', () => {
   it('says which fields a waiting order lacks', async () => {
     const c = client(8);
     const p = await imported(c, { order: num(80), client: c });
-    tab = [HEADER, row({ order: num(80), client: c }), row({ order: num(81), client: c, sheet: '' })];
+    tab = [HEADER, row({ order: num(80), client: c }), row({ order: num(81), client: c, sheet: '', total: '', amount: '' })];
     const res = await request(app).post(`/api/v1/work/projects/${p.id}/kam-fill`).set(auth(salesA2.id));
     expect(res.status).toBe(200);
-    expect(res.body.message).toBe(`New order #${num(81)} is waiting. Fill these in the KAM sheet first: Instruction Sheet`);
+    expect(res.body.message).toBe(`New order #${num(81)} is waiting. Fill these in the KAM sheet first: Amount`);
     expect(await ordersOf(p.id)).toHaveLength(1);
   });
 });

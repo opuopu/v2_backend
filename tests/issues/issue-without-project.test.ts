@@ -77,7 +77,8 @@ let sales: U,
   leadA: U,
   memA1: U,
   memA2: U,
-  outsider: U;
+  outsider: U,
+  extraMgr: U | undefined;
 const units: string[] = [];
 let lineA = '';
 let teamA1 = '';
@@ -148,8 +149,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  const ids = [sales, admin, mgrA, mgrB, leadA, memA1, memA2, outsider]
-    .filter(Boolean)
+  const ids = [sales, admin, mgrA, mgrB, leadA, memA1, memA2, outsider, extraMgr]
+    .filter((u): u is U => !!u)
     .map((u) => u.id);
   await prisma.notification.deleteMany({ where: { recipientId: { in: ids } } });
   await prisma.issueEntry.deleteMany({ where: { createdById: { in: ids } } });
@@ -347,5 +348,49 @@ describe('routing it', () => {
     expect(told.map((t) => t.recipientId).sort()).toEqual(
       [sales.id, mgrA.id, memA1.id].sort(),
     );
+  });
+});
+
+describe('team choices across the lines a manager runs', () => {
+  it('a manager of two lines may pick a team of the other line; a team outside their lines is rejected', async () => {
+    const ops = await dept('OPERATION');
+    const lineC = await unit('Design', 'SERVICE_LINE', ops);
+    const teamC1 = await unit('Pixel Studio', 'TEAM', lineC);
+    const noLineTeam = await unit('Growth Desk', 'TEAM', ops);
+    const mgrAC = await mk('MgrAC');
+    extraMgr = mgrAC;
+    await prisma.membership.createMany({
+      data: [
+        { userId: mgrAC.id, unitId: lineA, position: 'HEAD' },
+        { userId: mgrAC.id, unitId: lineC, position: 'HEAD' },
+      ],
+    });
+    invalidateOrgTree();
+    {
+      const id = (await raise(sales)).body.data.id as string;
+      const row = await rowOf(mgrAC, id);
+      const choices = row?.teamChoices as {
+        id: string;
+        serviceLine: { id: string };
+      }[];
+      expect(choices.map((t) => [t.id, t.serviceLine.id])).toEqual([
+        [teamA1, lineA],
+        [teamC1, lineC],
+      ]);
+      const all = (
+        (await rowOf(admin, id))?.teamChoices as { id: string }[]
+      ).map((t) => t.id);
+      expect(all[0]).toBe(teamA1);
+      expect(all).toEqual(expect.arrayContaining([teamB1, teamC1, noLineTeam]));
+      // A team with no service line above it comes after the line teams.
+      expect(all.indexOf(noLineTeam)).toBeGreaterThan(all.indexOf(teamB1));
+      expect(all.indexOf(noLineTeam)).toBeGreaterThan(all.indexOf(teamC1));
+      expect(
+        (await post(mgrAC, `/issues/${id}/team`, { teamId: teamB1 })).status,
+      ).toBe(400);
+      const res = await post(mgrAC, `/issues/${id}/team`, { teamId: teamC1 });
+      expect(res.status).toBe(200);
+      expect(res.body.data.team).toMatchObject({ id: teamC1 });
+    }
   });
 });

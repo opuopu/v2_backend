@@ -235,14 +235,14 @@ describe('create', () => {
 
     // The bot event: no actor, the link in meta, and it did not move workActivityAt past the create.
     const events = await prisma.workEvent.findMany({ where: { projectId: p.id }, select: { type: true, actorId: true, meta: true, createdAt: true } });
-    expect(events).toEqual([expect.objectContaining({ type: 'INSTRUCTION_SHEET', actorId: null, meta: { url: 'https://docs.example/brief' } })]);
+    expect(events).toEqual([expect.objectContaining({ type: 'INSTRUCTION_SHEET', actorId: null, meta: { url: 'https://docs.example/brief', orderId: expect.any(String) } })]);
     expect(p.workActivityAt?.getTime()).toBe(events[0].createdAt.getTime());
 
     // The thread of the project returns it for the bot bubble.
     await linkOpsMembers(prisma, { id: p.id }, [opsMember.id]);
     const detail = await request(app).get(`/api/v1/work/projects/${p.id}?peek=1`).set(auth(opsMember.id));
     expect(detail.status).toBe(200);
-    expect(detail.body.data.events).toEqual([expect.objectContaining({ type: 'INSTRUCTION_SHEET', itemId: null, actor: null, meta: { url: 'https://docs.example/brief' } })]);
+    expect(detail.body.data.events).toEqual([expect.objectContaining({ type: 'INSTRUCTION_SHEET', itemId: null, actor: null, meta: { url: 'https://docs.example/brief', orderId: expect.any(String) } })]);
 
     // "New project assigned" to the Operation team; the bot line itself notifies nobody.
     const notes = await prisma.notification.findMany({ where: { payload: { path: ['projectId'], equals: p.id } }, select: { type: true, recipientId: true } });
@@ -271,8 +271,8 @@ describe('create', () => {
 
   it.each([
     ['Amount', { total: '' }, 'Fill these in the KAM sheet first, then try again: Amount.'],
-    ['Instruction Sheet', { sheet: '' }, 'Fill these in the KAM sheet first, then try again: Instruction Sheet.'],
-    ['both', { total: '', sheet: '' }, 'Fill these in the KAM sheet first, then try again: Amount, Instruction Sheet.'],
+    // ADR 0158: an empty Instruction Sheet no longer blocks; only the Amount is named.
+    ['Amount and no sheet', { total: '', sheet: '' }, 'Fill these in the KAM sheet first, then try again: Amount.'],
   ])('blocks a row with no %s', async (_what, over, message) => {
     const c = client(3);
     tab = [HEADER, row({ client: c, ...over })];

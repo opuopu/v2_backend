@@ -1,3 +1,4 @@
+import { onOrderTeamGiven } from './kam.teamOwner';
 import type { Prisma } from '../../../generated/prisma/client';
 import { ancestorsOf, departmentKindOf } from '../../authz/rules';
 import { getOrgTree } from '../../authz/orgTree';
@@ -175,7 +176,9 @@ export const applyUpdate = async (
   let active = false;
   const linkedProfile = (u.fill.profileId as string | undefined) ?? p.profileId;
   if (u.fill.profileId) data.name = projectName(p.clientUserId, shown(linkedProfile, p.profileName), p.totalValueCents);
-  if (u.status) {
+  // ADR 0158: the current order's status the portal has not written to the sheet yet is kept.
+  const pending = u.status ? await tx.order.count({ where: { projectId: p.id, kamStatusPending: true, currentFor: { some: { id: p.id } } } }) : 0;
+  if (u.status && !pending) {
     data.status = u.status;
     await tx.workEvent.create({ data: { projectId: p.id, type: 'KAM_STATUS', meta: { from: p.status, to: u.status }, createdAt: now } });
     active = true;
@@ -211,5 +214,7 @@ export const applyUpdate = async (
   }
   if (active) data.workActivityAt = now;
   await tx.project.update({ where: { id: p.id }, data });
+  // ADR 0158: the team read from the sheet is a team given to the thread's orders.
+  if (teamFilled) for (const o of await tx.order.findMany({ where: { projectId: p.id }, select: { id: true } })) await onOrderTeamGiven(tx, o.id, now);
   return { teamFilled, teamName, name: name ?? p.name, filled };
 };

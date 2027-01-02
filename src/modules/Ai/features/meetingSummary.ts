@@ -5,6 +5,7 @@ import { prisma } from '../../../lib/prisma';
 import { NOTIFICATION_TYPE } from '../../Notification/notification.constant';
 import { notify } from '../../Notification/notification.service';
 import { canSetRecordingLink, workScope } from '../../Work/work.access';
+import { assigneesSelect } from '../../Work/work.assignees';
 import { projectEventPeople } from '../../Work/work.notify';
 import { composePrompt } from '../ai.privacy';
 import { AiProviderError } from '../ai.provider';
@@ -101,7 +102,7 @@ const meetingSelect = {
   recordingLink: true,
   createdBy: { select: { fullName: true } },
   recordingLinkBy: { select: { fullName: true } },
-  order: { select: { assignee: { select: { fullName: true } } } },
+  order: { select: { assignee: { select: { fullName: true } }, assignees: assigneesSelect } },
   project: {
     select: {
       id: true,
@@ -109,7 +110,7 @@ const meetingSelect = {
       clientUserId: true,
       salesPerson: { select: { fullName: true } },
       assignees: { select: { user: { select: { fullName: true } } } },
-      currentOrder: { select: { assignee: { select: { fullName: true } } } },
+      currentOrder: { select: { assignee: { select: { fullName: true } }, assignees: assigneesSelect } },
     },
   },
 } as const;
@@ -129,7 +130,9 @@ export const peopleOf = (m: MeetingRow): Person[] => {
   add(m.createdBy?.fullName, 'Sales');
   for (const a of m.project?.assignees ?? []) add(a.user.fullName, 'Ops');
   add(m.order?.assignee?.fullName, 'Ops');
+  for (const a of m.order?.assignees ?? []) add(a.user.fullName, 'Ops');
   add(m.project?.currentOrder?.assignee?.fullName, 'Ops');
+  for (const a of m.project?.currentOrder?.assignees ?? []) add(a.user.fullName, 'Ops');
   if (m.project?.clientUserId) add(m.project.clientUserId, 'Client');
   return out;
 };

@@ -19,6 +19,7 @@ import { readHours, TICKET_STEPS } from '../Ticket/ticket.hours';
 import { dhakaDay, opsTeamOf, salesLeadsOf } from '../Ticket/ticket.owner';
 import { openEscalationTicket, SYSTEM_TICKET_TYPES } from '../Ticket/ticket.service';
 import { canLeadTeam } from './work.assign';
+import { assigneesSelect, toRefs } from './work.assignees';
 import { dueDateOf, isLateOrder } from './work.late';
 import { currentHolderId } from './work.notify';
 import { BOARD_STAGES, deskFilterOf, deskTeamsOf, type DeskFilter } from './work.stage';
@@ -63,10 +64,10 @@ export type Reason = keyof typeof REASON_LABEL;
 export const UNASSIGNED_HOURS = 3;
 export const QC_WAIT_HOURS = 8;
 export const TICKET_UNANSWERED_HOURS = 12;
-type Waiting = { opsStage: string; assigneeId: string | null; createdAt: Date; updatedAt: Date; tickets: { type: string; ownerSide: string; openedAt: Date }[] };
+type Waiting = { opsStage: string; assignees: { userId: string }[]; createdAt: Date; updatedAt: Date; tickets: { type: string; ownerSide: string; openedAt: Date }[] };
 const olderThan = (from: Date, hours: number, now: Date) => now.getTime() - from.getTime() > hours * HOUR;
 /** On the board with nobody assigned for more than 3 hours (counted from the order's creation). */
-export const unassignedTooLong = (o: Waiting, now: Date) => o.assigneeId === null && olderThan(o.createdAt, UNASSIGNED_HOURS, now);
+export const unassignedTooLong = (o: Waiting, now: Date) => o.assignees.length === 0 && olderThan(o.createdAt, UNASSIGNED_HOURS, now);
 /** In QC for more than 8 hours: counted from the open QC waiting ticket, else from the order's last change. */
 export const qcTooLong = (o: Waiting, now: Date) =>
   o.opsStage === 'QC' && olderThan(o.tickets.find((t) => t.type === 'QC_WAITING')?.openedAt ?? o.updatedAt, QC_WAIT_HOURS, now);
@@ -110,6 +111,7 @@ export const needsAttention = async (actor: Actor, tree: OrgTree, filter?: DeskF
       createdAt: true,
       updatedAt: true,
       assignee: { select: { id: true, fullName: true } },
+      assignees: assigneesSelect,
       project: { select: { teamId: true, name: true, clientUserId: true } },
       // T-337: Client update due rows are no reason and no row while FEATURE_CLIENT_UPDATES is off.
       tickets: {
@@ -150,12 +152,13 @@ export const needsAttention = async (actor: Actor, tree: OrgTree, filter?: DeskF
       teamId: opsTeamOf({ order: r, project: r.project }),
       stage: r.opsStage,
       assignee: r.assignee ? { id: r.assignee.id, name: r.assignee.fullName } : null,
+      assignees: toRefs(r.assignees),
       priority: r.priority,
       deadlineAt: r.deadlineAt,
       internalDeadlineAt: r.internalDeadlineAt,
       lastLogAt: r.lastLogAt,
       // ADR 0098: how long nobody has been assigned, and how long QC has waited, for the Super Admin's desk.
-      unassignedText: r.assigneeId === null ? waitText(age(r.createdAt, now)) : null,
+      unassignedText: r.assignees.length === 0 ? waitText(age(r.createdAt, now)) : null,
       qcWaitText: r.opsStage === 'QC' ? waitText(age(r.tickets.find((t) => t.type === 'QC_WAITING')?.openedAt ?? r.updatedAt, now)) : null,
     };
     for (const t of tickets) if (t.system) systemTickets.push({ ...t, orderId: r.id, projectId: r.projectId, orderNumber: base.orderNumber, client: base.client });

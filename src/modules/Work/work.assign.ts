@@ -17,7 +17,9 @@ import { opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
 // Read only inside functions, so the import cycle with work.stage is harmless.
 import { BOARD_STAGES } from './work.stage';
 import { closeOrderTickets } from '../Ticket/ticket.service';
+import { activeCountByUser, assigneesSelect, syncPrimaryAssignee, toRefs } from './work.assignees';
 
+// ADR 0155: an order can have several members; the assign body is the full set and each member gets the same access.
 // T-292 / ADR 0060 §6.3: an Ops Lead gives an order to one person of the order's team, with a priority and an
 // internal deadline, and can move it later. Open Operation tickets follow by themselves: their owner is the order's
 // assignee, worked out when needed (ticket.owner.ts), so a reassign rewrites no ticket row.
@@ -35,6 +37,7 @@ export const NOT_IN_TEAM = "Pick someone from this order's team.";
 export const NOT_YOUR_TEAM = 'Pick someone from a team you lead on this project.';
 export const ORDER_CLOSED = 'This order is closed.';
 export const CHANGED_MEANWHILE = 'This order was assigned meanwhile. Reload and try again.';
+export const PICK_ONE = 'Tick at least one member.';
 export const alreadyAssigned = (name: string) => `Already assigned to ${name}.`;
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -106,6 +109,7 @@ const orderSelect = {
   priority: true,
   internalDeadlineAt: true,
   assignee: { select: { fullName: true } },
+  assignees: assigneesSelect,
   project: { select: { teamId: true, name: true, clientUserId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
 } as const;
 type OrderRow = Prisma.OrderGetPayload<{ select: typeof orderSelect }>;
@@ -215,20 +219,21 @@ export const assignList = async (actor: Actor, tree: OrgTree, orderId: string, n
   const o = await loadOrder(prisma, orderId);
   const teams = await requireAssigner(actor, tree, o, now);
   const teamIds = teams.map((t) => t.teamId);
+  // ADR 0157: the order's teams the caller may not use (another Manager's team); shown as a header only.
+  const others = orderTeams(tree, o).filter((t) => !teamIds.includes(t.teamId));
   const [groups, self, names] = await Promise.all([
     groupedMembers(prisma, teams),
     managerSelf(prisma, actor, tree, teamIds),
-    prisma.orgUnit.findMany({ where: { id: { in: teamIds } }, select: { id: true, name: true } }),
+    prisma.orgUnit.findMany({ where: { id: { in: [...teamIds, ...others.map((t) => t.teamId)] } }, select: { id: true, name: true } }),
   ]);
   const members = groups.flatMap((g) => g.members);
   const ids = [...new Set([...(self ? [self.id] : []), ...members.map((m) => m.id)])];
   const projectTeamIds = new Set(orderTeams(tree, o).map((t) => t.teamId));
-  const [active, off, suggestion] = await Promise.all([
-    ids.length ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: ids }, opsStage: { in: [...BOARD_STAGES] }, AND: [currentTabOrderWhere()] }, _count: { _all: true } }) : Promise.resolve([]),
+  const [countOf, off, suggestion] = await Promise.all([
+    activeCountByUser(prisma, ids, { opsStage: { in: [...BOARD_STAGES] }, AND: [currentTabOrderWhere()] }),
     ids.length ? prisma.opsOffDay.findMany({ where: { userId: { in: ids }, day: dhakaToday(now) }, select: { userId: true } }) : Promise.resolve([]),
     suggestionFor(prisma, o, projectTeamIds, members),
   ]);
-  const countOf = new Map(active.map((a) => [a.assigneeId, a._count._all]));
   const offSet = new Set(off.map((r) => r.userId));
   const nameOf = new Map(names.map((n) => [n.id, n.name]));
   const row = (m: Member) => {
@@ -249,13 +254,16 @@ export const assignList = async (actor: Actor, tree: OrgTree, orderId: string, n
     teamId: teams[0].teamId,
     teamName: nameOf.get(teams[0].teamId) ?? null,
     assignee: o.assigneeId ? { id: o.assigneeId, name: o.assignee?.fullName ?? null } : null,
+    // ADR 0155: every member of the order, earliest first; the pop-up ticks these.
+    assignees: toRefs(o.assignees),
     priority: o.priority,
     internalDeadlineAt: o.internalDeadlineAt,
     defaultInternalDeadlineAt: defaultInternalDeadline(o.deadlineAt),
-    suggestion: suggestion && suggestion.userId !== o.assigneeId ? suggestion : null,
+    suggestion: suggestion && !o.assignees.some((a) => a.userId === suggestion.userId) ? suggestion : null,
     // ADR 0074: a Manager above a team sees themself first as "Me (Manager)". Nobody else is added.
     self: selfRow,
     groups: teamGroups,
+    otherTeams: others.map((t) => ({ teamId: t.teamId, teamName: nameOf.get(t.teamId) ?? null, main: t.main })),
     // Every row in one list (self first, then each group), as older screens read it.
     members: [...(selfRow ? [selfRow] : []), ...teamGroups.flatMap((g) => g.members)],
   };
@@ -265,53 +273,84 @@ export const assignList = async (actor: Actor, tree: OrgTree, orderId: string, n
 
 export const assignBodySchema = z
   .object({
-    assigneeId: z.string().uuid(),
+    // ADR 0155: the full set of members after this save. The old single field still works as a set of one.
+    assigneeIds: z.array(z.string().uuid()).min(1, PICK_ONE).max(50).optional(),
+    assigneeId: z.string().uuid().optional(),
     priority: z.enum(PRIORITIES).optional(),
     internalDeadlineAt: z.string().datetime({ offset: true }).nullable().optional(),
   })
-  .strict();
+  .strict()
+  .refine((b) => !!b.assigneeIds?.length || !!b.assigneeId, { message: PICK_ONE, path: ['assigneeIds'] });
 export type AssignBody = z.infer<typeof assignBodySchema>;
 
+const namesLine = (names: string[]) => names.join(', ');
+
 export const assignOrder = async (actor: Actor, tree: OrgTree, orderId: string, body: AssignBody, now: Date = new Date()) => {
+  const wanted = [...new Set(body.assigneeIds?.length ? body.assigneeIds : [body.assigneeId!])];
   const before = await loadOrder(prisma, orderId);
   await requireAssigner(actor, tree, before, now);
 
   const out = await prisma.$transaction(async (tx) => {
-    // Checked again inside the transaction, on the row as it is now.
+    // Locks the order so two Leads saving at once cannot both win, then checks again on the row as it is now.
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId}::uuid FOR UPDATE`;
     const o = await loadOrder(tx, orderId);
     const teams = await requireAssigner(actor, tree, o, now);
-    // ADR 0136: a delivered order can still get or change its member, so members see what they delivered. Only a cancelled order is closed.
+    // ADR 0136: a delivered order can still get or change its members, so members see what they delivered. Only a cancelled order is closed.
     if (o.kamStatus === 'CANCELLED') throw new AppError(409, ORDER_CLOSED);
-    // ADR 0074 §2 / ADR 0142: an active person of a team the caller may use, or the caller when they are a Manager
-    // above one. A person of another team of the project: 403. Anyone else: 422.
+    // ADR 0074 §2 / ADR 0142: each one an active person of a team the caller may use, or the caller when they are a
+    // Manager above one. A person of another team of the project: 403. Anyone else: 422.
     const groups = await groupedMembers(tx, teams);
-    const hit = groups.find((g) => g.members.some((m) => m.id === body.assigneeId));
-    const self = !hit && body.assigneeId === actor.id ? await managerSelf(tx, actor, tree, teams.map((t) => t.teamId)) : null;
-    const to = hit?.members.find((m) => m.id === body.assigneeId) ?? self;
-    if (!to) {
-      const others = orderTeams(tree, o).filter((t) => !teams.some((u) => u.teamId === t.teamId));
-      const inOther = others.length ? await tx.membership.findFirst({ where: { userId: body.assigneeId, unitId: { in: others.map((t) => t.teamId) }, user: { accountStatus: 'ACTIVE', deletedAt: null } }, select: { id: true } }) : null;
-      throw inOther ? new AppError(403, NOT_YOUR_TEAM) : new AppError(422, NOT_IN_TEAM);
+    const teamIds = teams.map((t) => t.teamId);
+    const selfMember = wanted.includes(actor.id) ? await managerSelf(tx, actor, tree, teamIds) : null;
+    const picked: (Member & { teamId: string })[] = [];
+    for (const id of wanted) {
+      const hit = groups.find((g) => g.members.some((m) => m.id === id));
+      const m = hit?.members.find((x) => x.id === id) ?? (id === actor.id ? selfMember : null);
+      if (!m) {
+        const others = orderTeams(tree, o).filter((t) => !teams.some((u) => u.teamId === t.teamId));
+        const inOther = others.length ? await tx.membership.findFirst({ where: { userId: id, unitId: { in: others.map((t) => t.teamId) }, user: { accountStatus: 'ACTIVE', deletedAt: null } }, select: { id: true } }) : null;
+        throw inOther ? new AppError(403, NOT_YOUR_TEAM) : new AppError(422, NOT_IN_TEAM);
+      }
+      // The team the work goes to: the member's team, or for a Manager taking it, the first team they are above.
+      picked.push({ ...m, teamId: hit?.teamId ?? teams.find((t) => isManagerAbove(actor, tree, t.teamId))?.teamId ?? teams[0].teamId });
     }
-    // The team the work goes to: the assignee's team, or for a Manager taking it, the first team they are above.
-    const teamId = hit?.teamId ?? teams.find((t) => isManagerAbove(actor, tree, t.teamId))?.teamId ?? teams[0].teamId;
-    if (o.assigneeId === to.id) throw new AppError(409, alreadyAssigned(to.fullName));
 
-    const fromId = o.assigneeId;
-    const fromName = o.assignee?.fullName ?? null;
-    const reassign = !!fromId;
+    const current = toRefs(o.assignees);
+    const currentIds = new Set(current.map((a) => a.id));
+    const added = picked.filter((p) => !currentIds.has(p.id));
+    // A member the caller may not give work to stays: the caller can only remove people of their own teams.
+    const mayTouch = new Set([...groups.flatMap((g) => g.members.map((m) => m.id)), ...(selfMember ? [selfMember.id] : [])]);
+    const removed = current.filter((a) => !wanted.includes(a.id) && mayTouch.has(a.id));
+    const sameSet = added.length === 0 && removed.length === 0;
+    const priorityChanged = body.priority !== undefined && body.priority !== o.priority;
+    const deadlineGiven = body.internalDeadlineAt !== undefined;
+    if (sameSet && !priorityChanged && !deadlineGiven) throw new AppError(409, alreadyAssigned(namesLine(picked.map((p) => p.fullName))));
+
+    const reassign = current.length > 0;
     const priority = body.priority ?? o.priority;
-    const internalDeadlineAt =
-      body.internalDeadlineAt !== undefined ? (body.internalDeadlineAt === null ? null : new Date(body.internalDeadlineAt)) : reassign ? o.internalDeadlineAt : defaultInternalDeadline(o.deadlineAt);
+    const internalDeadlineAt = deadlineGiven ? (body.internalDeadlineAt === null ? null : new Date(body.internalDeadlineAt!)) : reassign ? o.internalDeadlineAt : defaultInternalDeadline(o.deadlineAt);
 
-    // Guarded on the assignee read above, so two Leads pressing at once cannot both win.
-    const { count } = await tx.order.updateMany({ where: { id: o.id, assigneeId: fromId }, data: { assigneeId: to.id, assignedAt: now, priority, internalDeadlineAt } });
-    if (count !== 1) throw new AppError(409, CHANGED_MEANWHILE);
+    if (removed.length) await tx.orderAssignee.deleteMany({ where: { orderId: o.id, userId: { in: removed.map((r) => r.id) } } });
+    // Added one millisecond apart, in the order ticked, so "earliest first" keeps that order.
+    if (added.length) await tx.orderAssignee.createMany({ data: added.map((a, i) => ({ orderId: o.id, userId: a.id, assignedById: actor.id, assignedAt: new Date(now.getTime() + i) })), skipDuplicates: true });
+    await tx.order.update({ where: { id: o.id }, data: { priority, internalDeadlineAt } });
+    await syncPrimaryAssignee(tx, o.id);
 
     const byName = (await tx.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }))?.fullName ?? 'Someone';
-    const ticketsMoved = reassign ? await tx.ticket.count({ where: { orderId: o.id, status: 'OPEN', ownerSide: 'OPERATION' } }) : 0;
+    const ticketsMoved = removed.length && added.length ? await tx.ticket.count({ where: { orderId: o.id, status: 'OPEN', ownerSide: 'OPERATION' } }) : 0;
     const label = orderLabel(o);
-    const line = reassign ? `Reassigned from ${fromName ?? 'someone'} to ${to.fullName} by ${byName}` : `Assigned to ${to.fullName} by ${byName}`;
+    const addedNames = namesLine(added.map((a) => a.fullName));
+    const removedNames = namesLine(removed.map((r) => r.name));
+    const line =
+      added.length && removed.length
+        ? `Reassigned from ${removedNames} to ${addedNames} by ${byName}`
+        : added.length
+          ? `Assigned to ${addedNames} by ${byName}`
+          : removed.length
+            ? `Removed ${removedNames} by ${byName}`
+            : `Priority or deadline changed by ${byName}`;
+    const teamId = (added[0] ?? picked[0]).teamId;
+    const finalIds = [...current.filter((a) => !removed.some((r) => r.id === a.id)).map((a) => a.id), ...added.map((a) => a.id)];
     await tx.workEvent.create({
       data: {
         projectId: o.projectId,
@@ -322,9 +361,11 @@ export const assignOrder = async (actor: Actor, tree: OrgTree, orderId: string, 
           side: 'OPERATION',
           orderId: o.id,
           orderNumber: label,
-          ...(reassign ? { fromUserId: fromId, fromName } : {}),
-          toUserId: to.id,
-          toName: to.fullName,
+          ...(removed.length ? { fromUserId: removed[0].id, fromName: removed[0].name, fromUserIds: removed.map((r) => r.id), fromNames: removed.map((r) => r.name) } : {}),
+          toUserId: (added[0] ?? picked[0]).id,
+          toName: added.length ? addedNames : namesLine(picked.map((p) => p.fullName)),
+          toUserIds: added.map((a) => a.id),
+          assigneeIds: finalIds,
           byName,
           priority,
           internalDeadlineAt: internalDeadlineAt?.toISOString() ?? null,
@@ -340,7 +381,7 @@ export const assignOrder = async (actor: Actor, tree: OrgTree, orderId: string, 
       action: reassign ? 'REASSIGN' : 'ASSIGN',
       actorId: actor.id,
       changes: {
-        assigneeId: [fromId, to.id],
+        assigneeIds: [[...currentIds], finalIds],
         priority: [o.priority, priority],
         internalDeadlineAt: [o.internalDeadlineAt?.toISOString() ?? null, internalDeadlineAt?.toISOString() ?? null],
       },
@@ -350,28 +391,29 @@ export const assignOrder = async (actor: Actor, tree: OrgTree, orderId: string, 
     // T-298: the first assign is the cause New order not assigned waited for, so it closes here (the job also checks).
     const ticketCloses = await closeOrderTickets(tx, o.id, ['NEW_ORDER_UNASSIGNED'], actor.id, now);
 
-    // v4 UI wording, Notifications: "Assigned" to the new assignee, "Reassigned away" to the old one; never the actor.
+    // v4 UI wording, Notifications: "Assigned" to each new member, "Reassigned away" to each removed one; never the actor.
     const client = o.project.clientUserId;
     const base = { projectId: o.projectId, orderId: o.id, orderNumber: label, projectName: o.project.name, clientName: client, byId: actor.id, actorName: byName, time: now.toISOString() };
     const url = `/my-work?project=${o.projectId}`;
     const sends: { publish: () => Promise<void> }[] = [];
     // ADR 0136: no "New task" or "Task moved" alert for work that is already delivered.
     const delivered = o.opsStage === 'DELIVERED' || o.opsStage === 'DONE' || o.kamStatus === 'DELIVERED';
-    if (!delivered && to.id !== actor.id) {
-      const text = `${byName} assigned you ${client} #${label}`;
-      sends.push(
-        await notify(tx, [to.id], NOTIFICATION_TYPE.ORDER_ASSIGNED, { ...base, text, popup: true }, { push: { userIds: [to.id], notice: { title: 'New task', body: text, tag: `order-${o.id}`, url, type: NOTIFICATION_TYPE.ORDER_ASSIGNED } } }),
-      );
-    }
-    if (!delivered && fromId && fromId !== actor.id) {
-      const text = `${client} #${label} was given to ${to.fullName}`;
-      sends.push(
-        await notify(tx, [fromId], NOTIFICATION_TYPE.ORDER_REASSIGNED_AWAY, { ...base, text, popup: true }, { push: { userIds: [fromId], notice: { title: 'Task moved', body: text, tag: `order-${o.id}`, url, type: NOTIFICATION_TYPE.ORDER_REASSIGNED_AWAY } } }),
-      );
+    if (!delivered) {
+      for (const a of added) {
+        if (a.id === actor.id) continue;
+        const text = `${byName} assigned you ${client} #${label}`;
+        sends.push(await notify(tx, [a.id], NOTIFICATION_TYPE.ORDER_ASSIGNED, { ...base, text, popup: true }, { push: { userIds: [a.id], notice: { title: 'New task', body: text, tag: `order-${o.id}`, url, type: NOTIFICATION_TYPE.ORDER_ASSIGNED } } }));
+      }
+      for (const r of removed) {
+        if (r.id === actor.id) continue;
+        const text = added.length ? `${client} #${label} was given to ${addedNames}` : `${client} #${label} was taken off you`;
+        sends.push(await notify(tx, [r.id], NOTIFICATION_TYPE.ORDER_REASSIGNED_AWAY, { ...base, text, popup: true }, { push: { userIds: [r.id], notice: { title: 'Task moved', body: text, tag: `order-${o.id}`, url, type: NOTIFICATION_TYPE.ORDER_REASSIGNED_AWAY } } }));
+      }
     }
     const lead = (await opsLeadsOf(tx, [teamId])).get(teamId)?.id ?? null;
-    const eventIds = [to.id, fromId, lead, actor.id].filter((x): x is string => !!x);
-    return { o, to, fromId, priority, internalDeadlineAt, ticketsMoved, sends, eventIds, ticketCloses };
+    const eventIds = [...new Set([...finalIds, ...removed.map((r) => r.id), lead, actor.id].filter((x): x is string => !!x))];
+    const finalRefs = [...current.filter((a) => !removed.some((r) => r.id === a.id)), ...added.map((a) => ({ id: a.id, name: a.fullName }))];
+    return { o, finalRefs, added, removed, priority, internalDeadlineAt, ticketsMoved, sends, eventIds, ticketCloses };
   });
   for (const p of out.ticketCloses) await p();
 
@@ -386,20 +428,32 @@ export const assignOrder = async (actor: Actor, tree: OrgTree, orderId: string, 
   try {
     await queueFanout({
       userIds: out.eventIds,
-      event: { type: REALTIME_EVENT.ASSIGNMENT_CHANGED, orderId: out.o.id, projectId: out.o.projectId, assigneeId: out.to.id, fromUserId: out.fromId },
+      event: {
+        type: REALTIME_EVENT.ASSIGNMENT_CHANGED,
+        orderId: out.o.id,
+        projectId: out.o.projectId,
+        assigneeId: out.finalRefs[0]?.id ?? null,
+        fromUserId: out.removed[0]?.id ?? null,
+        assigneeIds: out.finalRefs.map((a) => a.id),
+        fromUserIds: out.removed.map((r) => r.id),
+      },
     });
   } catch (err) {
     console.error('Queueing assignment.changed failed', orderId, (err as Error).message);
   }
 
+  const first = out.finalRefs[0];
   return {
     orderId: out.o.id,
-    assignee: { id: out.to.id, name: out.to.fullName },
-    fromUserId: out.fromId,
+    // The first member, as older screens read it; `assignees` is the full list.
+    assignee: first ? { id: first.id, name: first.name } : null,
+    assignees: out.finalRefs,
+    fromUserId: out.removed[0]?.id ?? null,
+    fromUserIds: out.removed.map((r) => r.id),
     priority: out.priority,
     internalDeadlineAt: out.internalDeadlineAt,
     ticketsMoved: out.ticketsMoved,
-    message: `Assigned to ${out.to.fullName}.`,
+    message: out.finalRefs.length > 1 ? `Assigned to ${out.finalRefs.length} members.` : `Assigned to ${first?.name}.`,
   };
 };
 

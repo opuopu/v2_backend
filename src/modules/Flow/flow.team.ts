@@ -19,7 +19,7 @@ import { isOpen, NO_TEAM_WHERE } from './flow.step';
 //
 // Who: the Super Admin, or the Operations Manager above the order's team. While the order has no team: an Operations
 // Manager whose service line is the order's one line (flow.scope.ts); a service that maps to no line or to several is
-// the Super Admin's alone (2026-12-30). A Manager picks only among the teams under their own service lines.
+// the Super Admin's alone (2026-12-30). A Manager picks any active Operation team (ADR 0157).
 // Team Leaders, members, Sales and Viewers never.
 //
 // The change itself is the change-team action (work.team.ts, ADR 0106), for this order only. The project type is saved
@@ -33,6 +33,7 @@ export const TEAM_NOT_ALLOWED = 'Only the Operations Manager of this service lin
 export const TEAM_NOT_YOURS = 'Pick one of your own teams.';
 export const ORDER_CLOSED = 'This order is closed.';
 export const TYPE_NOT_FOUND = 'Project type not found';
+export const TEAM_NOT_REMOVABLE = "Only this team's Manager can remove it.";
 export const CONFIRM_MAIN_CHANGE = 'Confirm the main team change';
 
 const orderSelect = {
@@ -72,14 +73,13 @@ export const mayAssignTeam = async (ctx: FlowCtx, o: { deliveredByTeamId: string
 };
 
 /**
- * The teams the caller may pick for this order. Super Admin: every team. An Operations Manager: only the teams under
- * their own service line(s) (2026-12-30); another line's team is refused by assignTeam as not in this list.
+ * The teams the caller may pick for this order: every active Operation team, for the Super Admin and for any Operations
+ * Manager who may give the order a team (ADR 0157, was only their own lines' teams). The list and assignTeam both use it.
  */
-export const choicesFor = async (ctx: FlowCtx, _o: Parameters<typeof mayAssignTeam>[1]) => {
-  const all = await teamChoices(ctx.tree);
-  if (ctx.actor.systemRole === 'SUPER_ADMIN') return all.map((t) => ({ ...t, line: null as string | null }));
-  return all.filter((t) => ctx.scope.opsManagedTeams.has(t.id)).map((t) => ({ ...t, line: null as string | null }));
-};
+export const choicesFor = async (_ctx: FlowCtx, _o: Parameters<typeof mayAssignTeam>[1]) => (await teamChoices(_ctx.tree)).map((t) => ({ ...t, line: null as string | null }));
+
+/** ADR 0157: an extra team is removed only by the Super Admin or a Manager above that team, never by another Manager who added it. */
+export const mayRemoveTeam = (ctx: FlowCtx, teamId: string): boolean => ctx.actor.systemRole === 'SUPER_ADMIN' || ctx.scope.opsManagedTeams.has(teamId);
 
 export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: string) => {
   const ctx = await flowCtx(actor, tree);
@@ -101,6 +101,7 @@ export const teamChoicesFor = async (actor: Actor, tree: OrgTree, orderId: strin
     ...('manager' in t && t.manager ? { manager: t.manager } : {}),
     leader: leaderOf(t.id),
     selected: ticked.has(t.id),
+    removable: mayRemoveTeam(ctx, t.id),
   }));
 };
 
@@ -166,12 +167,13 @@ export const assignTeam = async (actor: Actor, tree: OrgTree, orderId: string, r
   const typeChanges = !!body.projectTypeId && body.projectTypeId !== o.projectTypeId;
   // An older client that sends only `{ teamId }` never drops the extra teams it does not know about.
   const wanted = (body.mainOnly ? [...current] : body.teamIds.slice(1)).filter((id) => id !== team.id);
-  // Extras the caller may change: added from their choices; removed only when among their choices.
+  // Extras the caller may change: added from their choices; removed only when among their choices and theirs (ADR 0157).
   const extrasChange = (have: Set<string>) => ({
     add: wanted.filter((id) => !have.has(id) && chosen.has(id)),
-    remove: [...have].filter((id) => !wanted.includes(id) && chosen.has(id) && id !== team.id),
+    remove: [...have].filter((id) => !wanted.includes(id) && mayRemoveTeam(ctx, id) && id !== team.id),
   });
   const planned = extrasChange(current);
+  if ([...current].some((id) => !wanted.includes(id) && id !== team.id && !mayRemoveTeam(ctx, id))) throw new AppError(403, TEAM_NOT_REMOVABLE);
   if (sameTeam && !typeChanges && !planned.add.length && !planned.remove.length) {
     throw new AppError(400, body.teamIds.length > 1 || current.size ? 'Nothing to change' : 'The order is already with this team');
   }

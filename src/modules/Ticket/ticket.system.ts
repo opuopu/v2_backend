@@ -3,6 +3,7 @@ import { features } from '../../config/features';
 import { prisma } from '../../lib/prisma';
 import { readHours, TICKET_STEPS } from './ticket.hours';
 import { CLIENT_UPDATE_KINDS, closeTicketsByCause, openSystemTicket, type JobTicketType } from './ticket.service';
+import { noAssigneeWhere } from '../Work/work.assignees';
 
 // T-298 / ADR 0060 §6.2: the minute job opens and closes the three timed system tickets by itself (QC waiting is opened
 // and closed by the QC actions, T-296). Each open or close is its own small transaction, so one bad order never stops
@@ -86,7 +87,7 @@ export const runSystemTickets = async (now: Date = new Date(), opts: Opts = {}):
   // ── Close: the cause ended ──
   const openTickets = await prisma.ticket.findMany({
     where: { status: 'OPEN', type: { in: ['NEW_ORDER_UNASSIGNED', 'NO_DAILY_LOG', 'CLIENT_UPDATE_DUE'] }, ...(opts.projectIds ? { projectId: { in: opts.projectIds } } : {}) },
-    select: { id: true, type: true, projectId: true, openedAt: true, order: { select: { assigneeId: true, opsStage: true, lastLogAt: true } } },
+    select: { id: true, type: true, projectId: true, openedAt: true, order: { select: { opsStage: true, lastLogAt: true, _count: { select: { assignees: true } } } } },
   });
   // T-310: "Mark client updated" (a CLIENT_UPDATED log line) counts as a client update too.
   const updatesAfter = async (projectId: string, at: Date) =>
@@ -96,7 +97,7 @@ export const runSystemTickets = async (now: Date = new Date(), opts: Opts = {}):
   for (const t of openTickets) {
     const o = t.order;
     if (!o || o.opsStage === 'DONE' || o.opsStage === 'DELIVERED') toClose.push(t.id);
-    else if (t.type === 'NEW_ORDER_UNASSIGNED' && o.assigneeId) toClose.push(t.id);
+    else if (t.type === 'NEW_ORDER_UNASSIGNED' && o._count.assignees > 0) toClose.push(t.id);
     else if (t.type === 'NO_DAILY_LOG' && (o.opsStage !== 'IN_PROGRESS' || (o.lastLogAt && o.lastLogAt >= t.openedAt))) toClose.push(t.id);
     else if (t.type === 'CLIENT_UPDATE_DUE' && (await updatesAfter(t.projectId, t.openedAt))) toClose.push(t.id);
   }
@@ -104,7 +105,7 @@ export const runSystemTickets = async (now: Date = new Date(), opts: Opts = {}):
 
   // ── New order not assigned: an order made since the job started, never assigned, with no such ticket yet ──
   const fresh = await prisma.order.findMany({
-    where: { ...inProjects, assigneeId: null, opsStage: { notIn: ['DELIVERED', 'DONE'] }, createdAt: { gte: since }, tickets: { none: { type: 'NEW_ORDER_UNASSIGNED' } } },
+    where: { ...inProjects, ...noAssigneeWhere, opsStage: { notIn: ['DELIVERED', 'DONE'] }, createdAt: { gte: since }, tickets: { none: { type: 'NEW_ORDER_UNASSIGNED' } } },
     select: { id: true, projectId: true, createdAt: true },
   });
   for (const o of fresh) if (await open({ projectId: o.projectId, orderId: o.id, type: 'NEW_ORDER_UNASSIGNED', openedAt: o.createdAt }, now)) opened += 1;

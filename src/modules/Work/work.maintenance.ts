@@ -178,7 +178,7 @@ export const create = async (actor: Actor, tree: OrgTree, body: MaintenanceBody)
 
   // The first message must be valid before anything is created.
   const text = stripTags(body.body).trim();
-  if (text.length < MIN_TEXT && body.attachments.length === 0) throw new AppError(400, 'Write the first message (at least 3 characters) or attach a file');
+  if (text.length < MIN_TEXT && body.attachments.length === 0) throw new AppError(400, 'Write the first message or attach a file');
   checkFiles(actor, body.attachments);
 
   const clientUserId = body.clientUserId.trim();

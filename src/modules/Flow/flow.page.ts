@@ -67,19 +67,22 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
   // ADR 0104: a BDT order has no team, member, checklist or QC step.
   const steps = bdt ? STEPS.filter((s) => s === 'RECEIVED' || s === 'WORK' || s === 'SEND' || s === 'DELIVERED') : STEPS;
   const now_ = flow.status === 'cancelled' ? -1 : steps.indexOf(flow.step);
+  const memberNames = people.assignees.length ? people.assignees.map((a) => a.name).join(', ') : (people.assignee?.name ?? null);
   const by: Record<Step, string | null> = {
     RECEIVED: order.project.salesPerson?.fullName ?? people.sales?.name ?? null,
     TEAM: people.manager?.name ?? null,
     MEMBER: people.leader?.name ?? null,
-    CHECKLIST: people.assignee?.name ?? null,
-    WORK: people.assignee?.name ?? null,
+    // ADR 0155: every member's name, earliest first.
+    CHECKLIST: memberNames,
+    WORK: memberNames,
     QC: people.leader?.name ?? null,
     SEND: people.sales?.name ?? null,
     DELIVERED: null,
   };
   const delivered = flow.step === 'DELIVERED' && flow.status !== 'cancelled';
   // With an issue open the order is with its member, but the person whose step it is still sees that step as theirs.
-  const ownTurn = flow.withPerson?.id !== actor.id && flow.own.withPerson?.id === actor.id;
+  // ADR 0155: a step that is with the member is with every member of the order.
+  const ownTurn = !flow.withIds.includes(actor.id) && flow.ownIds.includes(actor.id);
 
   return {
     ...row,
@@ -89,7 +92,7 @@ export const orderPage = async (actor: Actor, tree: OrgTree, projectId: string, 
     ...(bdt ? { valueCents: order.valueCents?.toString() ?? null } : {}),
     salesPerson: order.project.salesPerson?.fullName ?? null,
     rail: steps.map((step, i) => ({ step, label: STEP_LABEL[step], by: by[step], state: delivered || i < now_ ? ('done' as const) : i === now_ ? ('now' as const) : ('todo' as const) })),
-    yourTurn: writer && (ownTurn || flow.withPerson?.id === actor.id),
+    yourTurn: writer && (ownTurn || flow.withIds.includes(actor.id)),
     openIssues: row.openIssue ? order.project.issues.map((i) => ({ issueId: i.id, title: i.summary })) : [],
     startedAt: (order.checklistConfirmedAt ?? (order.opsStage !== 'TODO' ? order.assignedAt : null))?.toISOString() ?? null,
     siblings: siblings.map((s, i) => ({

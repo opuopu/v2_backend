@@ -18,7 +18,7 @@ import { activeProjectTypes, MAX_TASKS, pickProjectType } from './flow.projectTy
 // ADR 0102 §3: the checklist every order has. One format: Part, Task, Update date.
 //
 //   Before confirm   no rows are stored and nothing is suggested: the member writes the tasks (ADR 0108).
-//   Confirm          the assignee, or whoever may assign in the team, once. The rows are stored, and an order in
+//   Confirm          a member of the order, or whoever may assign in the team, once. The rows are stored, and an order in
 //                    To do starts (In progress), the same change Start work makes. An order already past To do
 //                    keeps its stage.
 //   After confirm    the same people add, remove, finish and reopen tasks, until the order is closed.
@@ -109,7 +109,7 @@ const checkDates = (tasks: TaskDraft[], order: Pick<FlowOrder, 'deadlineAt'>, no
 const toDate = (d: string | null) => (d ? new Date(`${d}T00:00:00.000Z`) : null);
 
 /** ADR 0134: the task list is managed by whoever may work on the order, and also by the project's helpers. */
-export const mayManageTasks = async (actor: Actor, tree: OrgTree, order: Pick<FlowOrder, 'projectId' | 'assigneeId' | 'deliveredByTeamId' | 'deliveredBy' | 'project'>, now: Date): Promise<boolean> => {
+export const mayManageTasks = async (actor: Actor, tree: OrgTree, order: Pick<FlowOrder, 'id' | 'projectId' | 'assigneeId' | 'deliveredByTeamId' | 'deliveredBy' | 'project'>, now: Date): Promise<boolean> => {
   if (await mayWorkOnOrder(actor, tree, order, now)) return true;
   if (!isWriter(actor)) return false;
   return !!(await prisma.projectHelper.findUnique({ where: { projectId_userId: { projectId: order.projectId, userId: actor.id } }, select: { id: true } }));

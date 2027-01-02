@@ -1,0 +1,29 @@
+import type { Prisma } from '../../../generated/prisma/client';
+
+// ADR 0158: the portal owns the team. Whenever an order gets a main team (portal or sync), its team waits to be written
+// to the row's Delivered By on the next write-back, and an NRA order becomes WIP here and in the sheet's Order status.
+// The marks stay until a write works, so a failed write retries on every sync and the sheet's old value never wins.
+
+type Tx = Prisma.TransactionClient;
+
+/** The Portal Bot line for an order the sheet gives no Instruction Sheet yet. */
+export const NO_SHEET_LINE = 'Instruction sheet not found. Sales, please add it in the KAM sheet.';
+
+/** Call inside the transaction that gave the order its team. Never changes any other status. */
+export const onOrderTeamGiven = async (tx: Tx, orderId: string, now: Date = new Date()): Promise<void> => {
+  const o = await tx.order.findUnique({ where: { id: orderId }, select: { projectId: true, kamStatus: true, orderNumber: true, orderKey: true } });
+  if (!o) return;
+  if (o.kamStatus !== 'NRA') {
+    await tx.order.update({ where: { id: orderId }, data: { kamTeamPending: true } });
+    return;
+  }
+  await tx.order.update({ where: { id: orderId }, data: { kamTeamPending: true, kamStatus: 'WIP', kamStatusPending: true } });
+  await tx.workEvent.create({
+    data: { projectId: o.projectId, orderId, type: 'KAM_STATUS', meta: { orderId, orderNumber: o.orderNumber ?? o.orderKey, from: 'NRA', to: 'WIP' }, createdAt: now },
+  });
+  // The thread follows its current order's status.
+  const p = await tx.project.findUnique({ where: { id: o.projectId }, select: { status: true, currentOrderId: true } });
+  if (p && p.status === 'NRA' && (p.currentOrderId === orderId || p.currentOrderId === null)) {
+    await tx.project.update({ where: { id: o.projectId }, data: { status: 'WIP' } });
+  }
+};

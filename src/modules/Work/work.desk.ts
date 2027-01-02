@@ -14,6 +14,7 @@ import { durationText, TICKET_NAME } from '../Ticket/ticket.constant';
 import { dhakaDay, opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
 import { extraTeamWhere, projectWhere, workScope } from './work.access';
 import { canLeadTeam, dhakaToday } from './work.assign';
+import { activeCountByUser, assignedToWhere, assigneesSelect, noAssigneeWhere, toRefs } from './work.assignees';
 import { needsAttention, REASON_LABEL } from './work.attention';
 import { BOARD_STAGES, boardTeamsOf, CLOSED_STAGES, deskFilterOf, deskTeamsOf, STAGE_LABEL, type DeskFilter } from './work.stage';
 import { dueDateOf, isLateOrder, orderLate, type DueRow } from './work.late';
@@ -56,7 +57,7 @@ export const teamOrderWhere = (teams: string[]): Prisma.OrderWhereInput => ({
  * Unassigned box counts with the same filter (T-322).
  */
 export const opsDeskNewOrderWhere = (teams: string[]): Prisma.OrderWhereInput => ({
-  assigneeId: null,
+  ...noAssigneeWhere,
   opsStage: { in: [...BOARD_STAGES] },
   ...teamOrderWhere(teams),
 });
@@ -68,7 +69,7 @@ export const opsDeskNewOrderWhere = (teams: string[]): Prisma.OrderWhereInput =>
  * Delivered By names a team the portal does not have waits under "Needs a team" and is left out here too.
  */
 export const extraTeamNewOrderWhere = (teams: string[]): Prisma.OrderWhereInput => ({
-  assigneeId: null,
+  ...noAssigneeWhere,
   opsStage: { in: [...BOARD_STAGES] },
   project: extraTeamWhere(teams),
   // Not the order's own team (spelled out rather than NOT teamOrderWhere: NOT over a null column never matches in SQL).
@@ -194,9 +195,8 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
   // Team members with their load (one groupBy) and Off today (one query).
   const memberIds = [...new Set(memberRows.map((m) => m.user.id))];
   const [active, off, prev] = await Promise.all([
-    memberIds.length
-      ? prisma.order.groupBy({ by: ['assigneeId'], where: { assigneeId: { in: memberIds }, opsStage: { notIn: [...CLOSED_STAGES] }, AND: [currentTabOrderWhere()] }, _count: { _all: true } })
-      : Promise.resolve([]),
+    // ADR 0155: each member of an order counts it.
+    activeCountByUser(prisma, memberIds, { opsStage: { notIn: [...CLOSED_STAGES] }, AND: [currentTabOrderWhere()] }),
     memberIds.length ? prisma.opsOffDay.findMany({ where: { userId: { in: memberIds }, day: dhakaToday(now) }, select: { userId: true } }) : Promise.resolve([]),
     // "Assign to <last assignee>" for every new order at once (the batch form of work.assign's suggestionFor).
     newRows.length
@@ -208,7 +208,7 @@ export const opsDesk = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, 
         })
       : Promise.resolve([]),
   ]);
-  const load = new Map(active.map((a) => [a.assigneeId, a._count._all]));
+  const load = active;
   const offSet = new Set(off.map((o) => o.userId));
   const membersOf = new Map<string, Map<string, string>>();
   for (const m of memberRows) {
@@ -313,11 +313,11 @@ export const myTasks = async (actor: Actor, tree: OrgTree, now: Date = new Date(
   const [assigned, helping] = await Promise.all([
     prisma.order.findMany({
       // ADR 0147: only orders of the Current KAM tab (or made in the portal).
-      where: { assigneeId: me, opsStage: { notIn: [...CLOSED_STAGES] }, project: visible, AND: [currentTabOrderWhere()] },
+      where: { opsStage: { notIn: [...CLOSED_STAGES] }, project: visible, AND: [assignedToWhere(me), currentTabOrderWhere()] },
       select: { ...taskOrderSelect, project: projectSelect },
     }),
     prisma.projectHelper.findMany({
-      where: { userId: me, project: { AND: [visible, { NOT: { orders: { some: { assigneeId: me, opsStage: { notIn: [...CLOSED_STAGES] } } } } }] } },
+      where: { userId: me, project: { AND: [visible, { NOT: { orders: { some: { AND: [assignedToWhere(me), { opsStage: { notIn: [...CLOSED_STAGES] } }] } } } }] } },
       select: { project: { select: { id: true, name: true, clientUserId: true, currentOrder: { select: taskOrderSelect } } } },
     }),
   ]);
@@ -446,6 +446,7 @@ export const workStage = async (actor: Actor, tree: OrgTree, projectId: string, 
           internalDeadlineAt: true,
           deliveredByTeamId: true,
           assignee: { select: { id: true, fullName: true } },
+          assignees: assigneesSelect,
         },
       },
     },
@@ -483,8 +484,9 @@ export const workStage = async (actor: Actor, tree: OrgTree, projectId: string, 
         late: due.late,
         lateDays: due.late ? Math.max(1, Math.ceil(due.lateMs / DAY)) : 0,
         assignee: o.assignee ? { id: o.assignee.id, name: o.assignee.fullName } : null,
+        assignees: toRefs(o.assignees),
         lead: lead ? { id: lead.id, name: lead.fullName } : null,
-        line: o.assignee ? `${STAGE_LABEL[o.opsStage]} · ${o.progress ?? 0}% · ${o.assignee.fullName}` : `${STAGE_LABEL[o.opsStage]} · not assigned yet`,
+        line: o.assignees.length ? `${STAGE_LABEL[o.opsStage]} · ${o.progress ?? 0}% · ${toRefs(o.assignees).map((x) => x.name).join(', ')}` : `${STAGE_LABEL[o.opsStage]} · not assigned yet`,
       }
     : null;
   // A header count jumps to the thread's latest unanswered message (or the open Client issue).
@@ -499,7 +501,7 @@ export const workStage = async (actor: Actor, tree: OrgTree, projectId: string, 
     firstTicketItem: { waitingOnUs: waitingOnUs ? jump : null, waitingOnSales: waitingOnSales ? turn.latestItemId : null },
     turn,
     canQc,
-    canSubmitQc: !!o && o.assignee?.id === actor.id && actor.systemRole !== 'VIEWER',
+    canSubmitQc: !!o && o.assignees.some((a) => a.userId === actor.id) && actor.systemRole !== 'VIEWER',
   };
 };
 

@@ -49,12 +49,12 @@ export const NOTIFICATION_TYPE = {
   // ADR 0060 (T-291): the minute job's reminder (to the owner) and escalation (to the next person, loud).
   TICKET_REMINDER: 'TICKET_REMINDER',
   TICKET_ESCALATED: 'TICKET_ESCALATED',
-  // ADR 0060 (T-292): an order given to the new assignee, and taken from the old one.
+  // ADR 0060 (T-292), ADR 0155: an order given to each new member, and taken from each member removed.
   ORDER_ASSIGNED: 'ORDER_ASSIGNED',
   ORDER_REASSIGNED_AWAY: 'ORDER_REASSIGNED_AWAY',
   // ADR 0060 (T-293): "Added as helper", to the helper.
   HELPER_ADDED: 'HELPER_ADDED',
-  // ADR 0060 (T-296): QC waiting (to the Ops Lead or backup), Sent back (to the assignee), Request delivery (to the holder).
+  // ADR 0060 (T-296): QC waiting (to the Ops Lead or backup), Sent back (to each member of the order), Request delivery (to the holder).
   QC_WAITING: 'QC_WAITING',
   QC_SENT_BACK: 'QC_SENT_BACK',
   REQUEST_DELIVERY: 'REQUEST_DELIVERY',

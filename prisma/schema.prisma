@@ -358,6 +358,7 @@ model User {
   memberships            Membership[]         @relation("MemberUser")
   projectMutes           ProjectMute[]
   threadArchives         ThreadArchive[]
+  chatPins               ChatPin[] // ADR 0156
   designationsCreated    Designation[]        @relation("DesignationCreatedBy")
   membershipsAdded       Membership[]         @relation("MembershipAddedBy")
   authTokens             AuthToken[]          @relation("TokenUser")
@@ -368,6 +369,8 @@ model User {
   salesProjects       Project[]         @relation("ProjectSalesPerson")
   projectAssignments  ProjectAssignee[] @relation("Assignee")
   orderAssignments    Order[]           @relation("OrderAssignee") // ADR 0060
+  orderAssigneeRows   OrderAssignee[]   @relation("OrderAssigneeUser") // ADR 0155
+  orderAssigneesMade  OrderAssignee[]   @relation("OrderAssigneeBy")
   assignmentsMade     ProjectAssignee[] @relation("AssignedBy")
   sheetSourcesCreated SheetSource[]     @relation("SourceCreatedBy")
   syncRuns            SyncRun[]         @relation("SyncRunUser")
@@ -751,6 +754,7 @@ model Project {
   meetings       UpdateMeeting[]
   mutes          ProjectMute[]
   archives       ThreadArchive[] // ADR 0085
+  pins           ChatPin[] // ADR 0156
   testLink       TestProjectLink? // ADR 0049
 
   // ADR 0060: orders
@@ -781,6 +785,23 @@ model Project {
   @@index([orderNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "projects_order_trgm")
   @@index([clientUserId(ops: raw("gin_trgm_ops"))], type: Gin, map: "projects_client_trgm")
   @@map("projects")
+}
+
+/// ADR 0155: the members an order is assigned to. Each one gets what a single assignee got before.
+/// Order.assigneeId stays and mirrors the earliest row here (null when there is none).
+model OrderAssignee {
+  id           String   @id @default(uuid()) @db.Uuid
+  orderId      String   @db.Uuid
+  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  userId       String   @db.Uuid
+  user         User     @relation("OrderAssigneeUser", fields: [userId], references: [id], onDelete: Restrict)
+  assignedById String?  @db.Uuid // null for rows copied from the single assignee
+  assignedBy   User?    @relation("OrderAssigneeBy", fields: [assignedById], references: [id], onDelete: SetNull)
+  assignedAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([orderId, userId])
+  @@index([userId])
+  @@map("order_assignees")
 }
 
 // Members assigned in the portal. Removed when the sheet moves the project to another team.
@@ -1433,6 +1454,19 @@ model ThreadArchive {
   @@map("thread_archives")
 }
 
+/// ADR 0156: a chat the person pinned to the top of their own Messages list. Up to 5 per person.
+model ChatPin {
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId String   @db.Uuid
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  pinnedAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([userId, projectId])
+  @@index([projectId])
+  @@map("chat_pins")
+}
+
 // ───────────────────────── Announcements (added 2026-11-26, ADR 0010) ─────────────────────────
 
 /// Posted by users holding ANNOUNCEMENT_CREATE; readable by every active user.
@@ -1721,13 +1755,18 @@ model Order {
   meetingTasks MeetingTask[] // T-316
 
   // ADR 0102: version 2
-  projectTypeId          String?      @db.Uuid // null: matched from the service name, else the common list
-  projectType            ProjectType? @relation(fields: [projectTypeId], references: [id], onDelete: SetNull)
-  checklistConfirmedAt   DateTime?    @db.Timestamptz(3)
-  checklistConfirmedById String?      @db.Uuid
+  projectTypeId          String?         @db.Uuid // null: matched from the service name, else the common list
+  projectType            ProjectType?    @relation(fields: [projectTypeId], references: [id], onDelete: SetNull)
+  checklistConfirmedAt   DateTime?       @db.Timestamptz(3)
+  checklistConfirmedById String?         @db.Uuid
   tasks                  OrderTask[]
   files                  OrderFile[]
   tips                   OrderTip[] // ADR 0143
+  assignees              OrderAssignee[] // ADR 0155: every member on the order; assigneeId mirrors the first
+  // ADR 0158: the portal's team and status wait here until they are written to the KAM sheet; a failed write retries
+  kamTeamPending   Boolean @default(false)
+  kamTeamTabId     String? @db.Uuid // the KAM tab the portal team was last written to (or already matched in)
+  kamStatusPending Boolean @default(false)
 
   @@unique([projectId, orderKey])
   @@index([projectId, startDate])

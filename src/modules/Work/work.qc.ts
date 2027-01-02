@@ -13,7 +13,8 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { notify } from '../Notification/notification.service';
-import { assigneeTeamOf, assigneeTeamsOf, opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
+import { assigneeTeamOf, assigneeTeamsOf, memberIdsOf, opsLeadsOf, opsTeamOf } from '../Ticket/ticket.owner';
+import { assigneesSelect, toRefs } from './work.assignees';
 import { closeOrderTickets, closeTicketsOnReply, openOrderTicket } from '../Ticket/ticket.service';
 import { canLeadTeam } from './work.assign';
 import { afterCommit, canMoveStage, deskFilterOf, deskTeamsOf, type DeskFilter, setOpsStage, STAGE_LABEL } from './work.stage';
@@ -71,13 +72,16 @@ const orderSelect = {
   deliveredByTeamId: true,
   deliveredBy: true,
   assignee: { select: { fullName: true } },
+  assignees: assigneesSelect,
   project: { select: { teamId: true, name: true, clientUserId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
 } as const;
 type OrderRow = Prisma.OrderGetPayload<{ select: typeof orderSelect }>;
 
 const label = (o: { orderNumber: string | null; orderKey: string }) => o.orderNumber ?? o.orderKey;
 const teamOf = (o: OrderRow) => opsTeamOf({ order: o, project: o.project });
-const assigneeInput = (o: OrderRow) => ({ base: teamOf(o), mainTeamId: o.project.teamId, extraTeamIds: o.project.extraTeams.map((e) => e.teamId), assigneeId: o.assigneeId });
+const assigneeInput = (o: OrderRow) => ({ base: teamOf(o), mainTeamId: o.project.teamId, extraTeamIds: o.project.extraTeams.map((e) => e.teamId), assigneeId: o.assigneeId, assigneeIds: memberIdsOf(o) });
+/** ADR 0155: whether the person is one of the order's members. */
+const isMember = (o: OrderRow, userId: string) => o.assignees.some((a) => a.userId === userId);
 /** ADR 0142 follow-up: the assignee's team among the project's teams (main or extra); the order's team otherwise. */
 const qcTeamOf = (db: Tx | typeof prisma, o: OrderRow) => assigneeTeamOf(db, assigneeInput(o));
 const urlOf = (projectId: string) => `/my-work?project=${projectId}`;
@@ -197,17 +201,17 @@ const releaseHeld = async (tx: Tx, tree: OrgTree, held: NonNullable<Awaited<Retu
   if (held.kind === 'WORK_UPDATE') later.add({ publish: () => postToGroup(held.projectId, held.createdById, held.id, held.body) });
 };
 
-/** The order's assignee only (not a helper, not the Lead for them). Stage QC and a QC_WAITING ticket for the Lead. */
+/** The order's members only (not a helper, not the Lead for them; ADR 0155: any member). Stage QC and a QC_WAITING ticket for the Lead. */
 export const submitForQc = async (actor: Actor, orderId: string, now: Date = new Date()) => {
   if (!isWriter(actor)) throw new AppError(403, VIEW_ONLY);
   const before = await loadOrder(prisma, orderId);
-  if (before.assigneeId !== actor.id) throw new AppError(403, ONLY_ASSIGNEE);
+  if (!isMember(before, actor.id)) throw new AppError(403, ONLY_ASSIGNEE);
   // ADR 0132: the project type's files are optional; Submit for QC never waits for them.
   const later = afterCommit();
   const notices: { publish: () => Promise<void> }[] = [];
   await prisma.$transaction(async (tx) => {
     const o = await loadOrder(tx, orderId);
-    if (o.assigneeId !== actor.id) throw new AppError(403, ONLY_ASSIGNEE);
+    if (!isMember(o, actor.id)) throw new AppError(403, ONLY_ASSIGNEE);
     if (o.opsStage === 'QC') throw new AppError(409, ALREADY_IN_QC);
     if (o.opsStage === 'DONE') throw new AppError(409, ORDER_CLOSED);
     if (!SUBMIT_FROM.includes(o.opsStage)) throw new AppError(409, cannotSubmitFrom(o.opsStage));
@@ -231,7 +235,7 @@ const requireChecker = async (actor: Actor, tree: OrgTree, o: OrderRow, now: Dat
   const main = teamOf(o);
   const own = await qcTeamOf(prisma, o);
   if (!(await canLeadTeam(actor, tree, main, now)) && !(own !== main && (await canLeadTeam(actor, tree, own, now)))) throw new AppError(403, QC_NOT_ALLOWED);
-  if (o.assigneeId === actor.id) throw new AppError(403, OWN_ORDER);
+  if (isMember(o, actor.id)) throw new AppError(403, OWN_ORDER);
 };
 
 export const qcPassBodySchema = z
@@ -329,8 +333,17 @@ export const sendBack = async (actor: Actor, tree: OrgTree, orderId: string, bod
       const { count } = await tx.workItem.updateMany({ where: { id: held.id, qcState: 'PENDING' }, data: { qcState: 'FAILED', qcById: actor.id, qcAt: now, qcNote: notes } });
       if (count !== 1) throw new AppError(409, CHANGED);
     }
-    // The notes are the message to the assignee: a thread line on the order, and the "Sent back" notice.
-    await logQc(tx, o, 'QC_SENT_BACK', actor.id, { notes, byName, toUserId: o.assigneeId, toName: o.assignee?.fullName ?? null, line: `Sent back by ${byName}` }, now, held?.id);
+    // The notes are the message to the members: a thread line on the order, and the "Sent back" notice.
+    const members = toRefs(o.assignees);
+    await logQc(
+      tx,
+      o,
+      'QC_SENT_BACK',
+      actor.id,
+      { notes, byName, toUserId: o.assigneeId, toName: o.assignee?.fullName ?? null, toUserIds: members.map((m) => m.id), toNames: members.map((m) => m.name), line: `Sent back by ${byName}` },
+      now,
+      held?.id,
+    );
     for (const p of await closeOrderTickets(tx, orderId, ['QC_WAITING'], actor.id, now)) later.add({ publish: p });
     await writeAudit(tx, {
       entity: 'ORDER',
@@ -340,8 +353,8 @@ export const sendBack = async (actor: Actor, tree: OrgTree, orderId: string, bod
       changes: { opsStage: ['QC', 'QC_FAILED'] },
       meta: { projectId: o.projectId, orderNumber: label(o), notes },
     });
-    // T-338: the member who wrote the held message hears too, when it is not the assignee (a helper).
-    const toIds = [...new Set([o.assigneeId, held?.createdById ?? null])].filter((x): x is string => !!x && x !== actor.id);
+    // T-338: the member who wrote the held message hears too, when it is not a member of the order (a helper).
+    const toIds = [...new Set([...members.map((m) => m.id), held?.createdById ?? null])].filter((x): x is string => !!x && x !== actor.id);
     if (toIds.length) {
       const client = o.project.clientUserId;
       const words = notes.length > FIRST_WORDS ? `${notes.slice(0, FIRST_WORDS).trimEnd()}…` : notes;
@@ -356,7 +369,7 @@ export const sendBack = async (actor: Actor, tree: OrgTree, orderId: string, bod
         ),
       );
     }
-    return { assigneeName: o.assignee?.fullName ?? null };
+    return { assigneeName: members.length ? members.map((m) => m.name).join(', ') : null };
   });
   await later.send();
   await sendAll(notices, 'Sent back', orderId);
@@ -378,7 +391,7 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
     OR: [
       { deliveredByTeamId: { in: teams } },
       { ...USES_PROJECT_TEAM, project: { teamId: { in: teams } } },
-      { project: { extraTeams: { some: { teamId: { in: teams } } } }, assignee: { memberships: { some: { unitId: { in: teams } } } } },
+      { project: { extraTeams: { some: { teamId: { in: teams } } } }, assignees: { some: { user: { memberships: { some: { unitId: { in: teams } } } } } } },
     ],
   };
   const [rows, results] = await Promise.all([
@@ -427,6 +440,7 @@ export const qcList = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, n
       projectName: r.project.name,
       teamId: qcTeams[i],
       assignee: r.assigneeId ? { id: r.assigneeId, name: r.assignee?.fullName ?? null } : null,
+      assignees: toRefs(r.assignees),
       priority: r.priority,
       deadlineAt: r.deadlineAt,
       internalDeadlineAt: r.internalDeadlineAt,

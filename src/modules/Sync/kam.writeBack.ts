@@ -94,26 +94,28 @@ const resolveOthers = async (sourceId: string, keep: Set<number>, now: Date) => 
 const HEADER_SCAN = 10;
 
 /** The header row (0-based) with Order Number and Delivered By, and its columns; null when no such row is near the top. */
-export const headerRowOf = (rows: readonly (readonly string[])[]): { at: number; numCol: number; col: number } | null => {
+export const headerRowOf = (rows: readonly (readonly string[])[]): { at: number; numCol: number; col: number; statusCol?: number } | null => {
   for (let at = 0; at < Math.min(HEADER_SCAN, rows.length); at++) {
     const h = findHeaders(rows[at] ?? []);
     if (!h.ok) continue;
-    const { orderNumber: numCol, deliveredBy: col } = h.columns.optional;
-    if (numCol !== undefined && col !== undefined) return { at, numCol, col };
+    const { orderNumber: numCol, deliveredBy: col, status: statusCol } = h.columns.optional;
+    if (numCol !== undefined && col !== undefined) return { at, numCol, col, statusCol };
   }
   return null;
 };
 
 /** `projectIds`: only these projects' orders (a team just given in the portal); other rows' issues are left alone. */
-export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now: Date = new Date(), projectIds?: string[]): Promise<WriteBackResult> => {
-  if (!(await fillSwitchOn())) return { status: 'off' };
+/** `dryRun`: reads only; returns what would be written (the KAM team write-back check). */
+export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now: Date = new Date(), projectIds?: string[], opts: { dryRun?: boolean } = {}): Promise<WriteBackResult> => {
+  const dry = !!opts.dryRun;
+  if (!dry && !(await fillSwitchOn())) return { status: 'off' };
   // The header row is found in the tab itself (title rows may sit above it); its names decide the two columns.
   const head = headerRowOf(tab.rows);
   if (!head) {
     const opt = tab.headers.columns.optional;
     return { status: 'nothing', reason: opt.orderNumber === undefined ? 'no Order Number column' : 'no Delivered By column' };
   }
-  const { numCol, col } = head;
+  const { numCol, col, statusCol } = head;
   const { id: sourceId, spreadsheetId, tabName } = tab.source;
 
   // Sheet row (1-based, as the sheet numbers it) of each Order Number below the header; the first one wins.
@@ -124,11 +126,30 @@ export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now:
   });
   // The orders named in this tab, whatever tab they were first read from, and this tab's own orders.
   const orders = await prisma.order.findMany({
-    where: { AND: [{ OR: [{ orderKey: { in: [...rowOf.keys()] } }, { sourceId, sheetRow: { not: null } }] }, ...(projectIds ? [{ projectId: { in: projectIds } }] : [])] },
-    select: { orderKey: true, orderNumber: true, sheetRow: true, project: { select: { teamId: true, team: { select: { name: true } } } } },
+    where: { AND: [{ OR: [{ orderKey: { in: [...rowOf.keys()] } }, { sourceId, sheetRow: { not: null } }, { kamStatusPending: true }] }, ...(projectIds ? [{ projectId: { in: projectIds } }] : [])] },
+    select: {
+      id: true,
+      orderKey: true,
+      orderNumber: true,
+      sheetRow: true,
+      kamStatus: true,
+      kamTeamPending: true,
+      kamTeamTabId: true,
+      kamStatusPending: true,
+      deliveredByTeamId: true,
+      deliveredByTeam: { select: { name: true } },
+      project: { select: { teamId: true, team: { select: { name: true } } } },
+    },
   });
-  type Want = { sheetRow: number; cell: string; orderNumber: string; teamId: string; team: string; row: string[] };
+  // ADR 0158: `force` is a team the portal gave (or a row copied to a new tab): written even over another team.
+  type Want = { orderId: string; sheetRow: number; cell: string; orderNumber: string; teamId: string; team: string; row: string[]; force: boolean };
   const wants: Want[] = [];
+  /** Orders whose cell already names the portal team: nothing to write, the mark is done. */
+  const matched: string[] = [];
+  /** ADR 0158: NRA turned WIP in the portal, to be written to Order status. */
+  const statusWants: { orderId: string; cell: string; value: string }[] = [];
+  /** A waiting status with no row or no Order status column in this tab: nothing to write, so the mark is cleared. */
+  const statusGone: string[] = [];
   const skipped: Skipped[] = [];
   const seen = new Set<number>();
   for (const o of orders) {
@@ -143,23 +164,57 @@ export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now:
     const stored = o.sheetRow;
     const at = stored && stored - 1 > head.at && normaliseOrderNumber(tab.rows[stored - 1]?.[numCol] ?? '') === key ? stored : rowOf.get(key);
     if (!at) {
+      if (o.kamStatusPending) statusGone.push(o.id);
       skipped.push({ orderNumber: label, why: 'row not found' });
       continue;
     }
     if (seen.has(at)) continue;
-    if (!o.project.teamId || !o.project.team) {
+    const row = tab.rows[at - 1];
+    if (o.kamStatusPending && statusCol !== undefined) statusWants.push({ orderId: o.id, cell: `${columnName(statusCol)}${at}`, value: o.kamStatus });
+    else if (o.kamStatusPending) statusGone.push(o.id);
+    const teamId = o.deliveredByTeamId ?? o.project.teamId;
+    const teamName = o.deliveredByTeamId ? o.deliveredByTeam?.name : o.project.team?.name;
+    if (!teamId || !teamName) {
       skipped.push({ orderNumber: label, why: 'no team' });
       continue;
     }
-    const row = tab.rows[at - 1];
-    if ((row[col] ?? '').trim() !== '') {
+    // ADR 0158: the portal's main team always wins in the tab being written (the current tab): a cell naming another
+    // team, a hand edit or a row copied from last month, is written over. Older tabs are never written.
+    const force = true;
+    const text = (row[col] ?? '').trim();
+    if (text !== '' && !force) {
       skipped.push({ orderNumber: label, why: 'cell not empty' });
       continue;
     }
     seen.add(at);
-    wants.push({ sheetRow: at, cell: `${columnName(col)}${at}`, orderNumber: label, teamId: o.project.teamId, team: o.project.team.name, row });
+    wants.push({ orderId: o.id, sheetRow: at, cell: `${columnName(col)}${at}`, orderNumber: label, teamId, team: teamName, row, force });
   }
-  const resolve = (keep: Set<number>) => (projectIds ? Promise.resolve() : resolveOthers(sourceId, keep, now));
+  // A forced cell that already names the team (or one of its aliases) needs no write.
+  if (wants.some((w) => w.force)) {
+    const aliasRows = await prisma.teamAlias.findMany({ where: { teamId: { in: [...new Set(wants.map((w) => w.teamId))] } }, select: { teamId: true, text: true } });
+    for (const w of [...wants]) {
+      const text = (w.row[col] ?? '').trim();
+      if (!w.force || text === '' || !optionFor([text], w.team, aliasRows.filter((a) => a.teamId === w.teamId).map((a) => a.text))) continue;
+      matched.push(w.orderId);
+      wants.splice(wants.indexOf(w), 1);
+      skipped.push({ orderNumber: w.orderNumber, why: 'cell not empty' });
+    }
+  }
+  if (statusGone.length && !dry) {
+    console.info(`KAM write-back: ${statusGone.length} order status(es) not in this tab; nothing to write`);
+    await prisma.order.updateMany({ where: { id: { in: statusGone } }, data: { kamStatusPending: false } });
+  }
+  if (matched.length && !dry) await prisma.order.updateMany({ where: { id: { in: matched } }, data: { kamTeamPending: false, kamTeamTabId: sourceId } });
+  if (statusWants.length && !dry) {
+    // Written on its own, so a team with no option never holds the status back. A failure keeps the mark: next sync.
+    try {
+      await cells.writeCells(spreadsheetId, tabName, statusWants.map((w) => ({ cell: w.cell, value: w.value })));
+      await prisma.order.updateMany({ where: { id: { in: statusWants.map((w) => w.orderId) } }, data: { kamStatusPending: false } });
+    } catch (err) {
+      console.warn('KAM write-back could not write Order status, retried next sync:', (err as Error).message.slice(0, 200));
+    }
+  }
+  const resolve = (keep: Set<number>) => (projectIds || dry ? Promise.resolve() : resolveOthers(sourceId, keep, now));
   if (wants.length === 0) {
     await resolve(new Set());
     return { status: 'nothing', reason: orders.length ? 'no empty Delivered By cell with a team' : '0 candidates', skipped };
@@ -179,21 +234,25 @@ export const fillDeliveredBy = async (tab: WriteBackTab, cells: SheetCells, now:
     if (text) ready.push({ ...w, text });
     else {
       noOption.push({ sheetRow: w.sheetRow, team: w.team });
-      await issue(sourceId, w.sheetRow, w.orderNumber, `${NO_OPTION_PREFIX}${w.team}`, w.row);
+      if (!dry) await issue(sourceId, w.sheetRow, w.orderNumber, `${NO_OPTION_PREFIX}${w.team}`, w.row);
     }
   }
-  const batch = ready.sort((x, y) => x.sheetRow - y.sheetRow).slice(0, PER_RUN);
+  const batch = ready.sort((x, y) => x.sheetRow - y.sheetRow).slice(0, dry ? undefined : PER_RUN);
   const openRows = new Set(noOption.map((n) => n.sheetRow));
   if (batch.length === 0) {
     await resolve(openRows);
     return { status: 'done', filled: [], noOption, skipped };
   }
 
+  if (dry) return { status: 'done', filled: batch.map((b) => ({ sheetRow: b.sheetRow, orderNumber: b.orderNumber, text: b.text })), noOption, skipped };
   try {
     // Read again just before writing: a person may have filled the cell since the sync read the tab.
+    // A team the portal gave (ADR 0158) is written whatever the cell holds.
     const fresh = await cells.readCells(spreadsheetId, tabName, batch.map((b) => b.cell));
-    const still = batch.filter((b) => (fresh.get(b.cell) ?? '').trim() === '');
+    const still = batch.filter((b) => b.force || (fresh.get(b.cell) ?? '').trim() === '');
     if (still.length) await cells.writeCells(spreadsheetId, tabName, still.map((b) => ({ cell: b.cell, value: b.text })));
+    // Written, or filled by a person meanwhile (an empty-cell fill only): the portal's mark is done for this tab.
+    await prisma.order.updateMany({ where: { id: { in: batch.map((b) => b.orderId) } }, data: { kamTeamPending: false, kamTeamTabId: sourceId } });
     await setProblem(null);
     await resolve(openRows);
     const late = batch.filter((b) => !still.includes(b)).map((b) => ({ orderNumber: b.orderNumber, why: 'cell not empty' as const }));

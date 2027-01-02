@@ -33,6 +33,7 @@ import {
 } from './ticket.constant';
 import { readHours } from './ticket.hours';
 import { opsTeamOf, ownerOf, ownersOf, ownerSelect, type TicketOwner } from './ticket.owner';
+import { assignedToWhere } from '../Work/work.assignees';
 import { pendingSteps } from './ticket.timer.service';
 
 // T-290 / ADR 0060 §6.1: Request info, Client issue and Client wants update open a ticket in the posting
@@ -506,7 +507,7 @@ export const listForProject = async (actor: Actor, tree: OrgTree, projectId: str
 export const listMine = async (actor: Actor) => {
   const heads = actor.memberships.filter((m) => m.position === 'HEAD').map((m) => m.unitId);
   const held = (await prisma.profileHold.findMany({ where: { userId: actor.id, endedAt: null }, select: { profileId: true } })).map((h) => h.profileId);
-  const or: Prisma.TicketWhereInput[] = [{ ownerSide: 'OPERATION', order: { assigneeId: actor.id } }];
+  const or: Prisma.TicketWhereInput[] = [{ ownerSide: 'OPERATION', order: assignedToWhere(actor.id) }];
   if (held.length) or.push({ ownerSide: 'SALES', profileId: { in: held } });
   if (heads.length) {
     // T-325: escalations wait on the Head of the service line; the owner filter below keeps only the caller's.
@@ -517,7 +518,7 @@ export const listMine = async (actor: Actor) => {
       { ownerSide: 'OPERATION', order: { deliveredByTeamId: null }, project: { teamId: { in: heads } } },
       { ownerSide: 'OPERATION', orderId: null, project: { teamId: { in: heads } } },
       // ADR 0142 follow-up: a ticket about the work of a member of an extra team the caller leads (QC waiting and the like).
-      { ownerSide: 'OPERATION', project: { extraTeams: { some: { teamId: { in: heads } } } }, order: { assignee: { memberships: { some: { unitId: { in: heads } } } } } },
+      { ownerSide: 'OPERATION', project: { extraTeams: { some: { teamId: { in: heads } } } }, order: { assignees: { some: { user: { memberships: { some: { unitId: { in: heads } } } } } } } },
     );
   }
   const rows = await prisma.ticket.findMany({ where: { status: 'OPEN', OR: or }, select: ticketSelect, orderBy: { openedAt: 'asc' } });
