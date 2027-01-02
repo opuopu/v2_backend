@@ -7,6 +7,7 @@ import AppError from '../../errors/AppError';
 import { prisma } from '../../lib/prisma';
 import { currentTabOrderWhere, listBaseWhere } from '../Project/project.service';
 import { extraTeamWhere, projectWhere, workScope, type WorkScope } from '../Work/work.access';
+import { assignedToWhere } from '../Work/work.assignees';
 import { teamOrderWhere } from '../Work/work.orderTeam';
 import { boardTeamsOf } from '../Work/work.stage';
 import { ISSUE_OPEN, NO_TEAM_WHERE } from './flow.step';
@@ -140,7 +141,7 @@ export const flowCtx = async (actor: Actor, tree: OrgTree, now: Date = new Date(
     // 2026-12-30: an order that needs a team is only for the Managers of its one service line; one whose service maps to
     // no line (or several) is the Super Admin's alone.
     const noTeam: OW[] = scope.opsManager ? [{ AND: [NO_TEAM_WHERE, { project: (await matcher()).where(lines, false) }] }] : [];
-    const own: OW[] = me && scope.opsMemberTeams.size > 0 ? [{ assigneeId: me }, { currentFor: { some: {} }, project: { helpers: { some: { userId: me } } } }] : [];
+    const own: OW[] = me && scope.opsMemberTeams.size > 0 ? [assignedToWhere(me), { currentFor: { some: {} }, project: { helpers: { some: { userId: me } } } }] : [];
     const usual: OW = {
       AND: [
         // Nothing the project page would refuse.

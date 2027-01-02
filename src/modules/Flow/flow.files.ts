@@ -15,6 +15,7 @@ import { parseKey, registerDownloadCheck } from '../File/file.service';
 import { opsTeamOf } from '../Ticket/ticket.owner';
 import { projectWhere, workScope } from '../Work/work.access';
 import { canLeadTeam } from '../Work/work.assign';
+import { isAssignee } from '../Work/work.assignees';
 import { notHeldError } from '../Work/work.holding';
 import { announceWorkChange } from '../Work/work.notify';
 import { loadProject, type ProjectRow } from '../Work/work.service';
@@ -24,7 +25,7 @@ import { isClosedStage } from '../Work/work.stage';
 // waits for them. Each is a link (http or https) or an upload with purpose ORDER_FILE.
 //
 //   Read      anyone who may open the project (also the download). Nothing else hides them.
-//   Add       the order's assignee, or whoever may assign in its team (its Lead, the backup standing in today, a Head
+//   Add       a member of the order, or whoever may assign in its team (its Lead, the backup standing in today, a Head
 //             or Manager above it, Super Admin). Never a Viewer, never on a closed order.
 //   Remove    the same people.
 
@@ -67,12 +68,18 @@ export const loadFlowOrder = async (actor: Actor, tree: OrgTree, orderId: string
 };
 
 /**
- * The order's assignee, or whoever may assign in its team. A Viewer never. Closed orders are the caller's check.
+ * A member of the order, or whoever may assign in its team. A Viewer never. Closed orders are the caller's check.
  * ADR 0142: the Lead of an extra team of the project may work on it as the main team's Lead does.
  */
-export const mayWorkOnOrder = async (actor: Actor, tree: OrgTree, order: Pick<FlowOrder, 'assigneeId' | 'deliveredByTeamId' | 'deliveredBy' | 'project'>, now: Date = new Date()): Promise<boolean> => {
+export const mayWorkOnOrder = async (
+  actor: Actor,
+  tree: OrgTree,
+  order: Pick<FlowOrder, 'assigneeId' | 'deliveredByTeamId' | 'deliveredBy' | 'project'> & { id?: string },
+  now: Date = new Date(),
+): Promise<boolean> => {
   if (!isWriter(actor)) return false;
-  if (order.assigneeId === actor.id) return true;
+  // ADR 0155: every member of the order, not only the first.
+  if (order.assigneeId === actor.id || (order.id && (await isAssignee(prisma, order.id, actor.id)))) return true;
   const main = opsTeamOf({ order, project: order.project });
   if (await canLeadTeam(actor, tree, main, now)) return true;
   if (!order.project.teamId) return false;

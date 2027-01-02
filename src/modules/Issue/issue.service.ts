@@ -25,6 +25,7 @@ import { checkIssueFiles, PROOF_IMAGE_NEEDED, saveIssueFiles } from './issue.fil
 import { registerDownloadCheck } from '../File/file.service';
 import { getOrgTree } from '../../authz/orgTree';
 import { projectWhere } from '../Work/work.access';
+import { hasAssigneeWhere } from '../Work/work.assignees';
 import { canSeeOffPortal, offPortalMayChange, offPortalRecipients } from './issue.offportal';
 
 const FORBIDDEN = 'You are not allowed to do this';
@@ -49,7 +50,7 @@ const projectSelect = {
   profile: REF_PROFILE_SELECT,
   serviceLine: { select: { name: true } },
   assignees: { select: { userId: true } },
-  orders: { where: { assigneeId: { not: null } }, select: { assigneeId: true } },
+  orders: { where: hasAssigneeWhere, select: { assignees: { select: { userId: true } } } }, // ADR 0155: every member
   extraTeams: { select: { teamId: true } }, // ADR 0142
 } satisfies Prisma.ProjectSelect;
 
@@ -90,8 +91,8 @@ export const issueSelect = {
       salesPersonId: true,
       profile: REF_PROFILE_SELECT,
       assignees: { select: { userId: true } },
-      orders: { where: { assigneeId: { not: null } }, select: { assigneeId: true } },
-      currentOrder: { select: { assigneeId: true } },
+      orders: { where: hasAssigneeWhere, select: { assignees: { select: { userId: true } } } }, // ADR 0155: every member
+      currentOrder: { select: { assignees: { select: { userId: true } } } },
       extraTeams: { select: { teamId: true } }, // ADR 0142: read only by leadsExtraTeam
     },
   },
@@ -176,9 +177,9 @@ const requireServiceLine = (tree: OrgTree, id: string | undefined): string => {
 
 // ───────────────────────── Notifications ─────────────────────────
 
-/** The project's assignees: its ProjectAssignee rows and the assignee of each of its orders. */
-const assigneeIdsOf = (p: { assignees: { userId: string }[]; orders: { assigneeId: string | null }[] } | null | undefined): string[] =>
-  p ? [...p.assignees.map((a) => a.userId), ...p.orders.flatMap((o) => (o.assigneeId ? [o.assigneeId] : []))] : [];
+/** The project's assignees: its ProjectAssignee rows and every member of each of its orders (ADR 0155). */
+const assigneeIdsOf = (p: { assignees: { userId: string }[]; orders: { assignees: { userId: string }[] }[] } | null | undefined): string[] =>
+  p ? [...p.assignees.map((a) => a.userId), ...p.orders.flatMap((o) => o.assignees.map((a) => a.userId))] : [];
 
 /** The service line's Manager, every member of the team (Leader included) and the project's assignees, never the actor (ADR 0019). */
 export const recipientsFor = async (
@@ -355,7 +356,7 @@ export const mayChangeStatus = (
   if (actor.systemRole === 'SUPER_ADMIN') return true;
   if (row.createdById === actor.id && row.status === 'OPEN' && (to === undefined || to === 'CANCELLED')) return true;
   if (!row.project) return canChangeIssueStatus(actor, tree, ref, note, row.createdById);
-  if (row.status === 'OPEN' && to === 'WIP' && isWriter(actor) && row.project.currentOrder?.assigneeId === actor.id) return true;
+  if (row.status === 'OPEN' && to === 'WIP' && isWriter(actor) && !!row.project.currentOrder?.assignees.some((a) => a.userId === actor.id)) return true;
   return extraLead || (isWriter(actor) && leadsOperation(workScope(actor, tree), row.project.teamId));
 };
 

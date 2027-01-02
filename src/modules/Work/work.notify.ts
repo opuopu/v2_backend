@@ -270,28 +270,29 @@ export const currentHolderId = async (db: Tx, p: NoticeProject): Promise<string 
 };
 
 /**
- * T-294 / ADR 0060 §6.3: the Operation people linked to the project, read at send time. `assignee` is the current
- * order's assignee (for a new order, `last`: whoever was assigned most recently on the project); `helpers` the
- * helpers; `linked` everyone who is the assignee of any order or a helper. Only active people still in the team count,
- * the same people who can open the project (`projectWhere`).
+ * T-294 / ADR 0060 §6.3: the Operation people linked to the project, read at send time. `assignees` are the current
+ * order's members (for a new order, `last`: the members of the order assigned most recently on the project), earliest
+ * first, and `assignee` the first of them; `helpers` the helpers; `linked` everyone who is a member of any order or a
+ * helper. Only active people still in the team count, the same people who can open the project (`projectWhere`).
+ * ADR 0155: every member hears what the single assignee heard.
  */
 export const opsLinks = async (
   db: Tx,
   p: NoticeProject,
   opts: { last?: boolean; orderId?: string | null } = {},
-): Promise<{ assignee: string | null; helpers: string[]; linked: string[] }> => {
-  const none = { assignee: null, helpers: [], linked: [] };
+): Promise<{ assignee: string | null; assignees: string[]; helpers: string[]; linked: string[] }> => {
+  const none = { assignee: null, assignees: [], helpers: [], linked: [] };
   if (!p.teamId) return none;
-  const [orders, helperRows, current, posted] = await Promise.all([
-    db.order.findMany({ where: { projectId: p.id, assigneeId: { not: null } }, select: { id: true, assigneeId: true, assignedAt: true } }),
+  const [members, helperRows, current, posted] = await Promise.all([
+    db.orderAssignee.findMany({ where: { order: { projectId: p.id } }, orderBy: [{ assignedAt: 'asc' }, { id: 'asc' }], select: { orderId: true, userId: true, assignedAt: true } }),
     db.projectHelper.findMany({ where: { projectId: p.id }, select: { userId: true } }),
-    db.project.findUnique({ where: { id: p.id }, select: { currentOrder: { select: { assigneeId: true } } } }),
-    // A post on a chosen order (e.g. a Client issue on a Delivered order) goes to that order's assignee, not the current one's.
+    db.project.findUnique({ where: { id: p.id }, select: { currentOrderId: true } }),
+    // A post on a chosen order (e.g. a Client issue on a Delivered order) goes to that order's members, not the current one's.
     opts.orderId
-      ? db.order.findFirst({ where: { id: opts.orderId, projectId: p.id }, select: { assigneeId: true, deliveredByTeamId: true } })
+      ? db.order.findFirst({ where: { id: opts.orderId, projectId: p.id }, select: { id: true, deliveredByTeamId: true } })
       : Promise.resolve(null),
   ]);
-  const candidates = [...new Set([...orders.map((o) => o.assigneeId!), ...helperRows.map((h) => h.userId)])];
+  const candidates = [...new Set([...members.map((o) => o.userId), ...helperRows.map((h) => h.userId)])];
   if (candidates.length === 0) return none;
   const units = await teamUnitWhere(db, p, p.teamId);
   const unitIds = typeof units === 'string' ? [units] : units.in;
@@ -305,10 +306,12 @@ export const opsLinks = async (
       })
     ).map((m) => m.userId),
   );
-  const latest = [...orders].sort((a, b) => (b.assignedAt?.getTime() ?? 0) - (a.assignedAt?.getTime() ?? 0))[0]?.assigneeId ?? null;
-  const pick = opts.last ? latest : posted ? posted.assigneeId : (current?.currentOrder?.assigneeId ?? null);
+  const latest = [...members].sort((a, b) => b.assignedAt.getTime() - a.assignedAt.getTime())[0]?.orderId ?? null;
+  const pick = opts.last ? latest : posted ? posted.id : (current?.currentOrderId ?? null);
+  const assignees = pick ? [...new Set(members.filter((r) => r.orderId === pick).map((r) => r.userId))].filter((id) => inTeam.has(id)) : [];
   return {
-    assignee: pick && inTeam.has(pick) ? pick : null,
+    assignee: assignees[0] ?? null,
+    assignees,
     helpers: helperRows.map((h) => h.userId).filter((id) => inTeam.has(id)),
     linked: candidates.filter((id) => inTeam.has(id)),
   };
@@ -469,7 +472,7 @@ export const noticeAudience = async (
       const teams = [teamId, ...extras];
       const leadOf = await opsLeadsOf(db, teams);
       if (links.assignee) {
-        put(m, links.assignee, loud);
+        for (const id of links.assignees) put(m, id, loud);
         for (const id of links.helpers) put(m, id, loud);
       }
       const backupOf = links.assignee ? null : await leadBackupsOf(db, teams);
@@ -544,7 +547,7 @@ export type WorkNoticeInput = {
   /** ADR 0043: the post's text; only its first 100 characters are kept. */
   preview?: string | null;
   extra?: Record<string, unknown>;
-  /** The post's order: its assignee is the Operation person who hears it (else the project's current order). */
+  /** The post's order: its members are the Operation people who hear it (else the project's current order). */
   orderId?: string | null;
 };
 

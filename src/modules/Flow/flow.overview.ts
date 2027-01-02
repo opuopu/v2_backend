@@ -8,6 +8,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { opsLeadsOf } from '../Ticket/ticket.owner';
 import { projectWhere } from '../Work/work.access';
+import { assignedToWhere } from '../Work/work.assignees';
 import { matchProjectType } from './flow.projectTypes';
 import { buildRows, DUE_FIRST, hasOpenIssue, KAM_STATUS_LABEL, rowSelect, teamOf, type BuiltRow, type OrderRow, type Unit } from './flow.rows';
 import { callerOf, flowCtx, headsOf, lineOfTeam, openIssueCount, opsLines, teamOrderWhere, type FlowRole } from './flow.scope';
@@ -38,6 +39,7 @@ const lightSelect = {
   deliveredByTeamId: true,
   deliveredBy: true,
   assigneeId: true,
+  assignees: { select: { userId: true } },
   deadlineAt: true,
   checklistConfirmedAt: true,
   project: { select: { teamId: true, serviceLineId: true, category: true, currentOrderId: true, extraTeams: { select: { teamId: true } }, issues: { where: { status: { in: [...ISSUE_OPEN] } }, take: 1, select: { id: true } } } },
@@ -138,7 +140,8 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     bump(byTeam, teamId, add);
     // ADR 0142: the order also counts for each extra Operation team of its project; the totals above count it once.
     for (const id of new Set(o.project.extraTeams.map((t) => t.teamId))) if (id !== teamId) bump(byTeam, id, add);
-    bump(byPerson, o.assigneeId, add);
+    // ADR 0155: the order counts for each of its members.
+    for (const id of new Set([...o.assignees.map((a) => a.userId), ...(o.assigneeId ? [o.assigneeId] : [])])) bump(byPerson, id, add);
   }
 
   const out = {
@@ -154,7 +157,7 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     teams: [] as GroupRow[],
     members: [] as MemberRow[],
     assignTeam: [] as (OrderRow & { salesPerson: string | null; sheetStatus: string; remarks: string | null; projectTypeId: string | null; deliveredBy: string | null; earlierTeam: Unit | null; why: string; sheetRow: number | null })[],
-    assignMember: [] as (OrderRow & { salesPerson: string | null; sheetStatus: string; remarks: string | null; members: (Person & { inProgress: number })[] })[],
+    assignMember: [] as (OrderRow & { salesPerson: string | null; sheetStatus: string; remarks: string | null; members: (Person & { inProgress: number })[]; otherTeams: { teamId: string; teamName: string }[] })[],
     issuesToResolve: [] as { issueId: string; projectId: string; title: string; client: string; orderNumber: string; at: string }[],
     nextSteps: [] as { orderId: string; projectId: string; client: string; orderNumber: string | null; text: string; urgent: boolean }[],
     myOrders: [] as OrderRow[],
@@ -252,7 +255,9 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
         .filter((m) => m.unitId === teamId && m.user.accountStatus === 'ACTIVE')
         .map((m) => ({ id: m.user.id, name: m.user.fullName, inProgress: byPerson.get(m.user.id)?.inProgress ?? 0 }))
         .sort((a, b) => a.inProgress - b.inProgress || a.name.localeCompare(b.name));
-      return { ...b.row, ...facts(b), members };
+      // ADR 0157: the order's teams this dashboard does not lead (another Manager's team): a header only, no members.
+      const otherTeams = b.row.teams.filter((t) => !teamIds.includes(t.id)).map((t) => ({ teamId: t.id, teamName: t.name }));
+      return { ...b.row, ...facts(b), members, otherTeams };
     });
     return units;
   };
@@ -292,13 +297,13 @@ export const overview = async (actor: Actor, tree: OrgTree, now: Date = new Date
     const [units, mine, issues] = await Promise.all([
       names([...ctx.scope.opsTeams]),
       prisma.order.findMany({ where: { AND: [ctx.where, OPEN_WHERE] }, orderBy: DUE_FIRST, take: LIST_LIMIT, select: rowSelect }),
-      openIssuesOf({ assigneeId: me }),
+      openIssuesOf(assignedToWhere(me)),
     ]);
     out.scope = units.map((u) => u.name);
     const built = await buildRows(ctx, mine);
     out.myOrders = built.map((b) => b.row);
     out.nextSteps = built
-      .filter((b) => b.flow.withPerson?.id === me)
+      .filter((b) => b.flow.withIds.includes(me))
       .map((b) => ({ orderId: b.row.orderId, projectId: b.row.projectId, client: b.row.client, orderNumber: b.row.orderNumber, text: b.flow.nextStep, urgent: b.flow.urgent }))
       .sort((a, b) => Number(b.urgent) - Number(a.urgent))
       .slice(0, LIST_LIMIT);

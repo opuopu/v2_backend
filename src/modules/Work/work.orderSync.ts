@@ -29,6 +29,7 @@ import { isClosedStatus, mergePhases, normaliseOrderKey, normaliseOrderNumber, o
 import { ordersWithKeys, raiseDuplicateOrder, type OrderElsewhere } from './work.duplicateOrder';
 import { syncTips, type TipCounts } from './work.tips';
 import { syncDeliveredBy, type DeliveredByCounts } from './work.deliveredBy';
+import { NO_SHEET_LINE, onOrderTeamGiven } from '../Sync/kam.teamOwner';
 
 // T-270 / T-271, ADR 0060 §2.4-2.5, §3.3-3.4: one function adds new orders to an existing project and keeps its
 // orders in step with KAM. Three paths call it: "Add order to project" on the import card, "Sync from KAM" on the
@@ -66,6 +67,8 @@ export type ExistingOrder = {
   sheetRow?: number | null;
   /** ADR 0143: tips counted in the value. */
   tips?: { amountCents: bigint }[];
+  /** ADR 0158: the portal's status waits to be written to the sheet; the sheet's status is not read meanwhile. */
+  kamStatusPending?: boolean;
 };
 
 const orderSelect = {
@@ -84,6 +87,7 @@ const orderSelect = {
   sourceId: true,
   sheetRow: true,
   tips: { select: { amountCents: true } },
+  kamStatusPending: true,
 } as const;
 
 export type Group = { key: string; rows: KeyRow[]; merged: MergedOrder; latest: ParsedRow; latestSheetRow: number };
@@ -118,8 +122,8 @@ export const orderGroupsOf = (rows: readonly KeyRow[]): Group[] => {
 // is missing only when both cells are empty. The total itself is never made up from the other.
 export const missingOf = (latest: ParsedRow): Missing[] => [
   ...(latest.totalValueCents === null && latest.valueCents === null ? (['Amount'] as const) : []),
-  ...(latest.instructionUrl === null ? (['Instruction Sheet'] as const) : []),
 ];
+// ADR 0158: an order without an Instruction Sheet is added like any other; the thread says the sheet is not found yet.
 
 const dayOf = (d: Date | null) => (d ? d.toISOString().slice(0, 10) : null);
 
@@ -133,6 +137,8 @@ export type OrderUpdate = {
   changes: FieldChange[];
   /** ADR 0143: the row's Order Number changed and the old one is no longer in the sheet; the order takes the new one. */
   renamed?: { fromKey: string; toKey: string; fromNumber: string | null; toNumber: string };
+  /** ADR 0158: the order had no Instruction Sheet and the sheet has one now. */
+  linkFound?: string;
 };
 
 /** A sheet link replaces the stored one when it is a different real address, or the stored one is empty or only words. */
@@ -223,7 +229,7 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
       data.sourceId = ctx.sourceId;
       data.sheetRow = g.latestSheetRow;
     }
-    if (m.status && m.status !== o.kamStatus) {
+    if (m.status && m.status !== o.kamStatus && !o.kamStatusPending) {
       data.kamStatus = m.status;
       const stage = kamStageFor(m.status, o.opsStage as OpsStage);
       if (stage) data.opsStage = stage;
@@ -249,6 +255,8 @@ export const planOrders = (existing: readonly ExistingOrder[], rows: readonly Ke
     }
     if (linkChanged(o.instructionUrl, m.instructionUrl)) {
       data.instructionUrl = m.instructionUrl;
+      // ADR 0158: the first link of an order added without one gets the normal Instruction Sheet line (once).
+      if (!o.instructionUrl?.trim() && m.instructionUrl) u.linkFound = m.instructionUrl;
       u.filled.push('instructionUrl');
       u.changes.push({ field: 'Instruction Sheet', from: o.instructionUrl, to: m.instructionUrl });
     }
@@ -310,7 +318,7 @@ export const recomputeCurrentOrder = async (tx: Tx, projectId: string, now: Date
 export type SyncProject = NoticeProject & { workOpen: boolean; workClosedAt: Date | null };
 export const syncProjectSelect = { ...noticeProjectSelect, workOpen: true, workClosedAt: true } as const;
 
-export type AddedOrder = { id: string; orderNumber: string; url: string };
+export type AddedOrder = { id: string; orderNumber: string; url: string | null };
 export type UpdatedOrder = { orderId: string; orderNumber: string; changes: FieldChange[] };
 export type OrderSyncResult = {
   added: AddedOrder[];
@@ -387,6 +395,8 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
     const label = orderLabel(u.order);
     if (u.changes.length > 0) out.updated.push({ orderId: u.order.id, orderNumber: label, changes: u.changes });
     const { opsStage: wantedStage, ...rest } = u.data;
+    // ADR 0158: only the sync that first stores the link adds its line (a second sync at the same moment finds it set).
+    const linkFirst = u.linkFound ? (await tx.order.updateMany({ where: { id: u.order.id, OR: [{ instructionUrl: null }, { instructionUrl: '' }] }, data: { instructionUrl: u.linkFound } })).count === 1 : false;
     await tx.order.update({ where: { id: u.order.id }, data: { ...rest, lastSyncedAt: now } });
     // T-325: the stage goes through setOpsStage (the STAGE_CHANGED line, and stage.changed after commit).
     const stage = await kamStageChanged(tx, u.order.id, wantedStage as OpsStage | undefined, now);
@@ -418,6 +428,22 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
       out.datesChanged++;
     }
     out.filled += u.filled.length;
+    if (u.linkFound && linkFirst) {
+      const url = u.linkFound;
+      await tx.workEvent.create({ data: { projectId: p.id, orderId: u.order.id, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url, orderId: u.order.id, orderNumber: label }, createdAt: now } });
+      // The same line in the project group when chat is on; a job run has no sender, as for a new order.
+      if (actorId) {
+        const orderId = u.order.id;
+        afterCommit.push(async () => {
+          try {
+            const group = await prisma.conversation.findUnique({ where: { projectId: p.id }, select: { id: true } });
+            if (group) await postSystemMessage({ conversationId: group.id, senderId: actorId, clientId: `kam-instruction-found-${orderId}`, body: orderBotLine(label, url) });
+          } catch (err) {
+            console.error('Posting the found instruction sheet line failed', p.id, (err as Error).message);
+          }
+        });
+      }
+    }
     if (u.renamed) {
       await writeAudit(tx, {
         entity: 'ORDER',
@@ -459,7 +485,7 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
     if (count === 0) continue; // added a moment ago by another path
     const order = await tx.order.findUniqueOrThrow({ where: { projectId_orderKey: { projectId: p.id, orderKey: g.key } }, select: { id: true } });
     const label = m.latest.orderNumber ?? g.key;
-    const url = m.instructionUrl as string;
+    const url = m.instructionUrl ?? null;
     await tx.workEvent.create({
       data: {
         projectId: p.id,
@@ -478,7 +504,9 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
       },
     });
     // The Portal Bot line: no actor.
-    await tx.workEvent.create({ data: { projectId: p.id, orderId: order.id, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url, orderId: order.id, orderNumber: label }, createdAt: now } });
+    // ADR 0158: with no Instruction Sheet yet, the same line says so.
+    await tx.workEvent.create({ data: { projectId: p.id, orderId: order.id, type: 'INSTRUCTION_SHEET', actorId: null, meta: { url, orderId: order.id, orderNumber: label, ...(url ? {} : { missing: true }) }, createdAt: now } });
+    if (p.teamId) await onOrderTeamGiven(tx, order.id, now);
     await writeAudit(tx, {
       entity: 'ORDER',
       entityId: order.id,
@@ -542,7 +570,7 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
       try {
         const group = await prisma.conversation.findUnique({ where: { projectId: p.id }, select: { id: true } });
         for (const a of added) {
-          if (group) await postSystemMessage({ conversationId: group.id, senderId: actorId, clientId: `kam-order-${a.id}`, body: orderBotLine(a.orderNumber, a.url) });
+          if (group) await postSystemMessage({ conversationId: group.id, senderId: actorId, clientId: `kam-order-${a.id}`, body: a.url ? orderBotLine(a.orderNumber, a.url) : NO_SHEET_LINE });
         }
       } catch (err) {
         console.error('Posting the order instruction sheet line failed', p.id, (err as Error).message);
@@ -557,6 +585,7 @@ export const syncProjectOrders = async (tx: Tx, tree: OrgTree, input: OrderSyncI
  * notice, since the project itself is new. The current order is set before any thread line is written.
  */
 export const createImportOrders = async (tx: Tx, projectId: string, teamId: string | null, rows: readonly KeyRow[], sourceId: string, actorId: string | null, now: Date): Promise<string | null> => {
+  const made: string[] = [];
   for (const g of orderGroupsOf(rows)) {
     const m = g.merged;
     const kamStatus = m.status ?? 'WIP';
@@ -580,8 +609,12 @@ export const createImportOrders = async (tx: Tx, projectId: string, teamId: stri
       select: { id: true },
     });
     await writeAudit(tx, { entity: 'ORDER', entityId: order.id, action: 'ORDER_ADD', actorId, meta: { projectId, orderKey: g.key, orderNumber: m.latest.orderNumber, trigger: 'IMPORT' } });
+    made.push(order.id);
   }
-  return recomputeCurrentOrder(tx, projectId);
+  const current = await recomputeCurrentOrder(tx, projectId);
+  // ADR 0158: a team read with the order is a team given.
+  if (teamId) for (const id of made) await onOrderTeamGiven(tx, id, now);
+  return current;
 };
 
 // ───────────────────────── The 5-minute job ─────────────────────────

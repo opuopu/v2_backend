@@ -95,7 +95,8 @@ export const tabOf = (status: string): string => {
   return status === 'CANCELLED' ? 'Cancelled' : status;
 };
 
-export const MIN_TEXT = 3;
+/** 2027-01-02: one word of any length is enough (was 3 characters). */
+export const MIN_TEXT = 1;
 export const MAX_TEXT = 10_000;
 export const MAX_FILES = 10;
 /** How long the person who changed a status may undo it. The screen offers Undo for five seconds. */

@@ -142,6 +142,7 @@ afterAll(async () => {
   await prisma.project.updateMany({ where: { id: { in: ids } }, data: { currentOrderId: null } });
   await prisma.workEvent.deleteMany({ where: { projectId: { in: ids } } });
   await prisma.workItem.deleteMany({ where: { projectId: { in: ids } } });
+  await prisma.projectExtraTeam.deleteMany({ where: { projectId: { in: ids } } });
   await prisma.order.deleteMany({ where: { projectId: { in: ids } } });
   const convs = (await prisma.conversation.findMany({ where: { projectId: { in: ids } }, select: { id: true } })).map((c) => c.id);
   await prisma.conversation.updateMany({ where: { id: { in: convs } }, data: { lastMessageId: null } });
@@ -346,17 +347,18 @@ describe('assign a team', () => {
     expect((await prisma.order.findUniqueOrThrow({ where: { id: orders.noTeamA } })).deliveredByTeamId).toBeNull();
   });
 
-  it('an order without a team: a Manager sees and saves only their own teams; another Manager\'s team is refused; the project type is checked', async () => {
+  it('an order without a team: a Manager sees every Operation team (ADR 0157); a non-Operation team is refused; the project type is checked', async () => {
     const mine = await choices(mgrA, 'noTeamA');
     expect(mine.status).toBe(200);
-    // ADR 0142: each choice also names its Leader and says whether it is ticked. Only the Manager's own teams are listed.
-    expect(mine.body.data[0]).toEqual({ id: tA, name: `Flow team A ${tag}`, leader: expect.any(String), selected: false });
-    expect(mine.body.data.map((t: { id: string }) => t.id)).not.toContain(tB);
+    // ADR 0142: each choice also names its Leader and says whether it is ticked. ADR 0157: other Managers' teams are listed too.
+    expect(mine.body.data.find((t: { id: string }) => t.id === tA)).toEqual({ id: tA, name: `Flow team A ${tag}`, leader: expect.any(String), selected: false, removable: true });
+    expect(mine.body.data.map((t: { id: string }) => t.id)).toEqual(expect.arrayContaining([tA, tB]));
+    expect(mine.body.data.map((t: { id: string }) => t.id)).not.toContain(sTeam);
     expect(mine.body.data.some((t: { manager?: string; line?: string }) => t.manager || t.line)).toBe(false);
-    // Another Manager's team is refused, as main team and as an extra team; nothing is saved.
-    expect((await post(mgrA, 'noTeamA', { teamIds: [tB] })).body.message).toBe('Pick one of your own teams.');
-    expect((await post(mgrA, 'noTeamA', { teamIds: [tB] })).status).toBe(403);
-    expect((await post(mgrA, 'noTeamA', { teamIds: [tA, tB] })).status).toBe(403);
+    // A team that is not an Operation team is refused, as main team and as an extra team; nothing is saved.
+    expect((await post(mgrA, 'noTeamA', { teamIds: [sTeam] })).body.message).toBe('Pick one of your own teams.');
+    expect((await post(mgrA, 'noTeamA', { teamIds: [sTeam] })).status).toBe(403);
+    expect((await post(mgrA, 'noTeamA', { teamIds: [tA, sTeam] })).status).toBe(403);
     expect(await prisma.projectExtraTeam.count({ where: { projectId: projects.noTeamA } })).toBe(0);
     expect((await choices(admin, 'noTeamA')).body.data.map((t: { id: string }) => t.id)).toEqual(expect.arrayContaining([tA, tB]));
     expect((await post(mgrA, 'noTeamA', { teamId: tA, projectTypeId: randomUUID() })).status).toBe(400);
@@ -367,9 +369,9 @@ describe('assign a team', () => {
   it('assigns through the change-team action: team, type, history and audit', async () => {
     const res = await post(mgrA, 'noTeamA', { teamId: tA, projectTypeId: typeId });
     expect(res.status).toBe(200);
-    // With a team it stays inside the Manager's own lines.
-    expect((await choices(mgrA, 'noTeamA')).body.data).toEqual([{ id: tA, name: `Flow team A ${tag}`, leader: expect.any(String), selected: true }]);
-    expect((await post(mgrA, 'noTeamA', { teamId: tB })).status).toBe(403);
+    // ADR 0157: with a team the list still holds every Operation team; moving the main team needs a confirm.
+    expect((await choices(mgrA, 'noTeamA')).body.data.find((t: { id: string }) => t.id === tA)).toEqual({ id: tA, name: `Flow team A ${tag}`, leader: expect.any(String), selected: true, removable: true });
+    expect((await post(mgrA, 'noTeamA', { teamId: tB })).status).toBe(409);
     const o = await prisma.order.findUniqueOrThrow({ where: { id: orders.noTeamA }, select: { deliveredByTeamId: true, projectTypeId: true, project: { select: { teamId: true, serviceLineId: true } } } });
     expect(o).toEqual({ deliveredByTeamId: tA, projectTypeId: typeId, project: { teamId: tA, serviceLineId: lineA } });
     expect(await prisma.workEvent.count({ where: { projectId: projects.noTeamA, type: 'TEAM_CHANGED' } })).toBe(1);
@@ -466,5 +468,53 @@ describe('assign a team', () => {
     expect((await request(app).get(`/api/v1/issues/${issue.id}`).set(auth(memA2.id))).status).toBe(404);
     await prisma.issueEntry.update({ where: { id: issue.id }, data: { status: 'RESOLVED' } });
     expect([await listed(memA, 'resolved'), await listed(memA2, 'resolved')]).toEqual([true, false]);
+  });
+});
+
+// ADR 0157: any Operations Manager may give an order to another Manager's team; only that team's side picks its members
+// and only its Manager (or the Super Admin) removes it.
+describe('cross-manager teams', () => {
+  let leadB: U, memB: U;
+  beforeAll(async () => {
+    [leadB, memB] = await Promise.all([mk('LeadB'), mk('MemberB')]);
+    await prisma.membership.createMany({ data: [{ userId: leadB.id, unitId: tB, position: 'HEAD' }, { userId: memB.id, unitId: tB }] });
+    invalidateOrgTree();
+    await project('cross', { teamId: tA });
+  });
+  const give = (who: U, body: Record<string, unknown>) => request(app).post(`/api/v1/flow/orders/${orders.cross}/team`).set(auth(who.id)).send(body);
+  const assignList = (who: U) => request(app).get(`/api/v1/work/orders/${orders.cross}/assign-list`).set(auth(who.id));
+  const assign = (who: U, assigneeIds: string[]) => request(app).post(`/api/v1/work/orders/${orders.cross}/assign`).set(auth(who.id)).send({ assigneeIds });
+
+  it("A gives the order to B's team; B and B's Lead see it and assign B's members; A can't tick B's members or remove B's team", async () => {
+    expect((await give(mgrA, { teamIds: [tA, tB] })).status).toBe(200);
+    expect(await prisma.projectExtraTeam.count({ where: { projectId: projects.cross, teamId: tB } })).toBe(1);
+
+    // A sees only team A's members; team B is a header only.
+    const a = await assignList(mgrA);
+    expect(a.status).toBe(200);
+    expect(a.body.data.groups.map((g: { teamId: string }) => g.teamId)).toEqual([tA]);
+    expect(a.body.data.otherTeams).toEqual([{ teamId: tB, teamName: `Flow team B ${tag}`, main: false }]);
+    expect((await assign(mgrA, [memB.id])).status).toBe(403);
+
+    for (const who of [mgrB, leadB]) {
+      const b = await assignList(who);
+      expect(b.status).toBe(200);
+      expect(b.body.data.groups.map((g: { teamId: string }) => g.teamId)).toEqual([tB]);
+      expect(b.body.data.otherTeams).toEqual([{ teamId: tA, teamName: `Flow team A ${tag}`, main: true }]);
+    }
+    expect((await assign(leadB, [memB.id])).status).toBe(200);
+    expect((await prisma.orderAssignee.findMany({ where: { orderId: orders.cross }, select: { userId: true } })).map((r) => r.userId)).toEqual([memB.id]);
+
+    // The picker says which team A may not drop; the Super Admin may drop any.
+    const removable = async (who: U) => {
+      const res = await request(app).get('/api/v1/flow/team-choices').query({ orderId: orders.cross }).set(auth(who.id));
+      return (res.body.data as { id: string; removable: boolean }[]).find((t) => t.id === tB)?.removable;
+    };
+    expect(await removable(mgrA)).toBe(false);
+    expect(await removable(admin)).toBe(true);
+
+    // A can't remove B's team; B can.
+    expect((await give(mgrA, { teamIds: [tA] })).status).toBe(403);
+    expect(await prisma.projectExtraTeam.count({ where: { projectId: projects.cross, teamId: tB } })).toBe(1);
   });
 });

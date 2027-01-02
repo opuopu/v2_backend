@@ -1,6 +1,7 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import { writeAudit } from '../../lib/audit';
 import { teamOrderWhere } from '../Work/work.orderTeam';
+import { assignedToWhere, removeAssigneeFrom } from '../Work/work.assignees';
 import { dhakaDay, ownersOf, ownerSelect } from '../Ticket/ticket.owner';
 import { memberUsesChats } from '../DirectClient/dc.access';
 import { dropContactGrants } from '../DirectClient/dc.contact-access';
@@ -19,7 +20,8 @@ export type MemberRemoved = { userId: string; unitId: string; actorId: string };
 
 /**
  * ADR 0077: called inside the remove transaction. The person's open orders of that team go back to the team's
- * New / Unassigned list, so the Lead assigns them again. Delivered and done orders keep their assignee.
+ * New / Unassigned list when they were its only member, so the Lead assigns them again (ADR 0155: other members
+ * stay). Delivered and done orders keep their members.
  */
 export const onMemberRemoved = async (tx: Prisma.TransactionClient, removed: MemberRemoved): Promise<void> => {
   // ADR 0097 §10: threads the person kept because of this team (after a team change, ADR 0096) end with the team.
@@ -28,8 +30,8 @@ export const onMemberRemoved = async (tx: Prisma.TransactionClient, removed: Mem
 };
 
 /**
- * ADR 0077: the person's open orders (not Delivered or Done) matching `where` lose their assignee, so the Lead
- * assigns them again. Delivered and done orders keep their assignee.
+ * ADR 0077: the person's open orders (not Delivered or Done) matching `where` lose them as a member, so the Lead
+ * assigns them again. Delivered and done orders keep their members. ADR 0155: the other members of those orders stay.
  */
 export const unassignOpenOrders = async (
   tx: Prisma.TransactionClient,
@@ -39,18 +41,24 @@ export const unassignOpenOrders = async (
   reason: string,
 ): Promise<void> => {
   const open = await tx.order.findMany({
-    where: { AND: [{ assigneeId: userId, opsStage: { notIn: ['DELIVERED', 'DONE'] } }, where] },
-    select: { id: true, projectId: true },
+    where: { AND: [{ OR: [assignedToWhere(userId), { assigneeId: userId }], opsStage: { notIn: ['DELIVERED', 'DONE'] } }, where] },
+    select: { id: true, projectId: true, assigneeId: true },
   });
   if (open.length === 0) return;
-  await tx.order.updateMany({ where: { id: { in: open.map((o) => o.id) } }, data: { assigneeId: null, assignedAt: null } });
+  await removeAssigneeFrom(
+    tx,
+    open.map((o) => o.id),
+    userId,
+  );
+  const after = new Map((await tx.order.findMany({ where: { id: { in: open.map((o) => o.id) } }, select: { id: true, assigneeId: true } })).map((o) => [o.id, o.assigneeId]));
   for (const o of open) {
+    const to = after.get(o.id) ?? null;
     await writeAudit(tx, {
       entity: 'ORDER',
       entityId: o.id,
       action: 'UPDATE',
       actorId,
-      changes: { assigneeId: { from: userId, to: null } },
+      changes: { assignees: { removed: [userId] }, ...(o.assigneeId !== to ? { assigneeId: { from: o.assigneeId, to } } : {}) },
       meta: { projectId: o.projectId, reason },
     });
   }

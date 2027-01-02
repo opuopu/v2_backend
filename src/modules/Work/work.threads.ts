@@ -6,6 +6,7 @@ import { prisma } from '../../lib/prisma';
 import { LEAD_OWNED_TYPES, opsTeamOf, ownerOf, ownerSelect } from '../Ticket/ticket.owner';
 import { actingSide, extraTeamWhere, listScope, projectWhere, workScope, type Side } from './work.access';
 import { canLeadTeam } from './work.assign';
+import { assignedToWhere, assigneesSelect, noAssigneeWhere } from './work.assignees';
 import { orderLate } from './work.late';
 import { boardTeamsOf } from './work.stage';
 import { notHeldWhere } from './work.qcgate';
@@ -82,8 +83,8 @@ export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: 
     const narrow = opts.teamId ? [opts.teamId] : teams;
     // Mine: a Lead's own orders plus the unassigned ones; a Manager's own orders only (T-339, ADR 0074 self-assign).
     // Escalations are reminders, never threads, so nothing else is only the Manager's.
-    const own: Prisma.ProjectWhereInput = { orders: { some: { assigneeId: actor.id, opsStage: { not: 'DONE' } } } };
-    const mine: Prisma.ProjectWhereInput[] = !opts.mine ? [] : role === 'LEAD' ? [{ OR: [own, { currentOrder: { assigneeId: null } }, { currentOrderId: null }] }] : [own];
+    const own: Prisma.ProjectWhereInput = { orders: { some: { AND: [assignedToWhere(actor.id), { opsStage: { not: 'DONE' } }] } } };
+    const mine: Prisma.ProjectWhereInput[] = !opts.mine ? [] : role === 'LEAD' ? [{ OR: [own, { currentOrder: noAssigneeWhere }, { currentOrderId: null }] }] : [own];
     return {
       side: 'OPERATION',
       role,
@@ -121,14 +122,14 @@ export const opsThreadScope = async (actor: Actor, tree: OrgTree, opts: { now?: 
         projectWhere(scope),
         // ADR 0096: a thread the member kept after a team change counts like their own.
         opts.all
-          ? { OR: [{ orders: { some: { assigneeId: scope.userId } } }, { helpers: { some: { userId: scope.userId } } }, { followers: { some: { userId: scope.userId! } } }] }
-          : { OR: [{ orders: { some: { assigneeId: scope.userId, opsStage: { not: 'DONE' } } } }, { followers: { some: { userId: scope.userId! } } }] },
+          ? { OR: [{ orders: { some: assignedToWhere(scope.userId) } }, { helpers: { some: { userId: scope.userId } } }, { followers: { some: { userId: scope.userId! } } }] }
+          : { OR: [{ orders: { some: { AND: [assignedToWhere(scope.userId), { opsStage: { not: 'DONE' } }] } } }, { followers: { some: { userId: scope.userId! } } }] },
       ],
     },
     reminderWhere: {
       status: 'OPEN',
       type: { in: OPS_REMINDERS.filter((t) => !MEMBER_HIDDEN_REMINDERS.includes(t)) },
-      order: { assigneeId: scope.userId },
+      order: assignedToWhere(scope.userId),
       project: projectWhere(scope),
     },
   };
@@ -192,6 +193,7 @@ export const threadSelect = {
       internalDeadlineAt: true,
       deliveredByTeamId: true,
       assignee: { select: { id: true, fullName: true } },
+      assignees: assigneesSelect,
     },
   },
   threadTurn: { select: { side: true, since: true, latestItemId: true, activityAt: true, clearedAt: true, clearedById: true, clearedHow: true } },

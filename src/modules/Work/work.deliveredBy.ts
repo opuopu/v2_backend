@@ -13,7 +13,7 @@ import { moveToTeam } from './work.thread';
 // Needs-a-team, section C: the KAM sync reads the main order's Delivered By.
 //   - the order has no team and the sheet names an Operation team: the team is given the same way as Choose team
 //     (moveToTeam, "team read from the KAM sheet", no person as actor, so screens show the KAM sheet);
-//   - the same team: nothing; another team: the portal team stays and one sync issue says so, cleared when they match;
+//   - the same team or another team: nothing (ADR 0158: the portal owns the team; the write-back fixes the cell);
 //   - an empty Delivered By never removes or changes a team; with no team, only the shown text follows the sheet.
 // Tip rows (`_…`) keep their own rule (work.tips.ts).
 
@@ -92,10 +92,10 @@ export const planDeliveredBy = (pairs: readonly { order: TeamOrder; group: Group
       if (openIds.length) steps.push({ kind: 'match', order, group: g, openIds });
       continue;
     }
-    const detail = differsLine(ctx.teamNames.get(sheetTeam.teamId) ?? sheetTeam.teamId, ctx.teamNames.get(portalTeam) ?? portalTeam);
-    // Raised once: a person who resolved it is not asked again while nothing changed.
-    if (mine.some((i) => i.detail === detail)) continue;
-    steps.push({ kind: 'differ', order, group: g, detail, staleIds: mine.filter((i) => !i.resolvedAt).map((i) => i.id) });
+    // ADR 0158: the portal owns the team. Another team in the sheet changes nothing and raises no issue; the write-back
+    // puts the portal's team in the cell. An open "differs" issue from before is closed.
+    const openIds = mine.filter((i) => !i.resolvedAt).map((i) => i.id);
+    if (openIds.length) steps.push({ kind: 'match', order, group: g, openIds });
   }
   return steps;
 };

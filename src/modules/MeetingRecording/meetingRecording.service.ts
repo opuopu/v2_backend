@@ -9,7 +9,7 @@ import { stripTags } from '../../lib/sanitize';
 import { presignDownload } from '../../lib/storage';
 import { AI_DRAFT_LABEL, startAiRun } from '../Ai/ai.service';
 import { dhakaDayStart } from '../Ai/ai.settings';
-import { MEETING_RECORDING, readRecordingResult, taskOrderOf } from '../Ai/features/meetingRecording';
+import { MEETING_RECORDING, readRecordingResult, taskOrderOf, taskOrderSelect } from '../Ai/features/meetingRecording';
 import { MEETING_SUMMARY } from '../Ai/features/meetingSummary';
 import { reasonOf, readStoredSummary, type SummaryReason } from '../Ai/features/meetingSummary.utils';
 import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
@@ -22,7 +22,7 @@ import { deniedProject } from '../Work/work.holding';
 
 // T-316 / ADR 0063, changed by ADR 0092: a project meeting's recording is a link the Sales team adds. Uploads have
 // stopped (the routes answer 410); an older upload and its AI result (transcript, 5-line summary, action items) stay
-// readable by anyone who can see the project. Action items are tasks for the order's assignee, who ticks them off.
+// readable by anyone who can see the project. Action items are tasks for each member of the order, who ticks off their own.
 // A past meeting with no link and no older upload gets one morning reminder (Asia/Dhaka) to its Sales side.
 
 const MEETING_NOT_FOUND = 'Meeting not found';
@@ -110,7 +110,7 @@ export const getRecording = async (actor: Actor, tree: OrgTree, meetingId: strin
     }),
     prisma.updateMeeting.findUnique({
       where: { id: m.id },
-      select: { order: { select: { id: true, assigneeId: true } }, project: { select: { currentOrder: { select: { id: true, assigneeId: true } } } } },
+      select: { order: { select: taskOrderSelect }, project: { select: { currentOrder: { select: taskOrderSelect } } } },
     }),
     prisma.updateMeeting.findUnique({
       where: { id: m.id },
@@ -121,8 +121,12 @@ export const getRecording = async (actor: Actor, tree: OrgTree, meetingId: strin
   const latest = results[0];
   const parsed = ok ? readRecordingResult(ok.text) : null;
   const writing = !!latest && latest.status === 'PENDING';
-  const assigneeId = tasks[0]?.assignee.id ?? (target ? taskOrderOf(target)?.assigneeId : undefined);
-  const assignee = assigneeId ? await prisma.user.findUnique({ where: { id: assigneeId }, select: { id: true, fullName: true } }) : null;
+  // ADR 0155: each member of the order has the action items as tasks of their own; `assignee` is the first of them.
+  const fromTasks = [...new Set(tasks.map((t) => t.assignee.id))];
+  const assigneeIds = fromTasks.length ? fromTasks : ((target ? taskOrderOf(target)?.assigneeIds : undefined) ?? []);
+  const users = assigneeIds.length ? await prisma.user.findMany({ where: { id: { in: assigneeIds } }, select: { id: true, fullName: true } }) : [];
+  const assignees = assigneeIds.flatMap((id) => users.filter((u) => u.id === id));
+  const assignee = assignees[0] ?? null;
   return {
     meetingId: m.id,
     recordingLink: linkRow?.recordingLink ?? null,
@@ -134,6 +138,7 @@ export const getRecording = async (actor: Actor, tree: OrgTree, meetingId: strin
     lastStatus: latest?.status ?? null,
     result: ok && parsed ? { resultId: ok.id, label: AI_DRAFT_LABEL, createdAt: ok.createdAt, ...parsed } : null,
     assignee,
+    assignees,
     tasks: tasks.map((t) => ({ id: t.id, text: t.text, done: !!t.doneAt, doneAt: t.doneAt, assignee: t.assignee })),
   };
 };

@@ -118,17 +118,16 @@ describe('fillDeliveredBy', () => {
     if (out.status === 'done') expect(filledLines(out.filled)).toEqual([`Filled Delivered By: row 2 → ${ASTRA} | Rabby`]);
   });
 
-  it('a filled cell is never changed, in the tab or when it was filled just before the write', async () => {
+  it('ADR 0158: a cell naming another team is written over, in the tab or when it was filled just before the write', async () => {
     await order(2, astra, 2);
     await order(3, rangers, 3);
     const { cells, written } = fake({ readCells: vi.fn(async () => new Map([['D3', 'Someone | typed this']])) });
     const out = await fillDeliveredBy(tabOf([2, `${RANGERS} | Rafsan`], [3, '']), cells);
-    expect(out).toMatchObject({ status: 'done', filled: [] });
-    expect(cells.readCells).toHaveBeenCalledWith('sheet', 'January 2027', ['D3']);
-    expect(written).toEqual([]);
+    expect(out).toMatchObject({ status: 'done' });
+    expect(written).toEqual([[{ cell: 'D2', value: `${ASTRA} | Rabby` }, { cell: 'D3', value: `${RANGERS} | Rafsan` }]]);
   });
 
-  it('no option for the team: nothing is written and a sync issue says so; it closes once the cell is filled', async () => {
+  it('no option for the team: nothing is written and a sync issue says so; it closes once the cell names the team', async () => {
     const other = (await prisma.orgUnit.create({ data: { name: `Pixel Squad ${tag}`, type: 'TEAM', parentId: lineId }, select: { id: true } })).id;
     units.push(other);
     await order(4, other, 2);
@@ -138,7 +137,8 @@ describe('fillDeliveredBy', () => {
     expect(written).toEqual([]);
     expect(await issues()).toEqual([{ sheetRow: 2, detail: `${NO_OPTION_PREFIX}Pixel Squad ${tag}` }]);
 
-    await fillDeliveredBy(tabOf([4, 'Filled by hand']), cells);
+    // ADR 0158: it closes once the cell names the team.
+    await fillDeliveredBy(tabOf([4, `Pixel Squad ${tag}`]), cells);
     expect(await issues()).toEqual([]);
   });
 

@@ -7,8 +7,8 @@ import { registerAiFeature, type AiBuildContext } from '../ai.registry';
 
 // T-316 / ADR 0063 §9 item 6, spec Part 8: a project meeting's recording becomes a transcript, a 5-line summary and
 // action items. The audio is read from S3 inside the worker job and sent as inline data; its bytes are never stored
-// or logged. The model answers in JSON; `finish` checks it and turns the action items into tasks for the order's
-// assignee, once per meeting (a second run adds none). The transcript lives only in ai_results (never ai_calls, never logs).
+// or logged. The model answers in JSON; `finish` checks it and turns the action items into tasks for each member
+// of the order, once per meeting (a second run adds none). The transcript lives only in ai_results (never ai_calls, never logs).
 
 export const MEETING_RECORDING = 'meetingRecording';
 /** Gemini takes inline data up to about 20 MB per request, so the recording is capped below that. */
@@ -97,6 +97,15 @@ export const readRecordingResult = (text: string | null): RecordingResult | null
   }
 };
 
+/** An order and its members, earliest first (ADR 0155). */
+export const taskOrderSelect = {
+  id: true,
+  assigneeId: true,
+  assignees: { orderBy: [{ assignedAt: 'asc' }, { id: 'asc' }], select: { userId: true } },
+} as const satisfies Prisma.OrderSelect;
+type TaskOrder = { id: string; assigneeId: string | null; assignees?: { userId: string }[] };
+export type TaskTarget = { orderId: string; assigneeId: string; assigneeIds?: string[] };
+
 const meetingSelect = {
   id: true,
   projectId: true,
@@ -104,29 +113,39 @@ const meetingSelect = {
   note: true,
   cancelledAt: true,
   orderId: true,
-  order: { select: { id: true, assigneeId: true } },
-  project: { select: { clientUserId: true, currentOrder: { select: { id: true, assigneeId: true } } } },
+  order: { select: taskOrderSelect },
+  project: { select: { clientUserId: true, currentOrder: { select: taskOrderSelect } } },
   recording: { select: { key: true, contentType: true, size: true } },
 } satisfies Prisma.UpdateMeetingSelect;
 
 const loadMeeting = (db: AiBuildContext['db'], meetingId: string, projectId: string) =>
   db.updateMeeting.findFirst({ where: { id: meetingId, projectId, cancelledAt: null }, select: meetingSelect });
 
-/** The order whose assignee gets the action items: the meeting's order, else the project's current order. */
-export const taskOrderOf = (m: { order: { id: string; assigneeId: string | null } | null; project: { currentOrder: { id: string; assigneeId: string | null } | null } | null }) => {
-  const o = m.order?.assigneeId ? m.order : m.project?.currentOrder?.assigneeId ? m.project.currentOrder : null;
-  return o ? { orderId: o.id, assigneeId: o.assigneeId! } : null;
+const memberIdsOf = (o: TaskOrder | null | undefined): string[] =>
+  o ? [...new Set([...(o.assignees ?? []).map((a) => a.userId), ...(o.assigneeId ? [o.assigneeId] : [])])] : [];
+
+/**
+ * The order whose members get the action items: the meeting's order, else the project's current order. ADR 0155:
+ * every member, earliest first; `assigneeId` is the first of them.
+ */
+export const taskOrderOf = (m: { order: TaskOrder | null; project: { currentOrder: TaskOrder | null } | null }): TaskTarget | null => {
+  const o = memberIdsOf(m.order).length ? m.order : memberIdsOf(m.project?.currentOrder).length ? m.project!.currentOrder : null;
+  if (!o) return null;
+  const ids = memberIdsOf(o);
+  return { orderId: o.id, assigneeId: ids[0], assigneeIds: ids };
 };
 
 /**
- * Turns action items into tasks for the assignee, once per meeting: when the meeting already has tasks nothing is
- * added, and the (meetingId, position) key stops two runs racing. Returns how many were made.
+ * Turns action items into tasks, once per meeting: every member of the order gets each item as a task of their own
+ * (ADR 0155). When the meeting already has tasks nothing is added, and the (meetingId, position) key stops two runs
+ * racing. Returns how many were made.
  */
-export const createMeetingTasks = async (db: typeof prisma, meetingId: string, target: { orderId: string; assigneeId: string } | null, items: string[]): Promise<number> => {
+export const createMeetingTasks = async (db: typeof prisma, meetingId: string, target: TaskTarget | null, items: string[]): Promise<number> => {
   if (!target || items.length === 0) return 0;
   if ((await db.meetingTask.count({ where: { meetingId } })) > 0) return 0;
+  const members = target.assigneeIds?.length ? target.assigneeIds : [target.assigneeId];
   const { count } = await db.meetingTask.createMany({
-    data: items.map((text, position) => ({ meetingId, orderId: target.orderId, assigneeId: target.assigneeId, position, text })),
+    data: members.flatMap((assigneeId, m) => items.map((text, i) => ({ meetingId, orderId: target.orderId, assigneeId, position: m * items.length + i, text }))),
     skipDuplicates: true,
   });
   return count;

@@ -1,4 +1,5 @@
 import type { Prisma } from '../../../generated/prisma/client';
+import { onOrderTeamGiven } from '../Sync/kam.teamOwner';
 import type { OrgTree } from '../../authz/types';
 import AppError from '../../errors/AppError';
 import { writeAudit } from '../../lib/audit';
@@ -9,6 +10,7 @@ import { NOTIFICATION_TYPE } from '../Notification/notification.constant';
 import { projectName } from '../Sync/project.name';
 import type { Side } from './work.access';
 import { logEvent } from './work.actions';
+import { assigneeIdsOf, clearAssignees, removeAssigneeFrom } from './work.assignees';
 import { noTeamManagers, projectNotice } from './work.notify';
 import { dropMainFromExtras } from './work.extraTeams';
 import { recomputeCurrentOrder } from './work.orderSync';
@@ -220,9 +222,25 @@ export const moveToTeam = async (tx: Tx, tree: OrgTree, input: MoveInput): Promi
     }
   }
   if (order) {
-    // The old team's member leaves; the order waits for the new Leader to give it to one.
-    await tx.order.update({ where: { id: order.id }, data: { deliveredByTeamId: team.id, deliveredBy: team.name, assigneeId: null, assignedAt: null } });
-    await writeAudit(tx, { entity: 'ORDER', entityId: order.id, action: 'UPDATE', actorId, changes: { deliveredByTeamId: { from: order.deliveredByTeamId, to: team.id }, assigneeId: { from: order.assigneeId, to: null }, projectId: { from: projectId, to } }, meta });
+    // The old team's members leave; ADR 0155: a member who is also in the new team stays. With none left, the order
+    // waits for the new Leader to give it out.
+    const members = await assigneeIdsOf(tx, order.id);
+    const inNew = new Set((await tx.membership.findMany({ where: { unitId: team.id, userId: { in: members } }, select: { userId: true } })).map((m) => m.userId));
+    const staying = members.filter((id) => inNew.has(id));
+    await tx.order.update({ where: { id: order.id }, data: { deliveredByTeamId: team.id, deliveredBy: team.name } });
+    // ADR 0158: the new team goes to the KAM row's Delivered By on the next write-back; NRA becomes WIP.
+    if (order.deliveredByTeamId !== team.id || p.teamId !== team.id) await onOrderTeamGiven(tx, order.id, now);
+    if (staying.length === 0) await clearAssignees(tx, [order.id]);
+    else for (const id of members.filter((m) => !inNew.has(m))) await removeAssigneeFrom(tx, [order.id], id);
+    const after = await tx.order.findUniqueOrThrow({ where: { id: order.id }, select: { assigneeId: true } });
+    await writeAudit(tx, {
+      entity: 'ORDER',
+      entityId: order.id,
+      action: 'UPDATE',
+      actorId,
+      changes: { deliveredByTeamId: { from: order.deliveredByTeamId, to: team.id }, assigneeId: { from: order.assigneeId, to: after.assigneeId }, assigneeIds: { from: members, to: staying }, projectId: { from: projectId, to } },
+      meta,
+    });
   }
   await writeAudit(tx, { entity: 'PROJECT', entityId: to, action: 'UPDATE', actorId, changes: { teamId: { from: p.teamId, to: team.id } }, meta });
   // ADR 0142: the new main team is no longer also an extra team of the thread.

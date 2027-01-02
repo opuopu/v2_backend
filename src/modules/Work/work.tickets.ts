@@ -11,9 +11,11 @@ import sendResponse from '../../utils/sendResponse';
 import { LEAD_OWNED_TYPES, opsTeamOf } from '../Ticket/ticket.owner';
 import { listScope, projectListWhere, projectWhere, workScope, type Side, type WorkScope } from './work.access';
 import { boardTeamsOf, STAGE_LABEL } from './work.stage';
+import { assignedToWhere, toRefs } from './work.assignees';
 import { countThreads, loadThreads, opsThreadScope, salesThreadScope, type Thread, type ThreadScope } from './work.threads';
 import { notHeldWhere } from './work.qcgate';
 import { loadProject } from './work.service';
+import { unpinChat } from '../Pin/pin.service';
 
 // T-325 / ADR 0068 §3, T-333 / ADR 0070 §6: the one count. Since T-333 it counts threads, not tickets (work.threads.ts):
 //
@@ -42,7 +44,7 @@ const teamTicketWhere = (teams: string[]): Prisma.TicketWhereInput => ({
     { orderId: null, project: { teamId: { in: teams } } },
     // ADR 0142 follow-up: on a project where the team is an extra team, the tickets about its members' work. New
     // order not assigned stays with the main team's Lead.
-    { project: { extraTeams: { some: { teamId: { in: teams } } } }, order: { assignee: { memberships: { some: { unitId: { in: teams } } } } }, type: { not: 'NEW_ORDER_UNASSIGNED' } },
+    { project: { extraTeams: { some: { teamId: { in: teams } } } }, order: { assignees: { some: { user: { memberships: { some: { unitId: { in: teams } } } } } } }, type: { not: 'NEW_ORDER_UNASSIGNED' } },
   ],
 });
 
@@ -63,7 +65,7 @@ export const ticketScopeOf = async (
     role: 'MEMBER',
     teams: [],
     where: {
-      order: { assigneeId: scope.userId },
+      order: assignedToWhere(scope.userId),
       project: projectWhere(scope),
       NOT: { ownerSide: 'OPERATION', type: { in: MEMBER_HIDDEN } },
     },
@@ -375,6 +377,7 @@ export const myTickets = async (
       deadlineAt: due.deadlineAt,
       late: due.late,
       assignee: t.currentOrder?.assignee ? { id: t.currentOrder.assignee.id, name: t.currentOrder.assignee.fullName } : null,
+      assignees: t.currentOrder ? toRefs(t.currentOrder.assignees) : [],
       team: teamId ? { id: teamId, name: teamName(teamId) } : null,
       lastMessage: l && text ? { text, byId: l.createdBy.id, byName: l.createdBy.fullName, at: l.createdAt, fromSide: l.fromSide } : null,
       clientIssue: issue ? { ticketId: issue.id, text: (issue.item?.body ?? '').trim().split('\n')[0]?.slice(0, PREVIEW_MAX) ?? '', openedAt: issue.openedAt } : null,
@@ -432,6 +435,7 @@ export const setThreadArchived = async (actor: Actor, tree: OrgTree, projectId: 
   await loadProject(workScope(actor, tree), projectId, { noTeam: true });
   if (archived) {
     await prisma.threadArchive.upsert({ where: { userId_projectId: { userId: actor.id, projectId } }, create: { userId: actor.id, projectId }, update: {} });
+    await unpinChat(prisma, actor.id, projectId);
   } else {
     await prisma.threadArchive.deleteMany({ where: { userId: actor.id, projectId } });
   }

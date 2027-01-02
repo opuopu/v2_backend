@@ -9,6 +9,7 @@ import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { dhakaDay, opsTeamOf } from '../Ticket/ticket.owner';
 import { extraTeamWhere, opsLinkWhere, projectWhere, workScope } from './work.access';
+import { assignedToWhere, assigneesSelect, toRefs } from './work.assignees';
 import { isOpsMember, teamOrderWhere } from './work.desk';
 import { dueDateOf, isDueSoon, orderLate } from './work.late';
 import { boardTeamsOf, CLOSED_STAGES, isClosedStage, STAGE_LABEL } from './work.stage';
@@ -61,6 +62,7 @@ const orderSelect = {
   lastLogAt: true,
   deliveredByTeamId: true,
   assignee: { select: { id: true, fullName: true } },
+  assignees: assigneesSelect,
   project: {
     select: { teamId: true, extraTeams: { select: { teamId: true } }, name: true, clientUserId: true, profileName: true, status: true, helpers: { orderBy: { createdAt: 'asc' }, select: { user: { select: { id: true, fullName: true } } } } },
   },
@@ -75,7 +77,7 @@ const maintenanceSelect = {
   teamId: true,
   extraTeams: { select: { teamId: true } },
   helpers: { orderBy: { createdAt: 'asc' }, select: { user: { select: { id: true, fullName: true } } } },
-  orders: { select: { id: true, lastLogAt: true, assignee: { select: { id: true, fullName: true } } } },
+  orders: { select: { id: true, lastLogAt: true, assignees: assigneesSelect } },
   currentOrder: { select: { id: true, opsStage: true, progress: true, deliveredByTeamId: true } },
 } as const satisfies Prisma.ProjectSelect;
 
@@ -110,7 +112,7 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
   // ADR 0142: a Lead's also include the orders of projects where their team is an extra team.
   // ADR 0147: only orders of the Current KAM tab (or made in the portal), open and delivered alike.
   const ownOrders: Prisma.OrderWhereInput = {
-    AND: [role === 'MEMBER' ? { assigneeId: me, project: visible } : { OR: [teamOrderWhere(teams), { project: extraTeamWhere(teams) }] }, currentTabOrderWhere()],
+    AND: [role === 'MEMBER' ? { AND: [assignedToWhere(me), { project: visible }] } : { OR: [teamOrderWhere(teams), { project: extraTeamWhere(teams) }] }, currentTabOrderWhere()],
   };
   const maintenanceWhere: Prisma.ProjectWhereInput =
     role === 'MEMBER' ? { AND: [visible, { status: 'MAINTENANCE' }, opsLinkWhere(me)] } : { AND: [{ status: 'MAINTENANCE' }, projectTeamWhere(teams)] };
@@ -119,7 +121,7 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
     prisma.order.findMany({ where: { AND: [ownOrders, { opsStage: { notIn: [...CLOSED_STAGES] }, project: NOT_MAINTENANCE }] }, select: orderSelect }),
     role === 'MEMBER'
       ? prisma.projectHelper.findMany({
-          where: { userId: me, project: { AND: [visible, NOT_MAINTENANCE, { currentOrder: { opsStage: { notIn: [...CLOSED_STAGES] }, NOT: { assigneeId: me }, AND: [currentTabOrderWhere()] } }] } },
+          where: { userId: me, project: { AND: [visible, NOT_MAINTENANCE, { currentOrder: { opsStage: { notIn: [...CLOSED_STAGES] }, NOT: assignedToWhere(me), AND: [currentTabOrderWhere()] } }] } },
           select: { project: { select: { currentOrder: { select: orderSelect } } } },
         })
       : Promise.resolve([]),
@@ -174,12 +176,13 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
     projectName: o.project.name,
     ...teamsOf(opsTeamOf({ order: o, project: o.project }), o.project.extraTeams),
     assignee: person(o.assignee),
-    mine: o.assignee?.id === actor.id,
+    assignees: toRefs(o.assignees),
+    mine: o.assignees.some((a) => a.userId === actor.id),
   });
 
   const peopleOn = (o: OrderRow): Person[] => {
     const all = new Map<string, Person>();
-    if (o.assignee) all.set(o.assignee.id, { id: o.assignee.id, name: o.assignee.fullName });
+    for (const a of toRefs(o.assignees)) all.set(a.id, a);
     for (const h of o.project.helpers) all.set(h.user.id, { id: h.user.id, name: h.user.fullName });
     return [...all.values()];
   };
@@ -210,7 +213,7 @@ export const myProjects = async (actor: Actor, tree: OrgTree, opts: { teamId?: s
   const maintenance = maintenanceRows
     .map((p) => {
       const people = new Map<string, Person>();
-      for (const o of p.orders) if (o.assignee) people.set(o.assignee.id, { id: o.assignee.id, name: o.assignee.fullName });
+      for (const o of p.orders) for (const a of toRefs(o.assignees)) people.set(a.id, a);
       for (const h of p.helpers) people.set(h.user.id, { id: h.user.id, name: h.user.fullName });
       const times = [lastPostOf.get(p.id) ?? null, ...p.orders.map((o) => o.lastLogAt)].filter((d): d is Date => !!d).map((d) => d.getTime());
       const current = p.currentOrder && !isClosedStage(p.currentOrder.opsStage) ? p.currentOrder : null;

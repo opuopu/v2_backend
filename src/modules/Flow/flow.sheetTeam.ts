@@ -120,7 +120,8 @@ export const sheetTeam = async (actor: Actor, tree: OrgTree, orderId: string): P
   const text = fresh ? fresh.text : order.deliveredBy?.trim() || null;
   const base = { source: fresh ? ('sheet' as const) : ('lastSync' as const), text, sheetRow: fresh ? fresh.sheetRow : order.sheetRow, team: null, manager: null, closest: null };
   if (!text) return { ...base, match: 'empty' };
-  const choices = await choicesFor(ctx, o);
+  // ADR 0157: the pick list holds every team; the hint still tells the caller's own teams from another Manager's.
+  const choices = (await choicesFor(ctx, o)).filter((c) => ctx.actor.systemRole === 'SUPER_ADMIN' || ctx.scope.opsManagedTeams.has(c.id));
   const team = await namedTeam(tree, text);
   if (team && choices.some((c) => c.id === team.id)) return { ...base, match: 'own', team };
   if (team) return { ...base, match: 'other', team, manager: await managersOf(tree, team.id) };

@@ -13,10 +13,10 @@ const attachment = z.object({
   size: z.number().int().positive().max(MAX_FILE_BYTES, MAX_FILE_TEXT),
 });
 
-/** 2026-12-14 client rule: a written message needs at least 2 words. A post with only files (or a Meeting / Ask feedback
- *  with no text) still has an empty body and is not affected. */
-export const MIN_WORDS = 2;
-export const TOO_SHORT = 'Write at least 2 words';
+/** 2027-01-02 client rule: a written message needs at least 1 word (was 2). A post with only files (or a Meeting / Ask
+ *  feedback with no text) still has an empty body and is not affected. */
+export const MIN_WORDS = 1;
+export const TOO_SHORT = 'Write at least 1 word';
 export const wordCount = (text: string) => text.trim().split(/\s+/).filter(Boolean).length;
 const messageText = z
   .string()

@@ -40,6 +40,7 @@ import { UpdateSheetRoutes } from '../modules/UpdateSheet/updateSheet.route';
 import { TeamMemberRoutes, UserRoutes } from '../modules/User/user.route';
 import { WorkRoutes } from '../modules/Work/work.route';
 import { WhatsAppRoutes } from '../modules/WhatsApp/wa.settings.route';
+import { PinRoutes } from '../modules/Pin/pin.route';
 import { prisma } from '../lib/prisma';
 
 type TModuleRoutes = {
@@ -97,6 +98,7 @@ const moduleRoutes: TModuleRoutes[] = [
   { path: '/work', route: MeetingRecordingRoutes }, // T-316
   { path: '/direct-clients', route: DirectClientRoutes }, // ADR 0140
   { path: '/whatsapp', route: WhatsAppRoutes }, // ADR 0140 (the webhook is mounted in app.ts)
+  { path: '/pins', route: PinRoutes }, // ADR 0156
 ];
 
 /** ADR 0114: healthy only when the database answers within 3 seconds. Docker and uptime checks read this. */

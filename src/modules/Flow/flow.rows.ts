@@ -6,6 +6,7 @@ import { headsOf, lineOfTeam, type FlowCtx } from './flow.scope';
 import { isSuperAdmin } from '../../authz/rules';
 import { hidesBdtOrderId, isBdtProject } from '../Work/work.access';
 import { isTeamless } from '../Work/work.deleteThread';
+import { assigneesByOrder } from '../Work/work.assignees';
 import { flowOf, isOverdue, ISSUE_OPEN, statusOf, type Flow, type Person, type StatusKey, type Step } from './flow.step';
 
 // ADR 0102: one order as every version 2 list shows it (`OrderRow` of the API contract). `buildRows` reads the people,
@@ -27,6 +28,8 @@ export type OrderRow = {
   /** ADR 0142: every Operation team of the order, main team first; empty while it has none. */
   teams: Unit[];
   assignee: Person | null;
+  /** ADR 0155: every member of the order, earliest first; `assignee` is the first of them. */
+  assignees: Person[];
   dueAt: string | null;
   /** The day the order came in, YYYY-MM-DD. */
   orderDate: string | null;
@@ -116,7 +119,7 @@ export const sentOrderIds = async (orders: Pick<RowOrder, 'id' | 'opsStage'>[]):
   return new Set(ids.filter((id) => last.get(id) === 'TURN_CLEARED'));
 };
 
-export type BuiltRow = { row: OrderRow; flow: Flow; order: RowOrder; people: { manager: Person | null; leader: Person | null; assignee: Person | null; sales: Person | null }; siblings: { id: string; orderNumber: string | null; status: StatusKey }[] };
+export type BuiltRow = { row: OrderRow; flow: Flow; order: RowOrder; people: { manager: Person | null; leader: Person | null; assignee: Person | null; sales: Person | null; assignees: Person[] }; siblings: { id: string; orderNumber: string | null; status: StatusKey }[] };
 
 const person = (u: { id: string; fullName: string } | null | undefined): Person | null => (u ? { id: u.id, name: u.fullName } : null);
 
@@ -131,7 +134,7 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
   const salesTeams = [...new Set(orders.flatMap((o) => (o.project.profile?.salesTeamId ? [o.project.profile.salesTeamId] : [])))];
   const projectIds = [...new Set(orders.map((o) => o.projectId))];
 
-  const [tasks, leaders, managers, holds, salesLeads, units, family, sentIds] = await Promise.all([
+  const [tasks, leaders, managers, holds, salesLeads, units, family, sentIds, members] = await Promise.all([
     prisma.orderTask.findMany({ where: { orderId: { in: ids } }, orderBy: [{ orderId: 'asc' }, { position: 'asc' }], select: { orderId: true, task: true, dueDate: true, doneAt: true } }),
     opsLeadsOf(prisma, teamIds, ctx.now),
     headsOf(lineIds),
@@ -142,6 +145,7 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
     prisma.orgUnit.findMany({ where: { id: { in: [...teamIds, ...lineIds] } }, select: { id: true, name: true } }),
     prisma.order.findMany({ where: { projectId: { in: projectIds } }, orderBy: [{ startDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }], select: { id: true, projectId: true, orderNumber: true, kamStatus: true, opsStage: true, deliveredByTeamId: true, deliveredBy: true, assigneeId: true, checklistConfirmedAt: true } }),
     sentOrderIds(orders),
+    assigneesByOrder(prisma, ids),
   ]);
   const tasksOf = new Map<string, typeof tasks>();
   for (const t of tasks) tasksOf.set(t.orderId, [...(tasksOf.get(t.orderId) ?? []), t]);
@@ -162,6 +166,7 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
       manager: lineId ? (managers.get(lineId) ?? null) : null,
       leader: teamId ? person(leaders.get(teamId)) : null,
       assignee: person(o.assignee),
+      assignees: members.get(o.id) ?? (o.assignee ? [person(o.assignee)!] : []),
       sales: (o.project.profileId ? holderOf.get(o.project.profileId) : undefined) ?? person(salesTeamId ? salesLeads.get(salesTeamId)?.[0] : null),
     };
     const openIssue = hasOpenIssue(o);
@@ -182,6 +187,7 @@ export const buildRows = async (ctx: FlowCtx, orders: RowOrder[]): Promise<Built
       team: unit(teamId),
       teams: teamId ? [unit(teamId), ...o.project.extraTeams.filter((t) => t.teamId !== teamId).map((t) => ({ id: t.teamId, name: t.team.name }))].filter((u): u is Unit => !!u) : [],
       assignee: people.assignee,
+      assignees: people.assignees,
       dueAt: o.deadlineAt ? o.deadlineAt.toISOString() : null,
       orderDate: o.startDate ? o.startDate.toISOString().slice(0, 10) : null,
       overdue: isOverdue(o, ctx.now),

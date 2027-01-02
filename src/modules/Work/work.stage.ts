@@ -11,7 +11,8 @@ import { currentTabOrderWhere } from '../Project/project.service';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { queueFanout, REALTIME_EVENT } from '../Notification/notification.fanout';
-import { assigneeTeamOf, opsLeadsOf } from '../Ticket/ticket.owner';
+import { assigneeTeamOf, memberIdsOf, opsLeadsOf } from '../Ticket/ticket.owner';
+import { assigneesSelect, toRefs } from './work.assignees';
 import { isWriter } from '../../authz/rules';
 import { isAwayBackupToday } from '../OpsTeam/opsTeam.service';
 import { canAssignInTeam, canLeadTeam } from './work.assign';
@@ -90,6 +91,7 @@ const stageSelect = {
   opsStage: true,
   stageBeforeWaiting: true,
   assigneeId: true,
+  assignees: assigneesSelect,
   lastLogAt: true,
   deliveredByTeamId: true,
   deliveredBy: true,
@@ -100,7 +102,7 @@ type StageRow = Prisma.OrderGetPayload<{ select: typeof stageSelect }>;
 const teamOf = orderTeamId;
 /** ADR 0142 follow-up: the assignee's team among the project's teams (main or extra); the order's team otherwise. */
 const assigneeTeam = (db: Tx | typeof prisma, o: StageRow) =>
-  assigneeTeamOf(db, { base: teamOf(o), mainTeamId: o.project.teamId, extraTeamIds: o.project.extraTeams.map((e) => e.teamId), assigneeId: o.assigneeId });
+  assigneeTeamOf(db, { base: teamOf(o), mainTeamId: o.project.teamId, extraTeamIds: o.project.extraTeams.map((e) => e.teamId), assigneeId: o.assigneeId, assigneeIds: memberIdsOf(o) });
 
 const label = (o: { orderNumber: string | null; orderKey: string }) => o.orderNumber ?? o.orderKey;
 
@@ -125,7 +127,8 @@ const logAndAnnounce = async (tx: Tx, o: StageRow, from: OpsStage, to: OpsStage,
   // ADR 0142 follow-up: the Lead of the order's team and, when it is an extra team, of the assignee's team.
   const teamIds = [...new Set([teamOf(o), await assigneeTeam(tx, o)].filter((x): x is string => !!x))];
   const leads = teamIds.length ? [...(await opsLeadsOf(tx, teamIds)).values()].map((l) => l.id) : [];
-  const userIds = [...new Set([o.assigneeId, ...leads, actorId].filter((x): x is string => !!x))];
+  // ADR 0155: every member of the order hears it.
+  const userIds = [...new Set([...memberIdsOf(o), ...leads, actorId].filter((x): x is string => !!x))];
   const publish = async () => {
     try {
       await queueFanout({ userIds, event: { type: REALTIME_EVENT.STAGE_CHANGED, orderId: o.id, projectId: o.projectId } });
@@ -259,8 +262,8 @@ export const deliveryRecorded = async (tx: Tx, orderId: string | null, actorId: 
  */
 export const requestInfoOpened = async (tx: Tx, orderId: string | null, at: Date = new Date()): Promise<Announce | null> => {
   if (!orderId) return null;
-  const o = await tx.order.findUnique({ where: { id: orderId }, select: { opsStage: true, assigneeId: true, checklistConfirmedAt: true } });
-  if (!o || (o.opsStage === 'TODO' && !(o.assigneeId && o.checklistConfirmedAt))) return null;
+  const o = await tx.order.findUnique({ where: { id: orderId }, select: { opsStage: true, checklistConfirmedAt: true, _count: { select: { assignees: true } } } });
+  if (!o || (o.opsStage === 'TODO' && !(o._count.assignees && o.checklistConfirmedAt))) return null;
   return setOpsStage(tx, { orderId, to: 'WAITING_ON_SALES', actorId: null, at });
 };
 
@@ -398,6 +401,7 @@ export const board = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, no
       deliveredByTeamId: true,
       deliveredBy: true,
       assignee: { select: { id: true, fullName: true } },
+      assignees: assigneesSelect,
       project: { select: { teamId: true, clientUserId: true, name: true } },
     },
   });
@@ -414,6 +418,7 @@ export const board = async (actor: Actor, tree: OrgTree, filter?: DeskFilter, no
     extraTeam: !(own && teams.includes(own)),
     stage: r.opsStage,
     assignee: r.assignee ? { id: r.assignee.id, name: r.assignee.fullName } : null,
+    assignees: toRefs(r.assignees),
     progress: r.progress,
     lastLogAt: r.lastLogAt,
     minutesSinceLastLog: r.lastLogAt ? Math.max(0, Math.round((now.getTime() - r.lastLogAt.getTime()) / MINUTE)) : null,

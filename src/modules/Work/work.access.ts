@@ -1,6 +1,7 @@
 import type { Prisma } from '../../../generated/prisma/client';
 import { ancestorsOf, departmentKindOf, isAtOrBelow, isLive, isWriter } from '../../authz/rules';
 import type { Actor, OrgTree } from '../../authz/types';
+import { assignedToWhere } from './work.assignees';
 import { foreignCategories, noTeamWhere } from './work.lines';
 
 // ADR 0033: who sees a project on My Work and for which side they act. A project reaches one Operation team
@@ -113,7 +114,7 @@ export const workScope = (actor: Actor, tree: OrgTree): WorkScope => {
  * a helper removal takes the project away on the next call.
  */
 export const opsLinkWhere = (userId: string | null): Prisma.ProjectWhereInput =>
-  userId ? { OR: [{ orders: { some: { assigneeId: userId } } }, { helpers: { some: { userId } } }] } : { id: { in: [] } };
+  userId ? { OR: [{ orders: { some: assignedToWhere(userId) } }, { helpers: { some: { userId } } }] } : { id: { in: [] } };
 
 /** The Operation part of the rule: every project of a team the person leads or manages; on a member-only team, linked ones. */
 const opsWhere = (scope: WorkScope): Prisma.ProjectWhereInput[] => {

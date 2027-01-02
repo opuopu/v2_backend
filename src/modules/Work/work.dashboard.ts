@@ -160,7 +160,7 @@ const oversightOf = async (
       where: { opsStage: { in: [...BOARD_STAGES] }, ...byTeam },
       select: {
         opsStage: true,
-        assigneeId: true,
+        assignees: { select: { userId: true } },
         deadlineAt: true,
         internalDeadlineAt: true,
         createdAt: true,
@@ -305,7 +305,7 @@ const opsTicketSelect = {
   orderId: true,
   openedAt: true,
   openedBy: { select: { fullName: true } },
-  order: { select: { assigneeId: true, deliveredByTeamId: true, orderNumber: true, orderKey: true } },
+  order: { select: { assigneeId: true, assignees: { orderBy: [{ assignedAt: 'asc' }, { id: 'asc' }], select: { userId: true } }, deliveredByTeamId: true, orderNumber: true, orderKey: true } },
   project: { select: { teamId: true, name: true, clientUserId: true, extraTeams: { orderBy: { createdAt: 'asc' }, select: { teamId: true } } } },
 } as const satisfies Prisma.TicketSelect;
 /** An open Escalation and the team whose service line it waits on (`opsTicketTeamsOf`). */
@@ -359,14 +359,14 @@ export const dashboard = async (actor: Actor, tree: OrgTree, now: Date = new Dat
     prisma.order.groupBy({ by: ['deliveredByTeamId', 'projectId'], where: { AND: [opsDeskNewOrderWhere(ops), currentTabOrderWhere()] }, _count: { _all: true } }),
     // Each open project once, whichever of its two teams brought it in.
     prisma.project.aggregate({ where: openIn(onTeams), _count: { _all: true }, _sum: { valueCents: true } }),
-    // The open Escalations of the Operation teams (the Manager's box). 2026-12-30: also those on an order whose assignee
+    // The open Escalations of the Operation teams (the Manager's box). 2026-12-30: also those on an order one of whose members
     // is in an extra team of the project that is one of these teams; `opsTicketTeamsOf` places each below.
     prisma.ticket.findMany({
       where: {
         type: 'ESCALATION',
         OR: [
           opsDeskTicketWhere(ops),
-          { status: 'OPEN', ownerSide: 'OPERATION', project: { extraTeams: { some: { teamId: { in: ops } } } }, order: { assignee: { memberships: { some: { unitId: { in: ops } } } } } },
+          { status: 'OPEN', ownerSide: 'OPERATION', project: { extraTeams: { some: { teamId: { in: ops } } } }, order: { assignees: { some: { user: { memberships: { some: { unitId: { in: ops } } } } } } } },
         ],
       },
       orderBy: { openedAt: 'asc' },

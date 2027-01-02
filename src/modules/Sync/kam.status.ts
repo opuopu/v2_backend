@@ -170,7 +170,7 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
         const found = await tx.project.findMany({
           where: { projectKey: { in: [...byKey.keys()] } },
           orderBy: { createdAt: 'asc' },
-          select: { id: true, projectKey: true, status: true, origin: true, sourceId: true, sheetRow: true, notInSheetAt: true, orders: { select: { id: true, orderKey: true, kamStatus: true, startDate: true, createdAt: true } } },
+          select: { id: true, projectKey: true, status: true, origin: true, sourceId: true, sheetRow: true, notInSheetAt: true, orders: { select: { id: true, orderKey: true, kamStatus: true, startDate: true, createdAt: true, kamStatusPending: true } } },
         });
 
         let n = 0;
@@ -188,6 +188,8 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
           }
           // ADR 0040: a project made in the portal keeps its status.
           if (p.origin !== 'KAM') continue;
+          // ADR 0158: the current order's status the portal has not written to the sheet yet is not read back.
+          if (pickCurrentOrder(p.orders)?.kamStatusPending) continue;
           const latest = latestStatus(mine);
           if (!latest || latest === p.status || keepsMaintenance(p.status, latest)) continue;
           // The project follows its current order: it is not closed while that order is open.
