@@ -20,6 +20,8 @@
     "kam:dedup": "tsx scripts/kam-dedup.ts",
     "kam:delivered-by": "tsx scripts/kam-delivered-by.ts",
     "kam:merge-projects": "tsx scripts/kam-merge-projects.ts",
+    "kam:tip-rule-dry-run": "tsx scripts/kam-tip-rule-dry-run.ts",
+    "kam:project-backfill": "tsx scripts/kam-project-backfill.ts",
     "seed:test": "tsx scripts/test-data/seed.ts",
     "seed:test:remove": "tsx scripts/test-data/remove.ts",
     "lint": "eslint src --ignore-path .eslintignore --ext .ts",
