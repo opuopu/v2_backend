@@ -59,7 +59,7 @@ async function main() {
       const what = inPortal.has(f.key)
         ? 'already an order in the portal (unchanged)'
         : tip
-          ? `new order; its $${(Number(tip.amountCents) / 100).toFixed(2)} stays counted as a tip of ${tip.order.orderNumber} (left as it is)`
+          ? `new order; its $${(Number(tip.amountCents) / 100).toFixed(2)} comes off the tips of ${tip.order.orderNumber}, so it is counted once`
           : 'new order';
       console.log(`${f.sheetRow} | ${f.number} | ${f.client} | ${f.profile} | ${team} | ${f.status || '-'} | ${what}`);
     }
