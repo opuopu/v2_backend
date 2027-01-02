@@ -176,6 +176,26 @@ describe('sheets client', () => {
       expect(new URL(calls()[0].url).searchParams.get('ranges')).toBe("'Jan'!D2:D201");
     });
 
+    it('a dropdown from a range on another tab: reads that range and keeps its non-empty values', async () => {
+      const cond = { type: 'ONE_OF_RANGE', values: [{ userEnteredValue: "='Team List'!$A$2:$A$50" }] };
+      const { client, calls } = route((url) =>
+        url.includes('/values/')
+          ? new Response(JSON.stringify({ values: [['Team Astra | Rabby'], [''], ['Binary Bards | Sakib'], [' Game Rangers | Rafsan ']] }))
+          : new Response(JSON.stringify({ sheets: [{ data: [{ rowData: [{ values: [{ dataValidation: { condition: cond } }] }] }] }] })),
+      );
+      expect(await client.listOptions('s', 'Income/Delivered January 2027', 16)).toEqual(['Team Astra | Rabby', 'Binary Bards | Sakib', 'Game Rangers | Rafsan']);
+      expect(decodeURIComponent(new URL(calls()[1].url).pathname)).toContain("/values/'Team List'!$A$2:$A$50");
+    });
+
+    it('a dropdown from a range with no tab name reads it on the same tab', async () => {
+      const cond = { type: 'ONE_OF_RANGE', values: [{ userEnteredValue: '=$Z$2:$Z$9' }] };
+      const { client, calls } = route((url) =>
+        url.includes('/values/') ? new Response(JSON.stringify({ values: [['Neural Nexus | Tanim']] })) : new Response(JSON.stringify({ sheets: [{ data: [{ rowData: [{ values: [{ dataValidation: { condition: cond } }] }] }] }] })),
+      );
+      expect(await client.listOptions('s', 'Jan', 3)).toEqual(['Neural Nexus | Tanim']);
+      expect(decodeURIComponent(new URL(calls()[1].url).pathname)).toContain("/values/'Jan'!$Z$2:$Z$9");
+    });
+
     it('reads single cells and writes them in one batchUpdate as typed text', async () => {
       const { client, calls } = route((url) => (url.includes('batchGet') ? new Response(JSON.stringify({ valueRanges: [{ values: [['x']] }, {}] })) : new Response('{}')));
       expect([...(await client.readCells('s', 'Jan', ['D2', 'D3']))]).toEqual([['D2', 'x'], ['D3', '']]);
