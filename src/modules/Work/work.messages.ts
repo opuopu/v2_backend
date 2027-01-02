@@ -7,7 +7,7 @@ import { prisma } from '../../lib/prisma';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import { hidesBdtOrderId, projectWhere, workScope } from './work.access';
-import { listBaseWhere, OPEN_PROJECT_WHERE } from '../Project/project.service';
+import { OPEN_PROJECT_WHERE } from '../Project/project.service';
 import { lineText, searchWhere, teamNamesOf } from './work.service';
 import { readableMessages, unreadByProject, unreadTotal } from './work.unread';
 
@@ -47,7 +47,8 @@ export const listConversations = async (actor: Actor, tree: OrgTree, q: Messages
   const project: Prisma.ProjectWhereInput = { AND: [searchWhere(q.q || undefined), place, kept, q.profileId ? { profileId: q.profileId } : {}] };
   const where = readableMessages(actor, scope, project);
   const skip = (q.page - 1) * q.limit;
-  const quiet = { AND: [projectWhere(scope, { noTeam: true }), project, ...(q.tab === 'archived' ? [] : [listBaseWhere(), OPEN_PROJECT_WHERE]), { workItems: { none: where } }] } satisfies Prisma.ProjectWhereInput;
+  // Threads of every month are listed; only a project gone from the current tab and closed ones are left out.
+  const quiet = { AND: [projectWhere(scope, { noTeam: true }), project, ...(q.tab === 'archived' ? [] : [{ notInSheetAt: null }, OPEN_PROJECT_WHERE]), { workItems: { none: where } }] } satisfies Prisma.ProjectWhereInput;
   const mineBdt: Prisma.ProjectWhereInput = { AND: [projectWhere(scope), bdtRunning, { archives: { none: mine } }] };
   const [bdtIds, silent, archived] = await Promise.all([
     scope.bdtTeam ? prisma.project.findMany({ where: mineBdt, select: { id: true } }) : [],

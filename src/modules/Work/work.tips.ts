@@ -1,5 +1,5 @@
 import type { Prisma } from '../../../generated/prisma/client';
-import { tipMainKeyOf } from '../Sync/kam.mirror';
+import { normaliseOrderNumber, tipMainKeyOf } from '../Sync/kam.mirror';
 import {
   duplicateReason,
   ordersWithKeys,
@@ -156,7 +156,8 @@ export const syncTips = async (
   const tips = groups.filter((g) => tipMainKeyOf(g.key));
   const tipKeys = tips.map((g) => g.key);
   const stored = await tx.orderTip.findMany({
-    where: { OR: [{ tipKey: { in: tipKeys } }, { sourceId }] },
+    // Also a former tip whose number is in this tab as a normal order now, whatever tab it was stored from.
+    where: { OR: [{ tipKey: { in: [...tipKeys, ...groups.filter((g) => g.key.includes('_') && !tipMainKeyOf(g.key)).map((g) => g.key)] } }, { sourceId }] },
     select: {
       id: true,
       orderId: true,
@@ -268,11 +269,18 @@ export const syncTips = async (
   for (const t of stored) {
     if (seen.has(t.tipKey)) continue;
     // Gone from this tab, or now another team's: its amount comes off the main order. Tips of other tabs stay.
+    // A tip stored before the tip rule of 2027-01-02 whose number is now a normal order (FO…_graphics) comes off its
+    // main order too, whatever its tab, so its amount is not counted twice once it is its own order.
+    const nowOrder = !tipMainKeyOf(t.tipKey);
     const inTab = tipKeys.includes(t.tipKey);
-    if (!inTab && t.sourceId !== sourceId) continue;
+    if (!nowOrder && !inTab && t.sourceId !== sourceId) continue;
     await tx.orderTip.delete({ where: { id: t.id } });
     await addToValue(tx, t.orderId, -t.amountCents);
     counts.removed++;
   }
+  // Rows that are normal orders under the tip rule of 2027-01-02: their "main order not found" issue is done.
+  const open = await tx.syncIssue.findMany({ where: { sourceId, reason: 'BAD_VALUE', resolvedAt: null, detail: { startsWith: TIP_NO_MAIN } }, select: { id: true, orderNumber: true } });
+  const notTips = open.filter((i) => !tipMainKeyOf(normaliseOrderNumber(i.orderNumber ?? ''))).map((i) => i.id);
+  if (notTips.length) await tx.syncIssue.updateMany({ where: { id: { in: notTips } }, data: { resolvedAt: now } });
   return counts;
 };

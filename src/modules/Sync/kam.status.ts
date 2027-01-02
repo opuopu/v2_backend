@@ -9,7 +9,7 @@ import { SYNC_LOCK_KEY } from './kam.sync';
 import { keepsMaintenance, latestStatus } from './kam.plan';
 import { parseRow, type Lookups, type ParsedRow } from './kam.row';
 import { refreshMirrorSafely } from './kam.mirror';
-import { normaliseOrderKey, orderKeyOf } from '../Work/work.orders';
+import { isClosedStatus, normaliseOrderKey, orderKeyOf, pickCurrentOrder } from '../Work/work.orders';
 import { syncOrdersFromTabSafely, type SyncedOrder } from '../Work/work.orderSync';
 
 // ADR 0058 §4, ADR 0107: moves the status of projects that came from KAM, and the status and deadline of their orders
@@ -170,7 +170,7 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
         const found = await tx.project.findMany({
           where: { projectKey: { in: [...byKey.keys()] } },
           orderBy: { createdAt: 'asc' },
-          select: { id: true, projectKey: true, status: true, origin: true, sourceId: true, sheetRow: true, notInSheetAt: true, orders: { select: { orderKey: true } } },
+          select: { id: true, projectKey: true, status: true, origin: true, sourceId: true, sheetRow: true, notInSheetAt: true, orders: { select: { id: true, orderKey: true, kamStatus: true, startDate: true, createdAt: true } } },
         });
 
         let n = 0;
@@ -190,6 +190,9 @@ export const runStatusSync = async (deps: StatusDeps, opts: StatusOptions = {}):
           if (p.origin !== 'KAM') continue;
           const latest = latestStatus(mine);
           if (!latest || latest === p.status || keepsMaintenance(p.status, latest)) continue;
+          // The project follows its current order: it is not closed while that order is open.
+          const current = pickCurrentOrder(p.orders);
+          if (isClosedStatus(latest) && current && !isClosedStatus(current.kamStatus)) continue;
           await tx.workEvent.create({ data: { projectId: p.id, type: 'KAM_STATUS', meta: { from: p.status, to: latest }, createdAt: now } });
           await tx.project.update({ where: { id: p.id }, data: { status: latest, workActivityAt: now } });
           n++;
