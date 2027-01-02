@@ -20,9 +20,14 @@ export const normaliseOrderNumber = (n: string): string => n.trim().replace(/^#+
 /** ADR 0143: a stored order key in the same form. A fallback key (client|profile|date) stays as it is. */
 export const normaliseOrderKey = (key: string): string => (key.includes('|') ? key : normaliseOrderNumber(key));
 
-const TIP = /^([^_|]+)_/;
+/** The part before the first _; the rest must be empty, digits, or TIP/TIPS with optional digits. */
+const TIP = /^([^_|]+)_(?:\d*|TIPS?\d*)$/i;
 
-/** ADR 0143: anything after the first _ marks a tip row of the part before it (FO123_, FO123_1, FO123_TIP2 → FO123). Null for any other key. Takes a normalised key. */
+/**
+ * ADR 0143 (tip rule of 2027-01-02): a tip row is the Order Number with nothing, only digits, or TIP/TIPS (+ digits)
+ * after the first _ (FO123_, FO123_5, FO123_TIP, FO123_TIPS2 → FO123). Anything else (FO123_SEO, FO123_METAADS) is a
+ * normal order. Null for any other key. Takes a normalised key.
+ */
 export const tipMainKeyOf = (key: string): string | null => TIP.exec(key)?.[1] ?? null;
 
 /** The order key (ADR 0060 §2.1, §2.3, ADR 0143): the normalised Order Number, or `client|profile|Incoming Date` when it is blank. */

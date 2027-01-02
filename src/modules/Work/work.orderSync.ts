@@ -263,12 +263,47 @@ const orderLabel = (o: { orderNumber: string | null; orderKey: string }) => o.or
 /** The Portal Bot line for a new order (v4 UI wording §1.1). */
 export const orderBotLine = (orderNumber: string, url: string) => `Instruction sheet for #${orderNumber}: ${url}`;
 
-/** ADR 0060 §2.4: points the project at its current order. Returns the id. */
-export const recomputeCurrentOrder = async (tx: Tx, projectId: string): Promise<string | null> => {
-  const orders = await tx.order.findMany({ where: { projectId }, select: { id: true, kamStatus: true, startDate: true, createdAt: true } });
-  const current = pickCurrentOrder(orders)?.id ?? null;
-  const p = await tx.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true } });
-  if (p && p.currentOrderId !== current) await tx.project.update({ where: { id: projectId }, data: { currentOrderId: current } });
+/**
+ * Where an order sits in the current KAM tab: read from it, or its Order Number is in the tab's mirror (an order carried
+ * forward from last month keeps last month's tab id until it is read again). Null when it is not in the current tab.
+ */
+export const currentTabPlace = async (
+  db: Pick<Tx, 'sheetSource' | 'kamRow'>,
+  order: { orderKey: string; sourceId: string | null; sheetRow: number | null },
+): Promise<{ sourceId: string; sheetRow: number } | null> => {
+  const current = await db.sheetSource.findFirst({ where: { isCurrent: true }, select: { id: true } });
+  if (!current) return null;
+  const row = await db.kamRow.findFirst({ where: { sourceId: current.id, orderKey: normaliseOrderKey(order.orderKey) }, orderBy: { sheetRow: 'asc' }, select: { sheetRow: true } });
+  if (row) return { sourceId: current.id, sheetRow: row.sheetRow };
+  if (order.sourceId === current.id && order.sheetRow != null) return { sourceId: current.id, sheetRow: order.sheetRow };
+  return null;
+};
+
+/**
+ * ADR 0060 §2.4: points the project at its current order. Returns the id. When that order is open, the project follows
+ * it: a KAM project that says Delivered or Cancelled takes the order's status, and a project on another KAM tab moves to
+ * the order's tab and row, so it shows in the current month. A project made in the portal (no tab) keeps its tab, and
+ * (ADR 0040) its status.
+ */
+export const recomputeCurrentOrder = async (tx: Tx, projectId: string, now: Date = new Date()): Promise<string | null> => {
+  const orders = await tx.order.findMany({ where: { projectId }, select: { id: true, orderKey: true, kamStatus: true, startDate: true, createdAt: true, sourceId: true, sheetRow: true } });
+  const cur = pickCurrentOrder(orders);
+  const current = cur?.id ?? null;
+  const p = await tx.project.findUnique({ where: { id: projectId }, select: { currentOrderId: true, status: true, origin: true, sourceId: true, sheetRow: true, notInSheetAt: true } });
+  if (!p) return current;
+  const data: Prisma.ProjectUncheckedUpdateInput = {};
+  if (p.currentOrderId !== current) data.currentOrderId = current;
+  if (cur && !isClosedStatus(cur.kamStatus)) {
+    if (p.origin === 'KAM' && isClosedStatus(p.status)) {
+      data.status = cur.kamStatus;
+      data.workActivityAt = now;
+      await tx.workEvent.create({ data: { projectId, type: 'KAM_STATUS', meta: { from: p.status, to: cur.kamStatus }, createdAt: now } });
+    }
+    // Only ever to the current tab, and only when the order is in it: a project never moves back to an older month.
+    const place = p.sourceId ? await currentTabPlace(tx, cur) : null;
+    if (place && (p.sourceId !== place.sourceId || p.notInSheetAt)) Object.assign(data, { ...place, notInSheetAt: null });
+  }
+  if (Object.keys(data).length > 0) await tx.project.update({ where: { id: projectId }, data });
   return current;
 };
 

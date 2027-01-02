@@ -294,6 +294,16 @@ describe('live tab layout: title rows, live header names, orders first read from
       expect(info).toHaveBeenCalledWith(`KAM write-back (sync): ${line}`);
   });
 
+  it('tip rule of 2027-01-02: an order like FO…_seo is a normal order and gets its Delivered By', async () => {
+    await order(38, rangers, 423);
+    await prisma.order.updateMany({ where: { orderKey: num(38) }, data: { orderKey: `${num(38)}_SEO`, orderNumber: `${num(38)}_seo` } });
+    const tab = liveTab([38, '', 423]);
+    tab.rows[422][N] = `${num(38)}_seo`;
+    const { cells, written } = fake();
+    await runFill('sync', { cells }, tab);
+    expect(written).toEqual([[{ cell: 'Q423', value: `${RANGERS} | Rafsan` }]]);
+  });
+
   it('a team given in the portal fills that row of the live tab, read with its title rows', async () => {
     await order(37, rangers, 423);
     vi.spyOn(prisma.sheetSource, 'findFirst').mockResolvedValue({ id: sourceId, spreadsheetId: 'sheet', tabName: 'Income/Delivered January 2027' } as never);

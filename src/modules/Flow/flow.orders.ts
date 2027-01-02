@@ -11,6 +11,7 @@ import { callerOf, flowCtx, lineOfTeam, teamOrderWhere, type FlowCtx } from './f
 import { checkOrderFilters, teamFilterWhere } from './flow.orderFilters';
 import { NO_TEAM_WHERE, ORDERS_TABS, STATUS_KEYS, statusWhere, tabWhere, type OrdersTab, type StatusKey } from './flow.step';
 import { searchTerm } from '../../utils/searchTerm';
+import AppError from '../../errors/AppError';
 import { extraTeamWhere } from '../Work/work.access';
 
 // ADR 0102: the Orders page (GET /flow/orders). Every role reads the same list, cut to their own scope (flow.scope.ts).
@@ -19,7 +20,8 @@ import { extraTeamWhere } from '../Work/work.access';
 export const PAGE_SIZE = 30;
 const uuid = z.string().uuid();
 const querySchema = z.object({
-  tab: z.enum(ORDERS_TABS as [OrdersTab, ...OrdersTab[]]).default('open'),
+  /** `cancelled` only with an earlier month (ADR 0154). */
+  tab: z.enum(['cancelled', ...ORDERS_TABS] as [OrdersTab | 'cancelled', ...(OrdersTab | 'cancelled')[]]).default('open'),
   status: z.enum(STATUS_KEYS as [StatusKey, ...StatusKey[]]).optional(),
   serviceLineId: uuid.optional(),
   teamId: uuid.optional(),
@@ -29,6 +31,8 @@ const querySchema = z.object({
   from: dayParam,
   to: dayParam,
   q: z.string().trim().max(100).optional(),
+  /** Month filter: a KAM month of Settings › KAM sheet as YYYY-MM; left out, the current one. */
+  month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Pick a month from the list').optional(),
   page: z.coerce.number().int().min(1).max(10_000).default(1),
   limit: z.coerce.number().int().min(1).max(PAGE_SIZE).default(PAGE_SIZE),
 });
@@ -76,29 +80,80 @@ export const filtersWhere = async (ctx: FlowCtx, q: Partial<OrdersQuery>): Promi
   ],
 });
 
+/** "2026-12" of a month's first day. */
+const monthKey = (d: Date) => d.toISOString().slice(0, 7);
+
+/**
+ * Month filter: the KAM months registered in Settings › KAM sheet, newest first, no later than the current one. The
+ * current one is marked. GET /flow/months
+ */
+export const listMonths = async () => {
+  const sources = await prisma.sheetSource.findMany({ orderBy: [{ month: 'desc' }, { createdAt: 'desc' }], select: { month: true, isCurrent: true } });
+  const current = sources.find((s) => s.isCurrent)?.month ?? null;
+  const seen = new Set<string>();
+  return sources
+    .filter((s) => !current || s.month <= current)
+    .flatMap((s) => {
+      const key = monthKey(s.month);
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [{ month: key, current: !!current && key === monthKey(current) }];
+    });
+};
+
+/**
+ * Month filter: orders of an earlier month are those last read from that month's tab (an order still in the current
+ * tab has moved to it, so no order is in two months). Null for the current month, which keeps the usual rule.
+ */
+const earlierMonthWhere = async (month: string | undefined): Promise<W | null> => {
+  if (!month) return null;
+  const at = new Date(`${month}-01T00:00:00.000Z`);
+  const source = await prisma.sheetSource.findFirst({ where: { month: at }, orderBy: [{ isCurrent: 'desc' }, { createdAt: 'desc' }], select: { id: true, isCurrent: true } });
+  if (!source) throw new AppError(400, 'Pick a month from the list');
+  // Cancelled orders of that month are listed too, under their own tab and in All.
+  return source.isCurrent ? null : { sourceId: source.id };
+};
+
+/** Search finds an order of any month: the usual rule without the tab part. */
+const anyMonthWhere: W = { kamStatus: { not: 'CANCELLED' } };
+
 export const listOrders = async (actor: Actor, tree: OrgTree, raw: unknown, now: Date = new Date()) => {
   const q = querySchema.parse(raw);
-  const ctx = await flowCtx(actor, tree, now);
+  const base = await flowCtx(actor, tree, now);
+  const searching = !!searchTerm(q.q);
+  const month = searching ? null : await earlierMonthWhere(q.month);
+  const earlier = searching ? anyMonthWhere : month;
+  if (q.tab === 'cancelled' && !month) throw new AppError(400, 'Cancelled orders are listed for an earlier month only');
+  // Same scope for every role; only the month part of the base rule changes.
+  const ctx: FlowCtx = earlier ? { ...base, where: { AND: [earlier, base.scopeWhere] } } : base;
   await checkOrderFilters(ctx, q);
   const filters = await filtersWhere(ctx, q);
-  const where = (tab: OrdersTab): W => ({ AND: [filters, tabWhere(tab, now)] });
+  // An earlier month: All also holds its Cancelled orders, which have their own tab; every other tab leaves them out.
+  const tabRule = (tab: OrdersTab | 'cancelled'): W =>
+    !month ? tabWhere(tab as OrdersTab, now) : tab === 'cancelled' ? { kamStatus: 'CANCELLED' } : tab === 'all' ? {} : { AND: [{ kamStatus: { not: 'CANCELLED' } }, tabWhere(tab, now)] };
+  const tabList: (OrdersTab | 'cancelled')[] = month ? [...ORDERS_TABS, 'cancelled'] : [...ORDERS_TABS];
+  const where = (tab: OrdersTab | 'cancelled'): W => ({ AND: [filters, tabRule(tab)] });
   const [orders, ...counts] = await Promise.all([
     prisma.order.findMany({
       where: where(q.tab),
       // ADR 0104: BDT orders have no due date, so the newest comes first.
-      orderBy: isBdtMember(actor, tree) ? [{ createdAt: 'desc' }, { id: 'asc' }] : q.tab === 'delivered' ? [{ deadlineAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }] : DUE_FIRST,
+      orderBy: isBdtMember(actor, tree) ? [{ createdAt: 'desc' }, { id: 'asc' }] : q.tab === 'delivered' || q.tab === 'cancelled' ? [{ deadlineAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }] : DUE_FIRST,
       skip: (q.page - 1) * q.limit,
       take: q.limit,
       select: rowSelect,
     }),
-    ...ORDERS_TABS.map((tab) => prisma.order.count({ where: where(tab) })),
+    ...tabList.map((tab) => prisma.order.count({ where: where(tab) })),
   ]);
-  const tabs = Object.fromEntries(ORDERS_TABS.map((tab, i) => [tab, counts[i]])) as Record<OrdersTab, number>;
+  const tabs = Object.fromEntries(tabList.map((tab, i) => [tab, counts[i]])) as Record<OrdersTab | 'cancelled', number>;
   const total = tabs[q.tab];
   return { rows: (await buildRows(ctx, orders)).map((b) => b.row), meta: { page: q.page, limit: q.limit, total, totalPage: Math.ceil(total / q.limit), tabs } };
 };
 
-/** GET /flow/orders?tab=&status=&serviceLineId=&teamId=&assigneeId=&profileId=&from=&to=&q=&page=&limit= */
+export const monthsHandler = catchAsync(async (_req: Request, res) => {
+  res.status(200).json({ success: true, message: 'Months', data: await listMonths() });
+});
+
+/** GET /flow/orders?tab=&status=&serviceLineId=&teamId=&assigneeId=&profileId=&from=&to=&q=&month=&page=&limit= */
 export const ordersHandler = catchAsync(async (req: Request, res) => {
   const { actor, tree } = callerOf(req);
   const out = await listOrders(actor, tree, req.query);

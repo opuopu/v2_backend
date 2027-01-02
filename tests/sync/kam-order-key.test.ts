@@ -256,8 +256,12 @@ describe('the order key (no database)', () => {
     expect(key('#fo12ab_1')).toBe('FO12AB_1');
     expect(tipMainKeyOf('FO12AB_')).toBe('FO12AB');
     expect(tipMainKeyOf('FO12AB_2')).toBe('FO12AB');
-    for (const k of ['FO12AB_TIP', 'FO12AB_TIPS', 'FO12AB_TIP2', 'FO12AB_BONUS', 'FO12AB_META'])
-      expect(tipMainKeyOf(key(k.toLowerCase()))).toBe('FO12AB');
+    // Tip rule of 2027-01-02: after the first _ only nothing, digits, or tip/tips (+ digits), any case.
+    for (const k of ['FO12AB_', 'FO12AB_5', 'FO12AB_tip', 'FO12AB_TIPS2', 'FO12AB_Tip', 'FO12AB_tips', 'FO12AB_TIP12'])
+      expect(tipMainKeyOf(key(k))).toBe('FO12AB');
+    // Anything else is a normal order.
+    for (const k of ['FO12AB_seo', 'FO12AB_cms', 'FO12AB_meta ads', 'FO12AB_G.Ads', 'FO12AB_Shopify', 'FO12AB_BONUS', 'FO12AB_tip2x', 'FO12AB_5a'])
+      expect(tipMainKeyOf(key(k))).toBeNull();
     expect(tipMainKeyOf('FO12AB')).toBeNull();
     expect(tipMainKeyOf('c|p|2026-12-01')).toBeNull();
   });
@@ -368,6 +372,7 @@ describe('the repair planner (no database)', () => {
       o('n1', 'pY', 'fo11_tips', '2026-12-02', '2026-11-03', 't2'),
       o('t3', 'pM', 'FO9_Tip', '2026-12-03', '2026-11-01', null),
       o('m4', 'pZ', 'FO12', '2026-12-01', '2026-11-01', 't1'),
+      // Tip rule of 2027-01-02: _META is a normal order, not a tip.
       o('t4', 'pW', 'FO12_META', '2026-12-02', '2026-11-03', 't2'),
     ]);
     expect(
@@ -381,7 +386,6 @@ describe('the repair planner (no database)', () => {
       ]),
     ).toEqual([
       ['FO10_1', 'FO10', false, false, 't2', 't1'],
-      ['FO12_META', 'FO12', false, false, 't2', 't1'],
       ['FO9_', 'FO9', true, true, 't1', 't1'],
       ['FO9_TIP', 'FO9', true, true, null, 't1'],
     ]);
@@ -551,6 +555,70 @@ describe('tip rows (ADR 0143)', () => {
       [num(60), teamA, BigInt(10000)],
       [`${num(60)}_`, teamB, BigInt(4000)],
     ]);
+  });
+
+  it('tip rule of 2027-01-02: _seo, _meta ads and _Shopify with the same team are their own orders, not tips', async () => {
+    const c = client(11);
+    sheet({ order: num(57), client: c, team: NAME_A, amount: '$100' });
+    await autoImportNew();
+    sheet(
+      { order: num(57), client: c, team: NAME_A, amount: '$100' },
+      { order: `${num(57)}_seo`, client: c, team: NAME_A, amount: '$30' },
+      { order: `${num(57)}_meta ads`, client: c, team: NAME_A, amount: '$20' },
+      { order: `${num(57)}_Shopify`, client: c, team: NAME_A, amount: '$10' },
+      { order: `${num(57)}_5`, client: c, team: NAME_A, amount: '$5' },
+    );
+    expect(await autoImportNew()).toMatchObject({ created: 0, joined: 3 });
+    await sync();
+    const orders = await ordersOf(c);
+    expect(orders.map((x) => [x.orderKey, x.valueCents]).sort()).toEqual(
+      [
+        [num(57), BigInt(10500)],
+        [`${num(57)}_METAADS`, BigInt(2000)],
+        [`${num(57)}_SEO`, BigInt(3000)],
+        [`${num(57)}_SHOPIFY`, BigInt(1000)],
+      ].sort(),
+    );
+  });
+
+  it('a project from an earlier tab, marked Delivered, follows its new open order: status and current order', async () => {
+    const c = client(13);
+    sheet({ order: num(59), client: c, team: NAME_A });
+    await autoImportNew();
+    const [first] = await ordersOf(c);
+    const older = await prisma.sheetSource.create({ data: { month: new Date(Date.UTC(1990 + Math.floor(Math.random() * 30), Math.floor(Math.random() * 12), 1)), spreadsheetId: 'x', tabName: `kd old ${tag}`, createdById: userId } });
+    // As evilkam was: last month's project, Delivered, with its delivered order on the old tab.
+    await prisma.order.update({ where: { id: first.id }, data: { kamStatus: 'DELIVERED', sourceId: older.id } });
+    await prisma.project.update({ where: { id: first.projectId }, data: { status: 'DELIVERED', sourceId: older.id, sheetRow: 7 } });
+    sheet({ order: num(591), client: c, team: NAME_A });
+    expect(await autoImportNew()).toMatchObject({ created: 0, joined: 1 });
+    await sync();
+    const p = await prisma.project.findUniqueOrThrow({ where: { id: first.projectId }, select: { status: true, sourceId: true, sheetRow: true, currentOrder: { select: { orderKey: true } } } });
+    // This file's tab is not the Current one, so the project does not move tabs (only ever to the Current tab; see
+    // tests/sync/project-follows-order.test.ts). Status and current order follow the new order.
+    expect(p).toEqual({ status: 'WIP', sourceId: older.id, sheetRow: 7, currentOrder: { orderKey: num(591) } });
+    await prisma.project.update({ where: { id: first.projectId }, data: { sourceId } });
+    await prisma.order.update({ where: { id: first.id }, data: { sourceId } });
+    await prisma.sheetSource.delete({ where: { id: older.id } });
+  });
+
+  it('a tip stored before the new rule whose number is now a normal order comes off the main order; its old sync issue closes', async () => {
+    const c = client(12);
+    sheet({ order: num(58), client: c, team: NAME_A, amount: '$100' });
+    await autoImportNew();
+    const [main] = await ordersOf(c);
+    // As FO73185C504C7_graphics: stored as a $7 tip of the main order, from another tab.
+    await prisma.order.update({ where: { id: main.id }, data: { valueCents: BigInt(10700) } });
+    const old = await prisma.orderTip.create({ data: { orderId: main.id, tipKey: `${num(58)}_GRAPHICS`, orderNumber: `${num(58)}_graphics`, amountCents: BigInt(700), sourceId: null, sheetRow: 9 } });
+    await prisma.syncIssue.create({ data: { sourceId, sheetRow: 40, reason: 'BAD_VALUE', orderNumber: `${num(99)}_cms`, detail: `${TIP_NO_MAIN} (${num(99)})`, rawRow: { cells: [] } } });
+    sheet({ order: num(58), client: c, team: NAME_A, amount: '$100' }, { order: `${num(58)}_graphics`, client: c, team: NAME_A, amount: '$7' });
+    expect(await autoImportNew()).toMatchObject({ joined: 1 });
+    await sync();
+    expect(await prisma.orderTip.findUnique({ where: { id: old.id } })).toBeNull();
+    // Counted once: $100 on the main order, $7 on its own order.
+    expect((await ordersOf(c)).map((x) => [x.orderKey, x.valueCents])).toEqual([[num(58), BigInt(10000)], [`${num(58)}_GRAPHICS`, BigInt(700)]]);
+    const issue = await prisma.syncIssue.findFirstOrThrow({ where: { sourceId, sheetRow: 40, reason: 'BAD_VALUE' } });
+    expect(issue.resolvedAt).not.toBeNull();
   });
 
   it('no main order: nothing is made and a sync issue says so', async () => {
