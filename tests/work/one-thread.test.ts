@@ -237,17 +237,14 @@ describe('before there is a team', () => {
 });
 
 describe('Managers of service lines', () => {
-  it('a wrong Category: the Manager cannot give the order to a team of another line; the Super Admin can, and the Manager no longer sees it', async () => {
+  it('a wrong Category: the Manager may give the order to a team of another line (ADR 0157), and then no longer sees it', async () => {
     const c = client(31);
     sheet({ order: num(310), client: c, category: CMS });
     expect((await create(c)).status).toBe(201);
     const [t] = await threads(c);
     expect(await sees(cmsBoss, t.id)).toBe(true);
-    // 2026-12-30: an Operations Manager may choose only teams under their own service line(s).
-    const refused = await assign(cmsBoss, t.orders[0].id, teamA);
-    expect(refused.status).toBe(403);
-    expect(refused.body.message).toBe('Pick one of your own teams.');
-    const res = await assign(admin, t.orders[0].id, teamA);
+    // ADR 0157: an Operations Manager may choose any active Operation team, also one of another line.
+    const res = await assign(cmsBoss, t.orders[0].id, teamA);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.data).toMatchObject({ team: { id: teamA } });
     expect(await shape(c)).toEqual([[[num(310)], teamA]]);
@@ -483,7 +480,7 @@ describe('the automatic run (ADR 0107)', () => {
     expect((await order()).startDate).not.toEqual(was.startDate);
   });
 
-  it('ADR 0150: a known client: a new order with blank or unknown Delivered By joins the project with a team, a missing sheet is skipped; another team gets its own thread; a delivered order joins', async () => {
+  it('ADR 0150: a known client: a new order with blank or unknown Delivered By joins the project with a team, a missing sheet still joins (ADR 0158); another team gets its own thread; a delivered order joins', async () => {
     const c = client(33);
     sheet({ order: num(330), client: c, team: NAME_A });
     const id = (await create(c)).body.data.project.id as string;
@@ -496,19 +493,20 @@ describe('the automatic run (ADR 0107)', () => {
       { order: num(335), client: c, team: 'Nobody Crew' },
     );
     const out = await autoImportNew();
-    expect(out).toMatchObject({ status: 'done', created: 1, joined: 3 });
+    expect(out).toMatchObject({ status: 'done', created: 1, joined: 4 });
     if (out.status !== 'done') throw new Error('not done');
-    expect(await shape(c)).toEqual([[[num(330), num(331), num(333), num(335)], teamA], [[num(332)], teamB]]);
+    expect(await shape(c)).toEqual([[[num(330), num(331), num(333), num(334), num(335)], teamA], [[num(332)], teamB]]);
     const [a, b] = await threads(c);
     expect(a.id).toBe(id);
     // The new thread has its team and the order's own status.
     expect(await prisma.order.findFirstOrThrow({ where: { projectId: b.id }, select: { kamStatus: true, deliveredByTeamId: true } })).toEqual({ kamStatus: 'WIP', deliveredByTeamId: teamB });
     expect(await prisma.order.findFirstOrThrow({ where: { projectId: id, orderKey: num(333) }, select: { kamStatus: true } })).toEqual({ kamStatus: 'DELIVERED' });
     const skipped = out.log.items.filter((i) => i.client === c && i.kind === 'skipped').map((i) => [i.orderNumber, i.reason]);
-    expect(skipped.sort()).toEqual([[num(334), 'Missing: Instruction Sheet']]);
+    // ADR 0158: the Instruction Sheet is optional, so a blank one no longer skips the order.
+    expect(skipped).toEqual([]);
     // Never a second order for one the portal has.
     expect(await autoImportNew()).toMatchObject({ created: 0, joined: 0 });
-    expect(await prisma.order.count({ where: { project: { clientUserId: c } } })).toBe(5);
+    expect(await prisma.order.count({ where: { project: { clientUserId: c } } })).toBe(6);
   });
 
   it('ADR 0120: a new client whose only order is delivered or cancelled gets its thread, with that status', async () => {

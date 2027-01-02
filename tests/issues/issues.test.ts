@@ -40,7 +40,7 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
       ? (() => {
           const p = db.projects.find((x) => x.id === i.projectId)!;
           // T-334: a Sales member sees the project while holding its profile.
-          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, assignees: p.assignees, orders: p.orders ?? [], extraTeams: p.extraTeams ?? [], currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId } : null };
+          return { teamId: p.teamId, salesPersonId: p.salesPersonId, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, assignees: p.assignees, orders: (p.orders ?? []).map((o: Row) => ({ assignees: [{ userId: o.assigneeId }] })), extraTeams: p.extraTeams ?? [], currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId, assignees: [{ userId: p.assignees[0].userId }] } : null };
         })()
       : null,
   });
@@ -91,13 +91,13 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
         const p = db.projects.find((x) => (where.id ? x.id === where.id : x.orderNumber === where.orderNumber));
         // T-294: the current order's assignee (the first assignee in the fixture).
         return p
-          ? { ...p, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, name: p.orderNumber, team: null, serviceLine: { name: `Line ${p.serviceLineId}` }, currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId } : null }
+          ? { ...p, profile: p.profile ? { ...p.profile, holds: db.holder ? [{ userId: db.holder }] : [] } : p.profile, name: p.orderNumber, team: null, currentOrderId: p.assignees?.[0] ? `order-${p.id}` : null, serviceLine: { name: `Line ${p.serviceLineId}` }, orders: (p.orders ?? []).map((o: Row) => ({ assignees: [{ userId: o.assigneeId }] })), currentOrder: p.assignees?.[0] ? { assigneeId: p.assignees[0].userId, assignees: [{ userId: p.assignees[0].userId }] } : null }
           : null;
       },
       // ADR 0102 §16: "is this project assigned to the member?", asked only for plain Operation members.
       count: async ({ where }: Row) => {
         const asked = JSON.stringify(where);
-        return db.projects.filter((p) => p.id === where.AND[0].id && (p.assignees ?? []).some((a: Row) => asked.includes(`"assigneeId":"${a.userId}"`))).length;
+        return db.projects.filter((p) => p.id === where.AND[0].id && (p.assignees ?? []).some((a: Row) => (asked.includes(`"assigneeId":"${a.userId}"`) || asked.includes(`"userId":"${a.userId}"`)))).length;
       },
       // ADR 0033: a status change bumps the project's My Work activity time.
       update: async () => ({}),
@@ -109,6 +109,15 @@ const { db, fake, notify, lines } = vi.hoisted(() => {
         db.projects
           .filter((p) => p.id === where.projectId)
           .flatMap((p) => (p.assignees ?? []).slice(0, 1).map((a: Row) => ({ id: `order-${p.id}`, assigneeId: a.userId, assignedAt: new Date() }))),
+    },
+    // ADR 0155: an order's members; the fixture's order has its first assignee as the only member.
+    orderAssignee: {
+      findMany: async ({ where }: Row) => {
+        const ids: string[] = where.orderId?.in ?? (where.orderId ? [where.orderId] : []);
+        return db.projects
+          .filter((p) => (where.order?.projectId ? p.id === where.order.projectId : ids.includes(`order-${p.id}`)))
+          .flatMap((p) => (p.assignees ?? []).slice(0, 1).map((a: Row) => ({ orderId: `order-${p.id}`, userId: a.userId, assignedAt: new Date(), user: { fullName: `User ${String(a.userId).slice(-3)}` } })));
+      },
     },
     projectHelper: { findMany: async () => [] },
     // T-297: no Lead is away in these tests, so no backup stands in for the Lead.

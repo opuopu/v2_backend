@@ -155,7 +155,10 @@ describe('Give to teams', () => {
   it('only the Manager of the line (or the Super Admin) adds teams, and only their own', async () => {
     expect((await setTeams(leadA, { teamIds: [teamA, teamB] })).status).toBe(403);
     expect([403, 404]).toContain((await setTeams(mgr2, { teamIds: [teamA, teamB] })).status);
-    expect((await setTeams(mgr, { teamIds: [teamA, teamD] })).status).toBe(403);
+    // ADR 0157: a Manager may add a team of another line, but only that team's Manager or the Super Admin removes it.
+    expect((await setTeams(mgr, { teamIds: [teamA, teamD] })).status).toBe(200);
+    expect((await setTeams(mgr, { teamIds: [teamA] })).status).toBe(403);
+    expect((await setTeams(admin, { teamIds: [teamA] })).status).toBe(200);
     expect((await setTeams(mgr, { teamIds: [teamA, teamB, teamB] })).status).toBe(400);
     expect((await setTeams(mgr, { teamIds: [] })).status).toBe(400);
     expect(await extras(shared)).toEqual([]);

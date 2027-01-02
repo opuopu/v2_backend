@@ -94,6 +94,7 @@ const { db, fake, counters } = vi.hoisted(() => {
         return { count: hit.length };
       },
     },
+    order: { count: async () => 0 },
     workEvent: { create: async ({ data }: Row) => { db.events.push(data); return data; } },
     syncRun: { create: async ({ data }: Row) => data },
     syncIssue: {
