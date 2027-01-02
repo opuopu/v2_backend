@@ -216,7 +216,8 @@ describe('every run fills, not only when a status changed (bug: FO2153988D044)',
     const { cells, written } = fake();
     await runFill('sync', { cells }, tabOf([22, `${RANGERS} | Rafsan`]));
     expect(written).toEqual([]);
-    expect(info).toHaveBeenCalledWith('KAM write-back (sync): Filled Delivered By: 0');
+    expect(info).toHaveBeenCalledWith('KAM write-back (sync): Filled Delivered By: 0 (no empty Delivered By cell with a team); skipped: cell not empty 1');
+    expect(info).toHaveBeenCalledWith(`KAM write-back (sync): ${num(22)} skipped: cell not empty`);
   });
 
   it('a team given in the portal fills that order only; other rows and filled cells are left alone', async () => {
@@ -229,5 +230,75 @@ describe('every run fills, not only when a status changed (bug: FO2153988D044)',
     const out = await runFill('team given', { readTab: readTabOf(tabOf([23, ''], [24, ''], [25, `${ASTRA} | Karim`])), cells }, null, [mine]);
     expect(out).toMatchObject({ status: 'done', filled: [{ sheetRow: 2 }] });
     expect(written).toEqual([[{ cell: 'D2', value: `${RANGERS} | Rafsan` }]]);
+  });
+});
+
+// Bug: every run logged "Filled Delivered By: 0" with no reason (FO5235F215205, goldentak, row 423, Binary Bards).
+describe('live tab layout: title rows, live header names, orders first read from another tab', () => {
+  // The live KAM header row, as the January 2027 tab has it (first column has no header).
+  const LIVE = ['', 'Employee Name', 'Sales Department', 'Incoming Date', 'Platform Source', 'Order Source', 'Profile Name', 'Client User ID', 'Order Number', 'Order Link', 'Category', 'Service Type', 'Instruction Sheet', 'Remarks', 'Responsible Person', 'Order status', 'Delivered By', 'Fiverr Amount'];
+  const N = LIVE.indexOf('Order Number');
+  const D = LIVE.indexOf('Delivered By');
+  const liveRow = (n: number, deliveredBy: string) => {
+    const r = LIVE.map(() => '');
+    r[N] = num(n);
+    r[D] = deliveredBy;
+    r[LIVE.indexOf('Client User ID')] = `WB${tag}-${n}`;
+    r[LIVE.indexOf('Profile Name')] = 'prof';
+    return r;
+  };
+  /** Two title rows, then the header, then the rows at their places; `at` is the sheet row (1-based). */
+  const liveTab = (...rows: [number, string, number][]) => {
+    const all: string[][] = [['KAM · Income/Delivered January 2027'], [''], LIVE];
+    for (const [n, deliveredBy, at] of rows) {
+      while (all.length < at - 1) all.push([]);
+      all[at - 1] = liveRow(n, deliveredBy);
+    }
+    const h = findHeaders(all[0]);
+    return { source: { id: sourceId, spreadsheetId: 'sheet', tabName: 'Income/Delivered January 2027' }, rows: all, headers: (h.ok ? h : findHeaders(LIVE)) as typeof headers & { ok: true } };
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  it('finds the header below title rows and fills the empty cell with the team option (column Q)', async () => {
+    await order(30, rangers, 423);
+    const { cells, written } = fake();
+    const out = await runFill('sync', { cells }, liveTab([30, '', 423]));
+    expect(out).toMatchObject({ status: 'done', filled: [{ sheetRow: 423, orderNumber: num(30) }] });
+    expect(written).toEqual([[{ cell: 'Q423', value: `${RANGERS} | Rafsan` }]]);
+    expect(cells.listOptions).toHaveBeenCalledWith('sheet', 'Income/Delivered January 2027', D);
+  });
+
+  it('fills an order first read from another tab, and one whose stored row moved', async () => {
+    await order(31, rangers, 10);
+    await order(32, astra, 999);
+    await prisma.order.updateMany({ where: { orderKey: num(31) }, data: { sourceId: null } });
+    const { cells, written } = fake();
+    await runFill('sync', { cells }, liveTab([31, '', 423], [32, '', 424]));
+    expect(written).toEqual([[{ cell: 'Q423', value: `${RANGERS} | Rafsan` }, { cell: 'Q424', value: `${ASTRA} | Rabby` }]]);
+  });
+
+  it('each "nothing" says why, with one line per skipped order', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const { cells } = fake();
+    const noCol = { ...liveTab(), rows: [LIVE.filter((h) => h !== 'Delivered By')] };
+    expect(await runFill('sync', { cells }, noCol)).toMatchObject({ status: 'nothing', reason: 'no Delivered By column' });
+    expect(await runFill('sync', { cells }, liveTab())).toMatchObject({ status: 'nothing', reason: '0 candidates' });
+    await order(33, null, 423);
+    await order(34, rangers, 424);
+    await order(35, astra, 500);
+    await prisma.order.updateMany({ where: { orderKey: num(35) }, data: { orderKey: `${num(35)}_TIP`, orderNumber: `${num(35)}_TIP` } });
+    await order(36, astra, 600);
+    const out = await runFill('sync', { cells }, liveTab([33, '', 423], [34, `${RANGERS} | Rafsan`, 424], [35, '', 500]));
+    expect(out).toMatchObject({ status: 'nothing', reason: 'no empty Delivered By cell with a team' });
+    for (const line of [`${num(33)} skipped: no team`, `${num(34)} skipped: cell not empty`, `${num(35)}_TIP skipped: tip row`, `${num(36)} skipped: row not found`])
+      expect(info).toHaveBeenCalledWith(`KAM write-back (sync): ${line}`);
+  });
+
+  it('a team given in the portal fills that row of the live tab, read with its title rows', async () => {
+    await order(37, rangers, 423);
+    vi.spyOn(prisma.sheetSource, 'findFirst').mockResolvedValue({ id: sourceId, spreadsheetId: 'sheet', tabName: 'Income/Delivered January 2027' } as never);
+    const { cells, written } = fake();
+    await runFill('team given', { readTab: vi.fn(async () => liveTab([37, '', 423]).rows), cells }, null, [projects[0]]);
+    expect(written).toEqual([[{ cell: 'Q423', value: `${RANGERS} | Rafsan` }]]);
   });
 });
