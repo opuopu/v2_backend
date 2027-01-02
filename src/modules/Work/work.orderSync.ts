@@ -29,7 +29,7 @@ import { isClosedStatus, mergePhases, normaliseOrderKey, normaliseOrderNumber, o
 import { ordersWithKeys, raiseDuplicateOrder, type OrderElsewhere } from './work.duplicateOrder';
 import { syncTips, type TipCounts } from './work.tips';
 import { syncDeliveredBy, type DeliveredByCounts } from './work.deliveredBy';
-import { NO_SHEET_LINE, onOrderTeamGiven } from '../Sync/kam.teamOwner';
+import { NO_SHEET_LINE, onOrderTeamGiven, promoteTeamedNra } from '../Sync/kam.teamOwner';
 
 // T-270 / T-271, ADR 0060 §2.4-2.5, §3.3-3.4: one function adds new orders to an existing project and keeps its
 // orders in step with KAM. Three paths call it: "Add order to project" on the import card, "Sync from KAM" on the
@@ -688,6 +688,19 @@ export const syncOrdersFromTab = async (sourceId: string, rows: string[][], colu
     counts.teams = await syncDeliveredBy(sourceId, byKey, now, rows);
   } catch (err) {
     console.error('Reading Delivered By from KAM failed', (err as Error).message);
+  }
+  // ADR 0158 rule 3: every sync, an NRA order of this tab that has a team becomes WIP. A failure is retried next sync.
+  try {
+    const promoted = await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`select pg_advisory_xact_lock(${SYNC_LOCK_KEY})`;
+        return promoteTeamedNra(tx, ids, sheetKeys, normaliseOrderKey, now);
+      },
+      { timeout: 60_000, maxWait: 60_000 },
+    );
+    counts.statusChanged += promoted.length;
+  } catch (err) {
+    console.error('NRA → WIP for teamed orders failed', (err as Error).message);
   }
   return counts;
 };

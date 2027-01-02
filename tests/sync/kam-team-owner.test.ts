@@ -255,6 +255,19 @@ describe('ADR 0158: a team given turns NRA into WIP', () => {
     expect((await orderOf(t.orderId)).kamStatusPending).toBe(false);
   });
 
+  it('on every sync: an order that already had a team and is NRA becomes WIP; one with no team stays NRA', async () => {
+    const had = await thread(13, teamA, { status: 'NRA' });
+    const none = await thread(14, null, { status: 'NRA' });
+    const tab = tabOf({ order: num(13), client: had.client, team: NAME_A, status: 'NRA' }, { order: num(14), client: none.client, status: 'NRA' });
+    await sync(tab);
+    expect(await orderOf(had.orderId)).toMatchObject({ kamStatus: 'WIP', kamStatusPending: true, kamTeamPending: false, project: { status: 'WIP' } });
+    expect(await orderOf(none.orderId)).toMatchObject({ kamStatus: 'NRA', kamStatusPending: false });
+    const { cells, writes } = fakeCells(tab);
+    await fillDeliveredBy(writeTab(tab), cells, new Date(), [had.projectId, none.projectId]);
+    expect(writes).toContainEqual({ cell: 'C2', value: 'WIP' });
+    expect(writes).not.toContainEqual({ cell: 'C3', value: 'WIP' });
+  });
+
   it('by the portal: NRA becomes WIP; other statuses are untouched', async () => {
     const nra = await thread(7, teamA, { status: 'NRA' });
     await portalMove(nra.projectId, nra.orderId, teamB, NAME_B);
